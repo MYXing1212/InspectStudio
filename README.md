@@ -28,7 +28,7 @@
 
 ```bash
 # Bash 工具 PATH 残缺时补齐；同时清空宿主注入的 PYTHONPATH 安全垫片
-export PATH="/c/Windows/System32:/c/Windows:/c/Users/10106/.workbuddy/binaries/PortableGit/versions/1.2.0/usr/bin:$PATH"
+export PATH="/c/Windows/System32:/c/Windows:/c/Users/10106/.workbuddy/binaries/PortableGit/versions/current/usr/bin:$PATH"
 export PYTHONPATH=
 
 # C: 空间紧张，所有下载/缓存/临时文件放到 E:
