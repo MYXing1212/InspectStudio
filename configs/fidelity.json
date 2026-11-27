@@ -1,0 +1,101 @@
+{
+  "schema_version": "0.1",
+  "_note": "仿真保真度档位配置（决策 D7：高保真引擎一次到位，噪声/遮挡/光学退化/标定误差做成可配置档位，按需降级）。未知数值一律 null；enabled 为已知档位策略，非待确认项。",
+  "default_level": "mid",
+  "levels": {
+    "low": {
+      "noise": {
+        "enabled": false,
+        "sigma_mm": null,
+        "angular_sigma_rad": null
+      },
+      "occlusion": {
+        "enabled": true,
+        "ray_cast": true,
+        "margin_mm": null
+      },
+      "optical_degradation": {
+        "enabled": false,
+        "reflectance_model": "TODO_CONFIRM",
+        "intensity": null,
+        "ambient_light": null
+      },
+      "calibration_error": {
+        "enabled": false,
+        "translation_sigma_mm": null,
+        "rotation_sigma_rad": null
+      },
+      "tracker_n_min": null,
+      "noncoplanarity_threshold": null,
+      "coverage_tolerance": null
+    },
+    "mid": {
+      "noise": {
+        "enabled": true,
+        "sigma_mm": null,
+        "angular_sigma_rad": null
+      },
+      "occlusion": {
+        "enabled": true,
+        "ray_cast": true,
+        "margin_mm": null
+      },
+      "optical_degradation": {
+        "enabled": true,
+        "reflectance_model": "TODO_CONFIRM",
+        "intensity": null,
+        "ambient_light": null
+      },
+      "calibration_error": {
+        "enabled": true,
+        "translation_sigma_mm": null,
+        "rotation_sigma_rad": null
+      },
+      "tracker_n_min": null,
+      "noncoplanarity_threshold": null,
+      "coverage_tolerance": null
+    },
+    "high": {
+      "noise": {
+        "enabled": true,
+        "sigma_mm": null,
+        "angular_sigma_rad": null
+      },
+      "occlusion": {
+        "enabled": true,
+        "ray_cast": true,
+        "margin_mm": null
+      },
+      "optical_degradation": {
+        "enabled": true,
+        "reflectance_model": "TODO_CONFIRM",
+        "intensity": null,
+        "ambient_light": null
+      },
+      "calibration_error": {
+        "enabled": true,
+        "translation_sigma_mm": null,
+        "rotation_sigma_rad": null
+      },
+      "tracker_n_min": null,
+      "noncoplanarity_threshold": null,
+      "coverage_tolerance": null
+    }
+  },
+  "_notes": {
+    "default_level": "枚举 low | mid | high；架构 §9.9 默认 mid（配置项），CLI 用 --fidelity 覆盖。",
+    "levels[].noise.enabled": "低档关闭噪声、中/高档开启，为 D7 的档位策略；具体 sigma 待确认。",
+    "levels[].noise.sigma_mm": "位置噪声标准差（mm）；待确认。",
+    "levels[].noise.angular_sigma_rad": "法线/姿态噪声标准差（rad）；待确认。",
+    "levels[].occlusion.ray_cast": "是否启用射线遮挡测试（标志点可见性与覆盖判定）；待确认。",
+    "levels[].occlusion.margin_mm": "遮挡判定安全裕量（mm）；待确认。",
+    "levels[].optical_degradation.reflectance_model": "枚举 lambert | phong | custom；待确认。",
+    "levels[].optical_degradation.intensity": "光学退化强度（无量纲，0~1 量级）；待确认。",
+    "levels[].optical_degradation.ambient_light": "环境光强度（无量纲）；待确认。",
+    "levels[].calibration_error.translation_sigma_mm": "手眼/Tracker/球笼标定平移误差标准差（mm），Q7 待确认。",
+    "levels[].calibration_error.rotation_sigma_rad": "标定旋转误差标准差（rad），Q7 待确认。",
+    "levels[].tracker_n_min": "该档位生效的可见标志点数下限，D3 建议 4~6 且非共面；覆盖 cell.json 的同名字段，Q5 待确认。",
+    "levels[].noncoplanarity_threshold": "该档位非共面判据阈值，覆盖 cell.json 同名字段；Q5 待确认。",
+    "levels[].coverage_tolerance": "CPU/CUDA 对拍与覆盖率比较容差，架构 §4.5 建议 1e-6（配置项）；待确认。"
+  }
+}

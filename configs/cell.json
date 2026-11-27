@@ -1,0 +1,143 @@
+{
+  "schema_version": "0.1",
+  "_note": "测量单元配置骨架：球笼标志点排布（D3）、固定式双目 Tracker（D4）、场景与采样密度、确定性 seed。未知数值一律 null，未知枚举/字符串一律 TODO_CONFIRM；按 Q4/Q5/Q6/Q8 回填。",
+  "seed": 42,
+  "frames": {
+    "world_frame": "base",
+    "cage_frame": "cage",
+    "tracker_frame": "tracker"
+  },
+  "ball_cage": {
+    "enabled": true,
+    "marker_count": null,
+    "n_min": null,
+    "marker_diameter_mm": null,
+    "layout": "TODO_CONFIRM",
+    "layout_params": {
+      "radius_mm": null,
+      "latitude_rows": null,
+      "azimuth_offset_deg": null,
+      "id_prefix": "TODO_CONFIRM"
+    },
+    "t_sensor_cage": {
+      "translation_mm": {
+        "x": null,
+        "y": null,
+        "z": null
+      },
+      "rotation_quat": {
+        "qx": null,
+        "qy": null,
+        "qz": null,
+        "qw": null
+      },
+      "calibration_source": "TODO_CONFIRM"
+    }
+  },
+  "tracker": {
+    "deployment": "fixed_stereo",
+    "model_name": "TODO_CONFIRM",
+    "resolution_px": {
+      "width": null,
+      "height": null
+    },
+    "n_min": null,
+    "noncoplanarity_threshold": null,
+    "t_world_tracker": {
+      "translation_mm": {
+        "x": null,
+        "y": null,
+        "z": null
+      },
+      "rotation_quat": {
+        "qx": null,
+        "qy": null,
+        "qz": null,
+        "qw": null
+      },
+      "calibration_source": "TODO_CONFIRM"
+    },
+    "cameras": [
+      {
+        "id": "TODO_CONFIRM",
+        "attached_to_arm": false,
+        "fov_deg": null,
+        "intrinsic": {
+          "fx": null,
+          "fy": null,
+          "cx": null,
+          "cy": null,
+          "k1": null,
+          "k2": null
+        },
+        "extrinsic": {
+          "translation_mm": {
+            "x": null,
+            "y": null,
+            "z": null
+          },
+          "rotation_quat": {
+            "qx": null,
+            "qy": null,
+            "qz": null,
+            "qw": null
+          }
+        }
+      },
+      {
+        "id": "TODO_CONFIRM",
+        "attached_to_arm": false,
+        "fov_deg": null,
+        "intrinsic": {
+          "fx": null,
+          "fy": null,
+          "cx": null,
+          "cy": null,
+          "k1": null,
+          "k2": null
+        },
+        "extrinsic": {
+          "translation_mm": {
+            "x": null,
+            "y": null,
+            "z": null
+          },
+          "rotation_quat": {
+            "qx": null,
+            "qy": null,
+            "qz": null,
+            "qw": null
+          }
+        }
+      }
+    ]
+  },
+  "scene": {
+    "workpiece_mesh_path": null,
+    "workpiece_format": "TODO_CONFIRM",
+    "obstacle_mesh_paths": [],
+    "dimension_scale_mm": null,
+    "sampling_density_per_mm2": null,
+    "candidate_pose_count": null,
+    "max_planning_time_s": null
+  },
+  "calibration": {
+    "source": "TODO_CONFIRM",
+    "use_ideal_transform_in_simulation": true
+  },
+  "_notes": {
+    "seed": "架构 §9.7：默认 42（配置项）；所有随机采样经统一 RngFactory(seed)，保证确定性。",
+    "ball_cage.n_min": "D3：4~6 且非共面（建议值，按实际型号回填，Q4/Q5）；最终生效值以 fidelity.json 的 tracker_n_min 为准。",
+    "ball_cage.layout": "枚举 spherical_grid | ring | custom；D3 参考原理 + 参数化自定排布，Q4 待确认。",
+    "ball_cage.t_sensor_cage": "球笼系 cage → 传感器系 sensor 的刚性变换（架构 §9.1）；仿真阶段可用理想变换（Q7）。",
+    "tracker.deployment": "D4 固定式双目；接口预留 arm_mounted | multi_camera，不得在本文件写成随臂。",
+    "tracker.n_min": "可见标志点数下限；与 ball_cage.n_min 二选一回填，最终以 fidelity.json 对应档位为准。",
+    "tracker.noncoplanarity_threshold": "非共面判据阈值（协方差最小特征值 / 四面体体积），Q5 待确认。",
+    "tracker.cameras": "恰好 2 项对应固定式双目（D4）；后续多目扩展追加元素即可，不改结构。",
+    "tracker.cameras[].attached_to_arm": "D4 固定式 => false；预留随臂时置 true。",
+    "tracker.cameras[].intrinsic": "fx/fy 焦距像素，cx/cy 主点像素，k1/k2 径向畸变；Q5 待确认。",
+    "scene.sampling_density_per_mm2": "检测目标采样密度（点/mm²），Q8 待确认；T02 归一化前必须回填。",
+    "scene.workpiece_format": "枚举 STL | STEP | PLY | OBJ，Q6 待确认。",
+    "calibration.use_ideal_transform_in_simulation": "仿真阶段默认 true（Q7）；实机迁移时置 false 并回填真实标定值。"
+  }
+}

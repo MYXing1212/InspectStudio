@@ -1,0 +1,63 @@
+# ---------------------------------------------------------------------------
+# Python
+# ---------------------------------------------------------------------------
+__pycache__/
+*.py[cod]
+*.egg
+*.egg-info/
+.eggs/
+build/
+dist/
+
+# Caches / tooling
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Virtual environments
+.venv/
+venv/
+env/
+ENV/
+
+# ---------------------------------------------------------------------------
+# CMake / native build outputs
+# ---------------------------------------------------------------------------
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+CMakeUserPresets.json
+CTestTestfile.cmake
+install_manifest.txt
+_skbuild/
+*.pyd
+*.so
+*.dylib
+*.dll
+*.lib
+*.exp
+*.obj
+*.o
+*.a
+*.nvcc
+
+# ---------------------------------------------------------------------------
+# Editors / OS / logs
+# ---------------------------------------------------------------------------
+.vscode/
+.idea/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+*.log
+
+# ---------------------------------------------------------------------------
+# Runtime data (assets are created on demand, not tracked by default)
+# ---------------------------------------------------------------------------
+results/
+output/
+
+# NOTE: docs/ and configs/ are source-of-truth and are intentionally NOT ignored.

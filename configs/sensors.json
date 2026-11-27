@@ -1,0 +1,59 @@
+{
+  "schema_version": "0.1",
+  "_note": "传感器配置骨架（决策 D2：面结构光与多线结构光两者都支持，统一抽象 + 两套覆盖评估器）。未知数值一律 null，未知枚举/字符串一律 TODO_CONFIRM；型号、FOV、景深、精度等按 Q2/Q3 回填。",
+  "units": {
+    "angle": "deg (仅本文件允许 *_deg 后缀，架构 §9.2)",
+    "length": "mm",
+    "time": "s"
+  },
+  "active_sensor": "TODO_CONFIRM",
+  "sensors": {
+    "area_structured_light": {
+      "type": "area_structured_light",
+      "enabled": true,
+      "model_name": "TODO_CONFIRM",
+      "fov_width_deg": null,
+      "fov_height_deg": null,
+      "dof_min_mm": null,
+      "dof_max_mm": null,
+      "working_distance_mm": null,
+      "max_incidence_deg": null,
+      "accuracy_mm": null,
+      "pattern": "TODO_CONFIRM",
+      "phase_steps": null,
+      "exposure_time_s": null
+    },
+    "multi_line_structured_light": {
+      "type": "multi_line_structured_light",
+      "enabled": true,
+      "model_name": "TODO_CONFIRM",
+      "line_count": null,
+      "line_spacing_deg": null,
+      "sweep_steps": null,
+      "stripe_width_mm": null,
+      "dof_min_mm": null,
+      "dof_max_mm": null,
+      "working_distance_mm": null,
+      "max_incidence_deg": null,
+      "accuracy_mm": null,
+      "phase_steps": null,
+      "phase_period_s": null,
+      "scan_mode": "TODO_CONFIRM"
+    }
+  },
+  "_notes": {
+    "active_sensor": "枚举 area_structured_light | multi_line_structured_light；Q2 待确认。两者 enabled 均为 true 以保证 D2 双传感器支持。",
+    "area_structured_light.fov_width_deg": "面结构光横向视场角；Q2 待确认。",
+    "area_structured_light.fov_height_deg": "面结构光纵向视场角；Q2 待确认。",
+    "area_structured_light.dof_min_mm": "有效景深近端（mm）；Q2 待确认。",
+    "area_structured_light.dof_max_mm": "有效景深远端（mm），须大于 dof_min_mm；Q2 待确认。",
+    "area_structured_light.max_incidence_deg": "最大允许入射角（deg）；Q2 待确认。",
+    "multi_line_structured_light.line_count": "单帧激光线条数；Q3 待确认。",
+    "multi_line_structured_light.line_spacing_deg": "相邻激光面夹角（deg）；Q3 待确认。",
+    "multi_line_structured_light.sweep_steps": "一个检测位内需遍历的扫描相位步数；Q3 待确认。",
+    "multi_line_structured_light.stripe_width_mm": "条纹带半宽判定所用宽度（mm）；Q3 待确认。",
+    "multi_line_structured_light.phase_steps": "相位解算步数；Q3 待确认。",
+    "multi_line_structured_light.scan_mode": "枚举 phase_shift | coded | ...；Q3 待确认。",
+    "type": "类型标识（非型号），由 D2 固定，不得修改；型号写入 model_name。"
+  }
+}

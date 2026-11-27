@@ -1,0 +1,108 @@
+{
+  "schema_version": "0.1",
+  "_note": "6 轴单臂运动学配置骨架（决策 D1）。未知数值一律 null，未知枚举/字符串一律 TODO_CONFIRM；运行前必须回填，禁止在代码中写死型号。",
+  "robot": {
+    "model_name": "TODO_CONFIRM",
+    "dof": 6,
+    "kinematics_source": "TODO_CONFIRM"
+  },
+  "frames": {
+    "world_frame": "base",
+    "flange_frame": "tool0",
+    "sensor_frame": "sensor"
+  },
+  "dh_parameters": null,
+  "urdf_reference": {
+    "path": null,
+    "package": null,
+    "root_link": null,
+    "tip_link": null
+  },
+  "joints": [
+    {
+      "index": 0,
+      "name": "TODO_CONFIRM",
+      "q_min_rad": null,
+      "q_max_rad": null,
+      "home_rad": null,
+      "velocity_max_rad_s": null,
+      "acceleration_max_rad_s2": null
+    },
+    {
+      "index": 1,
+      "name": "TODO_CONFIRM",
+      "q_min_rad": null,
+      "q_max_rad": null,
+      "home_rad": null,
+      "velocity_max_rad_s": null,
+      "acceleration_max_rad_s2": null
+    },
+    {
+      "index": 2,
+      "name": "TODO_CONFIRM",
+      "q_min_rad": null,
+      "q_max_rad": null,
+      "home_rad": null,
+      "velocity_max_rad_s": null,
+      "acceleration_max_rad_s2": null
+    },
+    {
+      "index": 3,
+      "name": "TODO_CONFIRM",
+      "q_min_rad": null,
+      "q_max_rad": null,
+      "home_rad": null,
+      "velocity_max_rad_s": null,
+      "acceleration_max_rad_s2": null
+    },
+    {
+      "index": 4,
+      "name": "TODO_CONFIRM",
+      "q_min_rad": null,
+      "q_max_rad": null,
+      "home_rad": null,
+      "velocity_max_rad_s": null,
+      "acceleration_max_rad_s2": null
+    },
+    {
+      "index": 5,
+      "name": "TODO_CONFIRM",
+      "q_min_rad": null,
+      "q_max_rad": null,
+      "home_rad": null,
+      "velocity_max_rad_s": null,
+      "acceleration_max_rad_s2": null
+    }
+  ],
+  "flange_to_sensor": {
+    "translation_mm": {
+      "x": null,
+      "y": null,
+      "z": null
+    },
+    "rotation_quat": {
+      "qx": null,
+      "qy": null,
+      "qz": null,
+      "qw": null
+    },
+    "calibration_source": "TODO_CONFIRM"
+  },
+  "external_axes": [],
+  "_notes": {
+    "kinematics_source": "枚举 dh | urdf；Q1 待确认。二选一：选 dh 时回填 dh_parameters；选 urdf 时回填 urdf_reference。",
+    "dh_parameters": "长度 6 的数组，每项含 a_mm / alpha_rad / d_mm / theta_offset_rad；Q1 待确认，当前 null。",
+    "joints": "恰好 6 项（D1 固定 6 轴单臂）；索引 0 为基座关节，5 为法兰关节。限位角度单位 rad（架构 §9.2）。",
+    "flange_to_sensor": "法兰系 tool0 → 传感器系 sensor 的刚性变换；位移 mm，四元数顺序 (qx,qy,qz,qw)，标量 qw 在最后；Q1/Q7 待确认。",
+    "external_axes": "可插拔外部轴数组（D1：首版为空）。元素结构见 _external_axes_element_schema；Q1/Q9 待确认后追加。",
+    "_external_axes_element_schema": {
+      "id": "TODO_CONFIRM",
+      "kind": "TODO_CONFIRM",
+      "limit_min": null,
+      "limit_max": null,
+      "limit_unit": "TODO_CONFIRM",
+      "enabled": false,
+      "carried_object": "TODO_CONFIRM"
+    }
+  }
+}
