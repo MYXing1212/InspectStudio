@@ -919,6 +919,8 @@ PYBIND11_MODULE(inspect_core, m) {
       .def_readwrite("grid_cols", &AreaSensorParams::gridCols)
       .def_readwrite("grid_rows", &AreaSensorParams::gridRows)
       .def_readwrite("frame_width_station", &AreaSensorParams::frameWidthStation)
+      .def_readwrite("projector_baseline_mm",
+                     &AreaSensorParams::projectorBaselineMm)
       .def_static("from_config", [](const std::string& text) {
         return MakeAreaSensorFromConfig(text)->params();
       });
@@ -950,6 +952,9 @@ PYBIND11_MODULE(inspect_core, m) {
   py::class_<SensorModel, std::unique_ptr<SensorModel>>(m, "SensorModel")
       .def("type", &SensorModel::type)
       .def("is_measurable", &SensorModel::isMeasurable)
+      .def("projector_shadowed", &SensorModel::projectorShadowed,
+           py::arg("p_world"), py::arg("sensor_pose"), py::arg("scene"),
+           py::arg("fidelity"))
       .def("sample_footprint", &SensorModel::sampleFootprint)
       .def("set_fidelity", &SensorModel::setFidelity)
       .def("fidelity_set", &SensorModel::fidelitySet)

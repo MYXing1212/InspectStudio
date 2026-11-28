@@ -141,10 +141,17 @@ CoverageReport EvaluateImpl(const std::vector<DetectionTarget>& targets,
         covParams.normals.push_back(sample.normal);
         const Measurability verdict =
             sensor.isMeasurable(sample.position, sample.normal, pose, fp);
-        qualities[j] = verdict.measurable ? verdict.quality : 0.0;
+        // P0-a2 (rejection source A): the camera-side ray is cast above via
+        // the backend; the projector-side SHADOW needs the Scene and is cast
+        // here. The out-of-FOV half of the same source lives in isMeasurable.
+        // Both halves are disabled at low fidelity (design §7.1).
+        const bool measurable =
+            verdict.measurable &&
+            !sensor.projectorShadowed(sample.position, pose, scene, fp);
+        qualities[j] = measurable ? verdict.quality : 0.0;
         // kCoverageSample passes when primary <= threshold; encode every
         // predicate violation as a positive penalty, zero when measurable.
-        covParams.primary.push_back(verdict.measurable
+        covParams.primary.push_back(measurable
                                         ? 0.0
                                         : 1.0 + std::max(0.0, -verdict.quality));
       }

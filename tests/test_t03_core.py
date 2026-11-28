@@ -256,7 +256,11 @@ def test_sensor_footprint_is_deterministic_and_fidelity_aware():
 def test_occluded_pose_is_pruned_before_coverage_with_reason():
     pose = looking_down(490.0)
     fp = fidelity_profile()
-    target = plane_target(z_mm=100.0)  # depth 390 mm, fully measurable
+    # P0-a2: keep the plane near the optical axis so the projector-side
+    # incidence criterion does not become a second, unrelated rejection source
+    # in this Tracker-visibility test. This fixture tests VISIBILITY pruning,
+    # not projector geometry.
+    target = plane_target(z_mm=100.0, half_x=40.0, half_y=40.0)
     sensor = core.make_area_sensor(SENSORS)
     evaluator = core.AreaCoverageEvaluator()
 

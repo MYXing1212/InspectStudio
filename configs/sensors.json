@@ -58,7 +58,10 @@
       "dof_max_mm": 650.0,
       "max_incidence_deg": 45.0,
       "footprint_grid_cols": 21,
-      "footprint_grid_rows": 12
+      "footprint_grid_rows": 12,
+      "imaging": {
+        "projector_baseline_mm": 333.0
+      }
     },
     "multi_line_structured_light": {
       "line_spacing_deg": 0.30,
@@ -85,6 +88,7 @@
     "area_structured_light.frame_width_mm": "参考值 340mm（单幅幅面宽，标称站位）。",
     "area_structured_light.frame_height_mm": "参考值 190mm（单幅幅面高）。",
     "area_structured_light.frame_width_station": "nominal：340mm 由 340@490 反算，是标称站位量（T06 P0-a1 V9-c1）。",
+    "area_structured_light.imaging.projector_baseline_mm": "仿真假设（非实测）：由 accuracy/repeatability 与 T1、sigma_phi 的几何反算取 333mm，使 sigma_Z 对齐 repeatability 0.003mm；T06 P0-a2 用于投影仪侧视场与遮挡判据。实机迁移必须以标定基线替换，禁止当作厂家参数。",
     "area_structured_light.frame_time_s": "参考值 0.2s/幅（最快速度），需按实际工况标定。",
     "area_structured_light.dof_min_mm": "有效景深近端未公开，保持 null（Q2）；不可猜测。",
     "area_structured_light.dof_max_mm": "有效景深远端未公开，保持 null（Q2），须大于 dof_min_mm。",

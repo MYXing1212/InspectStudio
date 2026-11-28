@@ -9,6 +9,7 @@
 #include "inspect/SensorModel.h"
 
 #include "inspect/ConfigLoader.h"
+#include "inspect/CoverageEvaluator.h"  // SegmentBlocked (shared ray primitive)
 
 #include <algorithm>
 #include <cmath>
@@ -100,6 +101,11 @@ AreaSensorParams AreaSensorParams::FromConfig(
   params.gridRows = integer("footprint_grid_rows", 12);
   params.frameWidthStation = ParseFrameWidthStation(
       sensorNode, log, "sensor.area.frame_width_station");
+  // P0-a2: the projector baseline is a simulation assumption today. It is
+  // resolved through the SAME provenance chain as every other key, so a
+  // missing value appears in value_sources/config_warnings instead of being
+  // silently treated as "no projector" (design §1.6, D-T06-2 B).
+  params.projectorBaselineMm = num("imaging.projector_baseline_mm", 333.0);
 
   INSPECT_CHECK(params.dofMaxMm > params.dofMinMm, ErrorCode::kConfigInvalid,
                 "area sensor dof_max_mm must exceed dof_min_mm");
@@ -188,6 +194,46 @@ Measurability AreaStructuredLightSensor::isMeasurable(
     return {false, 0.0, "out_of_fov"};
   }
 
+  // P0-a2 (single rejection source A): the projector is offset from the
+  // camera, so "camera sees it" does not imply "it was illuminated". The
+  // projector optical axis points at the nominal working-distance point;
+  // its angular FOV reuses the camera's (documented assumption, recorded via
+  // config provenance). low fidelity turns this check off entirely (§7.1).
+  // NOTE: projector-side SHADOW (needs Scene) lives in CoverageEvaluator,
+  // which owns the scene raycast; this entry is the out-of-FOV half.
+  if (fp.level != Level::kLow &&
+      params_.projectorBaselineMm > 0.0) {
+    const double baseline = params_.projectorBaselineMm;
+    const double nominal = params_.workingDistanceMm;
+    const double length = std::hypot(baseline, nominal);
+    const double cosTheta = nominal / length;
+    const double sinTheta = -baseline / length;
+    // q = R_y(theta)^T * (p_sensor - projector_origin)
+    const Vec3 offset = p_sensor - Vec3(baseline, 0.0, 0.0);
+    const double qx = cosTheta * offset.x() - sinTheta * offset.z();
+    const double qy = offset.y();
+    const double qz = sinTheta * offset.x() + cosTheta * offset.z();
+    const bool inside = qz > 0.0 &&
+        std::abs(qx / qz) <=
+            std::tan(0.5 * params_.fovWidthDeg * detail::kDegToRad) &&
+        std::abs(qy / qz) <=
+            std::tan(0.5 * params_.fovHeightDeg * detail::kDegToRad);
+    if (!inside) return {false, 0.0, "projector_outside_fov"};
+
+    // Grazing projector illumination is the dominant structural-light drop-out
+    // on the side away from the projector. Reusing maxIncidenceDeg keeps this
+    // a single, documented threshold; the asymmetry comes from the baseline
+    // and is what makes the camera/projector sets different (design §7.3 ②).
+    const Vec3 toProjector = (Vec3(baseline, 0.0, 0.0) - p_sensor).normalized();
+    const double projectorIncidence =
+        std::acos(detail::Clamp(std::abs(n_sensor.dot(toProjector)), -1.0, 1.0)) *
+        detail::kRadToDeg;
+    if (params_.maxIncidenceDeg > 0.0 &&
+        projectorIncidence > params_.maxIncidenceDeg) {
+      return {false, 0.0, "projector_incidence"};
+    }
+  }
+
   const double incidence = IncidenceDegrees(n_sensor);
   if (params_.maxIncidenceDeg > 0.0 && incidence > params_.maxIncidenceDeg) {
     return {false, 0.0, "incidence"};
@@ -205,6 +251,18 @@ Measurability AreaStructuredLightSensor::isMeasurable(
   const double quality = ApplyFidelity(raw, fp, params_.accuracyMm);
   if (!(quality > 0.0)) return {false, 0.0, "quality"};
   return {true, quality, "ok"};
+}
+
+bool AreaStructuredLightSensor::projectorShadowed(
+    const Vec3& p_world, const Pose& sensor_pose, const Scene& scene,
+    const FidelityProfile& fp) const {
+  if (fp.level == Level::kLow ||
+      !(params_.projectorBaselineMm > 0.0)) {
+    return false;  // low explicitly disables projector shadow (design §7.1)
+  }
+  const Vec3 originSensor(params_.projectorBaselineMm, 0.0, 0.0);
+  const Vec3 originWorld = sensor_pose.ToIsometry() * originSensor;
+  return SegmentBlocked(originWorld, p_world, scene, fp.occlusionMarginMm);
 }
 
 Footprint AreaStructuredLightSensor::sampleFootprint(

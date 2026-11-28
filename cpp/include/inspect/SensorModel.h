@@ -213,6 +213,10 @@ struct AreaSensorParams {
   int gridRows = 0;
   /// P0-a1 ⑥: station semantics of frame_width_mm (nominal for area).
   FrameWidthStation frameWidthStation = FrameWidthStation::kUnspecified;
+  /// P0-a2: stereo baseline between camera and projector, mm. Resolved from
+  /// `imaging.projector_baseline_mm` with an explicit source record; never a
+  /// hidden constant. The projector FOV reuses fovWidthDeg/fovHeightDeg.
+  double projectorBaselineMm = 333.0;
 
   /// Reads home config first, then simulation_assumptions, then uses a
   /// documented fallback. Every field is recorded in `log` (nullptr = resolve
@@ -266,6 +270,18 @@ class SensorModel {
   virtual Footprint sampleFootprint(const Pose& sensor_pose,
                                     const FidelityProfile& fp) const = 0;
 
+  /// P0-a2 (rejection source A): true when the projector cannot illuminate
+  /// `p_world` because the workpiece/obstacle blocks the projector->point ray.
+  /// The multi-line sensor has no separate projector (its laser fan boundary
+  /// is already enforced in isMeasurable), so the base returns false.
+  /// low fidelity disables this check entirely (design §7.1).
+  virtual bool projectorShadowed(const Vec3& /*p_world*/,
+                                 const Pose& /*sensor_pose*/,
+                                 const Scene& /*scene*/,
+                                 const FidelityProfile& /*fp*/) const {
+    return false;
+  }
+
   /// T06 P0-a1 ⑤: point-level imaging entry point. The base implementation is
   /// fail-closed (availability kNotProvided, measurable=false,
   /// reason="imaging_not_implemented") and emits a warning. Derived classes
@@ -314,6 +330,9 @@ class AreaStructuredLightSensor final : public SensorModel {
                              const FidelityProfile& fp) const override;
   Footprint sampleFootprint(const Pose& sensor_pose,
                             const FidelityProfile& fp) const override;
+  bool projectorShadowed(const Vec3& p_world, const Pose& sensor_pose,
+                         const Scene& scene,
+                         const FidelityProfile& fp) const override;
 
   const AreaSensorParams& params() const noexcept { return params_; }
 
