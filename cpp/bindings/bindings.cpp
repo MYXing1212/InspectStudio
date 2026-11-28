@@ -825,6 +825,7 @@ PYBIND11_MODULE(inspect_core, m) {
              MeasurementFailure::kTriangulationDegenerate)
       .value("CONFIG_INCOMPLETE", MeasurementFailure::kConfigIncomplete)
       .value("IMAGING_NOT_IMPLEMENTED", MeasurementFailure::kImagingNotImplemented)
+      .value("NO_SURFACE_HIT", MeasurementFailure::kNoSurfaceHit)
       .export_values();
   m.def("measurement_failure_name", &MeasurementFailureName,
         py::arg("failure"));

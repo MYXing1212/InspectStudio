@@ -88,26 +88,28 @@ LINK_RADII = [70.0, 65.0, 55.0, 45.0, 38.0, 32.0, 30.0]
 BASELINE_SHA256 = (
     "7fa01976b32d1c2ea920bdacc2d13421785c428f56b4f2296f055335854eca71")
 #: T06 P0-a3 added two CoverageReport keys, P0-b added three more, P0-c
-#: flipped the default to radiometric. BASELINE_SHA256 / P0B_SHA256 are kept as
-#: the historical stages for the attribution table in docs/design/03; after
-#: P0-c the five keys carry NEW VALUES, so "strip keys -> old baseline" is no
-#: longer true. The current five keys must strip to P0C_STRIPPED_SHA256.
-A3_KEYS = ('"footprintBasis":"kNominalPlane",',
-           '"standoffDeviationMm":0.0,')
+#: flipped the default to radiometric, and P2 redefined standoffDeviationMm as
+#: the signed median of (actual standoff - working distance) over ray hits.
+#: BASELINE_SHA256 / P0B_SHA256 are historical stages for the attribution table
+#: in docs/design/03; after P0-c the five keys carry NEW VALUES, so
+#: "strip keys -> old baseline" is no longer true. Stripping the five current
+#: keys must still return P0C_STRIPPED_SHA256.
+A3_KEYS = ('"footprintBasis":"kSceneSurface",',
+           '"standoffDeviationMm":45.1911235421901,')
 P0B_KEYS = (
     '"imagingDiagnostic":"radiometric",',
-    '"per_point_best_sigma_mm":[0.004272799955462904,0.0033473258462562053,'
+    '"per_point_best_sigma_mm":[0.004272799955462896,0.0033473258462562053,'
     '0.004895021938237843,0.004765722282876934,0.003427050054518451,'
     '0.003757653630711721,0.0055140615655534225,0.0037416693236062646,'
-    '0.003390809285629662],',
+    '0.003390809285629659],',
     '"per_point_worst_failure":[18,18,18,18,18,18,18,18,18],')
 REPORT_KEYS = A3_KEYS + P0B_KEYS
 P0B_SHA256 = (
     "733889646008c358afd326f016a3a98a6f87393a5d04e9f0400e278c9d2e1501")
 P0C_STRIPPED_SHA256 = (
-    "ef6a94ff588b4a5f11c7069bcf967087ee1980f3916fe8015ad974170fe07937")
+    "748b3a6a077955f95884d0f8b6c7cba20a0298e6e2a5638aa705900c48e64b88")
 CURRENT_SHA256 = (
-    "63ab3be8b91d49a6849b80cf632a33b83e482e210c2eec56ef55ef909fcbbc69")
+    "8e2ee5511d501d0ebf5ae8590cb410cf93f12d2b54669ea27afe2ec66ddcdba7")
 AXIS_KEY = "external_axis_values"
 
 
@@ -246,9 +248,9 @@ def test_axis_free_trajectory_matches_the_t04_2b_baseline():
     digest = hashlib.sha256(stripped.encode("utf-8")).hexdigest()
     assert digest == CURRENT_SHA256
 
-    # P1 hard gate: the five report keys are still the ONLY added keys, but
+    # P2 hard gate: the five report keys are still the ONLY added keys, but
     # their values now come from the radiometric chain. Stripping them must
-    # reproduce the P1 stripped baseline; the older baselines are attribution
+    # reproduce the P2 stripped baseline; the older baselines are attribution
     # records in docs/design/03, not reachable by byte stripping any more.
     for key in REPORT_KEYS:
         assert text.count(key) == 1

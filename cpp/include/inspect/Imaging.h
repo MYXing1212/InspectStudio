@@ -184,6 +184,7 @@ enum class MeasurementFailure {
   kTriangulationDegenerate,
   kConfigIncomplete,
   kImagingNotImplemented,  // T06 P0-a1 fail-closed sentinel
+  kNoSurfaceHit            // 求交模式下相机射线没有命中工件（P2）
 };
 
 /// Stable reason string -> failure enum. Unknown reasons map to
@@ -218,6 +219,7 @@ inline const char* MeasurementFailureName(MeasurementFailure failure) noexcept {
       return "triangulation_degenerate";
     case MeasurementFailure::kConfigIncomplete: return "config_incomplete";
     case MeasurementFailure::kImagingNotImplemented: return "imaging_not_implemented";
+    case MeasurementFailure::kNoSurfaceHit: return "no_surface_hit";
   }
   return "imaging_not_implemented";
 }

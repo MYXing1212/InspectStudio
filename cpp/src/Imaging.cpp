@@ -86,6 +86,8 @@ MeasurementFailure MeasurementFailureFromReason(
     return MeasurementFailure::kTriangulationDegenerate;
   if (reason == "imaging_not_implemented")
     return MeasurementFailure::kImagingNotImplemented;
+  if (reason == "no_surface_hit")
+    return MeasurementFailure::kNoSurfaceHit;
   return MeasurementFailure::kConfigIncomplete;
 }
 

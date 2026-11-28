@@ -264,7 +264,7 @@ def test_coverage_report_carries_radiometric_per_point_attribution():
     sensor = _sensor()
     report = core.AreaCoverageEvaluator().evaluate(
         [plane_target(z_mm=0.0)], [looking_down(490.0)], sensor,
-        _plane_scene(), fidelity_profile())
+        _plane_scene(z=0.0), fidelity_profile())
     payload = json.loads(report.to_json())
     n = len(payload["per_point_best_quality"])
     assert len(payload["per_point_best_sigma_mm"]) == n

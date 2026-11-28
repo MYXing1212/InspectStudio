@@ -70,6 +70,14 @@ CoverageReport EvaluateImpl(const std::vector<DetectionTarget>& targets,
       sensor.imaging().mode == ImagingParams::Mode::kRadiometric
           ? "radiometric"
           : "geometric_proxy";
+  // P2: with real workpiece triangles, rays must be evaluated where they
+  // actually land. Without geometry the only honest basis is the nominal
+  // plane; do not claim kSceneSurface for an empty scene.
+  const bool useSceneSurface =
+      !scene.workpiece.IsEmpty() && !scene.workpiece.triangles.empty();
+  report.footprintBasis = useSceneSurface ? FootprintBasis::kSceneSurface
+                                          : FootprintBasis::kNominalPlane;
+  report.standoffDeviationMm = 0.0;
   report.perPointCovered.assign(sampleCount, 0U);
 
   double totalWeight = 0.0;
@@ -97,12 +105,19 @@ CoverageReport EvaluateImpl(const std::vector<DetectionTarget>& targets,
   // via kVisibilityRaycast; the sensor predicate threshold via kCoverageSample.
   std::vector<DoubleVec> matrix;
   matrix.reserve(poses.size());
+  std::vector<double> standoffDeviations;
   const double margin = fp.occlusionEnabled ? fp.occlusionMarginMm : 0.0;
 
   auto* lineSensor = multiLine
                          ? const_cast<MultiLineStructuredLightSensor*>(
                                dynamic_cast<const MultiLineStructuredLightSensor*>(&sensor))
                          : nullptr;
+  const auto* areaSensor = dynamic_cast<const AreaStructuredLightSensor*>(&sensor);
+  const double workingDistanceMm =
+      multiLine && lineSensor != nullptr
+          ? lineSensor->params().workingDistanceMm
+          : areaSensor != nullptr ? areaSensor->params().workingDistanceMm
+                                  : 0.0;
   const int savedPhase = lineSensor != nullptr ? lineSensor->phase() : 0;
   const int phaseCount = multiLine
                              ? std::max(1, lineSensor != nullptr
@@ -116,14 +131,54 @@ CoverageReport EvaluateImpl(const std::vector<DetectionTarget>& targets,
     const Footprint footprint = sensor.sampleFootprint(pose, fp);
     INSPECT_UNUSED(footprint);  // contract: aggregate layer calls the footprint
 
+    Vec3Vec evalPositions = positions;
+    Vec3Vec evalNormals(sampleCount);
+    std::vector<char> surfaceHit(sampleCount, 1U);
+    for (std::size_t j = 0; j < sampleCount; ++j) {
+      evalNormals[j] = samples[j].normal;
+    }
+    if (useSceneSurface) {
+      for (std::size_t j = 0; j < sampleCount; ++j) {
+        const Vec3 delta = samples[j].position - pose.position;
+        const double nominalRange = delta.norm();
+        if (!(nominalRange > 1e-9)) {
+          surfaceHit[j] = 0U;
+          report.perPointWorstFailure[j] = std::max(
+              report.perPointWorstFailure[j],
+              static_cast<int>(MeasurementFailure::kNoSurfaceHit));
+          continue;
+        }
+        Vec3 hitPoint = Vec3::Zero();
+        Vec3 hitNormal = Vec3::Zero();
+        const bool hit = detail::RayHitSurface(
+            pose.position, delta / nominalRange,
+            2.0 * nominalRange + 1.0, scene.workpiece, &hitPoint, &hitNormal);
+        if (!hit) {
+          surfaceHit[j] = 0U;
+          report.perPointWorstFailure[j] = std::max(
+              report.perPointWorstFailure[j],
+              static_cast<int>(MeasurementFailure::kNoSurfaceHit));
+          continue;
+        }
+        evalPositions[j] = hitPoint;
+        evalNormals[j] = hitNormal;
+        // Contract (CoverageEvaluator.h): signed median of actual standoff
+        // minus the sensor's nominal working distance, not the distance to
+        // the nominal sample plane. Keep every hit so the median follows the
+        // declared field semantics even for partially occluded scenes.
+        standoffDeviations.push_back((hitPoint - pose.position).norm() -
+                                     workingDistanceMm);
+      }
+    }
+
     KernelParams rayParams;
-    rayParams.points = positions;
+    rayParams.points = evalPositions;
     rayParams.primary.reserve(sampleCount);
-    for (const FlatSample& sample : samples) {
+    for (std::size_t j = 0; j < sampleCount; ++j) {
       if (!fp.occlusionEnabled || !fp.occlusionRayCast) {
         rayParams.primary.push_back(1.0);
       } else {
-        const bool blocked = SegmentBlocked(pose.position, sample.position,
+        const bool blocked = SegmentBlocked(pose.position, evalPositions[j],
                                             scene, margin);
         // Positive clearance == ray reached the sample; negative == occluded.
         rayParams.primary.push_back(blocked ? -1.0 : 1.0);
@@ -139,7 +194,7 @@ CoverageReport EvaluateImpl(const std::vector<DetectionTarget>& targets,
     for (int phase = 0; phase < phaseCount; ++phase) {
       if (lineSensor != nullptr) lineSensor->setPhase(phase);
       KernelParams covParams;
-      covParams.points = positions;
+      covParams.points = evalPositions;
       covParams.normals.reserve(sampleCount);
       covParams.primary.reserve(sampleCount);
       covParams.thresholds.push_back(0.0);
@@ -147,18 +202,18 @@ CoverageReport EvaluateImpl(const std::vector<DetectionTarget>& targets,
       DoubleVec sigmaCandidate(sampleCount, 0.0);
       for (std::size_t j = 0; j < sampleCount; ++j) {
         const FlatSample& sample = samples[j];
-        covParams.normals.push_back(sample.normal);
+        covParams.normals.push_back(evalNormals[j]);
         // P0-b: the unified measurement entry point replaces the raw
         // predicate. In kGeometricProxy it is bit-for-bit equivalent to
         // isMeasurable(), so this switch alone does not move a report byte.
         const MeasurementPrediction prediction = sensor.predictMeasurement(
-            sample.position, sample.normal, pose, fp);
+            evalPositions[j], evalNormals[j], pose, fp);
         // P0-a2 (rejection source A): the camera-side ray is cast above via
         // the backend; the projector-side SHADOW needs the Scene and is cast
         // here. The out-of-FOV half of the same source lives in the sensor.
         // Both halves are disabled at low fidelity (design §7.1).
         const bool shadowed =
-            sensor.projectorShadowed(sample.position, pose, scene, fp);
+            sensor.projectorShadowed(evalPositions[j], pose, scene, fp);
         const bool measurable = prediction.measurable && !shadowed;
         if (!measurable) {
           const int failure = static_cast<int>(
@@ -183,7 +238,8 @@ CoverageReport EvaluateImpl(const std::vector<DetectionTarget>& targets,
                     ErrorCode::kInternal,
                     "coverage sampling backend returned an inconsistent result");
       for (std::size_t j = 0; j < sampleCount; ++j) {
-        if (covResult.flags[j] == 0U || rayResult.flags[j] == 0U) continue;
+        if (surfaceHit[j] == 0U || covResult.flags[j] == 0U ||
+            rayResult.flags[j] == 0U) continue;
         row[j] = std::max(row[j], qualities[j]);
         if (qualities[j] > observedQuality[j]) {
           observedQuality[j] = qualities[j];
@@ -194,6 +250,16 @@ CoverageReport EvaluateImpl(const std::vector<DetectionTarget>& targets,
     matrix.push_back(row);
   }
   if (lineSensor != nullptr) lineSensor->setPhase(savedPhase);
+
+  if (!standoffDeviations.empty()) {
+    std::sort(standoffDeviations.begin(), standoffDeviations.end());
+    const std::size_t count = standoffDeviations.size();
+    report.standoffDeviationMm =
+        count % 2 == 1
+            ? standoffDeviations[count / 2]
+            : 0.5 * (standoffDeviations[count / 2 - 1] +
+                     standoffDeviations[count / 2]);
+  }
 
   // --- Greedy set cover with occlusion-aware information gain ---------------
   // U(v) = IG_occ(v) - lambda * travel_cost(v); implemented as the ratio

@@ -62,8 +62,9 @@ struct CoverageReport {
   // change any coverage number. P0-b replaces the basis with kSceneSurface
   // when simulateCapture() performs real surface intersection.
   FootprintBasis footprintBasis = FootprintBasis::kNominalPlane;
-  // Median (actual standoff - working_distance_mm) of the sampled points,
-  // signed, in mm. Zero until a real surface is intersected (P0-b).
+  // Median (actual standoff - working_distance_mm) over the ray/surface hits
+  // used by this evaluation, signed, in mm. Zero when no surface was hit.
+  // Uses the sensor's formal working distance, not the nominal target plane.
   double standoffDeviationMm = 0.0;
 
   nlohmann::json ToJson() const {
@@ -132,6 +133,54 @@ inline bool RayHitsMesh(const Vec3& origin, const Vec3& direction, double maxT,
     if (t > 1e-6 && t < maxT) return true;
   }
   return false;
+}
+
+/// Nearest surface hit, with barycentric normal interpolation when the mesh
+/// carries vertex normals. Used when coverage must answer "what point did the
+/// camera ray actually land on", not "where would a nominal plane have been".
+inline bool RayHitSurface(const Vec3& origin, const Vec3& direction,
+                          double maxT, const Mesh& mesh, Vec3* hitPoint,
+                          Vec3* hitNormal) {
+  if (mesh.IsEmpty()) return false;
+  bool found = false;
+  double bestT = maxT;
+  Vec3 bestPoint = Vec3::Zero();
+  Vec3 bestNormal = Vec3::Zero();
+  const bool hasNormals = mesh.normals.size() == mesh.vertices.size();
+  for (const std::array<int, 3>& triangle : mesh.triangles) {
+    const Vec3& a = mesh.vertices[triangle[0]];
+    const Vec3& b = mesh.vertices[triangle[1]];
+    const Vec3& c = mesh.vertices[triangle[2]];
+    const Vec3 edge1 = b - a;
+    const Vec3 edge2 = c - a;
+    const Vec3 pvec = direction.cross(edge2);
+    const double determinant = edge1.dot(pvec);
+    if (std::abs(determinant) < 1e-12) continue;
+    const double inverse = 1.0 / determinant;
+    const Vec3 tvec = origin - a;
+    const double u = tvec.dot(pvec) * inverse;
+    if (u < -1e-9 || u > 1.0 + 1e-9) continue;
+    const Vec3 qvec = tvec.cross(edge1);
+    const double v = direction.dot(qvec) * inverse;
+    if (v < -1e-9 || u + v > 1.0 + 1e-9) continue;
+    const double t = edge2.dot(qvec) * inverse;
+    if (t <= 1e-6 || t >= bestT) continue;
+    found = true;
+    bestT = t;
+    bestPoint = origin + direction * t;
+    if (hasNormals) {
+      bestNormal = (mesh.normals[triangle[0]] * (1.0 - u - v) +
+                    mesh.normals[triangle[1]] * u +
+                    mesh.normals[triangle[2]] * v).normalized();
+    } else {
+      bestNormal = edge1.cross(edge2).normalized();
+    }
+  }
+  if (found) {
+    if (hitPoint != nullptr) *hitPoint = bestPoint;
+    if (hitNormal != nullptr) *hitNormal = bestNormal;
+  }
+  return found;
 }
 
 inline bool SegmentBlocked(const Vec3& origin, const Vec3& target,

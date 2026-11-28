@@ -7,7 +7,7 @@
       "coverage_sample": 261,
       "visibility_raycast": 261
     },
-    "footprintBasis": "kNominalPlane",
+    "footprintBasis": "kSceneSurface",
     "global_coverage": 1.0,
     "imagingDiagnostic": "radiometric",
     "per_point_best_quality": [
@@ -17,12 +17,12 @@
       1.0,
       1.0,
       1.0,
-      0.6110541935333005,
+      0.6110541935333021,
       0.9871612268596707,
       0.8157545124073586
     ],
     "per_point_best_sigma_mm": [
-      0.004272799955462904,
+      0.004272799955462896,
       0.0033473258462562053,
       0.004895021938237843,
       0.004765722282876934,
@@ -30,7 +30,7 @@
       0.003757653630711721,
       0.0055140615655534225,
       0.0037416693236062646,
-      0.003390809285629662
+      0.003390809285629659
     ],
     "per_point_covered": [
       true,
@@ -55,7 +55,7 @@
       18
     ],
     "per_pose_gain": [
-      8.413969932800331
+      8.413969932800333
     ],
     "per_target_coverage": [
       1.0
@@ -63,7 +63,7 @@
     "selected_pose_indices": [
       16
     ],
-    "standoffDeviationMm": 0.0,
+    "standoffDeviationMm": 45.1911235421901,
     "sweep_phases_used": [
       1
     ],
@@ -81,7 +81,7 @@
   "warnings": [],
   "waypoints": [
     {
-      "coverage_gain": 8.413969932800331,
+      "coverage_gain": 8.413969932800333,
       "cumulative_coverage": 1.0,
       "external_axis_values": [],
       "is_measurement": true,

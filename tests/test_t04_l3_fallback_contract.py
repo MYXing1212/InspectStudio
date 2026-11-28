@@ -83,25 +83,26 @@ from test_t04_external_axis import (  # noqa: I001  (one fixture borrowed, see E
 BASELINE_SHA256 = (
     "7fa01976b32d1c2ea920bdacc2d13421785c428f56b4f2296f055335854eca71")
 #: T06 P0-a3 added two CoverageReport keys, P0-b added three more, P0-c
-#: flipped the default to radiometric. The historical stages stay in the
-#: attribution table (docs/design/03); after P0-c stripping the five current
-#: keys must return P0C_STRIPPED_SHA256, not the old baseline.
-A3_KEYS = ('"footprintBasis":"kNominalPlane",',
-           '"standoffDeviationMm":0.0,')
+#: flipped the default to radiometric, and P2 redefined standoffDeviationMm as
+#: the signed median of (actual standoff - working distance) over ray hits.
+#: The historical stages stay in the attribution table (docs/design/03);
+#: stripping the five current keys must return P0C_STRIPPED_SHA256.
+A3_KEYS = ('"footprintBasis":"kSceneSurface",',
+           '"standoffDeviationMm":45.1911235421901,')
 P0B_KEYS = (
     '"imagingDiagnostic":"radiometric",',
-    '"per_point_best_sigma_mm":[0.004272799955462904,0.0033473258462562053,'
+    '"per_point_best_sigma_mm":[0.004272799955462896,0.0033473258462562053,'
     '0.004895021938237843,0.004765722282876934,0.003427050054518451,'
     '0.003757653630711721,0.0055140615655534225,0.0037416693236062646,'
-    '0.003390809285629662],',
+    '0.003390809285629659],',
     '"per_point_worst_failure":[18,18,18,18,18,18,18,18,18],')
 REPORT_KEYS = A3_KEYS + P0B_KEYS
 P0B_SHA256 = (
     "733889646008c358afd326f016a3a98a6f87393a5d04e9f0400e278c9d2e1501")
 P0C_STRIPPED_SHA256 = (
-    "ef6a94ff588b4a5f11c7069bcf967087ee1980f3916fe8015ad974170fe07937")
+    "748b3a6a077955f95884d0f8b6c7cba20a0298e6e2a5638aa705900c48e64b88")
 CURRENT_SHA256 = (
-    "63ab3be8b91d49a6849b80cf632a33b83e482e210c2eec56ef55ef909fcbbc69")
+    "8e2ee5511d501d0ebf5ae8590cb410cf93f12d2b54669ea27afe2ec66ddcdba7")
 
 #: QA's enclosure reproducer (a 12-triangle axis-aligned box).
 ENCLOSURE_CENTRE = (177.224, -207.435, 782.342)
@@ -212,8 +213,8 @@ def test_golden_trajectory_is_unchanged_by_the_l3_fix():
     stripped = trajectory.to_json().replace('"external_axis_values":[],', "")
     assert hashlib.sha256(stripped.encode("utf-8")).hexdigest() == CURRENT_SHA256
 
-    # P1 hard gate: only the five added keys exist, but their values now
-    # come from radiometrics; stripping them returns the P1 stripped baseline.
+    # P2 hard gate: only the five added keys exist, but their values now
+    # come from radiometrics; stripping them returns the P2 stripped baseline.
     before_a3 = stripped
     for key in REPORT_KEYS:
         assert trajectory.to_json().count(key) == 1
