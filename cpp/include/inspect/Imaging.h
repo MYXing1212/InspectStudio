@@ -184,6 +184,11 @@ enum class MeasurementFailure {
   kImagingNotImplemented,  // T06 P0-a1 fail-closed sentinel
 };
 
+/// Stable reason string -> failure enum. Unknown reasons map to
+/// kConfigIncomplete rather than to kNone, so a new cause can never be
+/// reported as a successful measurement.
+MeasurementFailure MeasurementFailureFromReason(const std::string& reason) noexcept;
+
 inline const char* MeasurementFailureName(MeasurementFailure failure) noexcept {
   switch (failure) {
     case MeasurementFailure::kNone: return "none";

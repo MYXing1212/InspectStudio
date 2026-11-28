@@ -247,3 +247,27 @@ def test_v10_calibration_sigma_only_worsens_sigma():
         params.calib_baseline_sigma_mm = sigma
         readings.append(_predict(_sensor(params)).sigma_normal_mm)
     assert all(a <= b + 1e-12 for a, b in zip(readings, readings[1:]))
+
+
+def test_failure_reason_mapping_is_fail_closed_for_unknown_causes():
+    assert core.measurement_failure_from_reason("ok") == core.MeasurementFailure.NONE
+    assert (core.measurement_failure_from_reason("projector_shadow")
+            == core.MeasurementFailure.PROJECTOR_SHADOW)
+    # A newly introduced reason must never be silently reported as "none".
+    assert (core.measurement_failure_from_reason("brand_new_cause")
+            == core.MeasurementFailure.CONFIG_INCOMPLETE)
+
+
+def test_coverage_report_carries_radiometric_per_point_attribution():
+    from test_t03_core import fidelity_profile, looking_down, plane_target
+
+    sensor = _sensor()
+    report = core.AreaCoverageEvaluator().evaluate(
+        [plane_target(z_mm=0.0)], [looking_down(490.0)], sensor,
+        _plane_scene(), fidelity_profile())
+    payload = json.loads(report.to_json())
+    n = len(payload["per_point_best_quality"])
+    assert len(payload["per_point_best_sigma_mm"]) == n
+    assert len(payload["per_point_worst_failure"]) == n
+    assert payload["imagingDiagnostic"] == "radiometric"
+    assert any(value > 0.0 for value in payload["per_point_best_sigma_mm"])

@@ -87,13 +87,19 @@ LINK_RADII = [70.0, 65.0, 55.0, 45.0, 38.0, 32.0, 30.0]
 #: (docs/design/03 §7, 2026-11-28 "黄金轨迹基线更新").
 BASELINE_SHA256 = (
     "7fa01976b32d1c2ea920bdacc2d13421785c428f56b4f2296f055335854eca71")
-#: T06 P0-a3 added exactly two CoverageReport keys. With those keys present
-#: (but the T04-2c axis key still stripped) the digest moves to this value;
-#: stripping the two new keys byte-for-byte must return to BASELINE_SHA256.
-A3_SHA256 = (
-    "5c5340cf7a5bad402cc2e323baa16f375ec8d89ef6ec80af1a9d51cce8bbf87f")
+#: T06 P0-a3 added two CoverageReport keys, P0-b added three more. With all
+#: five present (but the T04-2c axis key still stripped) the digest moves to
+#: this value; stripping exactly those five byte-for-byte must return to
+#: BASELINE_SHA256. Each stage is kept separate so an attribution failure is
+#: visible as "which stage moved the hash", not just "the hash moved".
 A3_KEYS = ('"footprintBasis":"kNominalPlane",',
            '"standoffDeviationMm":0.0,')
+P0B_KEYS = ('"imagingDiagnostic":"geometric_proxy",',
+            '"per_point_best_sigma_mm":[0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0],',
+            '"per_point_worst_failure":[3,3,3,3,3,3,3,3,3],')
+REPORT_KEYS = A3_KEYS + P0B_KEYS
+CURRENT_SHA256 = (
+    "733889646008c358afd326f016a3a98a6f87393a5d04e9f0400e278c9d2e1501")
 AXIS_KEY = "external_axis_values"
 
 
@@ -230,14 +236,14 @@ def test_axis_free_trajectory_matches_the_t04_2b_baseline():
     stripped = text.replace(f'"{AXIS_KEY}":[],', "")
     assert AXIS_KEY not in stripped
     digest = hashlib.sha256(stripped.encode("utf-8")).hexdigest()
-    assert digest == A3_SHA256
+    assert digest == CURRENT_SHA256
 
-    # P0-a3 hard gate: removing ONLY the two new keys at the byte level must
-    # reproduce the frozen pre-P0-a3 baseline (no re-serialisation allowed).
-    for key in A3_KEYS:
+    # P0-a3/P0-b hard gate: removing ONLY the five new report keys at the byte
+    # level must reproduce the frozen pre-P0-a3 baseline (no re-serialisation).
+    for key in REPORT_KEYS:
         assert text.count(key) == 1
     before_a3 = stripped
-    for key in A3_KEYS:
+    for key in REPORT_KEYS:
         before_a3 = before_a3.replace(key, "")
     assert hashlib.sha256(before_a3.encode("utf-8")).hexdigest() == BASELINE_SHA256
 

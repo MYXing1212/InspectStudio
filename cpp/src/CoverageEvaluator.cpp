@@ -62,6 +62,14 @@ CoverageReport EvaluateImpl(const std::vector<DetectionTarget>& targets,
   const std::vector<FlatSample> samples = FlattenTargets(targets);
   const std::size_t sampleCount = samples.size();
   report.perPointBestQuality.assign(sampleCount, 0.0);
+  report.perPointBestSigmaMm.assign(sampleCount, 0.0);
+  DoubleVec observedQuality(sampleCount, 0.0);
+  report.perPointWorstFailure.assign(sampleCount,
+                                     static_cast<int>(MeasurementFailure::kNone));
+  report.imagingDiagnostic =
+      sensor.imaging().mode == ImagingParams::Mode::kRadiometric
+          ? "radiometric"
+          : "geometric_proxy";
   report.perPointCovered.assign(sampleCount, 0U);
 
   double totalWeight = 0.0;
@@ -136,6 +144,7 @@ CoverageReport EvaluateImpl(const std::vector<DetectionTarget>& targets,
       covParams.primary.reserve(sampleCount);
       covParams.thresholds.push_back(0.0);
       DoubleVec qualities(sampleCount, 0.0);
+      DoubleVec sigmaCandidate(sampleCount, 0.0);
       for (std::size_t j = 0; j < sampleCount; ++j) {
         const FlatSample& sample = samples[j];
         covParams.normals.push_back(sample.normal);
@@ -148,9 +157,19 @@ CoverageReport EvaluateImpl(const std::vector<DetectionTarget>& targets,
         // the backend; the projector-side SHADOW needs the Scene and is cast
         // here. The out-of-FOV half of the same source lives in the sensor.
         // Both halves are disabled at low fidelity (design §7.1).
-        const bool measurable =
-            prediction.measurable &&
-            !sensor.projectorShadowed(sample.position, pose, scene, fp);
+        const bool shadowed =
+            sensor.projectorShadowed(sample.position, pose, scene, fp);
+        const bool measurable = prediction.measurable && !shadowed;
+        if (!measurable) {
+          const int failure = static_cast<int>(
+              shadowed ? MeasurementFailure::kProjectorShadow
+                       : MeasurementFailureFromReason(prediction.reason));
+          // Unknown reasons map to kConfigIncomplete, which is deliberately
+          // the largest enum value: a new cause can never look harmless.
+          report.perPointWorstFailure[j] =
+              std::max(report.perPointWorstFailure[j], failure);
+        }
+        if (measurable) sigmaCandidate[j] = prediction.sigmaNormalMm;
         qualities[j] = measurable ? prediction.quality : 0.0;
         // kCoverageSample passes when primary <= threshold; encode every
         // predicate violation as a positive penalty, zero when measurable.
@@ -166,6 +185,10 @@ CoverageReport EvaluateImpl(const std::vector<DetectionTarget>& targets,
       for (std::size_t j = 0; j < sampleCount; ++j) {
         if (covResult.flags[j] == 0U || rayResult.flags[j] == 0U) continue;
         row[j] = std::max(row[j], qualities[j]);
+        if (qualities[j] > observedQuality[j]) {
+          observedQuality[j] = qualities[j];
+          report.perPointBestSigmaMm[j] = sigmaCandidate[j];
+        }
       }
     }
     matrix.push_back(row);

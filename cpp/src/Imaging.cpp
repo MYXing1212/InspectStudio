@@ -55,6 +55,39 @@ void SensorModel::setImaging(const ImagingParams& params) {
   imaging_ = params;
 }
 
+MeasurementFailure MeasurementFailureFromReason(
+    const std::string& reason) noexcept {
+  if (reason == "ok" || reason.empty()) return MeasurementFailure::kNone;
+  if (reason == "behind_sensor") return MeasurementFailure::kBehindSensor;
+  if (reason == "out_of_dof") return MeasurementFailure::kOutOfDof;
+  if (reason == "out_of_fov") return MeasurementFailure::kOutOfFov;
+  if (reason == "incidence") return MeasurementFailure::kIncidence;
+  if (reason == "low_quality") return MeasurementFailure::kLowQuality;
+  if (reason == "between_lines") return MeasurementFailure::kBetweenLines;
+  if (reason == "projector_outside_fov")
+    return MeasurementFailure::kProjectorOutsideFov;
+  if (reason == "projector_shadow") return MeasurementFailure::kProjectorShadow;
+  if (reason == "fan_not_reached") return MeasurementFailure::kFanNotReached;
+  if (reason == "low_modulation") return MeasurementFailure::kLowModulation;
+  if (reason == "low_contrast") return MeasurementFailure::kLowContrast;
+  if (reason == "saturated") return MeasurementFailure::kSaturated;
+  if (reason == "unwrap_order_ambiguity")
+    return MeasurementFailure::kUnwrapOrderAmbiguity;
+  if (reason == "unwrap_residual") return MeasurementFailure::kUnwrapResidual;
+  if (reason == "discontinuity_beyond_range")
+    return MeasurementFailure::kDiscontinuityBeyondRange;
+  if (reason == "defocus_beyond_limit")
+    return MeasurementFailure::kDefocusBeyondLimit;
+  if (reason == "specular_glare") return MeasurementFailure::kSpecularGlare;
+  if (reason == "interreflection_limited")
+    return MeasurementFailure::kInterreflectionLimited;
+  if (reason == "triangulation_degenerate")
+    return MeasurementFailure::kTriangulationDegenerate;
+  if (reason == "imaging_not_implemented")
+    return MeasurementFailure::kImagingNotImplemented;
+  return MeasurementFailure::kConfigIncomplete;
+}
+
 namespace imaging {
 
 double IntensitySigmaGrey(const CameraBlock& cam, double backgroundGrey) {

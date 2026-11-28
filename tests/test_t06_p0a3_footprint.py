@@ -21,14 +21,18 @@ ROOT = Path(__file__).resolve().parents[1]
 SENSORS = (ROOT / "configs" / "sensors.json").read_text(encoding="utf-8")
 
 #: Frozen key set before P0-a3. The test below refuses any *additional* key,
-#: so "only two keys were added" is an assertion, not a claim in a commit log.
+#: so "only the declared stage keys were added" is an assertion, not a claim in
+#: a commit log. P0-a3 added two, P0-b added three more.
 PRE_A3_KEYS = {
     "backend", "diagnostic", "dispatch", "global_coverage",
     "per_point_best_quality", "per_point_covered", "per_pose_gain",
     "per_target_coverage", "selected_pose_indices", "sweep_phases_used",
     "uncovered_point_ids",
 }
-NEW_KEYS = {"footprintBasis", "standoffDeviationMm"}
+NEW_KEYS = {
+    "footprintBasis", "standoffDeviationMm",
+    "imagingDiagnostic", "per_point_best_sigma_mm", "per_point_worst_failure",
+}
 
 
 def _looking_down(z_mm: float) -> core.Pose:
@@ -39,7 +43,7 @@ def _looking_down(z_mm: float) -> core.Pose:
     return core.pose_from_matrix(matrix)
 
 
-def test_coverage_report_adds_exactly_two_shape_only_keys():
+def test_coverage_report_adds_only_the_declared_shape_only_keys():
     payload = json.loads(core.CoverageReport().to_json())
     assert set(payload) == PRE_A3_KEYS | NEW_KEYS
     # Stable strings, never enum ordinals (design §7.4 prerequisite ①).
@@ -47,6 +51,10 @@ def test_coverage_report_adds_exactly_two_shape_only_keys():
     assert payload["standoffDeviationMm"] == 0.0
     assert isinstance(payload["footprintBasis"], str)
     assert isinstance(payload["standoffDeviationMm"], float)
+    # P0-b additions keep fail-closed defaults on a bare report.
+    assert payload["imagingDiagnostic"] == "geometric_proxy"
+    assert payload["per_point_best_sigma_mm"] == []
+    assert payload["per_point_worst_failure"] == []
 
 
 def test_report_fields_are_mutable_but_remain_stable_strings():

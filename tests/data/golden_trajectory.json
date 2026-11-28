@@ -9,6 +9,7 @@
     },
     "footprintBasis": "kNominalPlane",
     "global_coverage": 1.0,
+    "imagingDiagnostic": "geometric_proxy",
     "per_point_best_quality": [
       0.7569593204397586,
       0.8349666273250174,
@@ -20,6 +21,17 @@
       0.8487195996790475,
       0.7051553994395581
     ],
+    "per_point_best_sigma_mm": [
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0
+    ],
     "per_point_covered": [
       true,
       true,
@@ -30,6 +42,17 @@
       true,
       true,
       true
+    ],
+    "per_point_worst_failure": [
+      3,
+      3,
+      3,
+      3,
+      3,
+      3,
+      3,
+      3,
+      3
     ],
     "per_pose_gain": [
       5.674313809767397,

@@ -793,6 +793,8 @@ PYBIND11_MODULE(inspect_core, m) {
       .export_values();
   m.def("measurement_failure_name", &MeasurementFailureName,
         py::arg("failure"));
+  m.def("measurement_failure_from_reason", &MeasurementFailureFromReason,
+        py::arg("reason"));
 
   py::enum_<FootprintBasis>(m, "FootprintBasis")
       .value("NOMINAL_PLANE", FootprintBasis::kNominalPlane)
@@ -1055,6 +1057,11 @@ PYBIND11_MODULE(inspect_core, m) {
       .def_readwrite("selected_poses", &CoverageReport::selectedPoses)
       .def_readwrite("per_point_best_quality",
                      &CoverageReport::perPointBestQuality)
+      .def_readwrite("per_point_best_sigma_mm",
+                     &CoverageReport::perPointBestSigmaMm)
+      .def_readwrite("per_point_worst_failure",
+                     &CoverageReport::perPointWorstFailure)
+      .def_readwrite("imaging_diagnostic", &CoverageReport::imagingDiagnostic)
       .def_readwrite("per_pose_gain", &CoverageReport::perPoseGain)
       .def_readwrite("sweep_phases_used", &CoverageReport::sweepPhasesUsed)
       .def_readwrite("backend_name", &CoverageReport::backendName)

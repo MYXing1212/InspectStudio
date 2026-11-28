@@ -41,6 +41,13 @@ struct CoverageReport {
   // perPointCovered only says whether a point was acquired; this array carries
   // the quality that makes a coverage heat-map / post-hoc audit meaningful.
   DoubleVec perPointBestQuality;
+  // T06 P0-b: sigma (mm) of the pose/phase that achieved perPointBestQuality,
+  // and the most severe failure code observed while trying to measure the
+  // point. Both are index-aligned with perPointBestQuality; zero means
+  // "no measurement / no failure observed".
+  DoubleVec perPointBestSigmaMm;
+  IntVec perPointWorstFailure;
+  std::string imagingDiagnostic = "geometric_proxy";
   std::vector<std::uint8_t> perPointCovered;
   DoubleVec perPoseGain;                   // IG at the moment of selection
   std::vector<int> sweepPhasesUsed;        // >1 only for the multi-line sensor
@@ -66,6 +73,10 @@ struct CoverageReport {
     for (std::uint8_t flag : perPointCovered) covered.push_back(flag != 0U);
     nlohmann::json quality = nlohmann::json::array();
     for (double value : perPointBestQuality) quality.push_back(value);
+    nlohmann::json sigma = nlohmann::json::array();
+    for (double value : perPointBestSigmaMm) sigma.push_back(value);
+    nlohmann::json failures = nlohmann::json::array();
+    for (int value : perPointWorstFailure) failures.push_back(value);
     nlohmann::json gains = nlohmann::json::array();
     for (double value : perPoseGain) gains.push_back(value);
     nlohmann::json phases = nlohmann::json::array();
@@ -76,6 +87,9 @@ struct CoverageReport {
             {"selected_pose_indices", selectedPoseIndices},
             {"per_point_covered", covered},
             {"per_point_best_quality", quality},
+            {"per_point_best_sigma_mm", sigma},
+            {"per_point_worst_failure", failures},
+            {"imagingDiagnostic", imagingDiagnostic},
             {"per_pose_gain", gains},
             {"sweep_phases_used", phases},
             {"backend", backendName},
