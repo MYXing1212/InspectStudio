@@ -673,8 +673,10 @@ def build_scenario(
             when ``None``.
         profile_payload: Plain dictionary describing ``profile``; re-derived from
             ``fidelity.json`` when ``None``. Callers that adjusted the profile
-            (for example ``--tracker-n-min``) must pass their updated payload so
-            the report documents what actually ran.
+            must pass their updated payload so the report documents what
+            actually ran. Note that a ``--set fidelity.levels.<tier>.<field>=…``
+            override does **not** need this: it changes the configuration, so
+            :func:`build_fidelity_profile` already returns the resolved payload.
 
     Returns:
         A fully populated :class:`Scenario`.

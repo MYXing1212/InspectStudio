@@ -24,7 +24,9 @@ Layers
 ``tracker``        camera frusta at their world poses
 ``markers``        ball-cage markers, green = visible from the Tracker,
                    red = occluded / rejected for the shown detection stations
-``heatmap``        every detection sample coloured by ``per_point_best_quality``
+``heatmap``        every detection sample coloured by ``per_point_best_quality``,
+                   with ``per_point_covered`` as the mask (uncovered samples are
+                   neutral grey); both read from ``CoverageReport.to_json()``
 ``path``           trajectory polyline, one colour per segment, blocked
                    segments in alarm red
 ``stations``       a sensor frame (X red / Y green / Z blue) per measurement
@@ -213,17 +215,21 @@ def _stdout_to_stderr() -> Iterator[None]:
 # ---------------------------------------------------------------------------
 # Colour helpers
 # ---------------------------------------------------------------------------
-def _heatmap_color(quality: float, maximum: float) -> List[float]:
+def _heatmap_color(quality: float, maximum: float, covered: bool = True) -> List[float]:
     """Maps a per-point quality onto a blue → green → red ramp.
 
     Args:
         quality: ``per_point_best_quality`` for the point.
         maximum: Largest quality in the set; ``<= 0`` means "nothing covered".
+        covered: ``per_point_covered`` for the point. An uncovered sample is
+            painted with the neutral grey of :data:`COLOR_UNCOVERED` instead of
+            the low end of the ramp, so "measured badly" and "never measured"
+            are distinguishable in a screenshot.
 
     Returns:
         An RGB triple in ``[0, 1]``.
     """
-    if maximum <= 0.0:
+    if not covered or maximum <= 0.0:
         return list(COLOR_UNCOVERED)
     ratio = max(0.0, min(1.0, quality / maximum))
     # Piecewise ramp: 0.0 -> blue, 0.5 -> green, 1.0 -> red.
@@ -476,16 +482,27 @@ def _build_layers(
                 ]
             )
     qualities = list(coverage_payload.get("per_point_best_quality") or [])
+    covered_flags = list(coverage_payload.get("per_point_covered") or [])
+    if len(covered_flags) != len(points):
+        # A mask of the wrong length would silently paint the wrong samples, so
+        # it is dropped rather than misaligned (the quality vector is still a
+        # valid colour source on its own).
+        covered_flags = []
     if points:
         maximum = max((float(value) for value in qualities), default=0.0)
         colors: List[List[float]] = []
+        uncovered = 0
         for index in range(len(points)):
             quality = float(qualities[index]) if index < len(qualities) else 0.0
-            colors.append(_heatmap_color(quality, maximum))
+            covered = bool(covered_flags[index]) if covered_flags else quality > 0.0
+            if not covered:
+                uncovered += 1
+            colors.append(_heatmap_color(quality, maximum, covered))
         layers.append(
             ("coverage_heatmap", _make_point_cloud(o3d, points, colors), "defaultUnlit")
         )
         counts["heatmap_points"] = len(points)
+        counts["heatmap_uncovered_points"] = uncovered
 
     # Trajectory polyline, one LineSet for free segments and one for blocked.
     waypoints = trajectory_payload.get("waypoints") or []
@@ -574,7 +591,9 @@ def render(
         out_png: Destination image path.
         scene_dataset: ``Scenario.dataset`` mirror.
         coverage_payload: Parsed ``CoverageReport.to_json()``; supplies
-            ``per_point_best_quality`` for the heat-map.
+            ``per_point_best_quality`` (colour) and ``per_point_covered`` (mask)
+            for the heat-map — the kernel serialises both, so the renderer never
+            needs a side channel.
         trajectory_payload: Parsed ``Trajectory.to_json()``.
         marker_visibility: ``{"visible_ids": [...], "invisible_ids": [...]}``.
         link_frames: ``dof + 1`` 4x4 matrices of the arm configuration to draw.

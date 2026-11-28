@@ -193,34 +193,6 @@ def _visibility_summary(outcome: PlanningOutcome) -> Dict[str, Any]:
     }
 
 
-def _coverage_quality(outcome: PlanningOutcome, point_ids: Sequence[str]) -> Dict[str, Any]:
-    """Exports the per-point quality vector used by the coverage heat-map.
-
-    ``per_point_best_quality`` is a member of the C++ ``CoverageReport`` but is
-    *not* part of ``CoverageReport.to_json()`` (the binding deliberately omits
-    the per-point array from the serialised object). Without it the exported
-    heat-map would be unauditable, so it is recorded here alongside the stable
-    sample-point ids. ``coverage.json`` itself stays a verbatim copy of
-    ``CoverageReport.to_json()``.
-
-    Args:
-        outcome: The completed run.
-        point_ids: Stable sample-point ids, in kernel order.
-
-    Returns:
-        ``{"point_ids": [...], "per_point_best_quality": [...], "note": ...}``.
-    """
-    quality = [float(value) for value in outcome.coverage.per_point_best_quality]
-    ids = list(point_ids)
-    return {
-        "point_ids": ids if len(ids) == len(quality) else [],
-        "per_point_best_quality": quality,
-        "note": "per_point_best_quality is a CoverageReport member that "
-        "CoverageReport.to_json() does not serialise; exported here so the "
-        "coverage heat-map can be audited without re-running the kernel.",
-    }
-
-
 def _collision_summary(trajectory: Any) -> Dict[str, Any]:
     """Summarises the swept-collision outcome per segment."""
     segments = list(trajectory.segments)
@@ -247,6 +219,10 @@ def build_report(outcome: PlanningOutcome) -> Dict[str, Any]:
     never renamed, so a consumer that already parses those objects needs no
     second schema. Everything this module adds lives outside those two sections.
 
+    The per-point arrays (``per_point_covered`` / ``per_point_best_quality``)
+    have exactly one home: ``coverage``. The coverage heat-map reads them from
+    there, so there is no second copy to drift out of sync.
+
     Args:
         outcome: The completed run.
 
@@ -258,10 +234,10 @@ def build_report(outcome: PlanningOutcome) -> Dict[str, Any]:
     trajectory_json = json.loads(outcome.trajectory.to_json())
     coverage_json = json.loads(outcome.coverage.to_json())
     uncovered_ids = list(outcome.coverage.uncovered_point_ids)
-    point_ids: List[str] = []
-    for target in scenario.dataset.get("targets", []):
-        point_ids.extend(str(item) for item in target.get("point_ids", []))
-    point_count = len(point_ids)
+    point_count = sum(
+        len(target.get("point_ids", []))
+        for target in scenario.dataset.get("targets", [])
+    )
 
     report: Dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
@@ -294,7 +270,6 @@ def build_report(outcome: PlanningOutcome) -> Dict[str, Any]:
         },
         "visibility": _visibility_summary(outcome),
         "coverage": coverage_json,
-        "coverage_quality": _coverage_quality(outcome, point_ids),
         "uncovered_points": {
             "uncovered_point_ids": uncovered_ids,
             "uncovered_count": len(uncovered_ids),

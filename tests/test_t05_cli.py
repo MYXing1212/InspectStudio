@@ -17,6 +17,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -177,7 +178,7 @@ def test_report_sections_reuse_the_kernel_field_names(closed_loop):
         assert key in payload["trajectory"], key
     for key in ("global_coverage", "uncovered_point_ids", "per_target_coverage",
                 "selected_pose_indices", "per_pose_gain", "per_point_covered",
-                "backend", "dispatch"):
+                "per_point_best_quality", "backend", "dispatch"):
         assert key in payload["coverage"], key
 
     # The uncovered-point export keeps the same field name as the kernel.
@@ -185,10 +186,31 @@ def test_report_sections_reuse_the_kernel_field_names(closed_loop):
     assert uncovered["uncovered_point_ids"] == payload["coverage"]["uncovered_point_ids"]
     assert uncovered["uncovered_count"] == len(payload["coverage"]["uncovered_point_ids"])
 
-    # The heat-map quality vector is exported because to_json() omits it.
-    quality = payload["coverage_quality"]["per_point_best_quality"]
+    # The heat-map colour vector lives in `coverage` and nowhere else: the kernel
+    # serialises it, so the CLI must not keep a second copy (that was a
+    # workaround for a kernel defect fixed in 3769a5f).
+    quality = payload["coverage"]["per_point_best_quality"]
+    covered = payload["coverage"]["per_point_covered"]
+    assert "coverage_quality" not in payload
+    assert len(quality) == len(covered)
     assert len(quality) == payload["scene"]["targets"]["point_count"]
     assert all(0.0 <= value <= 1.0 for value in quality)
+    # A point with quality > 0 must be flagged covered: one data source, one mask.
+    for value, flag in zip(quality, covered):
+        if value > 0.0:
+            assert flag is True
+
+
+def test_build_info_stage_marker_is_matched_by_shape_not_by_value(closed_loop):
+    """``stage=`` is bumped by every kernel delivery, so only its shape is contract.
+
+    Pinning the literal (``stage=T04-2b``) turned each bump into a false failure
+    while checking nothing extra -- and that marker has already moved on.
+    """
+    result, _out = closed_loop
+    info = parse(result)["tool"]["core_build_info"]
+
+    assert re.search(r"stage=T\d\d-[A-Za-z0-9-]+", info), info
 
 
 def test_headless_run_writes_every_artefact(closed_loop):
@@ -326,13 +348,57 @@ def test_coverage_shortfall_is_structured():
 
 
 def test_visibility_failure_is_structured():
-    result = run_cli("run", "--tracker-n-min", "99")
+    # Triggered through the *configuration* path, not a CLI-level field
+    # overwrite: the raise goes through `fidelity.levels.mid.tracker_n_min` and
+    # the kernel's own tier resolution (`make_fidelity_profile_json`). That is
+    # the property worth pinning -- a CLI flag that patched the profile object
+    # afterwards would have hidden a regression in the tier lookup.
+    result = run_cli(
+        "run",
+        "--fidelity", "mid",
+        "--set", "fidelity.levels.mid.tracker_n_min=99",
+    )
     assert result.returncode == EXIT_INFEASIBLE, result.stderr
     payload = parse(result)
 
     assert payload["code"] == "VISIBILITY_FAIL"
     assert payload["details"]["visible_candidate_count"] == 0
     assert payload["details"]["candidate_count"] > 0
+    # PROOF that the threshold came from the tier: the payload the kernel
+    # produced for tier "mid" carries the overridden value, not the
+    # simulation_assumptions fallback (4) the file would have yielded.
+    fidelity = payload["details"]["fidelity"]
+    assert fidelity["level"] == "mid"
+    assert fidelity["profile"]["tracker_n_min"] == 99
+    assert fidelity["profile"]["level"] == "mid"
+
+
+def test_tracker_threshold_override_is_scoped_to_its_tier():
+    # Same override, different active tier: the run must still succeed. That
+    # pins the *precedence rule* -- the threshold is a property of the tier the
+    # kernel resolves, and no CLI-level overwrite leaks across tiers.
+    result = run_cli(
+        "run",
+        "--fidelity", "mid",
+        "--set", "fidelity.levels.low.tracker_n_min=99",
+        "--headless",
+    )
+    assert result.returncode == EXIT_OK, result.stderr
+    payload = parse(result)
+    assert payload["status"] == "ok"
+    assert payload["fidelity"]["level"] == "mid"
+    assert payload["fidelity"]["profile"]["tracker_n_min"] == 4
+
+
+def test_tracker_n_min_flag_is_gone():
+    # There used to be a `--tracker-n-min` flag that patched the profile object
+    # *after* the kernel resolved it. It was a workaround for a tier-resolution
+    # defect fixed in 3769a5f; the configuration path above replaces it, and a
+    # second way to set the same threshold would make precedence ambiguous.
+    result = run_cli("run", "--tracker-n-min", "99")
+    assert result.returncode == EXIT_CONFIG
+    assert "unrecognized arguments" in result.stderr
+    assert result.stdout.strip() == ""
 
 
 def test_parameter_error_is_distinguishable_from_infeasibility():
@@ -523,6 +589,47 @@ def test_render_degrades_to_ply_when_the_offscreen_renderer_is_unavailable(
     block = result.to_dict()
     assert block["status"] == "degraded"
     assert block["reason"]
+
+
+def test_heatmap_takes_colour_and_mask_from_the_same_payload():
+    """The heat-map reads `per_point_best_quality` **and** `per_point_covered`.
+
+    Both now come out of ``CoverageReport.to_json()`` (kernel fix 3769a5f), so
+    the renderer needs no side channel and there is no second copy of the data
+    that could drift.
+    """
+    visualizer = pytest.importorskip("sim.visualizer")
+    open3d = visualizer._import_open3d()
+
+    dataset = {
+        "targets": [
+            {
+                "id": "t",
+                "point_ids": ["p00", "p01"],
+                "positions": [[10.0, 10.0, 0.0], [20.0, 10.0, 0.0]],
+                "normals": [[0.0, 0.0, 1.0], [0.0, 0.0, 1.0]],
+            }
+        ]
+    }
+    layers, counts = visualizer._build_layers(
+        open3d,
+        scene_dataset=dataset,
+        # Exactly what json.loads(CoverageReport.to_json()) yields.
+        coverage_payload={
+            "per_point_covered": [True, False],
+            "per_point_best_quality": [1.0, 0.0],
+        },
+        trajectory_payload={"waypoints": [], "segments": []},
+        marker_visibility=None,
+    )
+    cloud = {name: geometry for name, geometry, _shader in layers}["coverage_heatmap"]
+    colors = [list(colour) for colour in cloud.colors]
+
+    assert counts["heatmap_points"] == 2
+    assert counts["heatmap_uncovered_points"] == 1
+    # Covered sample: coloured on the ramp. Uncovered sample: neutral grey.
+    assert colors[0] != pytest.approx(list(visualizer.COLOR_UNCOVERED))
+    assert colors[1] == pytest.approx(list(visualizer.COLOR_UNCOVERED))
 
 
 def test_render_refuses_to_claim_success_on_an_empty_scene(tmp_path):

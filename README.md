@@ -128,7 +128,8 @@ python -m inspect_studio run \
 
 - `python -m inspect_studio` 与 `inspect-studio`（`pyproject.toml` 声明的入口点）等价；`python -m inspect_studio.cli` 亦可。
 - **stdout 只输出一份 JSON**（成功为报告、失败为结构化错误），可 `| jq`；人读日志与规划摘要行都走 stderr。
-- 常用参数：`--fidelity low|mid|high`（档位切换）、`--backend cpu|cuda`、`--sensor area_structured_light|multi_line_structured_light`、`--target-coverage 0.95`、`--tracker-n-min N`、`--set robot.collision.safety_margin_mm=8`（点路径覆盖，`ROOT` 取 `cell|robot|sensors|fidelity`）、`--headless`（不弹窗，仅导出）、`--screenshot PATH`、`--visualize`。
+- 常用参数：`--fidelity low|mid|high`（档位切换）、`--backend cpu|cuda`、`--sensor area_structured_light|multi_line_structured_light`、`--target-coverage 0.95`、`--set robot.collision.safety_margin_mm=8`（点路径覆盖，`ROOT` 取 `cell|robot|sensors|fidelity`）、`--headless`（不弹窗，仅导出）、`--screenshot PATH`、`--visualize`。
+- 档位阈值（含可见点数下限 `tracker_n_min`）**只走配置**：`--set fidelity.levels.mid.tracker_n_min=99` 由内核 `make_fidelity_profile_json` 的档位解析生效，优先级为 `fidelity.json` 档位值 > `simulation_assumptions` 回退 > 内置默认；CLI 不再提供覆盖同一字段的开关，避免出现两条优先级不明的路径。
 - `--out DIR` 产出：`report.json`、`trajectory.json`、`coverage.json`、`uncovered_points.json`、`timing.json`、`summary.md`、`scene.png`。除 `timing.json`（墙钟耗时归因，标注 `deterministic=false`）外，同一配置两次运行**逐字节相同**。
 - 其他子命令：`python -m inspect_studio validate`（只做配置校验并打印溯源摘要）、`python -m inspect_studio schema`（打印 Agent 工具 schema，仅契约不实现）。
 

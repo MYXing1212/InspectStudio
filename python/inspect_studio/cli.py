@@ -324,16 +324,6 @@ def build_parser() -> argparse.ArgumentParser:
         help="global coverage acceptance threshold in (0, 1] (default: 1.0)",
     )
     run.add_argument(
-        "--tracker-n-min",
-        dest="tracker_n_min",
-        type=int,
-        default=None,
-        metavar="N",
-        help="override the visible-marker lower bound of the active fidelity "
-        "tier (useful for sensitivity studies and for exercising the "
-        "VISIBILITY_FAIL path); default: fidelity.json value",
-    )
-    run.add_argument(
         "--out",
         default=None,
         metavar="DIR",
@@ -656,13 +646,9 @@ def _render_visualization(
     first_station = trajectory.waypoints[0].q if trajectory.waypoints else None
     link_frames = scenario.link_frames(first_station)
     trajectory_payload = json.loads(trajectory.to_json())
+    # Single data source: the renderer reads `per_point_covered` /
+    # `per_point_best_quality` straight out of `CoverageReport.to_json()`.
     coverage_payload = json.loads(coverage.to_json())
-    # `per_point_best_quality` is a CoverageReport member that to_json() does not
-    # serialise; the heat-map needs it, so it is passed explicitly rather than
-    # re-derived in the renderer.
-    coverage_payload["per_point_best_quality"] = [
-        float(value) for value in coverage.per_point_best_quality
-    ]
 
     if args.visualize and not args.headless:
         result = visualizer.render_interactive(
@@ -769,18 +755,11 @@ def _command_run(args: argparse.Namespace) -> int:
             {"field": "planner.target_coverage", "value": args.target_coverage},
         )
 
+    # The tier threshold comes from `fidelity.json` only. `--set
+    # fidelity.levels.<tier>.tracker_n_min=N` changes it *through* the kernel's
+    # tier resolution (`make_fidelity_profile_json`), so there is exactly one
+    # precedence rule and no CLI-level field overwrite shadowing the config.
     profile, profile_payload = build_fidelity_profile(config, config.fidelity_level)
-    if args.tracker_n_min is not None:
-        if args.tracker_n_min < 0:
-            raise CliError(
-                "CONFIG_INVALID",
-                f"--tracker-n-min must be >= 0, got {args.tracker_n_min}",
-                {"field": "fidelity.tracker_n_min", "value": args.tracker_n_min},
-            )
-        profile.tracker_n_min = int(args.tracker_n_min)
-        profile_payload["tracker_n_min"] = int(args.tracker_n_min)
-        profile_payload["tracker_n_min_source"] = "cli_override"
-        _log(f"tracker_n_min overridden on the command line: {args.tracker_n_min}")
     scenario = build_scenario(
         config, args.sensor, profile=profile, profile_payload=profile_payload
     )
@@ -908,6 +887,13 @@ def _command_run(args: argparse.Namespace) -> int:
         "blocked_segment_indices": report["collision"]["blocked_segment_indices"],
         "visible_candidate_count": len(visible_indices),
         "candidate_count": len(scenario.candidate_poses),
+        # The *effective* tier profile, as resolved by the kernel, so an
+        # infeasibility verdict can be read back without guessing which
+        # threshold actually applied (same shape as report["fidelity"]).
+        "fidelity": {
+            "level": config.fidelity_level,
+            "profile": dict(scenario.profile_payload),
+        },
         "infeasible": True,
     }
     if written:
