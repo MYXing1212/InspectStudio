@@ -1,0 +1,789 @@
+# Copyright (c) 2026 InspectStudio Team. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""T04-2a planner tests: trajectory contract, L2 ordering, L3 joint-space path.
+
+Run from the repository root:
+    python -m pytest tests/test_t04_planner.py -v
+
+The six acceptance items from the task brief are covered by:
+    1. test_golden_scenario_yields_valid_trajectory
+    2. test_trajectory_json_is_byte_identical_across_runs
+    3. test_waypoint_joint_angles_reproduce_the_sensor_pose
+    4. test_blocked_straight_line_fails_explicitly
+    5. test_station_ordering_never_regresses
+    6. test_valid_requires_both_coverage_and_collision_free
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+import inspect_core as core
+
+ROOT = Path(__file__).resolve().parents[1]
+CONFIGS = ROOT / "configs"
+
+ROBOT = (CONFIGS / "robot.json").read_text(encoding="utf-8")
+SENSORS = (CONFIGS / "sensors.json").read_text(encoding="utf-8")
+
+# ---------------------------------------------------------------------------
+# Fixtures / helpers
+# ---------------------------------------------------------------------------
+
+
+def chain() -> core.KinematicChain:
+    return core.KinematicChain.from_simulation_config(ROBOT)
+
+
+# Deterministic candidate set: 28 joint-space lattice points plus one extra
+# wrist configuration. Every pose is produced by forward kinematics of the same
+# chain, so `q -> pose` is exact by construction and the test never depends on
+# hand-tuned Cartesian poses being reachable.
+CANDIDATE_QS: list[list[float]] = []
+for _q0 in (-0.6, -0.3, 0.0, 0.3, 0.6, 0.9, 1.2):
+    for _q1 in (1.2, 1.5):
+        for _q2 in (-1.4, -0.9):
+            CANDIDATE_QS.append([_q0, _q1, _q2, 0.0, 1.4, 0.0])
+CANDIDATE_QS.append([1.2, 1.2, -0.9, 0.0, 1.8, 0.0])
+
+# Target grid on the plate (mm). 3 x 3 points spread over 220..460 x -280..-80.
+GOLDEN_GRID = [(x, y) for y in (-280.0, -180.0, -80.0)
+               for x in (220.0, 340.0, 460.0)]
+PLATE = (120.0, 520.0, -320.0, 60.0, 100.0)  # x0, x1, y0, y1, z
+
+
+def candidate_poses(kinematics: core.KinematicChain) -> list[core.Pose]:
+    return [kinematics.forward_kinematics(np.array(q, dtype=float))
+            for q in CANDIDATE_QS]
+
+
+def plate(x0: float, x1: float, y0: float, y1: float, z: float) -> core.Mesh:
+    """Two-triangle horizontal plate at height `z` (mm)."""
+    mesh = core.Mesh()
+    mesh.id = "workpiece_plate"
+    mesh.vertices = [[x0, y0, z], [x1, y0, z], [x1, y1, z], [x0, y1, z]]
+    mesh.normals = [[0.0, 0.0, 1.0]] * 4
+    mesh.triangles = [[0, 1, 2], [0, 2, 3]]
+    return mesh
+
+
+def box(center: tuple[float, float, float], half: float,
+        mesh_id: str = "blocker") -> core.Mesh:
+    """Axis-aligned box of 12 triangles centred on `center` (mm)."""
+    cx, cy, cz = center
+    vertices = []
+    for sx in (-1.0, 1.0):
+        for sy in (-1.0, 1.0):
+            for sz in (-1.0, 1.0):
+                vertices.append([cx + sx * half, cy + sy * half, cz + sz * half])
+    mesh = core.Mesh()
+    mesh.id = mesh_id
+    mesh.vertices = vertices
+    mesh.normals = [[0.0, 0.0, 1.0]] * 8
+    mesh.triangles = [
+        [0, 1, 3], [0, 3, 2], [4, 6, 7], [4, 7, 5],
+        [0, 4, 5], [0, 5, 1], [2, 3, 7], [2, 7, 6],
+        [0, 2, 6], [0, 6, 4], [1, 5, 7], [1, 7, 3],
+    ]
+    return mesh
+
+
+def target_grid(points, z: float = 100.0,
+                name: str = "plate_target") -> core.DetectionTarget:
+    samples = core.SamplePointSet()
+    samples.positions = [[x, y, z] for (x, y) in points]
+    samples.normals = [[0.0, 0.0, 1.0] for _ in points]
+    samples.weights = [1.0 for _ in points]
+    samples.ids = [f"p{index:02d}" for index in range(len(points))]
+
+    tolerance = core.Tolerance()
+    tolerance.position_tol_mm = 0.05
+    tolerance.angular_tol_rad = 0.35
+    tolerance.coverage_threshold = 1.0
+
+    target = core.DetectionTarget()
+    target.id = name
+    target.kind = core.TargetKind.CAD_FACE
+    target.samples = samples
+    target.tolerance = tolerance
+    return target
+
+
+def golden_scene() -> tuple[core.Scene, core.DetectionTarget,
+                            list[core.Pose], core.CoverageReport]:
+    """Plate + 3x3 target + the T03 coverage report over the candidate set."""
+    scene = core.Scene()
+    scene.workpiece = plate(*PLATE)
+    target = target_grid(GOLDEN_GRID)
+    kinematics = chain()
+    poses = candidate_poses(kinematics)
+
+    sensor = core.make_area_sensor(SENSORS)
+    evaluator = core.AreaCoverageEvaluator()
+    evaluator.use_backend("cpu")
+    report = evaluator.evaluate([target], poses, sensor, scene,
+                                core.FidelityProfile())
+    return scene, target, poses, report
+
+
+def fabricated_report(indices: list[int], poses: list[core.Pose],
+                      gains: list[float], per_target: list[float],
+                      global_coverage: float) -> core.CoverageReport:
+    """A CoverageReport shaped by hand.
+
+    The planner consumes the report contract, so a hand-built report is the
+    precise way to test the planner's own logic (segment validation, `valid`
+    semantics) without entangling the test with sensor geometry.
+    """
+    report = core.CoverageReport()
+    report.selected_pose_indices = list(indices)
+    report.selected_poses = [poses[index] for index in indices]
+    report.per_pose_gain = list(gains)
+    report.per_target_coverage = list(per_target)
+    report.global_coverage = global_coverage
+    return report
+
+
+def make_planner(scene: core.Scene, report: core.CoverageReport,
+                 target_coverage: float = 1.0,
+                 kinematics: core.KinematicChain | None = None,
+                 with_collision: bool = True,
+                 checker: core.CollisionChecker | None = None) -> core.Planner:
+    planner = core.Planner(scene)
+    planner.set_kinematics(kinematics if kinematics is not None else chain())
+    planner.set_coverage_report(report)
+    if with_collision:
+        if checker is not None:
+            planner.set_collision_checker(checker)
+        else:
+            planner.set_link_radii_mm([70.0, 65.0, 55.0, 45.0, 38.0, 32.0, 30.0])
+            planner.set_safety_margin_mm(5.0)
+    settings = core.PlannerSettings()
+    settings.target_coverage = target_coverage
+    settings.seed = 42
+    planner.set_settings(settings)
+    return planner
+
+
+def toy_target() -> core.DetectionTarget:
+    """Single-point target: only its sample weights are used by the planner."""
+    return target_grid([(0.0, 0.0)], z=100.0, name="toy")
+
+
+def error_code(excinfo) -> str:
+    return excinfo.value.args[0]["code"]
+
+
+def error_details(excinfo) -> dict:
+    return json.loads(excinfo.value.args[0]["details"])
+
+
+def collision_checker(scene: core.Scene) -> core.CollisionChecker:
+    checker = core.CollisionChecker.from_config(scene, ROBOT)
+    checker.build()
+    return checker
+
+
+def configuration_collides(checker: core.CollisionChecker,
+                           kinematics: core.KinematicChain,
+                           q) -> bool:
+    frames = kinematics.link_frames(np.array(q, dtype=float))
+    capsules = checker.build_link_capsules(frames, 0.0)
+    query = checker.make_query(capsules)
+    query.mode = core.CollisionMode.PRECISE
+    return checker.query(query).collided
+
+
+def pose_matrix(pose: core.Pose) -> np.ndarray:
+    return np.array(core.pose_matrix(pose), dtype=float)
+
+
+def nearest_neighbor_length(stations: np.ndarray) -> float:
+    """Independent reconstruction of the nearest-neighbour start (baseline for
+    the 2-opt assertion in item 5). Deliberately re-implemented in the test."""
+    remaining = list(range(len(stations)))
+    order = [remaining.pop(0)]
+    total = 0.0
+    while remaining:
+        current = stations[order[-1]]
+        distances = [float(np.linalg.norm(stations[j] - current))
+                     for j in remaining]
+        best = int(np.argmin(distances))
+        total += distances[best]
+        order.append(remaining.pop(best))
+    return total
+
+
+# ---------------------------------------------------------------------------
+# 0. Build surface / stage marker
+# ---------------------------------------------------------------------------
+def test_t04_planner_surface_and_stage_marker():
+    info = core.build_info()
+    assert "stage=T04-2a" in info, info
+    assert "T04-2a planner" in core.t04_planner_info()
+    for name in ("Planner", "PlannerSettings", "RuleBasedPolicy", "Trajectory",
+                 "Waypoint", "TrajectorySegment", "PlannerPolicy",
+                 "PlannerState", "PlannerAction", "StationOrdering"):
+        assert hasattr(core, name), f"{name} is missing from the T04-2a surface"
+    # RRT-Connect (T04-2b) and external-axis search (T04-2c) must NOT be here.
+    assert "rrt_fallback=T04-2b" in core.t04_planner_info()
+
+
+# ---------------------------------------------------------------------------
+# 1. Golden scenario -> valid trajectory
+# ---------------------------------------------------------------------------
+def test_golden_scenario_yields_valid_trajectory():
+    scene, target, poses, report = golden_scene()
+    assert report.global_coverage == pytest.approx(1.0), report.uncovered_point_ids
+
+    planner = make_planner(scene, report)
+    policy = core.RuleBasedPolicy()
+    trajectory = planner.plan([target], poses, scene, policy)
+
+    assert trajectory.valid is True, list(trajectory.warnings)
+    assert trajectory.measurement_station_count >= 1
+    assert trajectory.measurement_station_count == len(trajectory.waypoints)
+    assert trajectory.global_coverage >= 1.0 - 1e-12
+    assert len(trajectory.segments) == len(trajectory.waypoints) - 1
+    assert trajectory.planner_name == "sequential_station"
+    assert trajectory.ordering_method in {
+        "held_karp", "nearest_neighbor+2opt", "none"}
+    assert trajectory.rng_seed == 42
+    assert trajectory.total_travel_mm > 0.0
+    assert trajectory.ik_solve_count >= trajectory.measurement_station_count
+    assert trajectory.collision_query_count > 0
+    assert list(trajectory.warnings) == []
+
+    for index, segment in enumerate(trajectory.segments):
+        assert segment.start_waypoint == index
+        assert segment.end_waypoint == index + 1
+        assert segment.collision_free is True, (
+            f"segment {index} unexpectedly blocked: {list(segment.diagnostics)}")
+        assert segment.requires_rrt_fallback is False
+        assert segment.cartesian_length_mm >= 0.0
+        assert segment.max_joint_span_rad >= 0.0
+
+    # Waypoints are ordered by actual Cartesian travel, not by candidate index.
+    for index in range(1, len(trajectory.waypoints)):
+        previous = pose_matrix(trajectory.waypoints[index - 1].sensor_pose)
+        current = pose_matrix(trajectory.waypoints[index].sensor_pose)
+        measured = float(np.linalg.norm(current[:3, 3] - previous[:3, 3]))
+        assert trajectory.waypoints[index].travel_from_prev_mm == pytest.approx(
+            measured, abs=1e-9)
+    assert trajectory.total_travel_mm == pytest.approx(
+        sum(waypoint.travel_from_prev_mm for waypoint in trajectory.waypoints),
+        abs=1e-9)
+
+    # Cumulative coverage is monotone and ends on the report's value.
+    cumulative = [waypoint.cumulative_coverage for waypoint in trajectory.waypoints]
+    assert cumulative == sorted(cumulative)
+    assert cumulative[-1] == pytest.approx(trajectory.global_coverage, abs=1e-12)
+    for value in cumulative:
+        assert 0.0 <= value <= 1.0
+
+
+# ---------------------------------------------------------------------------
+# 2. Byte-identical JSON for the same scene + seed + candidate set
+# ---------------------------------------------------------------------------
+def test_trajectory_json_is_byte_identical_across_runs():
+    scene, target, poses, report = golden_scene()
+
+    def serialise() -> str:
+        planner = make_planner(scene, report)  # fresh planner, fresh policy
+        policy = core.RuleBasedPolicy()
+        return planner.plan([target], poses, scene, policy).to_json()
+
+    first = serialise()
+    second = serialise()
+    assert isinstance(first, str)
+    assert first == second, "trajectory JSON differs between identical runs"
+
+    payload = json.loads(first)
+    assert payload["rng_seed"] == 42
+    assert payload["planner_name"] == "sequential_station"
+    assert payload["valid"] is True
+    assert len(payload["waypoints"]) == payload["measurement_station_count"]
+    assert len(payload["segments"]) == len(payload["waypoints"]) - 1
+    # Orientation is serialised as a quaternion with qw last (contract §1.3).
+    assert set(payload["waypoints"][0]["sensor_pose"]["orientation"]) == {
+        "qx", "qy", "qz", "qw"}
+
+
+# ---------------------------------------------------------------------------
+# 3. Waypoint q reproduces the stored sensor pose exactly
+# ---------------------------------------------------------------------------
+def test_waypoint_joint_angles_reproduce_the_sensor_pose():
+    scene, target, poses, report = golden_scene()
+    kinematics = chain()
+    planner = make_planner(scene, report, kinematics=kinematics)
+    trajectory = planner.plan([target], poses, scene, core.RuleBasedPolicy())
+    assert trajectory.waypoints, "golden scenario produced no waypoint"
+
+    for index, waypoint in enumerate(trajectory.waypoints):
+        q = np.array(waypoint.q, dtype=float)
+        assert q.shape == (kinematics.dof(),)
+        assert waypoint.is_measurement is True
+        achieved = pose_matrix(kinematics.forward_kinematics(q))
+        stored = pose_matrix(waypoint.sensor_pose)
+        deviation = float(np.max(np.abs(achieved - stored)))
+        assert deviation <= 1e-9, (
+            f"waypoint {index} (source pose {waypoint.source_pose_index}): "
+            f"max |FK(q) - sensor_pose| = {deviation:.3e}")
+
+        # The stored pose must also be the candidate pose that was selected.
+        candidate = pose_matrix(poses[waypoint.source_pose_index])
+        position_error = float(np.linalg.norm(
+            achieved[:3, 3] - candidate[:3, 3]))
+        assert position_error <= 1e-3, (
+            f"waypoint {index} drifted from candidate "
+            f"{waypoint.source_pose_index} by {position_error:.3e} mm")
+
+    visited = sorted(waypoint.source_pose_index for waypoint in trajectory.waypoints)
+    selected = sorted(report.selected_pose_indices)
+    assert visited == selected
+
+
+# ---------------------------------------------------------------------------
+# 4. A blocked straight line must fail explicitly (no silent success)
+# ---------------------------------------------------------------------------
+# Two configurations ~500 mm apart. The blocker sits on the wrist frame of the
+# interpolated mid configuration, so both endpoints are free but the straight
+# joint-space path must cross it.
+BLOCKED_Q_FROM = [-0.6, 1.5, -1.9, 0.0, 1.4, 0.0]
+BLOCKED_Q_TO = [1.2, 1.2, -0.9, 0.0, 1.8, 0.0]
+
+
+def blocked_setup():
+    kinematics = chain()
+    poses = [kinematics.forward_kinematics(np.array(q, dtype=float))
+             for q in (BLOCKED_Q_FROM, BLOCKED_Q_TO)]
+    middle = [0.5 * (a + b) for a, b in zip(BLOCKED_Q_FROM, BLOCKED_Q_TO)]
+    frames = np.array(kinematics.link_frames(np.array(middle, dtype=float)))
+    blocker_center = tuple(float(value) for value in frames[4][:3, 3])
+
+    scene = core.Scene()
+    scene.workpiece = box(blocker_center, 60.0, "blocker_wrist")
+    report = fabricated_report([0, 1], poses, [1.0, 1.0], [1.0], 1.0)
+    target = toy_target()
+    return scene, target, poses, report, kinematics
+
+
+def test_blocked_straight_line_fails_explicitly():
+    scene, target, poses, report, kinematics = blocked_setup()
+    checker = collision_checker(scene)
+    planner = make_planner(scene, report, kinematics=kinematics,
+                           checker=checker)
+    trajectory = planner.plan([target], poses, scene, core.RuleBasedPolicy())
+
+    # Precondition: the two endpoint configurations themselves are collision
+    # free, so what fails below is the PATH, not the stations.
+    for index, waypoint in enumerate(trajectory.waypoints):
+        assert not configuration_collides(checker, kinematics, waypoint.q), (
+            f"waypoint {index} is itself in collision; the scenario would not "
+            "isolate the segment check")
+
+    assert trajectory.valid is False, "a blocked trajectory must not be valid"
+    assert trajectory.global_coverage >= 1.0 - 1e-12, (
+        "coverage is fine here; valid must be false because of the collision")
+
+    blocked = [segment for segment in trajectory.segments
+               if segment.requires_rrt_fallback]
+    assert blocked, (
+        "no segment requested the T04-2b fallback: "
+        f"{[(s.collision_free, list(s.diagnostics)) for s in trajectory.segments]}")
+
+    for segment in blocked:
+        assert segment.collision_free is False
+        assert list(segment.diagnostics), "blocked segment has no diagnostics"
+        text = " ".join(segment.diagnostics)
+        assert "segment_blocked" in text, text
+        assert "t=" in text and "link=" in text and "triangle=" in text, text
+        # The first blocking interpolation parameter must be inside (0, 1).
+        probe = dict(item.split("=", 1) for item in text.split()
+                     if "=" in item)
+        first_blocked = float(probe["t"])
+        assert 0.0 < first_blocked < 1.0, text
+
+    assert trajectory.warnings, "a blocked trajectory must carry a warning"
+    assert any("collision_detected" in warning
+               for warning in trajectory.warnings), list(trajectory.warnings)
+
+
+# ---------------------------------------------------------------------------
+# 5. Ordering quality: 2-opt <= nearest-neighbour start, Held-Karp <= 2-opt
+# ---------------------------------------------------------------------------
+def test_station_ordering_never_regresses():
+    rng = np.random.default_rng(42)
+    stations = rng.uniform(-500.0, 500.0, size=(8, 3))
+
+    nearest = core.station_order(stations.tolist(), "nearest_neighbor+2opt")
+    exact = core.station_order(stations.tolist(), "held_karp")
+    baseline = nearest_neighbor_length(stations)
+
+    assert sorted(nearest.order) == list(range(8))
+    assert sorted(exact.order) == list(range(8))
+    assert nearest.travel_mm <= baseline + 1e-9, (
+        f"2-opt ({nearest.travel_mm:.3f}) is worse than its nearest-neighbour "
+        f"start ({baseline:.3f})")
+    assert exact.travel_mm <= nearest.travel_mm + 1e-9, (
+        f"Held-Karp ({exact.travel_mm:.3f}) is worse than 2-opt "
+        f"({nearest.travel_mm:.3f})")
+    assert nearest.method == "nearest_neighbor+2opt"
+    assert exact.method == "held_karp"
+
+    # The reported length is the length of the reported order.
+    points = [np.array(point, dtype=float) for point in stations.tolist()]
+    assert core.station_path_length(points, exact.order) == pytest.approx(
+        exact.travel_mm, abs=1e-9)
+    assert core.station_path_length(points, nearest.order) == pytest.approx(
+        nearest.travel_mm, abs=1e-9)
+
+    # Determinism: same input -> identical order, run after run.
+    assert core.station_order(stations.tolist(), "held_karp").order == exact.order
+    assert (core.station_order(stations.tolist(), "nearest_neighbor+2opt").order
+            == nearest.order)
+
+    # "auto" dispatch: exact up to 10 stations, heuristic beyond that.
+    small = stations[:6].tolist()
+    assert core.station_order(small, "auto").method == "held_karp"
+    large = rng.uniform(-500.0, 500.0, size=(12, 3)).tolist()
+    assert core.station_order(large, "auto").method == "nearest_neighbor+2opt"
+    auto_large = core.station_order(large, "auto")
+    heuristic_large = core.station_order(large, "nearest_neighbor+2opt")
+    assert auto_large.order == heuristic_large.order
+
+
+def test_planner_uses_the_heuristic_when_exact_ordering_is_disabled():
+    scene, target, poses, report = golden_scene()
+    planner = make_planner(scene, report)
+    settings = planner.settings()
+    settings.use_exact_ordering = False
+    planner.set_settings(settings)
+    trajectory = planner.plan([target], poses, scene, core.RuleBasedPolicy())
+    assert trajectory.ordering_method == "nearest_neighbor+2opt"
+    assert trajectory.valid is True, list(trajectory.warnings)
+    assert len(trajectory.segments) == len(trajectory.waypoints) - 1
+
+
+def test_unknown_ordering_method_is_config_invalid():
+    with pytest.raises(core.InspectRuntimeError) as excinfo:
+        core.station_order([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]], "bfs")
+    assert error_code(excinfo) == "CONFIG_INVALID"
+    details = error_details(excinfo)
+    assert details["field"] == "ordering_method"
+    assert details["value"] == "bfs"
+    assert set(details["allowed"]) == {"auto", "held_karp",
+                                       "nearest_neighbor+2opt"}
+
+
+# ---------------------------------------------------------------------------
+# 6. `valid` must require BOTH coverage and collision-freedom
+# ---------------------------------------------------------------------------
+def test_valid_requires_both_coverage_and_collision_free():
+    kinematics = chain()
+    poses = [kinematics.forward_kinematics(np.array(q, dtype=float))
+             for q in (BLOCKED_Q_FROM, BLOCKED_Q_TO)]
+    target = toy_target()
+
+    # (a) coverage satisfied, one segment blocked -> invalid
+    blocked_scene, _, blocked_poses, blocked_report, _ = blocked_setup()
+    planner = make_planner(blocked_scene, blocked_report,
+                           kinematics=kinematics,
+                           checker=collision_checker(blocked_scene))
+    blocked = planner.plan([target], blocked_poses, blocked_scene,
+                           core.RuleBasedPolicy())
+    assert blocked.global_coverage >= 1.0 - 1e-12
+    assert any(not segment.collision_free for segment in blocked.segments)
+    assert blocked.valid is False
+
+    # (b) all segments free, coverage below target -> invalid
+    clean_scene = core.Scene()
+    shortfall_report = fabricated_report([0, 1], poses, [1.0, 1.0], [0.5], 0.5)
+    planner = make_planner(clean_scene, shortfall_report,
+                           target_coverage=1.0,
+                           kinematics=kinematics,
+                           checker=collision_checker(clean_scene))
+    shortfall = planner.plan([target], poses, clean_scene,
+                             core.RuleBasedPolicy())
+    assert shortfall.segments, "the shortfall case still produces segments"
+    assert all(segment.collision_free for segment in shortfall.segments)
+    assert shortfall.global_coverage < 1.0
+    assert shortfall.valid is False
+    assert any("coverage_shortfall" in warning
+               for warning in shortfall.warnings), list(shortfall.warnings)
+
+    # (c) same scene, target relaxed to the achieved coverage -> valid
+    planner = make_planner(clean_scene, shortfall_report,
+                           target_coverage=0.5,
+                           kinematics=kinematics,
+                           checker=collision_checker(clean_scene))
+    relaxed = planner.plan([target], poses, clean_scene,
+                           core.RuleBasedPolicy())
+    assert all(segment.collision_free for segment in relaxed.segments)
+    assert relaxed.valid is True, list(relaxed.warnings)
+
+
+# ---------------------------------------------------------------------------
+# 7. Policy plumbing (D6): the rule policy is auditable and replaceable
+# ---------------------------------------------------------------------------
+def test_rule_based_policy_trace_records_every_decision():
+    scene, target, poses, report = golden_scene()
+    planner = make_planner(scene, report)
+    policy = core.RuleBasedPolicy()
+    assert policy.trace_size() == 0
+
+    trajectory = planner.plan([target], poses, scene, policy)
+    records = json.loads(policy.trace_json())
+
+    assert len(records) == trajectory.measurement_station_count
+    assert policy.trace_size() == len(records)
+    for index, record in enumerate(records):
+        assert record["step_index"] == index
+        assert record["candidate_pose_index"] in report.selected_pose_indices
+        assert record["gain"] > 0.0
+        assert record["reward"] > 0.0
+        assert record["coverage_after"] >= record["coverage_before"]
+    assert records[-1]["coverage_after"] == pytest.approx(1.0, abs=1e-9)
+
+    # The trace is a diagnostic, not planner state: resetting it changes nothing.
+    policy.reset_trace()
+    assert policy.trace_size() == 0
+    second = planner.plan([target], poses, scene, policy)
+    assert second.to_json() == trajectory.to_json()
+
+
+class _FirstCandidatePolicy(core.PlannerPolicy):
+    """Test stub: always takes the lowest-index remaining candidate."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.decisions: list[int] = []
+
+    def observe(self, ctx):
+        state = core.PlannerState()
+        state.remaining_candidate_indices = list(ctx.remaining_candidates)
+        state.candidate_gains = list(ctx.remaining_gains)
+        state.candidate_travel_mm = list(ctx.remaining_travel_mm)
+        state.step_index = ctx.step_index
+        state.travel_so_far_mm = ctx.travel_so_far_mm
+        return state
+
+    def decide(self, state):
+        action = core.PlannerAction()
+        if state.remaining_candidate_indices:
+            action.candidate_pose_index = state.remaining_candidate_indices[0]
+        return action
+
+    def reward(self, state, action, next_state):
+        self.decisions.append(action.candidate_pose_index)
+        return 1.0
+
+
+def test_python_policy_can_replace_the_rule_policy():
+    scene = core.Scene()
+    kinematics = chain()
+    poses = [kinematics.forward_kinematics(np.array(q, dtype=float))
+             for q in (BLOCKED_Q_FROM, BLOCKED_Q_TO)]
+    report = fabricated_report([0, 1], poses, [1.0, 1.0], [1.0], 1.0)
+    planner = make_planner(scene, report, kinematics=kinematics)
+    target = toy_target()
+
+    policy = _FirstCandidatePolicy()
+    trajectory = planner.plan([target], poses, scene, policy)
+    assert policy.decisions == [0, 1]
+    assert trajectory.measurement_station_count == 2
+    assert trajectory.valid is True, list(trajectory.warnings)
+
+    # A policy that stops immediately yields an empty, invalid trajectory but
+    # never a silently successful one.
+    class _StopPolicy(_FirstCandidatePolicy):
+        def decide(self, state):
+            return core.PlannerAction()  # candidate_pose_index == -1 -> stop
+
+    stopped = planner.plan([target], poses, scene, _StopPolicy())
+    assert stopped.waypoints == []
+    assert stopped.segments == []
+    assert stopped.measurement_station_count == 0
+    assert stopped.valid is False
+    assert any("no_station_selected" in warning
+               for warning in stopped.warnings), list(stopped.warnings)
+
+    # A policy returning something outside the remaining set is a contract
+    # violation, not something the planner silently repairs.
+    class _BadPolicy(_FirstCandidatePolicy):
+        def decide(self, state):
+            action = core.PlannerAction()
+            action.candidate_pose_index = 99
+            return action
+
+    with pytest.raises(core.InspectRuntimeError) as excinfo:
+        planner.plan([target], poses, scene, _BadPolicy())
+    assert error_code(excinfo) == "CONFIG_INVALID"
+    details = error_details(excinfo)
+    assert details["field"] == "PlannerPolicy.decide"
+    assert details["candidate_pose_index"] == 99
+
+
+# ---------------------------------------------------------------------------
+# 8. Settings / dependency validation
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize(
+    ("attribute", "value", "field"),
+    [
+        ("target_coverage", 0.0, "planner.target_coverage"),
+        ("target_coverage", 1.5, "planner.target_coverage"),
+        ("joint_sample_step_rad", 0.0, "planner.joint_sample_step_rad"),
+        ("joint_sample_step_rad", -0.1, "planner.joint_sample_step_rad"),
+    ],
+)
+def test_settings_reject_out_of_range_values(attribute, value, field):
+    scene = core.Scene()
+    planner = core.Planner(scene)
+    settings = core.PlannerSettings()
+    setattr(settings, attribute, value)
+    with pytest.raises(core.InspectRuntimeError) as excinfo:
+        planner.set_settings(settings)
+    assert error_code(excinfo) == "CONFIG_INVALID"
+    assert error_details(excinfo)["field"] == field
+
+
+def test_settings_reject_unknown_collision_mode():
+    planner = core.Planner(core.Scene())
+    settings = core.PlannerSettings()
+    settings.sample_mode = core.CollisionMode(999)
+    with pytest.raises(core.InspectRuntimeError) as excinfo:
+        planner.set_settings(settings)
+    assert error_code(excinfo) == "CONFIG_INVALID"
+    details = error_details(excinfo)
+    assert details["field"] == "planner.sample_mode"
+    assert details["mode"] == 999
+
+
+def test_plan_rejects_missing_dependencies_with_config_invalid():
+    scene = core.Scene()
+    kinematics = chain()
+    poses = [kinematics.forward_kinematics(np.array(q, dtype=float))
+             for q in (BLOCKED_Q_FROM, BLOCKED_Q_TO)]
+    report = fabricated_report([0, 1], poses, [1.0, 1.0], [1.0], 1.0)
+    target = toy_target()
+
+    # (a) no kinematic chain
+    planner = core.Planner(scene)
+    planner.set_coverage_report(report)
+    planner.set_link_radii_mm([70.0, 65.0, 55.0, 45.0, 38.0, 32.0, 30.0])
+    with pytest.raises(core.InspectRuntimeError) as excinfo:
+        planner.plan([target], poses, scene, core.RuleBasedPolicy())
+    assert error_code(excinfo) == "CONFIG_INVALID"
+    assert error_details(excinfo)["field"] == "kinematics"
+
+    # (b) no coverage report
+    planner = core.Planner(scene)
+    planner.set_kinematics(kinematics)
+    planner.set_link_radii_mm([70.0, 65.0, 55.0, 45.0, 38.0, 32.0, 30.0])
+    with pytest.raises(core.InspectRuntimeError) as excinfo:
+        planner.plan([target], poses, scene, core.RuleBasedPolicy())
+    assert error_code(excinfo) == "CONFIG_INVALID"
+    assert error_details(excinfo)["field"] == "coverage_report"
+
+    # (c) collision checking required but no radii configured: refusing is the
+    #     whole point (skipping would make `valid` meaningless).
+    planner = core.Planner(scene)
+    planner.set_kinematics(kinematics)
+    planner.set_coverage_report(report)
+    assert planner.collision_configured() is False
+    with pytest.raises(core.InspectRuntimeError) as excinfo:
+        planner.plan([target], poses, scene, core.RuleBasedPolicy())
+    assert error_code(excinfo) == "CONFIG_INVALID"
+    assert error_details(excinfo)["field"] == "collision.link_radii_mm"
+
+    # (d) the opt-out is explicit and recorded as a warning
+    planner = core.Planner(scene)
+    planner.set_kinematics(kinematics)
+    planner.set_coverage_report(report)
+    settings = core.PlannerSettings()
+    settings.target_coverage = 1.0
+    settings.require_collision_free = False
+    planner.set_settings(settings)
+    unchecked = planner.plan([target], poses, scene, core.RuleBasedPolicy())
+    assert unchecked.segments
+    assert all(segment.collision_free for segment in unchecked.segments)
+    assert any("collision_check_disabled_by_settings" in line
+               for segment in unchecked.segments
+               for line in segment.diagnostics)
+
+
+def test_plan_rejects_a_report_that_references_unknown_poses():
+    scene = core.Scene()
+    kinematics = chain()
+    poses = [kinematics.forward_kinematics(np.array(BLOCKED_Q_FROM, dtype=float))]
+    report = core.CoverageReport()
+    report.selected_pose_indices = [0, 7]  # 7 does not exist in `poses`
+    report.selected_poses = [poses[0]]
+    report.per_pose_gain = [1.0, 1.0]
+    report.per_target_coverage = [1.0]
+    report.global_coverage = 1.0
+    planner = make_planner(scene, report, kinematics=kinematics)
+    with pytest.raises(core.InspectRuntimeError) as excinfo:
+        planner.plan([toy_target()], poses, scene, core.RuleBasedPolicy())
+    assert error_code(excinfo) == "CONFIG_INVALID"
+    details = error_details(excinfo)
+    assert details["field"] == "coverage.selected_pose_indices"
+    assert details["index"] == 7
+    assert details["pose_count"] == 1
+
+
+def test_empty_report_yields_an_invalid_but_well_formed_trajectory():
+    scene = core.Scene()
+    kinematics = chain()
+    poses = [kinematics.forward_kinematics(np.array(BLOCKED_Q_FROM, dtype=float))]
+    report = fabricated_report([], poses, [], [1.0], 0.0)
+    planner = make_planner(scene, report, kinematics=kinematics)
+    trajectory = planner.plan([toy_target()], poses, scene,
+                              core.RuleBasedPolicy())
+    assert trajectory.waypoints == []
+    assert trajectory.segments == []
+    assert trajectory.measurement_station_count == 0
+    assert trajectory.ordering_method == "none"
+    assert trajectory.valid is False
+    assert trajectory.total_travel_mm == 0.0
+    payload = json.loads(trajectory.to_json())
+    assert payload["waypoints"] == []
+    assert payload["segments"] == []
+
+
+# ---------------------------------------------------------------------------
+# 9. Fidelity layering is wired the way design 03 §4 requires
+# ---------------------------------------------------------------------------
+def test_default_modes_keep_precise_out_of_the_sampling_loop():
+    settings = core.PlannerSettings()
+    assert settings.sample_mode == core.CollisionMode.FAST
+    assert settings.validate_mode == core.CollisionMode.PRECISE
+    assert settings.joint_sample_step_rad == pytest.approx(0.05)
+    assert settings.use_exact_ordering is True
+    assert settings.require_collision_free is True
+
+    # A smaller joint step samples more configurations and therefore issues more
+    # collision queries (that is what bounds the CCD step in T04-2b).
+    scene, target, poses, report = golden_scene()
+    coarse = make_planner(scene, report)
+    coarse_settings = coarse.settings()
+    coarse_settings.joint_sample_step_rad = 0.20
+    coarse.set_settings(coarse_settings)
+    coarse_trajectory = coarse.plan([target], poses, scene,
+                                    core.RuleBasedPolicy())
+
+    fine = make_planner(scene, report)
+    fine_settings = fine.settings()
+    fine_settings.joint_sample_step_rad = 0.02
+    fine.set_settings(fine_settings)
+    fine_trajectory = fine.plan([target], poses, scene, core.RuleBasedPolicy())
+
+    assert fine_trajectory.collision_query_count > \
+        coarse_trajectory.collision_query_count
+    for segment in fine_trajectory.segments:
+        assert segment.collision_free is True
+    assert fine_trajectory.valid is True

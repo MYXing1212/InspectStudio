@@ -16,9 +16,11 @@
 #include "inspect/DetectionTarget.h"
 #include "inspect/GeometryPrimitives.h"
 #include "inspect/KinematicChain.h"
+#include "inspect/Planner.h"
 #include "inspect/Scene.h"
 #include "inspect/SensorModel.h"
 #include "inspect/TrackerVisibilityChecker.h"
+#include "inspect/Trajectory.h"
 #include "inspect/Types.h"
 
 #include <cstdint>
@@ -56,12 +58,13 @@ std::string Version() {
 
 std::string BuildInfo() {
   // The stage marker advances with every delivered task (T02 -> T03 -> T04-1
-  // -> ...). Keep it in sync when a task lands: README/acceptance reports quote
-  // this string. `t04_info()` below carries the T04-1 detail.
+  // -> T04-2a -> ...). Keep it in sync when a task lands: README/acceptance
+  // reports quote this string. `t04_info()` / `t04_planner_info()` below carry
+  // the per-task detail.
   return "inspect_core " + Version() +
          " | cxxstd=" + std::to_string(INSPECT_CXX_STANDARD) +
          " | cuda=" + (INSPECT_USE_CUDA ? "ON" : "OFF") +
-         " | stage=T04-1";
+         " | stage=T04-2a";
 }
 
 std::string ErrorCodeName(const InspectError& error) {
@@ -157,7 +160,6 @@ std::vector<Eigen::Matrix4d> LinkFramesToMatrices(
 // pybind11 3.x exception translators are plain function pointers, so the
 // Python exception class is held here instead of captured by a lambda.
 PyObject* g_inspect_error_class = nullptr;
-
 void TranslateInspectError(std::exception_ptr pointer) {
   if (!pointer) return;
   try {
@@ -173,6 +175,23 @@ void TranslateInspectError(std::exception_ptr pointer) {
 }
 
 }  // namespace
+
+/// Trampoline so a Python subclass of PlannerPolicy can override the three
+/// frozen methods (architecture §4.4: "切换策略只改一行注入"). Without it the
+/// C++ pure virtual would be called on the Python subclass and abort.
+class PyPlannerPolicy : public PlannerPolicy {
+ public:
+  PlannerState observe(const PlannerContext& ctx) override {
+    PYBIND11_OVERRIDE_PURE(PlannerState, PlannerPolicy, observe, ctx);
+  }
+  PlannerAction decide(const PlannerState& s) override {
+    PYBIND11_OVERRIDE_PURE(PlannerAction, PlannerPolicy, decide, s);
+  }
+  double reward(const PlannerState& s, const PlannerAction& a,
+                const PlannerState& sNext) override {
+    PYBIND11_OVERRIDE_PURE(double, PlannerPolicy, reward, s, a, sNext);
+  }
+};
 
 PYBIND11_MODULE(inspect_core, m) {
   m.doc() =
@@ -856,4 +875,182 @@ PYBIND11_MODULE(inspect_core, m) {
            py::arg("prev"), py::arg("curr"))
       .def("bvh_node_count", &CollisionChecker::bvhNodeCount)
       .def("triangle_count", &CollisionChecker::triangleCount);
+
+  // =======================================================================
+  // T04-2a planning layer: trajectory type contract (docs/design/03 §2), the
+  // sequential station planner (L1 replay / L2 ordering / L3 joint-space
+  // straight line + adaptive bisection) and the rule-based policy.
+  // RRT-Connect (T04-2b) and external-axis discretisation (T04-2c) are absent.
+  // =======================================================================
+  m.def("t04_planner_info", []() {
+    return std::string("inspect_core T04-2a planner | name=sequential_station | "
+                       "L1=policy_replay(coverage_report) | "
+                       "L2=held_karp|nearest_neighbor+2opt | "
+                       "L3=joint_linear+bisection | rrt_fallback=T04-2b");
+  });
+
+  py::class_<Waypoint>(m, "Waypoint")
+      .def(py::init<>())
+      .def_readwrite("q", &Waypoint::q)
+      .def_readwrite("sensor_pose", &Waypoint::sensorPose)
+      .def_readwrite("source_pose_index", &Waypoint::sourcePoseIndex)
+      .def_readwrite("is_measurement", &Waypoint::isMeasurement)
+      .def_readwrite("cumulative_coverage", &Waypoint::cumulativeCoverage)
+      .def_readwrite("coverage_gain", &Waypoint::coverageGain)
+      .def_readwrite("travel_from_prev_mm", &Waypoint::travelFromPrevMm)
+      .def("to_json", [](const Waypoint& value) {
+        return value.ToJson().dump();
+      });
+
+  py::class_<TrajectorySegment>(m, "TrajectorySegment")
+      .def(py::init<>())
+      .def_readwrite("start_waypoint", &TrajectorySegment::startWaypoint)
+      .def_readwrite("end_waypoint", &TrajectorySegment::endWaypoint)
+      .def_readwrite("cartesian_length_mm", &TrajectorySegment::cartesianLengthMm)
+      .def_readwrite("max_joint_span_rad", &TrajectorySegment::maxJointSpanRad)
+      .def_readwrite("collision_free", &TrajectorySegment::collisionFree)
+      .def_readwrite("requires_rrt_fallback",
+                     &TrajectorySegment::requiresRrtFallback)
+      .def_readwrite("diagnostics", &TrajectorySegment::diagnostics)
+      .def("to_json", [](const TrajectorySegment& value) {
+        return value.ToJson().dump();
+      });
+
+  py::class_<Trajectory>(m, "Trajectory")
+      .def(py::init<>())
+      .def_readwrite("waypoints", &Trajectory::waypoints)
+      .def_readwrite("segments", &Trajectory::segments)
+      .def_readwrite("coverage", &Trajectory::coverage)
+      .def_readwrite("total_travel_mm", &Trajectory::totalTravelMm)
+      .def_readwrite("global_coverage", &Trajectory::globalCoverage)
+      .def_readwrite("measurement_station_count",
+                     &Trajectory::measurementStationCount)
+      .def_readwrite("valid", &Trajectory::valid)
+      .def_readwrite("warnings", &Trajectory::warnings)
+      .def_readwrite("rng_seed", &Trajectory::rngSeed)
+      .def_readwrite("planner_name", &Trajectory::plannerName)
+      .def_readwrite("ordering_method", &Trajectory::orderingMethod)
+      .def_readwrite("ik_solve_count", &Trajectory::ikSolveCount)
+      .def_readwrite("collision_query_count", &Trajectory::collisionQueryCount)
+      // Serialised as a JSON string (same convention as every other
+      // `to_json()` in this module) so the byte-reproducibility acceptance
+      // item can compare strings directly.
+      .def("to_json", [](const Trajectory& value) {
+        return value.ToJson().dump();
+      });
+
+  py::class_<PlannerSettings>(m, "PlannerSettings")
+      .def(py::init<>())
+      .def_readwrite("target_coverage", &PlannerSettings::targetCoverage)
+      .def_readwrite("joint_sample_step_rad", &PlannerSettings::jointSampleStepRad)
+      .def_readwrite("use_exact_ordering", &PlannerSettings::useExactOrdering)
+      .def_readwrite("sample_mode", &PlannerSettings::sampleMode)
+      .def_readwrite("validate_mode", &PlannerSettings::validateMode)
+      .def_readwrite("seed", &PlannerSettings::seed)
+      .def_readwrite("require_collision_free",
+                     &PlannerSettings::requireCollisionFree);
+
+  py::class_<PlannerAction>(m, "PlannerAction")
+      .def(py::init<>())
+      .def_readwrite("candidate_pose_index", &PlannerAction::candidatePoseIndex)
+      .def_readwrite("external_axis_delta", &PlannerAction::externalAxisDelta)
+      .def("to_json", [](const PlannerAction& value) {
+        return value.ToJson().dump();
+      });
+
+  py::class_<PlannerState>(m, "PlannerState")
+      .def(py::init<>())
+      .def_readwrite("coverage_gap", &PlannerState::coverageGap)
+      .def_readwrite("current_pose", &PlannerState::currentPose)
+      .def_readwrite("current_q", &PlannerState::currentQ)
+      .def_readwrite("visibility", &PlannerState::visibility)
+      .def_readwrite("collision_free", &PlannerState::collisionFree)
+      .def_readwrite("travel_so_far_mm", &PlannerState::travelSoFarMm)
+      .def_readwrite("budget_left", &PlannerState::budgetLeft)
+      .def_readwrite("step_index", &PlannerState::stepIndex)
+      .def_readwrite("remaining_candidate_indices",
+                     &PlannerState::remainingCandidateIndices)
+      .def_readwrite("candidate_gains", &PlannerState::candidateGains)
+      .def_readwrite("candidate_travel_mm", &PlannerState::candidateTravelMm)
+      .def("to_json", [](const PlannerState& value) {
+        return value.ToJson().dump();
+      });
+
+  py::class_<StationOrdering>(m, "StationOrdering")
+      .def(py::init<>())
+      .def_readwrite("order", &StationOrdering::order)
+      .def_readwrite("travel_mm", &StationOrdering::travelMm)
+      .def_readwrite("method", &StationOrdering::method)
+      .def("to_json", [](const StationOrdering& value) {
+        return nlohmann::json{{"order", value.order},
+                              {"travel_mm", value.travelMm},
+                              {"method", value.method}}
+            .dump();
+      });
+
+  m.def("station_order", &OrderStations, py::arg("stations"),
+        py::arg("method") = "auto", py::arg("exact_ordering_limit") = 10,
+        "Deterministic L2 station ordering. method: auto | held_karp | "
+        "nearest_neighbor+2opt.");
+  m.def("station_path_length", &StationPathLength, py::arg("stations"),
+        py::arg("order"), "Open-path length (mm) of an ordering.");
+
+  py::class_<PlannerContext>(m, "PlannerContext")
+      .def(py::init<>())
+      // The three raw pointers (targets / candidatePoses / coverage) are
+      // deliberately NOT exposed: they alias objects owned by plan() and a
+      // Python policy can hold its own references instead.
+      .def_readwrite("remaining_candidates", &PlannerContext::remainingCandidates)
+      .def_readwrite("visited_candidates", &PlannerContext::visitedCandidates)
+      .def_readwrite("remaining_gains", &PlannerContext::remainingGains)
+      .def_readwrite("remaining_travel_mm", &PlannerContext::remainingTravelMm)
+      .def_readwrite("current_q", &PlannerContext::currentQ)
+      .def_readwrite("current_pose", &PlannerContext::currentPose)
+      .def_readwrite("travel_so_far_mm", &PlannerContext::travelSoFarMm)
+      .def_readwrite("covered_weight", &PlannerContext::coveredWeight)
+      .def_readwrite("total_weight", &PlannerContext::totalWeight)
+      .def_readwrite("global_coverage", &PlannerContext::globalCoverage)
+      .def_readwrite("covered_gain", &PlannerContext::coveredGain)
+      .def_readwrite("total_gain", &PlannerContext::totalGain)
+      .def_readwrite("budget_mm", &PlannerContext::budgetMm)
+      .def_readwrite("step_index", &PlannerContext::stepIndex)
+      .def_readwrite("collision_free", &PlannerContext::collisionFree);
+
+  py::class_<PlannerPolicy, PyPlannerPolicy>(m, "PlannerPolicy")
+      .def(py::init<>())
+      .def("observe", &PlannerPolicy::observe)
+      .def("decide", &PlannerPolicy::decide)
+      .def("reward", &PlannerPolicy::reward);
+
+  py::class_<RuleBasedPolicy, PlannerPolicy>(m, "RuleBasedPolicy")
+      .def(py::init<double>(), py::arg("travel_penalty") = 0.01)
+      .def("travel_penalty", &RuleBasedPolicy::travelPenalty)
+      .def("set_travel_penalty", &RuleBasedPolicy::setTravelPenalty)
+      .def("trace_json", &RuleBasedPolicy::traceJson)
+      .def("trace_size", &RuleBasedPolicy::traceSize)
+      .def("reset_trace", &RuleBasedPolicy::resetTrace);
+
+  py::class_<Planner>(m, "Planner")
+      .def(py::init<const Scene&>(), py::arg("scene"), py::keep_alive<1, 2>())
+      .def("plan", &Planner::plan, py::arg("targets"), py::arg("poses"),
+           py::arg("scene"), py::arg("policy"))
+      .def("set_settings", &Planner::setSettings, py::arg("settings"))
+      .def("settings", [](const Planner& self) { return self.settings(); })
+      .def("set_kinematics", &Planner::setKinematics, py::arg("chain"))
+      .def("kinematics_set", &Planner::kinematicsSet)
+      .def("set_coverage_report", &Planner::setCoverageReport,
+           py::arg("report"))
+      .def("coverage_report_set", &Planner::coverageReportSet)
+      .def("set_collision_checker", &Planner::setCollisionChecker,
+           py::arg("checker"))
+      .def("set_link_radii_mm", &Planner::setLinkRadiiMm,
+           py::arg("link_radii_mm"))
+      .def("set_safety_margin_mm", &Planner::setSafetyMarginMm,
+           py::arg("safety_margin_mm"))
+      .def("set_sensor_offset_mm", &Planner::setSensorOffsetMm,
+           py::arg("sensor_offset_mm"))
+      .def("sensor_offset_mm", &Planner::sensorOffsetMm)
+      .def("collision_configured", &Planner::collisionConfigured)
+      .def("collision_bvh_node_count", &Planner::collisionBvhNodeCount)
+      .def("collision_triangle_count", &Planner::collisionTriangleCount);
 }

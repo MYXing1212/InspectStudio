@@ -43,7 +43,8 @@ pybind11_add_module(inspect_core
         cpp/src/TrackerVisibilityChecker.cpp
         cpp/src/KinematicChain.cpp
         cpp/src/GeometryPrimitives.cpp
-        cpp/src/CollisionChecker.cpp)
+        cpp/src/CollisionChecker.cpp
+        cpp/src/Planner.cpp)
 
 target_include_directories(inspect_core PRIVATE
         "${INSPECT_INCLUDE_DIR}"

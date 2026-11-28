@@ -1,0 +1,341 @@
+// Copyright (c) 2026 InspectStudio Team. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+//
+// T04-2a 顺序站点规划器（SequentialStationPlanner）。
+//
+// docs/design/03-轨迹规划层设计.md §1 修正了 T04 原始任务描述里的方法论问题：
+// 本问题不是"用 RRT* 做运动规划"，而是三层结构，只有第三层才是运动规划：
+//
+//   L1 站点选择  —— 从候选位姿里选出覆盖全部目标的子集。T03 的
+//                   CoverageReport.selectedPoseIndices 已经给出，本任务不重做，
+//                   而是把它注入 Planner 后按 PlannerPolicy 三方法"重放"一遍
+//                   （这是 D6 的 RL 插入点：策略只决定选站集合，不能改评估层）。
+//   L2 站点排序  —— 组合优化（TSP 开链变体）。n <= 10 用 Held-Karp 精确解，
+//                   否则最近邻构造 + 2-opt 改进。两条路径都是确定性的：
+//                   相同的站点坐标给出相同的顺序（无哈希表迭代、无随机数）。
+//   L3 段内路径  —— T04-2a 只做关节空间直线插值 + 自适应碰撞二分。
+//                   直线被挡时置 requiresRrtFallback = true 且 valid = false，
+//                   RRT-Connect 是 T04-2b 的事。**不得静默返回貌似成功的轨迹**：
+//                   这是验证工具与演示脚本的分界线。
+//
+// 精度分层（design 03 §4，2026-11-28 修订版）：
+//   L3 采样期用 PlannerSettings::sampleMode（默认 kFast）；只有通过采样的段才用
+//   validateMode（默认 kPrecise）逐点复验。**禁止在采样循环里不做剪枝直接用
+//   kPrecise**：19200 面工件上单次 0.35 ms，几十个采样点就是十几毫秒。
+//   注意 FAST 不是无条件更快：实测"远离工件快 4~7x、贴近表面慢 1.6x"，
+//   决定因素是候选叶数而非"自由/密集"。本项目场景以远离为主，故默认 FAST。
+//   若某段几乎全程贴表面，改用 kBalanced 可能更快——没有实测前不做自适应切换。
+//
+// 与设计文档的两处有意偏差（已向 team-lead 报备，均不改动已冻结的契约）：
+//   1. design 03 §3 末尾说 reward 要"写入轨迹的诊断字段"，但 §2 的 Trajectory
+//      没有承载策略轨迹的字段且字段不得自行增删。因此 reward 记录留在
+//      `RuleBasedPolicy` 自身（`trace()` / `trace_json()`），plan() 只负责按
+//      observe -> decide -> reward 调用。
+//   2. design 03 §3 的 PlannerSettings 只有 7 个字段，没有碰撞半径/安全余量
+//      入口。PlannerSettings 按原文实现，碰撞配置走独立的 setter
+//      （setLinkRadiiMm / setSafetyMarginMm / setCollisionChecker），不扩字段。
+//      若 requireCollisionFree == true（默认）却没有任何碰撞配置，plan() 抛
+//      CONFIG_INVALID，而不是"跳过检查然后 valid = true"。
+
+#ifndef INSPECT_PLANNER_H_
+#define INSPECT_PLANNER_H_
+
+#include "inspect/CollisionChecker.h"
+#include "inspect/CoverageEvaluator.h"
+#include "inspect/DetectionTarget.h"
+#include "inspect/KinematicChain.h"
+#include "inspect/Scene.h"
+#include "inspect/TrackerVisibilityChecker.h"
+#include "inspect/Trajectory.h"
+#include "inspect/Types.h"
+
+#include <cstddef>
+#include <limits>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace inspect_studio {
+
+// ---------------------------------------------------------------------------
+// Settings (design 03 §3, verbatim)
+// ---------------------------------------------------------------------------
+
+struct PlannerSettings {
+  double targetCoverage = 1.0;        // 覆盖门限，来自配置
+  double jointSampleStepRad = 0.05;   // L3 直线插值的最大关节步长
+  bool useExactOrdering = true;       // n <= 10 时启用 Held-Karp
+  CollisionMode sampleMode = CollisionMode::kFast;      // 采样期
+  CollisionMode validateMode = CollisionMode::kPrecise;  // 终验期
+  std::uint32_t seed = 42;
+  bool requireCollisionFree = true;
+};
+
+// ---------------------------------------------------------------------------
+// Policy vocabulary (architecture §4.4, contract §2.2)
+// ---------------------------------------------------------------------------
+
+/// 离散动作：从"已通过可见性 + IK 硬筛选"的候选位姿里选一个。
+/// 动作不携带几何，因此无法绕过约束层。
+struct PlannerAction {
+  int candidatePoseIndex = -1;      // 全局候选位姿下标；-1 = 停止选站
+  double externalAxisDelta = 0.0;   // 外部轴增量，未启用时恒 0（T04-2c）
+
+  nlohmann::json ToJson() const {
+    return {{"candidate_pose_index", candidatePoseIndex},
+            {"external_axis_delta", externalAxisDelta}};
+  }
+};
+
+/// 策略看到的、强类型可序列化的状态。前 8 个字段是 architecture §4.4 的冻结
+/// 语义；后面 4 个是 design 03 §3"observe 组装剩余目标、当前站点、各候选的
+/// 边际增益/行程代价"所需的决策输入，属于本任务对 state 的填充，不是新契约。
+struct PlannerState {
+  DoubleVec coverageGap;          // 每个目标的未覆盖比例（1 - coverage）
+  Pose currentPose;               // 当前传感器位姿
+  VecXd currentQ;                 // 当前关节角
+  VisibilityResult visibility;    // 当前可见性结论（由评估层提供，策略不可改）
+  bool collisionFree = true;      // 当前站点配置是否无碰
+  double travelSoFarMm = 0.0;
+  double budgetLeft = std::numeric_limits<double>::infinity();
+  int stepIndex = 0;
+
+  // --- decision inputs (T04-2) -------------------------------------------
+  IntVec remainingCandidateIndices;  // 全局候选位姿下标
+  DoubleVec candidateGains;          // 各剩余候选的加权边际增益
+  DoubleVec candidateTravelMm;       // 从当前站点到各剩余候选的笛卡尔行程
+
+  nlohmann::json ToJson() const {
+    nlohmann::json gap = nlohmann::json::array();
+    for (double value : coverageGap) gap.push_back(value);
+    nlohmann::json q = nlohmann::json::array();
+    for (Eigen::Index i = 0; i < currentQ.size(); ++i) q.push_back(currentQ[i]);
+    nlohmann::json travel = nlohmann::json::array();
+    for (double value : candidateTravelMm) travel.push_back(value);
+    return {{"coverage_gap", gap},
+            {"current_pose", detail::PoseToJson(currentPose)},
+            {"current_q_rad", q},
+            {"visibility", visibility.ToJson()},
+            {"collision_free", collisionFree},
+            {"travel_so_far_mm", travelSoFarMm},
+            {"budget_left", std::isfinite(budgetLeft) ? nlohmann::json(budgetLeft)
+                                                      : nlohmann::json(nullptr)},
+            {"step_index", stepIndex},
+            {"remaining_candidate_indices", remainingCandidateIndices},
+            {"candidate_gains", candidateGains},
+            {"candidate_travel_mm", travel}};
+  }
+};
+
+/// 每一步交给策略的上下文。指针指向 plan() 调用期内的对象，生命周期不超过
+/// 一次 observe()；PlannerState 才是可长期保存的快照。
+struct PlannerContext {
+  const std::vector<DetectionTarget>* targets = nullptr;
+  const PoseVec* candidatePoses = nullptr;
+  const CoverageReport* coverage = nullptr;
+
+  IntVec remainingCandidates;        // 全局候选位姿下标
+  IntVec visitedCandidates;          // 全局候选位姿下标，按访问顺序
+  DoubleVec remainingGains;          // 与 remainingCandidates 一一对应
+  DoubleVec remainingTravelMm;       // 与 remainingCandidates 一一对应
+
+  VecXd currentQ;
+  Pose currentPose;
+  double travelSoFarMm = 0.0;
+  double coveredWeight = 0.0;
+  double totalWeight = 0.0;
+  /// Incremental coverage reconstruction. The T03 report only carries the
+  /// FINAL per-target coverage plus the marginal gain of each selected pose, so
+  /// the achieved fraction is estimated as
+  ///   globalCoverage * coveredGain / totalGain
+  /// (exact at both endpoints, and the per-target split is scaled by the same
+  /// progress ratio). Policies may use it for logging; it is not a substitute
+  /// for the evaluator.
+  double globalCoverage = 0.0;
+  double coveredGain = 0.0;
+  double totalGain = 0.0;
+  double budgetMm = -1.0;            // < 0 = 不限
+  int stepIndex = 0;
+  bool collisionFree = true;
+  VisibilityResult visibility;
+};
+
+/// 规划与策略解耦（D6）：签名已冻结在 contract §2.2，不得增删方法。
+class PlannerPolicy {
+ public:
+  virtual ~PlannerPolicy() = default;
+
+  virtual PlannerState observe(const PlannerContext& ctx) = 0;
+  virtual PlannerAction decide(const PlannerState& s) = 0;
+  virtual double reward(const PlannerState& s, const PlannerAction& a,
+                        const PlannerState& sNext) = 0;
+};
+
+/// P0 规则策略（design 03 §3）：decide 返回边际增益最大的候选，即 T03 贪心
+/// 准则的显式化。reward 只做审计 —— 计算 增益/(1 + lambda * 行程) 并追加到
+/// 自身 trace，不参与本阶段优化。RL 策略后续只需替换 decide。
+class RuleBasedPolicy final : public PlannerPolicy {
+ public:
+  explicit RuleBasedPolicy(double travelPenalty = 0.01);
+
+  PlannerState observe(const PlannerContext& ctx) override;
+  PlannerAction decide(const PlannerState& s) override;
+  double reward(const PlannerState& s, const PlannerAction& a,
+                const PlannerState& sNext) override;
+
+  double travelPenalty() const noexcept { return travelPenalty_; }
+  void setTravelPenalty(double travelPenalty);
+
+  /// Per-decision audit records accumulated by reward().
+  const nlohmann::json& trace() const noexcept { return trace_; }
+  std::string traceJson() const { return trace_.dump(); }
+  void resetTrace() { trace_ = nlohmann::json::array(); }
+  std::size_t traceSize() const noexcept { return trace_.size(); }
+
+ private:
+  double travelPenalty_ = 0.01;
+  nlohmann::json trace_ = nlohmann::json::array();
+};
+
+// ---------------------------------------------------------------------------
+// L2 station ordering (deterministic, no third-party solver)
+// ---------------------------------------------------------------------------
+
+/// Outcome of the L2 ordering stage.
+struct StationOrdering {
+  IntVec order;            ///< permutation of [0, stations.size())
+  double travelMm = 0.0;   ///< open-path length of `order`
+  std::string method;      ///< "held_karp" | "nearest_neighbor+2opt"
+};
+
+/// Held-Karp exact open-path TSP over the Cartesian station positions.
+/// Complexity O(n^2 * 2^n); intended for n <= 10 (design 03 §1 L2).
+StationOrdering OrderStationsHeldKarp(const std::vector<Vec3>& stations);
+
+/// Nearest-neighbour construction followed by deterministic 2-opt improvement
+/// on the open path. First-improvement scan with a fixed index order; ties are
+/// never accepted, so the output is a pure function of the input coordinates.
+StationOrdering OrderStationsNearestNeighbor2Opt(const std::vector<Vec3>& stations);
+
+/// Dispatches on `method`: "held_karp" | "nearest_neighbor+2opt" | "auto".
+/// "auto" picks Held-Karp when `stations.size() <= exactOrderingLimit`.
+/// Unknown names raise CONFIG_INVALID with the allowed list in `details`.
+StationOrdering OrderStations(const std::vector<Vec3>& stations,
+                              const std::string& method,
+                              std::size_t exactOrderingLimit = 10);
+
+/// Open-path length of `order` over `stations` (mm).
+double StationPathLength(const std::vector<Vec3>& stations, const IntVec& order);
+
+// ---------------------------------------------------------------------------
+// Planner
+// ---------------------------------------------------------------------------
+
+/// 顺序站点规划器。`plan()` 是非虚方法（contract §2.2）：评估层调用与约束检查
+/// 固定在内部，策略只能通过 PlannerPolicy 注入 observe/decide/reward。
+class Planner {
+ public:
+  /// The scene is referenced (geometry can be large). The Python binding attaches
+  /// `py::keep_alive` so it outlives the planner.
+  explicit Planner(const Scene& scene);
+
+  Planner(const Planner&) = delete;
+  Planner& operator=(const Planner&) = delete;
+
+  /// Contract §2.2 signature -- frozen, non-virtual. `scene` must be the same
+  /// object the planner (and its collision checker) was constructed with; the
+  /// parameter exists because the frozen contract requires it.
+  Trajectory plan(const std::vector<DetectionTarget>& targets,
+                  const PoseVec& poses, const Scene& scene,
+                  PlannerPolicy& policy);
+
+  // --- Settings / dependencies -------------------------------------------
+  void setSettings(const PlannerSettings& settings);
+  const PlannerSettings& settings() const noexcept { return settings_; }
+
+  /// Kinematics used for IK (station -> q) and FK (q -> sensorPose).
+  void setKinematics(const KinematicChain& chain);
+  bool kinematicsSet() const noexcept { return kinematicsSet_; }
+  const KinematicChain& kinematics() const noexcept { return chain_; }
+
+  /// T03 coverage report; L1 station selection is reused from it, never
+  /// recomputed (design 03 §1). Must be provided before plan().
+  void setCoverageReport(const CoverageReport& report);
+  bool coverageReportSet() const noexcept { return coverageReportSet_; }
+  const CoverageReport& coverageReport() const noexcept { return report_; }
+
+  /// Injects a prepared checker (e.g. CollisionChecker::FromConfig(scene,
+  /// robot_json), which carries collision.link_radii_mm). Copied by value.
+  void setCollisionChecker(const CollisionChecker& checker);
+  /// Alternative to setCollisionChecker(): configure the internal checker.
+  void setLinkRadiiMm(const DoubleVec& radiiMm);
+  void setSafetyMarginMm(double safetyMarginMm);
+  /// > 0 adds the flange->sensor body capsule (linkIndex == dof) using the last
+  /// radius. Default 0 disables it.
+  void setSensorOffsetMm(double sensorOffsetMm);
+  double sensorOffsetMm() const noexcept { return sensorOffsetMm_; }
+
+  bool collisionConfigured() const noexcept;
+  std::size_t collisionBvhNodeCount() const noexcept;
+  std::size_t collisionTriangleCount() const noexcept;
+
+ private:
+  /// One selected measurement station.
+  struct Station {
+    int poseIndex = -1;
+    double gain = 0.0;
+    Pose pose;
+  };
+
+  /// Verdict of one L3 segment (or of one station configuration).
+  struct SegmentCheck {
+    bool collisionFree = false;
+    bool requiresRrtFallback = false;
+    StringVec diagnostics;
+    int queryCount = 0;
+  };
+
+  /// Outcome of the L1 replay (design 03 §3: the policy decides the station
+  /// SET; the TSP decides the visiting ORDER, so the decision order is kept
+  /// only for the audit trail).
+  struct Selection {
+    std::vector<Station> stations;      ///< decision order
+    double gainSum = 0.0;               ///< sum of the chosen marginal gains
+    bool sameSetAsReport = false;       ///< equal to CoverageReport's set
+    bool policyStoppedEarly = false;    ///< the policy returned -1 early
+  };
+
+  /// L1 replay: drives the frozen policy interface and returns the selected
+  /// stations in decision order.
+  Selection SelectStations(const std::vector<DetectionTarget>& targets,
+                           const PoseVec& poses, PlannerPolicy& policy,
+                           double totalWeight) const;
+
+  /// IK for one station; returns false (and the caller records a warning) when
+  /// no seed converges or the solution violates the joint limits.
+  bool SolveStationJoints(const Pose& pose, const VecXd& seed, int* solveCount,
+                          VecXd* qOut) const;
+
+  /// L3 straight-line joint interpolation + adaptive collision bisection.
+  SegmentCheck CheckJointLineSegment(const VecXd& qFrom, const VecXd& qTo,
+                                     int* queryCount) const;
+
+  /// One configuration check at the given mode.
+  bool ConfigurationCollides(const VecXd& q, CollisionMode mode,
+                             CollisionHit* hit, int* queryCount) const;
+
+  CollisionHit QueryConfiguration(const VecXd& q, CollisionMode mode) const;
+
+  const Scene& scene_;
+  PlannerSettings settings_;
+  KinematicChain chain_;
+  bool kinematicsSet_ = false;
+  CoverageReport report_;
+  bool coverageReportSet_ = false;
+  std::unique_ptr<CollisionChecker> checker_;
+  double sensorOffsetMm_ = 0.0;
+};
+
+}  // namespace inspect_studio
+
+#endif  // INSPECT_PLANNER_H_
