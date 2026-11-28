@@ -60,7 +60,32 @@ __all__ = [
     "available",
     "render",
     "render_interactive",
+    "InteractiveViewer",
 ]
+
+# The pure interaction state lives in a sibling module with no Open3D import,
+# so its transitions can be unit-tested on a head-less machine. Load it by file
+# path when ``sim`` is not an installed package (same situation as this module).
+def _load_interactive_module() -> Any:
+    import importlib.util
+
+    try:
+        import importlib as _importlib
+
+        return _importlib.import_module("sim.interactive")
+    except Exception:
+        pass
+    module_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "interactive.py")
+    spec = importlib.util.spec_from_file_location("inspect_studio_interactive", module_path)
+    if spec is None or spec.loader is None:  # pragma: no cover - defensive
+        raise ImportError(f"cannot load interaction state from {module_path}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+_interactive = _load_interactive_module()
 
 DEFAULT_WIDTH = 1280
 DEFAULT_HEIGHT = 800
@@ -78,6 +103,17 @@ COLOR_COLLISION: Tuple[float, float, float] = (0.90, 0.00, 0.00)
 COLOR_STATION_X: Tuple[float, float, float] = (0.90, 0.15, 0.15)
 COLOR_STATION_Y: Tuple[float, float, float] = (0.15, 0.70, 0.20)
 COLOR_STATION_Z: Tuple[float, float, float] = (0.15, 0.25, 0.90)
+
+#: One-line-per-key help printed by the interactive window's H key.
+INTERACTIVE_HELP = (
+    "InspectStudio interactive keys:",
+    "  1-8  toggle workpiece/obstacles/arm/tracker/markers/heatmap/path/stations",
+    "  0    show all / hide all",
+    "  <- -> previous / next measurement station",
+    "  SPACE play / pause station replay",
+    "  F1/F2/F3 request low/mid/high fidelity (replans; rejected if it fails)",
+    "  R    reset view    H    show this help",
+)
 
 #: Length of a station frame axis and of a camera frustum edge, in mm.
 STATION_AXIS_MM = 60.0
@@ -112,6 +148,8 @@ class VisualizationResult:
         width: Image width in pixels (0 when not rendered).
         height: Image height in pixels (0 when not rendered).
         layers: Layer name → number of primitives drawn, for the report.
+        interaction: Final interactive-state snapshot (only for interactive
+            windows); absent from offscreen renders.
     """
 
     status: str
@@ -121,6 +159,7 @@ class VisualizationResult:
     width: int = 0
     height: int = 0
     layers: Dict[str, int] = field(default_factory=dict)
+    interaction: Optional[Dict[str, Any]] = None
 
     def to_dict(self) -> Dict[str, Any]:
         """Returns the JSON-serialisable status block embedded in the report."""
@@ -139,6 +178,8 @@ class VisualizationResult:
             }
         if self.width and self.height:
             payload["resolution_px"] = [self.width, self.height]
+        if self.interaction is not None:
+            payload["interaction"] = dict(self.interaction)
         return payload
 
 
@@ -754,6 +795,211 @@ def _degrade_to_ply(
     )
 
 
+class InteractiveViewer:
+    """Drives one interactive Open3D window from :mod:`sim.interactive` state.
+
+    The class owns the geometry-to-window mapping; all decisions (which layer
+    is visible, which station is current) are made by the pure state object and
+    merely mirrored here. Keeping the split lets the full control flow be
+    tested without a display.
+
+    Args:
+        o3d: Imported Open3D module.
+        layers: ``(name, geometry, shader)`` triples from :func:`_build_layers`.
+        state: The interaction state to drive.
+        station_link_frames: Per-measurement-station arm link frames (each a
+            list of ``dof+1`` 4x4 matrices). When supplied, playback updates the
+            arm skeleton to the current station's configuration.
+        on_fidelity_change: Optional callback taking a tier name and returning a
+            replacement payload mapping (``scene_dataset``, ``coverage_payload``,
+            ``trajectory_payload``, ``marker_visibility``, ``link_frames``). When
+            absent, a tier request is rejected instead of pretending to apply.
+    """
+
+    #: Open3D key callback fires on press (1) and repeat (2); release is ignored
+    #: so one key press produces exactly one state transition.
+    _PRESS_ACTIONS = (1,)
+
+    def __init__(
+        self,
+        o3d: Any,
+        layers: Sequence[Tuple[str, Any, str]],
+        state: Any,
+        *,
+        station_link_frames: Optional[Sequence[Sequence[Sequence[Sequence[float]]]]] = None,
+        on_fidelity_change: Any = None,
+    ) -> None:
+        self.o3d = o3d
+        self.state = state
+        self._layers = list(layers)
+        self._geometry: Dict[str, Any] = {name: geometry for name, geometry, _ in layers}
+        self._shaders: Dict[str, str] = {name: shader for name, _, shader in layers}
+        self._station_link_frames = list(station_link_frames or [])
+        self._on_fidelity_change = on_fidelity_change
+        self._vis: Any = None
+        self._shown: set = set()  # concrete layers currently added to the window
+        self._frame_ticks = 0
+        self._PLAYBACK_FRAMES_PER_STATION = 25  # ~0.4 s at 60 fps
+
+    def snapshot(self) -> Dict[str, Any]:
+        """Returns the state snapshot plus layer counts for the report."""
+        payload: Dict[str, Any] = dict(self.state.to_dict())
+        payload["layers_drawn"] = len(self._geometry)
+        return payload
+
+    def _add(self, vis: Any, name: str) -> None:
+        geometry = self._geometry.get(name)
+        if geometry is None or name in self._shown:
+            return
+        vis.add_geometry(geometry, False)  # keep the user's camera on toggles
+        self._shown.add(name)
+
+    def _remove(self, vis: Any, name: str) -> None:
+        geometry = self._geometry.get(name)
+        if geometry is None or name not in self._shown:
+            return
+        try:
+            vis.remove_geometry(geometry, False)
+        except Exception:  # pragma: no cover - geometry not in scene
+            pass
+        self._shown.discard(name)
+
+    def sync_visibility(self, vis: Any) -> None:
+        """Adds/removes *only changed* geometry to match the logical state.
+
+        Re-adding an already shown geometry on every key press both resets its
+        scene slot and wastes a GPU upload, so the set of shown names is tracked
+        explicitly and the diff is applied.
+        """
+        wanted = set(_interactive.ordered_visible(list(self._geometry), self.state))
+        for name in sorted(wanted - self._shown):
+            self._add(vis, name)
+        for name in sorted(self._shown - wanted):
+            self._remove(vis, name)
+
+    def _set_arm_configuration(self, station_index: int) -> None:
+        """Rebuilds the arm skeleton geometry for the selected station."""
+        if station_index < 0 or station_index >= len(self._station_link_frames):
+            return
+        geometry = self._geometry.get("arm_skeleton")
+        frames = self._station_link_frames[station_index]
+        if geometry is None or not frames:
+            return
+        segments: List[List[List[float]]] = []
+        for index in range(len(frames) - 1):
+            start = [float(frames[index][row][3]) for row in range(3)]
+            end = [float(frames[index + 1][row][3]) for row in range(3)]
+            segments.append([start, end])
+        if not segments:
+            return
+        geometry.points = self.o3d.utility.Vector3dVector(
+            [[float(value) for value in point] for segment in segments for point in segment]
+        )
+        geometry.lines = self.o3d.utility.Vector2iVector(
+            [[2 * index, 2 * index + 1] for index in range(len(segments))]
+        )
+
+    def on_key(self, vis: Any, key: int, action: int, _mods: int = 0) -> bool:
+        """GLFW key callback: maps the key to a state action and mirrors it.
+
+        Returns:
+            ``True`` when Open3D should redraw (a state change happened).
+        """
+        if int(action) not in self._PRESS_ACTIONS:
+            return False
+        mapped = _interactive.action_for_key(int(key))
+        if mapped is None:
+            return False
+        kind, argument = mapped
+        if kind == "fidelity":
+            self._request_fidelity(argument)
+        elif kind == "view" and argument == "reset":
+            vis.reset_view_point(True)
+            self.state.last_action = "view:reset"
+        elif kind == "view" and argument == "help":
+            self.state.last_action = "view:help"
+            for line in INTERACTIVE_HELP:
+                print(line, file=sys.stderr)
+        else:
+            _interactive.apply_action(self.state, mapped)
+
+        if kind == "station" and self.state.station_index >= 0:
+            self._set_arm_configuration(self.state.station_index)
+        self.sync_visibility(vis)
+        return True
+
+    def _request_fidelity(self, level: str) -> None:
+        """Requests a fidelity change without claiming it has been applied."""
+        if not self.state.request_fidelity(level):  # pragma: no cover - bound keys are valid
+            return
+        replacement = None
+        if self._on_fidelity_change is not None:
+            try:
+                replacement = self._on_fidelity_change(level)
+            except Exception:  # pragma: no cover - replan may fail on bad config
+                replacement = None
+        if replacement is None:
+            self.state.reject_fidelity()
+            self.state.last_action = f"fidelity:rejected:{level}"
+            return
+        self._rebuild_from_payload(replacement)
+        self.state.confirm_fidelity()
+        self.state.last_action = f"fidelity:applied:{level}"
+
+    def _rebuild_from_payload(self, payload: Mapping[str, Any]) -> None:
+        """Replaces the displayed layers from a replan payload."""
+        layers, _counts = _build_layers(
+            self.o3d,
+            scene_dataset=payload.get("scene_dataset", {}),
+            coverage_payload=payload.get("coverage_payload", {}),
+            trajectory_payload=payload.get("trajectory_payload", {}),
+            marker_visibility=payload.get("marker_visibility"),
+            link_frames=payload.get("link_frames"),
+        )
+        # Remove using the OLD geometry references before swapping the map;
+        # otherwise _remove would look up the new objects and miss the scene slots.
+        if self._vis is not None:
+            for name in sorted(self._shown):
+                old = self._geometry.get(name)
+                if old is not None:
+                    try:
+                        self._vis.remove_geometry(old, False)
+                    except Exception:  # pragma: no cover - stale slot
+                        pass
+        self._shown.clear()
+        self._layers = list(layers)
+        self._geometry = {name: geometry for name, geometry, _ in layers}
+        self._shaders = {name: shader for name, _, shader in layers}
+        self._station_link_frames = list(payload.get("station_link_frames") or [])
+        tier = payload.get("fidelity_level")
+        if tier in _interactive.FIDELITY_LEVELS:
+            self.state.set_fidelity_display(tier)
+        stations = _interactive.station_indices(payload.get("trajectory_payload") or {})
+        self.state.set_station_count(len(stations))
+        if self._vis is not None:
+            self.sync_visibility(self._vis)
+
+    def on_animation(self, vis: Any) -> bool:
+        """Advances station playback at a fixed frame cadence."""
+        if not self.state.playing:
+            return False
+        self._frame_ticks += 1
+        if self._frame_ticks < self._PLAYBACK_FRAMES_PER_STATION:
+            return False
+        self._frame_ticks = 0
+        self.state.next_station()
+        if self.state.station_index >= 0:
+            self._set_arm_configuration(self.state.station_index)
+        return True
+
+    def install(self, vis: Any) -> None:
+        """Registers all key/animation callbacks on a real window."""
+        self._vis = vis
+        for key in _interactive.KEY_ACTIONS:
+            vis.register_key_action_callback(int(key), self.on_key)
+        vis.register_animation_callback(self.on_animation)
+
+
 def render_interactive(
     *,
     scene_dataset: Mapping[str, Any],
@@ -762,6 +1008,9 @@ def render_interactive(
     marker_visibility: Optional[Mapping[str, Any]] = None,
     link_frames: Optional[Sequence[Sequence[Sequence[float]]]] = None,
     window_name: str = "InspectStudio",
+    station_link_frames: Optional[Sequence[Sequence[Sequence[Sequence[float]]]]] = None,
+    on_fidelity_change: Any = None,
+    fidelity_level: str = "mid",
 ) -> VisualizationResult:
     """Opens an interactive window; requires a display.
 
@@ -776,13 +1025,14 @@ def render_interactive(
         marker_visibility: Marker visibility split.
         link_frames: Arm configuration to draw.
         window_name: Window title.
+        station_link_frames: Per-station arm link frames for playback.
+        on_fidelity_change: Optional replan callback for tier switching.
+        fidelity_level: Tier the displayed data was planned with.
 
     Returns:
         ``status="rendered"`` when the window opened and was closed by the user,
-        else ``status="degraded"`` with the reason.
-
-    Raises:
-        VisualizationUnavailable: When Open3D is not installed at all.
+        else ``status="degraded"`` with the reason. The result carries an extra
+        ``interaction`` key with the final state snapshot when a window opened.
     """
     o3d = _import_open3d()
     layers, counts = _build_layers(
@@ -793,16 +1043,39 @@ def render_interactive(
         marker_visibility=marker_visibility,
         link_frames=link_frames,
     )
+    stations = _interactive.station_indices(trajectory_payload)
+    state = _interactive.InteractiveState(
+        station_count=len(stations),
+        fidelity_level=str(fidelity_level),
+    )
+    viewer = InteractiveViewer(
+        o3d,
+        layers,
+        state,
+        station_link_frames=station_link_frames,
+        on_fidelity_change=on_fidelity_change,
+    )
     try:
-        geometries = []
-        for _name, geometry, _shader in layers:
-            if isinstance(geometry, o3d.geometry.LineSet) and len(geometry.colors) > 0:
-                # The legacy viewer draws lines with vertex colours only.
-                geometry.colors = o3d.utility.Vector3dVector(
-                    [list(geometry.colors[0])] * len(geometry.points)
-                )
-            geometries.append(geometry)
-        o3d.visualization.draw_geometries(geometries, window_name=window_name)
+        vis = o3d.visualization.VisualizerWithKeyCallback()
+        created = vis.create_window(
+            window_name=window_name,
+            width=DEFAULT_WIDTH,
+            height=DEFAULT_HEIGHT,
+        )
+        if not created:
+            return VisualizationResult(
+                status="degraded",
+                reason="visualizer could not create a window (no display/GPU?)",
+                layers=dict(counts),
+            )
+        viewer.install(vis)
+        viewer.sync_visibility(vis)
+        # Fit the initial scene once; later toggles keep the camera via
+        # add_geometry(..., False).
+        vis.reset_view_point(True)
+        with _stdout_to_stderr():
+            vis.run()
+            vis.destroy_window()
     except Exception as exc:  # pragma: no cover - depends on display
         return VisualizationResult(
             status="degraded",
@@ -810,4 +1083,6 @@ def render_interactive(
             "re-run with --headless to export a PNG instead",
             layers=dict(counts),
         )
-    return VisualizationResult(status="rendered", layers=dict(counts))
+    return VisualizationResult(
+        status="rendered", layers=dict(counts), interaction=viewer.snapshot()
+    )

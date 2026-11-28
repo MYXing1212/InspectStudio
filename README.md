@@ -96,7 +96,8 @@ InspectStudio/
 │   ├── cell.json
 │   └── fidelity.json
 ├── sim/scene_builder.py                         # T02：URDF / OCP B-rep / Open3D 场景构建
-├── sim/visualizer.py                            # T05：Open3D 离屏可视化（覆盖热图/可见标志点/轨迹/碰撞段）
+├── sim/visualizer.py                            # T05：Open3D 离屏可视化 + T06-UI：交互式窗口（图层/回放/档位）
+├── sim/interactive.py                           # T06-UI：纯交互状态层（无 Open3D 依赖，可单测）
 ├── tests/test_t02_contract.py                   # T02：契约与确定性测试
 ├── tests/test_t03_core.py                       # T03：传感器 / 覆盖 / 可见性 / FK-IK
 ├── tests/test_t04_collision.py                  # T04-1：几何原语 / BVH 对拍 / 三档精度 / CCD
@@ -105,6 +106,9 @@ InspectStudio/
 ├── tests/test_t05_config.py                     # T05：配置校验 / 覆盖 / 场景确定性
 ├── tests/test_t05_cli.py                        # T05：CLI 闭环 / 退出码 / 字节可复现 / 截图
 ├── tests/test_t05_agent_contract.py             # T05：Agent 工具 schema 与"仅契约"闸门
+├── tests/test_t06_interactive.py                 # T06-UI：纯交互状态转移单测
+├── tests/test_t06_interactive_view.py            # T06-UI：假窗口驱动的 GUI 接线单测
+├── tests/test_t06_interactive_cli.py             # T06-UI：CLI 档位重规划接线单测
 ├── third_party/                                 # 离线构建所需绿灯头文件（Eigen / nlohmann-json）
 ├── CMakeLists.txt                               # C++17 + pybind11 + USE_CUDA + EIGEN_MPL2_ONLY
 ├── pyproject.toml                               # PEP 517, scikit-build-core
@@ -133,6 +137,22 @@ python -m inspect_studio run \
 - 档位阈值（含可见点数下限 `tracker_n_min`）**只走配置**：`--set fidelity.levels.mid.tracker_n_min=99` 由内核 `make_fidelity_profile_json` 的档位解析生效，优先级为 `fidelity.json` 档位值 > `simulation_assumptions` 回退 > 内置默认；CLI 不再提供覆盖同一字段的开关，避免出现两条优先级不明的路径。
 - `--out DIR` 产出：`report.json`、`trajectory.json`、`coverage.json`、`uncovered_points.json`、`timing.json`、`summary.md`、`scene.png`。除 `timing.json`（墙钟耗时归因，标注 `deterministic=false`）外，同一配置两次运行**逐字节相同**。
 - 其他子命令：`python -m inspect_studio validate`（只做配置校验并打印溯源摘要）、`python -m inspect_studio schema`（打印 Agent 工具 schema，仅契约不实现）。
+
+### 5.1 交互式可视化（`--visualize`）
+
+`--visualize`（且未加 `--headless`）打开 Open3D 交互窗口。窗口内的操作只改变**显示**，不触碰规划判决；档位切换是唯一会触发重新规划的按键，且只有重规划成功才更新显示档位，失败时保持原场景并拒绝该请求。
+
+| 按键 | 功能 |
+|---|---|
+| `1`–`8` | 切换工件 / 障碍 / 机械臂 / Tracker / 标志点 / 覆盖热图 / 轨迹 / 站点的显示 |
+| `0` | 全部显示 / 全部隐藏 |
+| `←` / `→` | 上一个 / 下一个检测站点（机械臂骨架随站点姿态更新） |
+| `Space` | 播放 / 暂停站点回放（约 0.4 秒每站，循环） |
+| `F1` / `F2` / `F3` | 请求 low / mid / high 档位：重新规划成功后刷新场景，失败则拒绝并保留原档位 |
+| `R` | 重置视角 |
+| `H` | 打印按键说明到 stderr |
+
+无显示器或窗口创建失败时，CLI 记录 `visualization.status = "degraded"` 及原因，并继续走 `--screenshot` / `--out` 的离屏导出，不假装交互成功。交互结束时报告的 `visualization.interaction` 记录最终状态快照（图层开关、站点索引、档位及是否生效），便于回放问题定位。
 
 **退出码（"参数错误"与"不可行"严格区分）**
 

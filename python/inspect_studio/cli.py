@@ -44,7 +44,7 @@ import json
 import os
 import sys
 from pathlib import Path
-from typing import Any, Dict, Mapping, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import inspect_core as core
 
@@ -611,6 +611,7 @@ def _render_visualization(
     coverage: Any,
     marker_visibility: Mapping[str, Any],
     png_path: Optional[Path],
+    fidelity_level: str = "mid",
 ) -> Dict[str, Any]:
     """Produces the visualization block for the report.
 
@@ -624,6 +625,8 @@ def _render_visualization(
         coverage: Coverage result.
         marker_visibility: Marker split for the drawing.
         png_path: Destination PNG, or ``None`` for no image.
+        fidelity_level: Tier the displayed data was planned with; handed to
+            the interactive window so a tier switch starts from the truth.
 
     Returns:
         The ``visualization`` report block.
@@ -657,6 +660,9 @@ def _render_visualization(
             trajectory_payload=trajectory_payload,
             marker_visibility=marker_visibility,
             link_frames=link_frames,
+            station_link_frames=_station_link_frames(scenario, trajectory),
+            on_fidelity_change=lambda level: _replan_payload(args, level),
+            fidelity_level=fidelity_level,
         )
         if result.status == "rendered":
             return result.to_dict()
@@ -743,18 +749,14 @@ def _command_schema(_args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
-def _command_run(args: argparse.Namespace) -> int:
-    """``run``: the complete closed loop."""
-    config = _load(args)
-    backend = _resolve_backend(args.backend)
+def _plan_core(args: argparse.Namespace, config: LoadedConfig) -> Dict[str, Any]:
+    """Runs config -> scene -> visibility -> coverage -> planning -> collision.
 
-    if not 0.0 < float(args.target_coverage) <= 1.0:
-        raise CliError(
-            "CONFIG_INVALID",
-            f"--target-coverage must be in (0, 1], got {args.target_coverage}",
-            {"field": "planner.target_coverage", "value": args.target_coverage},
-        )
-
+    Extracted so the interactive viewer can replan at a different fidelity tier
+    without a second copy of the pipeline (a second copy would silently drift
+    from the report's numbers). CUDA parity probing stays in the caller: it is
+    a verification side-effect, not part of producing a trajectory.
+    """
     # The tier threshold comes from `fidelity.json` only. `--set
     # fidelity.levels.<tier>.tracker_n_min=N` changes it *through* the kernel's
     # tier resolution (`make_fidelity_profile`), so there is exactly one
@@ -767,9 +769,6 @@ def _command_run(args: argparse.Namespace) -> int:
     )
 
     # 1. Tracker visibility hard pruning, before any coverage work.
-    # The profile is already resolved above; handing it over instead of the
-    # level text keeps one run to one fidelity resolution (passing the level
-    # made the kernel re-derive -- and re-warn about -- the same fields).
     checker = core.make_tracker_visibility_checker_with_profile(
         config.cell_json(), profile, "cpu"
     )
@@ -816,11 +815,6 @@ def _command_run(args: argparse.Namespace) -> int:
     settings = core.PlannerSettings()
     settings.target_coverage = float(args.target_coverage)
     settings.seed = config.seed()
-    # Carried, not validated: `setSettings` rejects non-finite / non-positive
-    # values with CONFIG_INVALID, and it deliberately imposes no lower bound.
-    # A step fine enough to exceed the per-segment sample cap is reported as
-    # `joint_sampling_truncated` rather than silently clamped, so the config
-    # value reaches the trajectory record either way (Planner.cpp:469, :1125).
     settings.joint_sample_step_rad = config.joint_sample_step_rad()
     settings.sample_mode = core.CollisionMode.FAST
     settings.validate_mode = getattr(
@@ -831,7 +825,78 @@ def _command_run(args: argparse.Namespace) -> int:
     trajectory = planner.plan(
         scenario.targets, visible_poses, scenario.scene, core.RuleBasedPolicy()
     )
-    timing = dict(planner.last_timing())
+    return {
+        "scenario": scenario,
+        "filter_report": filter_report,
+        "visible_indices": visible_indices,
+        "coverage": coverage,
+        "trajectory": trajectory,
+        "timing": dict(planner.last_timing()),
+        "marker_visibility": _marker_visibility(checker, scenario, trajectory.waypoints),
+    }
+
+
+def _station_link_frames(scenario: Scenario, trajectory: Any) -> List[Any]:
+    """One arm configuration per measurement station, in station order."""
+    frames: List[Any] = []
+    for waypoint in trajectory.waypoints:
+        if not getattr(waypoint, "is_measurement", True):
+            continue
+        frames.append(scenario.link_frames(list(waypoint.q)))
+    return frames
+
+
+def _replan_payload(args: argparse.Namespace, level: str) -> Optional[Dict[str, Any]]:
+    """Replans at ``level`` and returns a viewer payload, or ``None`` on failure.
+
+    Used by the interactive fidelity keys. A failure (bad config, infeasible
+    scenario) returns ``None`` so the viewer rejects the request instead of
+    showing a stale scene under a new tier label.
+    """
+    directory, paths = _resolve_paths(args)
+    config = load_config(
+        directory,
+        paths=paths,
+        overrides=tuple(args.overrides),
+        fidelity_level=level,
+    )
+    planned = _plan_core(args, config)
+    scenario = planned["scenario"]
+    trajectory = planned["trajectory"]
+    first = trajectory.waypoints[0].q if trajectory.waypoints else None
+    return {
+        "scene_dataset": scenario.dataset,
+        "coverage_payload": json.loads(planned["coverage"].to_json()),
+        "trajectory_payload": json.loads(trajectory.to_json()),
+        "marker_visibility": planned["marker_visibility"],
+        "link_frames": scenario.link_frames(first),
+        "station_link_frames": _station_link_frames(scenario, trajectory),
+        # CoverageReport has no fidelity field; the tier is named explicitly so
+        # the viewer never falls back to a hard-coded default after a switch.
+        "fidelity_level": config.fidelity_level,
+    }
+
+
+def _command_run(args: argparse.Namespace) -> int:
+    """``run``: the complete closed loop."""
+    config = _load(args)
+    backend = _resolve_backend(args.backend)
+
+    if not 0.0 < float(args.target_coverage) <= 1.0:
+        raise CliError(
+            "CONFIG_INVALID",
+            f"--target-coverage must be in (0, 1], got {args.target_coverage}",
+            {"field": "planner.target_coverage", "value": args.target_coverage},
+        )
+
+    planned = _plan_core(args, config)
+    scenario = planned["scenario"]
+    filter_report = planned["filter_report"]
+    visible_indices = planned["visible_indices"]
+    coverage = planned["coverage"]
+    trajectory = planned["trajectory"]
+    timing = planned["timing"]
+    marker_visibility = planned["marker_visibility"]
 
     verification, probe_skipped = (None, None)
     if args.verify_cuda:
@@ -839,15 +904,14 @@ def _command_run(args: argparse.Namespace) -> int:
         if probe_skipped is not None:
             _log(f"--verify-cuda skipped gracefully: {probe_skipped}")
 
-    marker_visibility = _marker_visibility(checker, scenario, trajectory.waypoints)
-
     out_dir = Path(args.out) if args.out else None
     png_path: Optional[Path] = Path(args.screenshot) if args.screenshot else None
     if png_path is None and out_dir is not None and (args.headless or not args.visualize):
         png_path = out_dir / "scene.png"
 
     visualization = _render_visualization(
-        args, scenario, trajectory, coverage, marker_visibility, png_path
+        args, scenario, trajectory, coverage, marker_visibility, png_path,
+        fidelity_level=config.fidelity_level,
     )
 
     outcome = PlanningOutcome(
