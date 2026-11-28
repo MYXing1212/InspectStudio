@@ -70,7 +70,14 @@ def test_opt_out_never_issues_a_query():
 
 
 def test_opt_out_is_announced_on_the_trajectory():
-    """E6: `valid=true` with the check off must carry its own caveat."""
+    """E6: `valid=true` with the check off must carry its own caveat.
+
+    Pre-fix baseline, measured on the same fixture: `collision_query_count == 0`
+    and `warnings == []`. Only the second number moved, and that is deliberate --
+    the fix is a disclosure, not a behaviour change. If `collision_query_count`
+    ever starts moving here, someone has "fixed" E6 by measuring anyway, and
+    `test_opt_out_never_issues_a_query` (I1-b) is the trip wire.
+    """
     scene, _, _, report = golden_scene()
     _, trajectory = _payload(scene, report, require_collision_free=False)
 
@@ -100,6 +107,67 @@ def test_a_scene_without_geometry_is_never_a_certificate():
                  if warning.startswith("no_collision_geometry:")]
     assert len(aggregate) == 1, trajectory.warnings  # ... but not a certificate
     assert "not a collision certificate" in aggregate[0], aggregate[0]
+
+
+#: The golden happy path's effort, measured once and used as E8's yardstick: an
+#: empty scene must cost exactly this much and conclude nothing from it.
+GOLDEN_QUERY_COUNT = 35
+GOLDEN_BY_MODE = [17, 0, 18]
+GOLDEN_SAMPLE_QUERIES = 17
+GOLDEN_VALIDATE_QUERIES = 18
+
+
+def test_the_empty_scene_paid_the_full_price_for_nothing():
+    """E8's pre-fix baseline, as numbers rather than as an anecdote.
+
+    Before the fix this run reported `valid=true` and `warnings==[]`: a clean bill
+    of health for a scene with nothing in it. The effort, however, was paid in
+    full and is IDENTICAL to the golden happy path's -- same FK + capsule builds,
+    same BVH queries, same split across the two passes:
+
+        | scene           | queries | kFast | kPrecise | fk_capsule_calls | triangles |
+        |-----------------|---------|-------|----------|------------------|-----------|
+        | golden (2 tri)  |      35 |    17 |       18 |               35 |         2 |
+        | empty (0 tri)   |      35 |    17 |       18 |               35 |         0 |
+
+    Same cost, opposite conclusion. That is what "checked and found free" versus
+    "there was nothing to check" looks like from the inside: the counters cannot
+    tell them apart (they are equal), so the ONLY place E8 could be caught is the
+    verdict text. A cheap empty-scene run would have been a hint, but a hint is
+    not a guarantee -- and here there is not even a hint.
+    """
+    empty = core.Scene()
+    report = golden_scene()[3]
+    bare_planner, bare = _payload(empty, report,
+                                  checker=collision_checker(empty))
+    bare_timing = bare_planner.last_timing()
+
+    assert bare.valid is True
+    assert bare_planner.collision_triangle_count() == 0
+    # Identical effort to the golden path -- not "cheaper because there was
+    # nothing to hit".
+    assert bare.collision_query_count == GOLDEN_QUERY_COUNT
+    assert bare_timing["collision_query_calls"] == GOLDEN_QUERY_COUNT
+    assert bare_timing["queries_by_mode"] == GOLDEN_BY_MODE
+    assert bare_timing["sample_pass_queries"] == GOLDEN_SAMPLE_QUERIES
+    assert bare_timing["validate_pass_queries"] == GOLDEN_VALIDATE_QUERIES
+    # One FK + capsule build per query: the geometry was really built and really
+    # queried, it just had no triangles in it.
+    assert bare_timing["fk_capsule_calls"] == GOLDEN_QUERY_COUNT
+
+    # Now the golden scene, to show the effort really is the same number.
+    scene, _, _, report = golden_scene()
+    golden_planner, golden = _payload(scene, report)
+    golden_timing = golden_planner.last_timing()
+    assert golden_planner.collision_triangle_count() == 2
+    assert golden.collision_query_count == GOLDEN_QUERY_COUNT
+    assert golden_timing["queries_by_mode"] == GOLDEN_BY_MODE
+    assert golden_timing["fk_capsule_calls"] == GOLDEN_QUERY_COUNT
+
+    # The only observable difference: the empty run carries the caveat.
+    assert golden.warnings == [], golden.warnings
+    assert [warning.split(":")[0] for warning in bare.warnings] == [
+        "no_collision_geometry"], bare.warnings
 
 
 def test_valid_implies_geometry_and_queries():
