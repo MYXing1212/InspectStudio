@@ -764,3 +764,131 @@ def test_the_stderr_outlet_and_the_structured_outlet_cannot_diverge(tmp_path):
 
 
 # ---------------------------------------------------------------------------
+# 8. A declared audit scope with zero producers
+# ---------------------------------------------------------------------------
+_KINEMATICS_PROBE = r"""
+import json
+import sys
+
+import numpy as np
+
+import inspect_core as core
+
+workspace = sys.argv[1]
+
+
+def read(name):
+    with open(workspace + "/" + name + ".json", encoding="utf-8") as handle:
+        return handle.read()
+
+
+def fk(text):
+    chain = core.KinematicChain.from_simulation_config(text)
+    q = np.array([0.1, 1.2, -0.9, 0.0, 1.1, 0.2])
+    return chain.forward_kinematics(q).to_isometry().tolist()
+
+
+print(json.dumps({"broken": fk(read("robot_broken")),
+                  "zeroed": fk(read("robot_zeroed")),
+                  "real": fk(read("robot_real"))}))
+
+# Self-proof that this harness captures warnings at all: the very same process
+# resolves a device whose fields are missing, and those lines must reach fd 2.
+core.make_area_sensor(read("sensors"))
+"""
+
+
+def _kinematics_fixtures(tmp_path: Path) -> Path:
+    """Writes a `robot.json` whose kinematics fields are missing, and its twin.
+
+    The "twin" states the values the missing fields would have fallen back to, so
+    "the fallback happened" and "the fallback produced 0.0" are two separate
+    observations instead of one assumption.
+    """
+    robot = json.loads((ROOT / "configs" / "robot.json").read_text("utf-8"))
+    # The shipped assumptions, used only to build the twin below.
+    assert robot["simulation_assumptions"]["flange_to_sensor"][
+        "translation_mm"]["z"] == 120.0
+
+    broken = json.loads(json.dumps(robot))
+    for row in broken["simulation_assumptions"]["dh_parameters"]:
+        row.pop("theta_offset_rad", None)
+    broken["simulation_assumptions"]["flange_to_sensor"][
+        "translation_mm"].pop("z", None)
+    broken["simulation_assumptions"]["flange_to_sensor"]["rotation_quat"] = {}
+
+    zeroed = json.loads(json.dumps(robot))
+    for row in zeroed["simulation_assumptions"]["dh_parameters"]:
+        row["theta_offset_rad"] = 0.0
+    zeroed["simulation_assumptions"]["flange_to_sensor"][
+        "translation_mm"]["z"] = 0.0
+    zeroed["simulation_assumptions"]["flange_to_sensor"]["rotation_quat"] = {
+        "qx": 0.0, "qy": 0.0, "qz": 0.0, "qw": 1.0
+    }
+
+    workspace = write_sparse_configs(tmp_path)
+    (workspace / "robot_broken.json").write_text(json.dumps(broken), encoding="utf-8")
+    (workspace / "robot_zeroed.json").write_text(json.dumps(zeroed), encoding="utf-8")
+    (workspace / "robot_real.json").write_text(json.dumps(robot), encoding="utf-8")
+    return workspace
+
+
+def _documented_scopes() -> set:
+    """The closed set, read out of design 02 §10.4 rather than copied here.
+
+    There is no binding for `kConfigScopes`, so the only other source is the
+    document; reading it keeps the two from drifting silently.
+    """
+    text = (ROOT / "docs" / "design" / "02-接口契约与配置规范.md").read_text("utf-8")
+    start = text.find("kConfigScopes")
+    assert start >= 0, "§10.4 的 kConfigScopes 代码块不见了"
+    block = text[start:text.find("};", start)]
+    return set(re.findall(r'"([a-z.]+)"', block))
+
+
+def test_kinematics_fallbacks_are_currently_invisible(tmp_path):
+    """KNOWN GAP: `kinematics` is a declared audit scope with zero producers.
+
+    `cpp/src/KinematicChain.cpp` has twelve `NumberWithFallback(..., nullptr,
+    "kinematics")` call sites: the namespace is in `kConfigScopes`, but every
+    caller drops the log, so no kinematics fallback can reach either outlet. Two
+    more defaults (`qMinRad` / `qMaxRad`) are ternaries that never go through
+    `NumberWithFallback` at all.
+
+    This test ASSERTS THE GAP, with a deliberately incomplete `robot.json`, so the
+    silence is demonstrated on a concrete input instead of inferred from a grep.
+    The day someone wires the log, this test goes red -- that red means "retire
+    this marker", not "you broke something".
+
+    It also pins why the gap cannot be found by reading the closed set: the
+    namespace is a single segment, so a key `kinematics.qx` would render the same
+    with or without the entry. Membership is unobservable until a producer exists,
+    which is exactly why the gap needs a test and not a `grep`.
+    """
+    workspace = _kinematics_fixtures(tmp_path)
+    lines, stdout = run_fd2_probe(tmp_path, "kinematics", _KINEMATICS_PROBE,
+                                  (str(workspace),))
+    matrices = json.loads(stdout)
+
+    # (1) The namespace is declared ...
+    assert "kinematics" in _documented_scopes()
+
+    # (2) ... the fallbacks really happened, and really produced the defaults:
+    # deleting `theta_offset_rad` / `translation_mm.z` / the quaternion
+    # components is indistinguishable from stating them as 0.0 / identity.
+    assert matrices["broken"] == matrices["zeroed"]
+    # ... and they mattered: joint 2's offset is a quarter turn and the flange
+    # sits 120 mm along z, so a silently-defaulted chain is a different robot.
+    assert matrices["broken"] != matrices["real"]
+
+    # (3) ... and no outlet said a word about it.
+    assert [line for line in lines if line.startswith("[kinematics]")] == []
+    assert "kinematics" not in {line.split("]")[0].lstrip("[")
+                                for line in lines if WARNING_LINE_RE.match(line)}
+
+    # (4) Self-proof that the harness would have caught a warning: the same
+    # process resolved a sparse device, and those lines did reach fd 2.
+    assert [line for line in lines if line.startswith("[sensor.area]")], lines
+
+
+# ---------------------------------------------------------------------------
