@@ -212,6 +212,19 @@ class CollisionChecker {
   // --- Build / query ------------------------------------------------------
   /// Flattens the scene triangles and builds the BVH. Call once per scene; the
   /// scene must not change afterwards (the checker caches AABBs).
+  ///
+  /// Configuration validation: `collision.link_radii_mm` must contain exactly
+  /// `expectedLinkCount()` (== dof + 1) entries, otherwise CONFIG_INVALID is
+  /// raised with `expected` / `actual` in `details`.
+  ///
+  /// INTENTIONAL BEHAVIOUR -- the radii check only runs when radii were
+  /// supplied (via `setLinkRadii()` / `from_config()` / the two-argument
+  /// constructor). A checker used purely as a geometric engine -- the caller
+  /// passes fully-formed `LinkCapsule`s that carry their own `radiusMm` --
+  /// never needs the per-link radius array, so requiring one would be a false
+  /// precondition. An empty radius list therefore means "the radii are
+  /// supplied per query", NOT "validation was forgotten". Do not "fix" this
+  /// into an unconditional check.
   void build();
   bool built() const noexcept { return built_; }
 

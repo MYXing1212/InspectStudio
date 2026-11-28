@@ -55,10 +55,13 @@ std::string Version() {
 }
 
 std::string BuildInfo() {
+  // The stage marker advances with every delivered task (T02 -> T03 -> T04-1
+  // -> ...). Keep it in sync when a task lands: README/acceptance reports quote
+  // this string. `t04_info()` below carries the T04-1 detail.
   return "inspect_core " + Version() +
          " | cxxstd=" + std::to_string(INSPECT_CXX_STANDARD) +
          " | cuda=" + (INSPECT_USE_CUDA ? "ON" : "OFF") +
-         " | stage=T04-collision";
+         " | stage=T04-1";
 }
 
 std::string ErrorCodeName(const InspectError& error) {

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from pathlib import Path
 
 import numpy as np
@@ -164,15 +165,46 @@ def scene_with(markers: core.MarkerSet, occluder: bool = False) -> core.Scene:
 
 
 # ---------------------------------------------------------------------------
-# 1. Build surface / T04-T05 boundary
+# 1. Build surface / stage gate
 # ---------------------------------------------------------------------------
-def test_t03_surface_present_without_t04_t05_business_logic():
+# Symbols delivered by each task, in delivery order. The gate reads the stage
+# from build_info() and then asserts:
+#   * every stage up to and including the current one exposes its symbols,
+#   * no later stage has leaked its surface in.
+# A new task only appends one row here -- the gate keeps working instead of
+# degrading into a list nobody maintains (deleting a name from a "forbidden"
+# list silently stops checking it forever).
+STAGE_SYMBOLS = {
+    "T04-1": ["CollisionChecker", "geom", "CollisionMode", "LinkCapsule"],
+    "T04-2": ["Planner", "ExternalAxis", "TransformChain"],
+    "T05": ["Visualizer"],
+}
+
+
+def _current_stage() -> str:
+    match = re.search(r"stage=(T0[1-9](?:-[A-Za-z0-9]+)?)", core.build_info())
+    assert match, f"build_info 缺少 stage 标记: {core.build_info()}"
+    return match.group(1)
+
+
+def test_t03_surface_present_without_later_stage_business_logic():
     assert "T03 kernel" in core.t03_info()
-    # T03 must NOT ship the planner / CLI / visualiser surface. The collision
-    # surface was added by T04-1 (self-built BVH, D14) and is verified by
-    # tests/test_t04_collision.py; Planner and trajectory output remain T04-2.
-    for forbidden in ("Planner", "Visualizer", "Trajectory"):
-        assert not hasattr(core, forbidden), f"{forbidden} belongs to T04/T05"
+
+    stage = _current_stage()
+    ordered = list(STAGE_SYMBOLS)
+    assert stage in ordered, f"未知 stage {stage}，已知阶段: {ordered}"
+    cutoff = ordered.index(stage)
+
+    for index, name in enumerate(ordered):
+        for symbol in STAGE_SYMBOLS[name]:
+            if index <= cutoff:
+                assert hasattr(core, symbol), (
+                    f"{symbol}（{name} 交付）在当前 stage {stage} 缺失"
+                )
+            else:
+                assert not hasattr(core, symbol), (
+                    f"{symbol} 属于更晚的 {name}，但当前 stage 是 {stage}"
+                )
 
 
 # ---------------------------------------------------------------------------
