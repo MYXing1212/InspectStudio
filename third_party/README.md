@@ -7,3 +7,6 @@ Eigen 3.4.0 -- https://gitlab.com/libeigen/eigen
 
 nlohmann/json 3.11.3 -- https://github.com/nlohmann/json
   MIT License. Upstream single-header distribution (json.hpp).
+  License text: LICENSE.MIT (verbatim upstream text from
+  https://github.com/nlohmann/json/blob/develop/LICENSE.MIT).
+

@@ -248,6 +248,17 @@ def test_unknown_backend_raises_structured_error():
     assert _error_code(exc_info) == "BACKEND_MISMATCH"
 
 
+def test_invalid_compute_kernel_raises_structured_error():
+    """Numeric values outside the declared enum must not leak a TypeError."""
+    backend = core.make_backend("cpu")
+    with pytest.raises(core.InspectRuntimeError) as exc_info:
+        backend.run(core.ComputeKernel(999), _sample_params())
+    assert _error_code(exc_info) == "CONFIG_INVALID"
+    details = json.loads(exc_info.value.args[0]["details"])
+    assert details["kernel"] == 999
+    assert details["allowed"] == [0, 1, 2]
+
+
 def test_verify_cuda_framework_skips_gracefully_without_kernel():
     report = json.loads(core.verify_cuda_framework(_sample_params()))
     assert report["framework_available"] is True

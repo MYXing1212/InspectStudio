@@ -66,6 +66,25 @@ std::string VerifyCudaFrameworkJson(const KernelParams& params) {
   return VerifyCudaFramework(params).ToJson().dump();
 }
 
+/// Reject values such as ComputeKernel(999) at the language boundary.
+/// pybind11 casts numeric values into enum classes without checking whether
+/// they correspond to a declared enumerator; passing one through would
+/// otherwise silently produce an "unknown" kernel result (or a raw TypeError).
+void ValidateComputeKernel(ComputeKernel kernel) {
+  switch (kernel) {
+    case ComputeKernel::kCoverageSample:
+    case ComputeKernel::kVisibilityRaycast:
+    case ComputeKernel::kCollisionBroadphase:
+      return;
+    default:
+      throw InspectError(
+          ErrorCode::kConfigInvalid,
+          "Invalid ComputeKernel value passed to ComputeBackend::run",
+          nlohmann::json{{"kernel", static_cast<int>(kernel)},
+                         {"allowed", {0, 1, 2}}});
+  }
+}
+
 // pybind11 3.x exception translators are plain function pointers, so the
 // Python exception class is held here instead of captured by a lambda.
 PyObject* g_inspect_error_class = nullptr;
@@ -336,7 +355,11 @@ PYBIND11_MODULE(inspect_core, m) {
 
   py::class_<ComputeBackend, std::unique_ptr<ComputeBackend>>(m, "ComputeBackend")
       .def("name", &ComputeBackend::name)
-      .def("run", &ComputeBackend::run);
+      .def("run", [](ComputeBackend& self, ComputeKernel kernel,
+                     const KernelParams& params) {
+        ValidateComputeKernel(kernel);
+        return self.run(kernel, params);
+      });
 
   py::class_<CpuBackend, ComputeBackend>(m, "CpuBackend").def(py::init<>());
   py::class_<CudaBackend, ComputeBackend>(m, "CudaBackend")
