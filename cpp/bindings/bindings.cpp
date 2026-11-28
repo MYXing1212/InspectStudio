@@ -98,6 +98,20 @@ std::string FidelityProfileJsonOf(const FidelityProfile& profile) {
 /// serializes it. A JSON-text helper that resolved the config on its own would
 /// be a second construction path -- the very thing that let `scenario.py` hand-
 /// copy 8 of the profile's 17 members without anyone noticing.
+///
+/// This is a forwarder, not a second producer: "one construction source" and
+/// "one rendering" are different requirements, and only the first one is a
+/// correctness rule. Keeping the old name costs nothing while
+/// `test_the_two_fidelity_entry_points_cannot_disagree` proves the two names
+/// return the same bytes.
+///
+/// **Deletion trigger**: once `cli.py`, `tests/test_t03_core.py`,
+/// `tests/test_t05_config_resolution.py` and the `.workbuddy` probes all call
+/// `make_fidelity_profile` / `fidelity_profile_json_of` directly, delete this
+/// function, its `m.def`, and the equivalence test above -- in a cleanup commit
+/// of its own, with the deletion stated as a public API removal. Deleting it
+/// while four call sites still use it would force that churn into a change that
+/// has to stay attributable to one thing.
 std::string MakeFidelityProfileJson(const std::string& fidelityText,
                                     const std::string& level) {
   return FidelityProfileJsonOf(
