@@ -118,6 +118,7 @@ InspectStudio/
 ├── tests/test_t06_p1_unwrap.py                   # T06-P1：多频外差 / Gray 码字 / U4–U6 展开判据
 ├── tests/test_t06_p2_scene_surface.py            # T06-P2-a：真实表面求交 / kSceneSurface / no_surface_hit / standoff 中位数
 ├── tests/test_t06_v6d_noise.py                   # T06-P2-b：tag 派生噪声流 / Box-Muller / Cholesky / 协方差分布门
+├── tests/test_t06_p2c_specular.py                # T06-P2-c：Phong 半角叶瓣高光拒点 / 档位门 / 失败码映射
 ├── third_party/                                 # 离线构建所需绿灯头文件（Eigen / nlohmann-json）
 ├── CMakeLists.txt                               # C++17 + pybind11 + USE_CUDA + EIGEN_MPL2_ONLY
 ├── pyproject.toml                               # PEP 517, scikit-build-core

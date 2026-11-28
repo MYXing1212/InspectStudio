@@ -186,6 +186,27 @@ MeasurementPrediction RadiometricPrediction(
     return prediction;
   }
 
+  // S5/S6: a Phong lobe that sweeps over the camera direction kills the whole
+  // point. High fidelity only (design §7.1): mid keeps the Lambert/albedo
+  // path, and specularFraction == 0 or an unmeasured lobe width is "not
+  // modelled", never an excuse to invent a glare.
+  if (fp.level == Level::kHigh &&
+      material.brdf == MaterialOptics::Brdf::kPhong &&
+      material.specularFraction > 0.0 && material.roughnessRad > 0.0 &&
+      rangeCamera > 1e-9 && rangeProjector > 1e-9) {
+    const Vec3 toCamera = -p / rangeCamera;
+    const Vec3 toProjectorUnit = toProjector / rangeProjector;
+    const Vec3 halfVector = toCamera + toProjectorUnit;
+    if (halfVector.norm() > 1e-9 && n.norm() > 1e-9) {
+      const double cosine = detail::Clamp(
+          std::abs(n.normalized().dot(halfVector.normalized())), -1.0, 1.0);
+      if (std::acos(cosine) <= material.roughnessRad) {
+        prediction.reason = "specular_glare";
+        return prediction;
+      }
+    }
+  }
+
   const double sigmaI = imaging::IntensitySigmaGrey(ip.camera, A);
   const double sigmaPhi = imaging::PhaseNoiseRad(ip.pattern.steps, sigmaI, B);
   prediction.phaseNoiseRad = sigmaPhi;
