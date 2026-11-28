@@ -1,0 +1,169 @@
+{
+  "collision_query_count": 35,
+  "coverage": {
+    "backend": "cpu",
+    "diagnostic": "ok",
+    "dispatch": {
+      "coverage_sample": 261,
+      "visibility_raycast": 261
+    },
+    "global_coverage": 1.0,
+    "per_point_best_quality": [
+      0.7569593204397586,
+      0.8349666273250174,
+      0.7766783279857068,
+      0.7975785332688791,
+      0.8421138602541595,
+      0.783825560914849,
+      0.790431300339737,
+      0.8487195996790475,
+      0.7051553994395581
+    ],
+    "per_point_covered": [
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true
+    ],
+    "per_pose_gain": [
+      5.674313809767397,
+      0.7569593204397586,
+      0.7051553994395581
+    ],
+    "per_target_coverage": [
+      1.0
+    ],
+    "selected_pose_indices": [
+      22,
+      16,
+      17
+    ],
+    "sweep_phases_used": [
+      1
+    ],
+    "uncovered_point_ids": []
+  },
+  "global_coverage": 1.0,
+  "ik_solve_count": 3,
+  "measurement_station_count": 3,
+  "ordering_method": "held_karp",
+  "planner_name": "sequential_station",
+  "rng_seed": 42,
+  "segments": [
+    {
+      "cartesian_length_mm": 38.16162760420472,
+      "collision_free": true,
+      "diagnostics": [],
+      "end_waypoint": 1,
+      "max_joint_span_rad": 0.5000000021941763,
+      "requires_rrt_fallback": false,
+      "start_waypoint": 0
+    },
+    {
+      "cartesian_length_mm": 42.18887563119461,
+      "collision_free": true,
+      "diagnostics": [],
+      "end_waypoint": 2,
+      "max_joint_span_rad": 0.29999999935445554,
+      "requires_rrt_fallback": false,
+      "start_waypoint": 1
+    }
+  ],
+  "total_travel_mm": 80.35050323539933,
+  "valid": true,
+  "warnings": [],
+  "waypoints": [
+    {
+      "coverage_gain": 0.7051553994395581,
+      "cumulative_coverage": 0.09881068611703263,
+      "external_axis_values": [],
+      "is_measurement": true,
+      "q_rad": [
+        0.600000000009999,
+        1.1999999997838315,
+        -0.8999999989407236,
+        -7.785311638604321e-10,
+        1.3999999999351742,
+        -1.3571335341397536e-11
+      ],
+      "sensor_pose": {
+        "orientation": {
+          "qw": -0.09234659408971224,
+          "qx": 0.8654234311192709,
+          "qy": -0.47091435259881226,
+          "qz": 0.1440627083815241
+        },
+        "position_mm": [
+          280.4818463978734,
+          -156.32526408337898,
+          568.0294359042375
+        ]
+      },
+      "source_pose_index": 17,
+      "travel_from_prev_mm": 0.0
+    },
+    {
+      "coverage_gain": 5.674313809767397,
+      "cumulative_coverage": 0.8939302317265369,
+      "external_axis_values": [],
+      "is_measurement": true,
+      "q_rad": [
+        0.8999999985167071,
+        1.4999999993526942,
+        -1.4000000011348999,
+        2.0352716844592486e-09,
+        1.4000000002181132,
+        -1.4983959477260086e-09
+      ],
+      "sensor_pose": {
+        "orientation": {
+          "qw": -0.018983155480123103,
+          "qx": 0.9382592510230998,
+          "qy": -0.3315612626361508,
+          "qz": 0.09683153823373154
+        },
+        "position_mm": [
+          245.56202046680386,
+          -152.8891711466496,
+          583.0330635880998
+        ]
+      },
+      "source_pose_index": 22,
+      "travel_from_prev_mm": 38.16162760420472
+    },
+    {
+      "coverage_gain": 0.7569593204397586,
+      "cumulative_coverage": 1.0,
+      "external_axis_values": [],
+      "is_measurement": true,
+      "q_rad": [
+        0.6000000000011928,
+        1.1999999999982387,
+        -1.399999999989911,
+        -8.435233380181005e-12,
+        1.3999999999995438,
+        1.1723681670425374e-12
+      ],
+      "sensor_pose": {
+        "orientation": {
+          "qw": 0.1275759900288695,
+          "qx": 0.880836201450664,
+          "qy": -0.45500632794072177,
+          "qz": 0.02865649169070502
+        },
+        "position_mm": [
+          232.84280252445774,
+          -188.91688749609042,
+          565.1409877833269
+        ]
+      },
+      "source_pose_index": 16,
+      "travel_from_prev_mm": 42.18887563119461
+    }
+  ]
+}

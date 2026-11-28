@@ -799,10 +799,24 @@ std::vector<Planner::Station> Planner::BuildStationCandidates(
       }
     }
     if (feasible == 0 && warnings != nullptr) {
+      // E7: say what was actually tried. The old text claimed "no reachable,
+      // collision-free (pose, axis) combination" unconditionally, but collision
+      // was only evaluated when `requireCollisionFree` was set, and with
+      // `enableExternalAxisSearch == false` the grid is a single pinned value --
+      // "no combination" then means "we tried one value". Note the second-order
+      // effect too: with checking off the candidate set is not merely
+      // un-filtered, it is LARGER (only unreachable poses drop out), so a later
+      // `valid=true` describes a different station set, not the same set with one
+      // query skipped.
       std::ostringstream out;
       out << "external_axis_infeasible: candidate_pose_index="
           << station.poseIndex
-          << " has no reachable, collision-free (pose, axis) combination";
+          << " has no feasible (pose, axis) combination (collision checked: "
+          << (settings_.requireCollisionFree ? "yes" : "no")
+          << ", axis grid points=" << combinations
+          << ", search: "
+          << (settings_.enableExternalAxisSearch ? "enabled" : "disabled")
+          << ")";
       warnings->push_back(out.str());
     }
   }
@@ -2625,6 +2639,32 @@ Trajectory Planner::plan(const std::vector<DetectionTarget>& targets,
   trajectory.valid = allSegmentsFree && coverageOk && coverageProven &&
                      !stationDropped && stationConfigurationFree &&
                      trajectory.measurementStationCount > 0;
+
+  // --- E6/E8: `valid=true` must never be vacuous --------------------------
+  // `valid` means "this trajectory is collision free". There are two states in
+  // which that sentence is not supported by any measurement, and both used to be
+  // silent:
+  //   E6 -- the caller switched the check off (`requireCollisionFree=false`);
+  //   E8 -- there is nothing to check (`0` collision triangles: an empty or
+  //         workpiece-less scene makes every query trivially "free").
+  // The `valid` FLAG keeps its documented meaning (with the check off, `true` is
+  // the correct answer to the question that was asked); what changes is that the
+  // report now says out loud that it is not a certificate. Without these two
+  // lines a consumer reading `valid` alone cannot tell a verified trajectory from
+  // an unchecked one -- a fail-open default, which is the same defect class as
+  // §2.0's "verification thresholds must not collapse into tautologies".
+  if (trajectory.valid && !settings_.requireCollisionFree) {
+    trajectory.warnings.push_back(
+        "collision_check_disabled: valid=true was computed with collision "
+        "checking off (require_collision_free=false); the trajectory is not "
+        "certified collision free");
+  }
+  if (trajectory.valid && collisionTriangleCount() == 0) {
+    trajectory.warnings.push_back(
+        "no_collision_geometry: the scene contains 0 collision triangles, so "
+        "collision_free=true is vacuous (valid is not a collision certificate)");
+  }
+
   trajectory.ikSolveCount = ikSolveCount;
   // Every collision query issued during plan() flows through QueryConfiguration,
   // which increments timing_.collisionQueryCalls exactly once per query.

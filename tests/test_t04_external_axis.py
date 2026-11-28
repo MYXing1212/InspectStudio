@@ -502,8 +502,16 @@ def test_search_disabled_pins_the_axis_at_limit_min():
     # unprovable, which must not be reported as valid.
     assert trajectory.valid is False
     warnings = list(trajectory.warnings)
-    assert any(warning.startswith("external_axis_infeasible")
-               for warning in warnings), warnings
+    infeasible = [warning for warning in warnings
+                  if warning.startswith("external_axis_infeasible")]
+    assert infeasible, warnings
+    # E7: the old text claimed "no reachable, collision-free (pose, axis)
+    # combination" for every case. With the search pinned to `limit_min` the
+    # honest statement is "we tried one value", and "collision-free" is only
+    # meaningful when collision was actually evaluated.
+    assert "axis grid points=1" in infeasible[0], infeasible[0]
+    assert "search: disabled" in infeasible[0], infeasible[0]
+    assert "collision checked: yes" in infeasible[0], infeasible[0]
     assert any(warning.startswith("coverage_unverified")
                for warning in warnings), warnings
     for values in axis_values_of(trajectory):

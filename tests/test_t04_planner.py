@@ -716,7 +716,10 @@ def test_plan_rejects_missing_dependencies_with_config_invalid():
     assert error_code(excinfo) == "CONFIG_INVALID"
     assert error_details(excinfo)["field"] == "collision.link_radii_mm"
 
-    # (d) the opt-out is explicit and recorded as a warning
+    # (d) the opt-out is explicit and recorded at BOTH levels: the segment keeps
+    #     its own `collision_check_disabled_by_settings` trace (design 02), and the
+    #     trajectory carries an aggregate warning so a report reader who only sees
+    #     `valid=true` is not misled into treating it as a certificate (E6).
     planner = core.Planner(scene)
     planner.set_kinematics(kinematics)
     planner.set_coverage_report(report)
@@ -730,6 +733,13 @@ def test_plan_rejects_missing_dependencies_with_config_invalid():
     assert any("collision_check_disabled_by_settings" in line
                for segment in unchecked.segments
                for line in segment.diagnostics)
+    # The aggregate must exist even though every segment looks free: that is
+    # exactly the case where `valid=true` is vacuous.
+    assert unchecked.valid is True
+    assert any(line.startswith("collision_check_disabled:")
+               for line in unchecked.warnings), unchecked.warnings
+    # And the opt-out must not have started issuing queries behind our back.
+    assert unchecked.collision_query_count == 0
 
 
 def test_plan_rejects_a_report_that_references_unknown_poses():
@@ -931,6 +941,40 @@ def test_t04_2b_detour_is_found_and_marked_as_fallback():
                                np.array(wp.q, dtype=float))), atol=1e-9)
         assert wp.cumulative_coverage == pytest.approx(previous_coverage)
     assert trajectory.warnings == []
+
+
+GOLDEN_PAYLOAD_PATH = Path(__file__).resolve().parent / "data" / "golden_trajectory.json"
+
+#: Fields that record effort rather than geometry. They are compared by value,
+#: not folded into the structural equality: a query-count change and a
+#: waypoint change are different events and must produce different diffs.
+EFFORT_FIELDS = ("collision_query_count", "ik_solve_count")
+
+
+def test_golden_trajectory_matches_the_stored_payload():
+    """E5: store the payload, not just the hash (f75a4ba's lesson).
+
+    A bare sha256 tells you "something moved"; it cannot tell you what. QA hit
+    exactly that on the detour scenario: travel/segments/iterations matched to 13
+    digits while the hash moved on a single `collision_query_count`, and nobody
+    could prove which key changed because only the old hash had been kept.
+    """
+    stored = json.loads(GOLDEN_PAYLOAD_PATH.read_text(encoding="utf-8"))
+
+    scene, target, poses, report = golden_scene()
+    planner = make_planner(scene, report)
+    payload = json.loads(
+        planner.plan([target], poses, scene, core.RuleBasedPolicy()).to_json())
+
+    def structural(document: dict) -> dict:
+        return {key: value for key, value in document.items()
+                if key not in EFFORT_FIELDS}
+
+    assert structural(payload) == structural(stored)
+
+    # Effort fields are asserted explicitly, so a change is visible as itself.
+    assert payload["collision_query_count"] == stored["collision_query_count"] == 35
+    assert payload["ik_solve_count"] == stored["ik_solve_count"] == 3
 
 
 def test_t04_2b_fallback_is_deterministic():
