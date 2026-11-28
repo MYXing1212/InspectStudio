@@ -852,3 +852,203 @@ def test_query_requires_build_first():
     with pytest.raises(core.InspectRuntimeError) as exc_info:
         checker.query(query)
     assert _error_code(exc_info) == "INTERNAL"
+
+
+# ---------------------------------------------------------------------------
+# Independent capsule-vs-triangle oracle (D2)
+#
+# The three precision tiers share one exact predicate, so `fast == balanced ==
+# precise` cannot detect an error *inside* that predicate.  The only way to
+# falsify it is to compare the decision against an implementation that shares no
+# code with the kernel.  The routines below use plain floats and a different
+# formulation (plane projection + explicit edge enumeration + closed-form
+# segment-segment), so an agreement is evidence rather than a restatement.
+# ---------------------------------------------------------------------------
+def _vsub(u, v):
+    return (u[0] - v[0], u[1] - v[1], u[2] - v[2])
+
+
+def _vdot(u, v):
+    return u[0] * v[0] + u[1] * v[1] + u[2] * v[2]
+
+
+def _vcross(u, v):
+    return (u[1] * v[2] - u[2] * v[1],
+            u[2] * v[0] - u[0] * v[2],
+            u[0] * v[1] - u[1] * v[0])
+
+
+def _vnorm(u):
+    return math.sqrt(_vdot(u, u))
+
+
+def _oracle_point_segment(p, a, b) -> float:
+    ab = _vsub(b, a)
+    denominator = _vdot(ab, ab)
+    if denominator <= 0.0:
+        return _vnorm(_vsub(p, a))
+    t = max(0.0, min(1.0, _vdot(_vsub(p, a), ab) / denominator))
+    return _vnorm((p[0] - (a[0] + t * ab[0]),
+                   p[1] - (a[1] + t * ab[1]),
+                   p[2] - (a[2] + t * ab[2])))
+
+
+def _oracle_point_triangle(p, a, b, c) -> float:
+    ab, ac = _vsub(b, a), _vsub(c, a)
+    normal = _vcross(ab, ac)
+    normal_length = _vnorm(normal)
+    if normal_length > 0.0:
+        unit = (normal[0] / normal_length, normal[1] / normal_length,
+                normal[2] / normal_length)
+        height = _vdot(_vsub(p, a), unit)
+        projected = (p[0] - height * unit[0], p[1] - height * unit[1],
+                     p[2] - height * unit[2])
+        v2 = _vsub(projected, a)
+        d00, d01, d11 = _vdot(ab, ab), _vdot(ab, ac), _vdot(ac, ac)
+        denominator = d00 * d11 - d01 * d01
+        if denominator > 0.0:
+            v = (d11 * _vdot(v2, ab) - d01 * _vdot(v2, ac)) / denominator
+            w = (d00 * _vdot(v2, ac) - d01 * _vdot(v2, ab)) / denominator
+            if v >= -1e-12 and w >= -1e-12 and v + w <= 1.0 + 1e-12:
+                return abs(height)
+    return min(_oracle_point_segment(p, a, b),
+               _oracle_point_segment(p, b, c),
+               _oracle_point_segment(p, c, a))
+
+
+def _oracle_segment_segment(p0, p1, q0, q1) -> float:
+    """Closed-form closest points between two segments (no grid search)."""
+    d1, d2, r = _vsub(p1, p0), _vsub(q1, q0), _vsub(p0, q0)
+    a, e, f = _vdot(d1, d1), _vdot(d2, d2), _vdot(d2, r)
+    if a <= 1e-18 and e <= 1e-18:
+        return _vnorm(_vsub(p0, q0))
+    if a <= 1e-18:
+        s, t = 0.0, min(1.0, max(0.0, f / e))
+    else:
+        c = _vdot(d1, r)
+        if e <= 1e-18:
+            t, s = 0.0, min(1.0, max(0.0, -c / a))
+        else:
+            b = _vdot(d1, d2)
+            denominator = a * e - b * b
+            s = 0.0 if denominator <= 1e-18 else min(
+                1.0, max(0.0, (b * f - c * e) / denominator))
+            t = (b * s + f) / e
+            if t < 0.0:
+                t, s = 0.0, min(1.0, max(0.0, -c / a))
+            elif t > 1.0:
+                t, s = 1.0, min(1.0, max(0.0, (b - c) / a))
+    closest_a = (p0[0] + s * d1[0], p0[1] + s * d1[1], p0[2] + s * d1[2])
+    closest_b = (q0[0] + t * d2[0], q0[1] + t * d2[1], q0[2] + t * d2[2])
+    return _vnorm(_vsub(closest_a, closest_b))
+
+
+def _oracle_segment_hits_triangle(p0, p1, a, b, c) -> bool:
+    normal = _vcross(_vsub(b, a), _vsub(c, a))
+    length = _vnorm(normal)
+    if length <= 0.0:
+        return False
+    unit = (normal[0] / length, normal[1] / length, normal[2] / length)
+    d0, d1 = _vdot(_vsub(p0, a), unit), _vdot(_vsub(p1, a), unit)
+    if abs(d0 - d1) < 1e-12:
+        return False
+    t = d0 / (d0 - d1)
+    if t < -1e-9 or t > 1.0 + 1e-9:
+        return False
+    hit = (p0[0] + t * (p1[0] - p0[0]), p0[1] + t * (p1[1] - p0[1]),
+           p0[2] + t * (p1[2] - p0[2]))
+    for u, v in ((a, b), (b, c), (c, a)):
+        if _vdot(_vcross(_vsub(v, u), _vsub(hit, u)), unit) < -1e-9:
+            return False
+    return True
+
+
+def _oracle_capsule_triangle(a, b, radius: float, triangle) -> float:
+    """Signed clearance of a capsule surface to one triangle (negative inside)."""
+    p, q, r = triangle
+    if _oracle_segment_hits_triangle(a, b, p, q, r):
+        return -float(radius)
+    best = min(_oracle_point_triangle(a, p, q, r),
+               _oracle_point_triangle(b, p, q, r),
+               _oracle_segment_segment(a, b, p, q),
+               _oracle_segment_segment(a, b, q, r),
+               _oracle_segment_segment(a, b, r, p))
+    return best - float(radius)
+
+
+def _box_triangles(centre, half):
+    cx, cy, cz = centre
+    corners = []
+    for sx in (-1.0, 1.0):
+        for sy in (-1.0, 1.0):
+            for sz in (-1.0, 1.0):
+                corners.append((cx + sx * half, cy + sy * half, cz + sz * half))
+    indices = ((0, 1, 3), (0, 3, 2), (4, 6, 7), (4, 7, 5),
+               (0, 4, 5), (0, 5, 1), (2, 3, 7), (2, 7, 6),
+               (0, 2, 6), (0, 6, 4), (1, 5, 7), (1, 7, 3))
+    return [tuple(corners[i] for i in triangle) for triangle in indices]
+
+
+def test_collided_decision_matches_independent_capsule_triangle_oracle():
+    """2200 random capsules: engine `collided` must equal `distance <= radius+margin`."""
+    triangles = (_box_triangles((35.0, -20.0, 25.0), 45.0)
+                 + _box_triangles((-30.0, 40.0, -35.0), 30.0))
+    scene = _scene(triangles)
+    checker = core.CollisionChecker(scene, EXPECTED_RADII)
+    checker.build()
+
+    rng = np.random.default_rng(20261128)
+    misses, false_positives, gaps = [], [], []
+    collisions = 0
+    cases = 2200
+    anchors = [vertex for triangle in triangles for vertex in triangle]
+    for index in range(cases):
+        if index % 3 == 0:
+            start = tuple(float(value) for value in rng.uniform(-130.0, 130.0, size=3))
+        else:
+            # Anchor most capsules on a triangle vertex and jitter, so that the
+            # sample is dominated by grazing / penetrating configurations instead
+            # of trivially separated ones.
+            anchor = anchors[int(rng.integers(0, len(anchors)))]
+            start = tuple(anchor[i] + float(rng.uniform(-30.0, 30.0)) for i in range(3))
+        end = tuple(start[i] + float(rng.uniform(-80.0, 80.0)) for i in range(3))
+        radius = float(rng.uniform(0.5, 25.0))
+        margin = float(rng.choice([0.0, 2.5, 5.0]))
+
+        expected = min(_oracle_capsule_triangle(start, end, radius, triangle)
+                       for triangle in triangles)
+        hit = checker.query(_query([_capsule(0, start, end, radius)], margin,
+                                   core.CollisionMode.BALANCED))
+        engine = bool(hit.collided)
+        oracle = expected <= margin
+        collisions += int(oracle)
+        if oracle and not engine:
+            misses.append((start, end, radius, margin, expected))
+        if engine and not oracle:
+            false_positives.append((start, end, radius, margin, expected,
+                                    float(hit.min_distance_mm)))
+        if abs(expected - margin) > 0.5:
+            gaps.append(abs(float(hit.min_distance_mm) - expected))
+
+    assert collisions > cases // 3, (
+        f"only {collisions}/{cases} cases actually collided; the cross-check "
+        "would be dominated by trivially separated capsules")
+    assert not misses, (
+        f"{len(misses)} missed collisions out of {cases} "
+        f"(oracle collision, engine free): {misses[:3]}")
+    assert not false_positives, (
+        f"{len(false_positives)} false positives out of {cases} "
+        f"(engine collided, oracle free): {false_positives[:3]}")
+    assert max(gaps) < 1e-6, (
+        f"reported distance disagrees with the oracle by up to {max(gaps):.3e} mm "
+        f"over {len(gaps)} non-boundary cases")
+
+    # The closed-form segment-segment used above is itself pinned against the
+    # independent grid search on a handful of skew cases.
+    grid_rng = np.random.default_rng(4242)
+    for _ in range(40):
+        p0, p1, q0, q1 = (grid_rng.uniform(-50.0, 50.0, size=3) for _ in range(4))
+        closed = _oracle_segment_segment(tuple(p0), tuple(p1), tuple(q0), tuple(q1))
+        grid = _reference_segment_segment_distance(p0, p1, q0, q1, steps=400)
+        assert closed <= grid + 1e-9, (closed, grid)
+        assert grid - closed <= 1.0, (closed, grid)
