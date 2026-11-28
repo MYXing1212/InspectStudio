@@ -53,7 +53,6 @@ import numpy as np
 import inspect_core as core
 
 from .config import (
-    FIDELITY_LEVELS,
     ConfigError,
     LoadedConfig,
     PLACEHOLDER_STRING,
@@ -69,7 +68,6 @@ __all__ = [
     "build_scenario",
     "build_sensor",
     "candidate_joint_angles",
-    "fidelity_level_enum",
     "probe_kernel_params",
 ]
 
@@ -102,36 +100,10 @@ _LATTICE_FIXED_TAIL: Tuple[float, float, float] = (0.0, 1.4, 0.0)
 # ---------------------------------------------------------------------------
 # Fidelity
 # ---------------------------------------------------------------------------
-def fidelity_level_enum(level: str) -> core.FidelityLevel:
-    """Maps a tier name to :class:`inspect_core.FidelityLevel`.
-
-    Args:
-        level: ``"low"``, ``"mid"`` or ``"high"``.
-
-    Returns:
-        The matching enum member.
-
-    Raises:
-        ConfigError: On an unknown tier name.
-    """
-    mapping = {
-        "low": core.FidelityLevel.LOW,
-        "mid": core.FidelityLevel.MID,
-        "high": core.FidelityLevel.HIGH,
-    }
-    if level not in mapping:
-        raise ConfigError(
-            f"unknown fidelity level {level!r}",
-            field="fidelity.default_level",
-            violations=[
-                {
-                    "field": "fidelity.default_level",
-                    "message": f"unknown fidelity level {level!r}",
-                    "allowed": list(FIDELITY_LEVELS),
-                }
-            ],
-        )
-    return mapping[level]
+# There is deliberately no tier -> FidelityLevel table here. The kernel owns it
+# (`LevelFromString`), `make_fidelity_profile` needs nothing else, and a second
+# table on this side would be a mapping nobody maintains that still looks
+# authoritative the day a tier is added.
 
 
 def build_fidelity_profile(
@@ -140,39 +112,36 @@ def build_fidelity_profile(
 ) -> Tuple[core.FidelityProfile, Dict[str, Any]]:
     """Builds the kernel :class:`FidelityProfile` for one tier.
 
-    Thresholds come from ``fidelity.json`` through
-    :func:`inspect_core.make_fidelity_profile_json`, which already resolves the
-    ``simulation_assumptions`` fallbacks. Nothing is invented here.
+    The profile is produced by the kernel (``make_fidelity_profile``) and the
+    payload is that same profile serialized back (``fidelity_profile_json_of``).
+    Nothing is copied field by field, so the report can never describe a
+    different profile from the one the kernels ran with.
+
+    This used to be a manual copy: the kernel returned JSON text, ``json.loads``
+    turned it into a dict, and eight members were assigned onto a fresh
+    ``FidelityProfile``. The struct has seventeen. The nine that were skipped
+    included ``optical_degradation``, which ``fidelity.json`` switches on for the
+    ``mid`` and ``high`` tiers -- so the report printed
+    ``optical_degradation: true`` while every visibility and quality computation
+    ran with it ``false``. Nothing noticed because the matching intensity is
+    ``null`` and therefore multiplies by exactly 1.0; the divergence was real but
+    invisible in the numbers.
 
     Args:
         config: The loaded configuration.
         level: Tier override; defaults to ``config.fidelity_level``.
 
     Returns:
-        ``(profile, payload)`` where ``payload`` is the plain dictionary the
-        kernel produced (embedded in the report for auditability).
+        ``(profile, payload)`` where ``payload`` is the serialized form of the
+        very profile returned (embedded in the report for auditability).
+
+    Raises:
+        ConfigError: On an unknown tier name; the kernel owns the tier table.
     """
     tier = level or config.fidelity_level
-    payload = json.loads(core.make_fidelity_profile_json(config.fidelity_json(), tier))
-    profile = core.FidelityProfile()
-    profile.level = fidelity_level_enum(tier)
-    profile.occlusion_enabled = bool(payload["occlusion_enabled"])
-    profile.occlusion_ray_cast = bool(payload["occlusion_ray_cast"])
-    profile.occlusion_margin_mm = float(payload["occlusion_margin_mm"])
-    profile.tracker_n_min = int(payload["tracker_n_min"])
-    profile.noncoplanarity_threshold = float(payload["noncoplanarity_threshold"])
-    profile.coverage_tolerance = float(payload["coverage_tolerance"])
-    quality = core.VisibilityQuality()
-    quality_payload = payload["visibility_quality"]
-    quality.fim_enabled = bool(quality_payload["fim_enabled"])
-    quality.log_det_fim_min = float(quality_payload["log_det_fim_min"])
-    quality.min_rank = int(quality_payload["min_rank"])
-    quality.gdop_max = float(quality_payload["gdop_max"])
-    quality.probabilistic_visibility_min = float(
-        quality_payload["probabilistic_visibility_min"]
-    )
-    profile.visibility = quality
-    return profile, dict(payload)
+    profile = core.make_fidelity_profile(config.fidelity_json(), tier)
+    payload = json.loads(core.fidelity_profile_json_of(profile))
+    return profile, payload
 
 
 # ---------------------------------------------------------------------------
@@ -709,11 +678,14 @@ def build_scenario(
             when ``None``.
         profile: Pre-built fidelity profile; built for ``config.fidelity_level``
             when ``None``.
-        profile_payload: Plain dictionary describing ``profile``; re-derived from
-            ``fidelity.json`` when ``None``. Callers that adjusted the profile
-            must pass their updated payload so the report documents what
-            actually ran. Note that a ``--set fidelity.levels.<tier>.<field>=…``
-            override does **not** need this: it changes the configuration, so
+        profile_payload: Plain dictionary describing ``profile``; serialized from
+            ``profile`` itself when ``None``. Callers that adjusted the profile
+            should still pass their updated payload, but the fallback no longer
+            re-resolves ``fidelity.json`` -- doing that described the *configured*
+            tier, which is not necessarily the profile handed in, and made the
+            report an account of the configuration instead of the run. Note that
+            a ``--set fidelity.levels.<tier>.<field>=…`` override does **not**
+            need this: it changes the configuration, so
             :func:`build_fidelity_profile` already returns the resolved payload.
 
     Returns:
@@ -730,11 +702,7 @@ def build_scenario(
     else:
         resolved_profile = profile
         resolved_payload = dict(profile_payload) if profile_payload is not None else (
-            json.loads(
-                core.make_fidelity_profile_json(
-                    config.fidelity_json(), config.fidelity_level
-                )
-            )
+            json.loads(core.fidelity_profile_json_of(profile))
         )
 
     chain = build_kinematics(config)

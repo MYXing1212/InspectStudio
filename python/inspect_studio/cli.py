@@ -757,8 +757,10 @@ def _command_run(args: argparse.Namespace) -> int:
 
     # The tier threshold comes from `fidelity.json` only. `--set
     # fidelity.levels.<tier>.tracker_n_min=N` changes it *through* the kernel's
-    # tier resolution (`make_fidelity_profile_json`), so there is exactly one
+    # tier resolution (`make_fidelity_profile`), so there is exactly one
     # precedence rule and no CLI-level field overwrite shadowing the config.
+    # One resolution, and the payload comes back from the profile it returned,
+    # so the report cannot describe a different profile from the one below.
     profile, profile_payload = build_fidelity_profile(config, config.fidelity_level)
     scenario = build_scenario(
         config, args.sensor, profile=profile, profile_payload=profile_payload

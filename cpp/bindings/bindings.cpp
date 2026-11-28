@@ -79,11 +79,29 @@ std::string VerifyCudaFrameworkJson(const KernelParams& params) {
   return VerifyCudaFramework(params).ToJson().dump();
 }
 
+/// One serialization of a resolved profile.
+///
+/// `FidelityProfile::Serialize()` is the only place that knows the wire names,
+/// so this is a formatter, not a second producer. It exists so a caller that
+/// already holds a profile can describe *that* profile (which is what a report
+/// claims to do) instead of re-resolving the configuration text and describing
+/// whatever a fresh parse would have produced.
+std::string FidelityProfileJsonOf(const FidelityProfile& profile) {
+  return profile.Serialize().dump();
+}
+
 /// T03 verification helper: fidelity profile with config-driven visibility
 /// thresholds, returned as JSON text (no custom nlohmann caster required).
+///
+/// Delegates to the two functions above, so there is exactly one place that
+/// builds a `FidelityProfile` from configuration and exactly one place that
+/// serializes it. A JSON-text helper that resolved the config on its own would
+/// be a second construction path -- the very thing that let `scenario.py` hand-
+/// copy 8 of the profile's 17 members without anyone noticing.
 std::string MakeFidelityProfileJson(const std::string& fidelityText,
                                     const std::string& level) {
-  return MakeFidelityFromConfig(fidelityText, level).Serialize().dump();
+  return FidelityProfileJsonOf(
+      MakeFidelityFromConfig(fidelityText, level, nullptr));
 }
 
 /// Aggregate config-resolution entry point: one pass, two outlets.
@@ -391,6 +409,18 @@ PYBIND11_MODULE(inspect_core, m) {
       .def_readwrite("occlusion_ray_cast", &FidelityProfile::occlusionRayCast)
       .def_readwrite("occlusion_margin_mm", &FidelityProfile::occlusionMarginMm)
       .def_readwrite("optical_degradation", &FidelityProfile::opticalDegradation)
+      // The five members below were not exposed before, which made the bound
+      // attribute list a mirror of the 8 fields `scenario.py` used to hand-copy:
+      // anything the copy forgot was invisible from Python, so the divergence
+      // could not even be asserted against. The whole struct is exposed now, so
+      // "the profile carries every member the report describes" is checkable.
+      .def_readwrite("reflectance_model", &FidelityProfile::reflectanceModel)
+      .def_readwrite("optical_intensity", &FidelityProfile::opticalIntensity)
+      .def_readwrite("ambient_light", &FidelityProfile::ambientLight)
+      .def_readwrite("calibration_error_enabled",
+                     &FidelityProfile::calibrationErrorEnabled)
+      .def_readwrite("calibration_rotation_sigma",
+                     &FidelityProfile::calibrationRotationSigma)
       .def_readwrite("calibration_error", &FidelityProfile::calibrationError)
       .def_readwrite("tracker_n_min", &FidelityProfile::trackerNMin)
       .def_readwrite("noncoplanarity_threshold",
@@ -839,6 +869,18 @@ PYBIND11_MODULE(inspect_core, m) {
         py::arg("cell_json"), py::arg("profile"), py::arg("backend") = "cpu");
   m.def("make_fidelity_profile_json", &MakeFidelityProfileJson,
         py::arg("fidelity_json"), py::arg("level"));
+  // The only way to obtain a `FidelityProfile` from configuration. Returning the
+  // object (rather than JSON text that the caller re-assembles field by field)
+  // is what makes every one of the profile's members travel together: the
+  // previous JSON-text-only surface forced `scenario.py` to copy members by
+  // hand, and 9 of 17 were quietly dropped, `optical_degradation` among them.
+  m.def(
+      "make_fidelity_profile",
+      [](const std::string& fidelityJson, const std::string& level) {
+        return MakeFidelityFromConfig(fidelityJson, level, nullptr);
+      },
+      py::arg("fidelity_json"), py::arg("level"));
+  m.def("fidelity_profile_json_of", &FidelityProfileJsonOf, py::arg("profile"));
   // One config-resolution pass with both outlets: the human warnings and the
   // structured sources table, rendered from the same records.
   m.def("resolve_config_warnings", &ResolveConfigWarningsDict,

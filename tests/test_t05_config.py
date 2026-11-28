@@ -18,9 +18,12 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+import inspect_core as core
+
 from inspect_studio.config import (
     CONFIG_FILE_NAMES,
     CONFIG_ROOT_KEYS,
+    FIDELITY_LEVELS,
     ConfigError,
     apply_overrides,
     load_config,
@@ -426,6 +429,120 @@ def test_fidelity_profile_follows_the_requested_tier():
     low, _ = build_fidelity_profile(config, "low")
     high, _ = build_fidelity_profile(config, "high")
     assert low.occlusion_enabled is True and high.occlusion_enabled is True
+
+
+#: The nine ``FidelityProfile`` members ``build_fidelity_profile`` used to drop.
+#:
+#: The kernel returns the profile as an object now, so there is nothing left to
+#: copy and nothing left to forget -- but that is only true for as long as nobody
+#: reintroduces a JSON round trip with a hand-written field list. This table is
+#: the guard: each row gives one member a value the tier does *not* already have,
+#: addresses it through the ``fidelity.json`` path that supplies it, and names the
+#: attribute that must come back holding it. Field by field, because the defect
+#: was field by field -- "8 of 17" is invisible to a test that compares totals.
+#: Keyed by payload key so a failure names the member in the report's language.
+FORMERLY_DROPPED_MEMBERS: dict[str, tuple[tuple[str, str], object, str]] = {
+    "noise_sigma_mm": (("noise", "sigma_mm"), 0.37, "noise_sigma"),
+    "angular_noise_sigma_rad": (
+        ("noise", "angular_sigma_rad"), 0.0011, "angular_noise_sigma"),
+    "optical_degradation": (("optical_degradation", "enabled"), True,
+                            "optical_degradation"),
+    "reflectance_model": (("optical_degradation", "reflectance_model"),
+                          "lambertian", "reflectance_model"),
+    "optical_intensity": (("optical_degradation", "intensity"), 0.42,
+                          "optical_intensity"),
+    "ambient_light": (("optical_degradation", "ambient_light"), 12.5,
+                      "ambient_light"),
+    "calibration_error_enabled": (("calibration_error", "enabled"), True,
+                                  "calibration_error_enabled"),
+    "calibration_error_mm": (("calibration_error", "translation_sigma_mm"), 0.75,
+                             "calibration_error"),
+    "calibration_rotation_sigma_rad": (
+        ("calibration_error", "rotation_sigma_rad"), 0.0035,
+        "calibration_rotation_sigma"),
+}
+
+
+def _config_with_mid_tier_values(tmp_path, assignments):
+    """Copies the shipped configuration and rewrites ``levels.mid``.
+
+    Args:
+        tmp_path: Directory to write the copied documents into.
+        assignments: Payload key -> ``(path, value, attribute)``, i.e. a table
+            shaped like :data:`FORMERLY_DROPPED_MEMBERS`.
+
+    Returns:
+        A :class:`LoadedConfig` whose ``mid`` tier states ``assignments``.
+    """
+    for name in CONFIG_FILE_NAMES.values():
+        shutil.copy(CONFIGS / name, tmp_path / name)
+    fidelity = json.loads((CONFIGS / "fidelity.json").read_text(encoding="utf-8"))
+    tier = fidelity["levels"]["mid"]
+    for path, value, _attr in assignments.values():
+        tier.setdefault(path[0], {})[path[1]] = value
+    (tmp_path / "fidelity.json").write_text(
+        json.dumps(fidelity, indent=2), encoding="utf-8"
+    )
+    return load_config(tmp_path)
+
+
+def test_every_profile_member_travels_from_the_tier_to_the_kernel_object(tmp_path):
+    """The nine members the old hand-written copy skipped reach the profile.
+
+    ``fidelity.json`` leaves all of these ``null`` in the shipped tiers, so the
+    skipped members and the copied ones happened to agree: 0.0 either way. Only a
+    tier that actually states them tells the two paths apart, which is why this
+    test writes one.
+    """
+    config = _config_with_mid_tier_values(tmp_path, FORMERLY_DROPPED_MEMBERS)
+    profile, payload = build_fidelity_profile(config, "mid")
+
+    for payload_key, (_path, value, attr) in FORMERLY_DROPPED_MEMBERS.items():
+        assert payload[payload_key] == value, payload_key
+        assert getattr(profile, attr) == value, payload_key
+
+
+def test_the_report_payload_is_a_rendering_of_the_profile_that_ran():
+    """Payload and profile are one document seen twice, for every tier."""
+    config = load_config()
+    for tier in FIDELITY_LEVELS:
+        profile, payload = build_fidelity_profile(config, tier)
+        assert json.loads(core.fidelity_profile_json_of(profile)) == payload
+        # Seventeen members: level, twelve scalars, three thresholds, quality.
+        assert len(payload) == 17, sorted(payload)
+
+
+def test_the_two_fidelity_entry_points_cannot_disagree():
+    """The JSON-text helper is a rendering of ``make_fidelity_profile``.
+
+    Two entry points are fine as long as one of them cannot resolve the
+    configuration on its own; if it could, the pair would eventually describe
+    different profiles and nothing would say which one the kernels used.
+    """
+    text = (CONFIGS / "fidelity.json").read_text(encoding="utf-8")
+    for tier in FIDELITY_LEVELS:
+        profile = core.make_fidelity_profile(text, tier)
+        assert core.fidelity_profile_json_of(profile) == core.make_fidelity_profile_json(
+            text, tier
+        )
+
+
+def test_the_mid_tier_optical_degradation_reaches_the_kernel():
+    """The one skipped member that was not numerically silent.
+
+    ``fidelity.json`` enables optical degradation for ``mid`` and ``high``; the
+    hand-written copy dropped the flag, so the report printed
+    ``optical_degradation: true`` while the kernels ran with ``false``. The value
+    is harmless today only because the matching intensity is ``null`` and
+    therefore multiplies by exactly 1.0 -- a coincidence, not a contract.
+    """
+    config = load_config()
+    expected = {"low": False, "mid": True, "high": True}
+    for tier, flag in expected.items():
+        profile, payload = build_fidelity_profile(config, tier)
+        assert profile.optical_degradation is flag, tier
+        assert payload["optical_degradation"] is flag, tier
+        assert profile.calibration_error_enabled is flag, tier
 
 
 def test_scenario_rejects_an_unknown_sensor_type():
