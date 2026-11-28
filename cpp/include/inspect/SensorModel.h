@@ -1,0 +1,263 @@
+// Copyright (c) 2026 InspectStudio Team. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Unified structured-light sensor predicates (architecture §3.2 / §4.3,
+// contract §2.2). The only geometry difference between the two supported
+// sensors lives in isMeasurable()/sampleFootprint(); evaluators consume only
+// this interface. Parameter values are read from configs/sensors.json and its
+// explicitly-labelled "simulation_assumptions" block -- no hardware model or
+// fixed optical constant is embedded in code.
+
+#ifndef INSPECT_SENSOR_MODEL_H_
+#define INSPECT_SENSOR_MODEL_H_
+
+#include "inspect/Types.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdlib>
+#include <memory>
+#include <string>
+
+namespace inspect_studio {
+
+// ---------------------------------------------------------------------------
+// Shared, header-only helpers (used by T03 modules; no duplicate definitions)
+// ---------------------------------------------------------------------------
+namespace detail {
+
+inline constexpr double kPi = 3.141592653589793238462643383279502884;
+inline constexpr double kDegToRad = kPi / 180.0;
+inline constexpr double kRadToDeg = 180.0 / kPi;
+
+/// Resolve a dotted path through objects and integer-indexed arrays.
+inline const nlohmann::json* FindJsonPath(const nlohmann::json& root,
+                                          const std::string& path) {
+  const nlohmann::json* current = &root;
+  std::size_t start = 0;
+  while (true) {
+    const std::size_t dot = path.find('.', start);
+    const std::string token = path.substr(start, dot - start);
+    if (current->is_object()) {
+      if (!current->contains(token)) return nullptr;
+      current = &(*current)[token];
+    } else if (current->is_array()) {
+      char* end = nullptr;
+      const long index = std::strtol(token.c_str(), &end, 10);
+      if (end == token.c_str() || *end != '\0' || index < 0 ||
+          static_cast<std::size_t>(index) >= current->size()) {
+        return nullptr;
+      }
+      current = &(*current)[static_cast<std::size_t>(index)];
+    } else {
+      return nullptr;
+    }
+    if (dot == std::string::npos) break;
+    start = dot + 1;
+  }
+  return current;
+}
+
+inline bool IsFiniteNumber(const nlohmann::json* value) noexcept {
+  return value != nullptr && value->is_number() &&
+         std::isfinite(value->get<double>());
+}
+
+/// Config-first number lookup with an explicitly logged simulation fallback.
+inline double NumberWithFallback(const nlohmann::json& primary,
+                                 const nlohmann::json& assumption,
+                                 const std::string& path, double fallback,
+                                 StringVec* warnings,
+                                 const std::string& module) {
+  const nlohmann::json* a = FindJsonPath(primary, path);
+  if (IsFiniteNumber(a)) return a->get<double>();
+  const nlohmann::json* b = FindJsonPath(assumption, path);
+  if (IsFiniteNumber(b)) return b->get<double>();
+  if (warnings != nullptr) {
+    warnings->push_back("[" + module + "] WARN field '" + path +
+                        "' missing; using documented simulation default " +
+                        std::to_string(fallback));
+  }
+  return fallback;
+}
+
+inline int IntWithFallback(const nlohmann::json& primary,
+                           const nlohmann::json& assumption,
+                           const std::string& path, int fallback,
+                           StringVec* warnings,
+                           const std::string& module) {
+  const nlohmann::json* a = FindJsonPath(primary, path);
+  if (a != nullptr && a->is_number_integer()) return a->get<int>();
+  const nlohmann::json* b = FindJsonPath(assumption, path);
+  if (b != nullptr && b->is_number_integer()) return b->get<int>();
+  if (warnings != nullptr) {
+    warnings->push_back("[" + module + "] WARN field '" + path +
+                        "' missing; using documented simulation default " +
+                        std::to_string(fallback));
+  }
+  return fallback;
+}
+
+inline double Clamp(double value, double low, double high) noexcept {
+  return std::max(low, std::min(high, value));
+}
+
+}  // namespace detail
+
+// ---------------------------------------------------------------------------
+// Contract data structures (architecture §3.1 / contract §2.2)
+// ---------------------------------------------------------------------------
+
+/// Result of one sensor predicate evaluation in world coordinates.
+struct Measurability {
+  bool measurable = false;
+  double quality = 0.0;  // [0, 1]; higher means better measurement confidence
+  std::string reason = "not_evaluated";
+
+  nlohmann::json Serialize() const {
+    return {{"measurable", measurable},
+            {"quality", quality},
+            {"reason", reason}};
+  }
+};
+
+/// Sensor footprint at one pose. `phases[i]` is the phase of point i; `phase`
+/// is the number of sweep phases represented by this footprint.
+struct Footprint {
+  Vec3Vec points;
+  Vec3Vec normals;
+  DoubleVec phases;
+  double phase = 0.0;
+
+  nlohmann::json Serialize() const {
+    return {{"point_count", points.size()},
+            {"phase_count", phase},
+            {"reason", "footprint"}};
+  }
+};
+
+// ---------------------------------------------------------------------------
+// Configuration-derived parameter blocks
+// ---------------------------------------------------------------------------
+
+struct AreaSensorParams {
+  double fovWidthDeg = 0.0;
+  double fovHeightDeg = 0.0;
+  double dofMinMm = 0.0;
+  double dofMaxMm = 0.0;
+  double workingDistanceMm = 0.0;
+  double maxIncidenceDeg = 0.0;
+  double accuracyMm = 0.0;
+  double frameWidthMm = 0.0;
+  double frameHeightMm = 0.0;
+  int gridCols = 0;
+  int gridRows = 0;
+
+  /// Reads home config first, then simulation_assumptions, then logs a
+  /// documented fallback. Every fallback is reported in `warnings`.
+  static AreaSensorParams FromConfig(const nlohmann::json& sensorNode,
+                                     const nlohmann::json& assumptionNode,
+                                     StringVec* warnings = nullptr);
+};
+
+struct MultiLineSensorParams {
+  int lineCount = 0;
+  double lineSpacingDeg = 0.0;
+  int sweepSteps = 1;
+  double stripeWidthMm = 0.0;
+  double dofMinMm = 0.0;
+  double dofMaxMm = 0.0;
+  double workingDistanceMm = 0.0;
+  double maxIncidenceDeg = 0.0;
+  double accuracyMm = 0.0;
+  double frameWidthMm = 0.0;
+  double frameHeightMm = 0.0;
+  int phaseSteps = 1;
+  int footprintCols = 0;
+  int footprintRows = 0;
+
+  static MultiLineSensorParams FromConfig(const nlohmann::json& sensorNode,
+                                          const nlohmann::json& assumptionNode,
+                                          StringVec* warnings = nullptr);
+};
+
+// ---------------------------------------------------------------------------
+// Abstract sensor (contract §2.2: signatures frozen)
+// ---------------------------------------------------------------------------
+
+class SensorModel {
+ public:
+  virtual ~SensorModel() = default;
+
+  virtual SensorType type() const = 0;
+  virtual Measurability isMeasurable(const Vec3& p_world, const Vec3& n_world,
+                                     const Pose& sensor_pose,
+                                     const FidelityProfile& fp) const = 0;
+  virtual Footprint sampleFootprint(const Pose& sensor_pose,
+                                    const FidelityProfile& fp) const = 0;
+
+  /// Non-virtual unified fidelity entry point (contract §2.2).
+  void setFidelity(const FidelityProfile& fp) {
+    fidelity_ = fp;
+    fidelitySet_ = true;
+  }
+  const FidelityProfile& fidelity() const noexcept { return fidelity_; }
+  bool fidelitySet() const noexcept { return fidelitySet_; }
+
+ private:
+  FidelityProfile fidelity_;
+  bool fidelitySet_ = false;
+};
+
+class AreaStructuredLightSensor final : public SensorModel {
+ public:
+  explicit AreaStructuredLightSensor(AreaSensorParams params);
+
+  SensorType type() const override;
+  Measurability isMeasurable(const Vec3& p_world, const Vec3& n_world,
+                             const Pose& sensor_pose,
+                             const FidelityProfile& fp) const override;
+  Footprint sampleFootprint(const Pose& sensor_pose,
+                            const FidelityProfile& fp) const override;
+
+  const AreaSensorParams& params() const noexcept { return params_; }
+
+ private:
+  AreaSensorParams params_;
+};
+
+class MultiLineStructuredLightSensor final : public SensorModel {
+ public:
+  explicit MultiLineStructuredLightSensor(MultiLineSensorParams params);
+
+  SensorType type() const override;
+  Measurability isMeasurable(const Vec3& p_world, const Vec3& n_world,
+                             const Pose& sensor_pose,
+                             const FidelityProfile& fp) const override;
+  Footprint sampleFootprint(const Pose& sensor_pose,
+                            const FidelityProfile& fp) const override;
+
+  const MultiLineSensorParams& params() const noexcept { return params_; }
+
+  /// Sweep phase used by MultiLineCoverageEvaluator: it rotates the whole
+  /// laser fan by phase/sweepSteps of one line spacing and takes the union.
+  void setPhase(int phase) noexcept { phase_ = phase; }
+  int phase() const noexcept { return phase_; }
+
+ private:
+  MultiLineSensorParams params_;
+  int phase_ = 0;
+};
+
+// ---------------------------------------------------------------------------
+// Config-driven factories
+// ---------------------------------------------------------------------------
+
+std::unique_ptr<AreaStructuredLightSensor> MakeAreaSensorFromConfig(
+    const std::string& sensorsJsonText);
+std::unique_ptr<MultiLineStructuredLightSensor> MakeMultiLineSensorFromConfig(
+    const std::string& sensorsJsonText);
+
+}  // namespace inspect_studio
+
+#endif  // INSPECT_SENSOR_MODEL_H_

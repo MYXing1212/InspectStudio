@@ -89,6 +89,35 @@
     "calibration_source": "TODO_CONFIRM"
   },
   "external_axes": [],
+  "simulation_assumptions": {
+    "_note": "T03 仿真运动学假设值（非型号参数）：正式 dh_parameters / urdf_reference / joint limits / flange_to_sensor 仍为 null/TODO_CONFIRM，实机迁移前必须按所选机械臂标定回填。FK/IK 与黄金用例只读取本块，代码中不写死任何型号数值。",
+    "dh_parameters": [
+      {"a_mm": 0.0, "alpha_rad": 1.5707963267948966, "d_mm": 400.0, "theta_offset_rad": 0.0},
+      {"a_mm": 300.0, "alpha_rad": 0.0, "d_mm": 0.0, "theta_offset_rad": 0.0},
+      {"a_mm": 100.0, "alpha_rad": 0.0, "d_mm": 0.0, "theta_offset_rad": 1.5707963267948966},
+      {"a_mm": 0.0, "alpha_rad": 1.5707963267948966, "d_mm": 250.0, "theta_offset_rad": 0.0},
+      {"a_mm": 0.0, "alpha_rad": -1.5707963267948966, "d_mm": 0.0, "theta_offset_rad": 0.0},
+      {"a_mm": 0.0, "alpha_rad": 0.0, "d_mm": 100.0, "theta_offset_rad": 0.0}
+    ],
+    "joint_limits_rad": [
+      [-3.141592653589793, 3.141592653589793],
+      [-2.5, 2.5],
+      [-2.5, 2.5],
+      [-3.141592653589793, 3.141592653589793],
+      [-2.0, 2.0],
+      [-6.283185307179586, 6.283185307179586]
+    ],
+    "flange_to_sensor": {
+      "translation_mm": {"x": 0.0, "y": 0.0, "z": 120.0},
+      "rotation_quat": {"qx": 0.0, "qy": 0.0, "qz": 0.0, "qw": 1.0}
+    },
+    "ik": {
+      "tolerance_mm": 1e-7,
+      "max_iterations": 200,
+      "damping": 1e-3,
+      "max_step_rad": 0.35
+    }
+  },
   "_notes": {
     "kinematics_source": "枚举 dh | urdf；Q1 待确认。二选一：选 dh 时回填 dh_parameters；选 urdf 时回填 urdf_reference。",
     "dh_parameters": "长度 6 的数组，每项含 a_mm / alpha_rad / d_mm / theta_offset_rad；Q1 待确认，当前 null。",

@@ -49,6 +49,28 @@
       "scan_mode": "TODO_CONFIRM"
     }
   },
+  "simulation_assumptions": {
+    "_note": "T03 仿真假设值（非实测、非型号参数）：仅在正式字段为 null 时由传感器内核读取，实机迁移前必须按硬件标定回填 sensors.* 正式字段。此处数值来自调研 §4 公开参数的几何反算与合理假设，禁止当作实测值。",
+    "area_structured_light": {
+      "dof_min_mm": 350.0,
+      "dof_max_mm": 650.0,
+      "max_incidence_deg": 45.0,
+      "footprint_grid_cols": 21,
+      "footprint_grid_rows": 12
+    },
+    "multi_line_structured_light": {
+      "line_spacing_deg": 0.30,
+      "sweep_steps": 8,
+      "stripe_width_mm": 3.0,
+      "dof_min_mm": 300.0,
+      "dof_max_mm": 900.0,
+      "working_distance_mm": 610.0,
+      "max_incidence_deg": 45.0,
+      "phase_steps": 4,
+      "footprint_grid_cols": 25,
+      "footprint_grid_rows": 25
+    }
+  },
   "_notes": {
     "data_source": "几何/精度参考值来自武汉中观官网 zg-3d.com（FidelScan 50M 面结构光、HyperScan 多线激光）。均为公开参考值，需按实际硬件标定后回填确认；型号字段一律保持 TODO_CONFIRM，不写死具体型号。",
     "active_sensor": "枚举 area_structured_light | multi_line_structured_light；Q2 待确认。两者 enabled 均为 true 以保证 D2 双传感器支持。",

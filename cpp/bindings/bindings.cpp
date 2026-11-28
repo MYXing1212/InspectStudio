@@ -11,8 +11,12 @@
 
 #include "inspect/ComputeBackend.h"
 #include "inspect/ConfigLoader.h"
+#include "inspect/CoverageEvaluator.h"
 #include "inspect/DetectionTarget.h"
+#include "inspect/KinematicChain.h"
 #include "inspect/Scene.h"
+#include "inspect/SensorModel.h"
+#include "inspect/TrackerVisibilityChecker.h"
 #include "inspect/Types.h"
 
 #include <cstdint>
@@ -64,6 +68,30 @@ std::string ErrorDetails(const InspectError& error) {
 
 std::string VerifyCudaFrameworkJson(const KernelParams& params) {
   return VerifyCudaFramework(params).ToJson().dump();
+}
+
+/// T03 verification helper: fidelity profile with config-driven visibility
+/// thresholds, returned as JSON text (no custom nlohmann caster required).
+std::string MakeFidelityProfileJson(const std::string& fidelityText,
+                                    const std::string& level) {
+  return MakeFidelityFromConfig(fidelityText, level).Serialize().dump();
+}
+
+KinematicChain ChainFromParsedUrdfJson(const std::string& text) {
+  return KinematicChain::FromParsedUrdf(ConfigLoader::ParseJson(text, "urdf"));
+}
+
+/// Builds a Pose from a plain 4x4 numpy matrix. pybind11's Eigen caster does
+/// not expose Eigen::Isometry3d to Python by default, so the T03 verification
+/// surface provides this explicit bridge.
+Pose PoseFromMatrix4(const Eigen::Matrix4d& matrix) {
+  Isometry3d transform = Isometry3d::Identity();
+  transform.matrix() = matrix;
+  return Pose::FromIsometry(transform);
+}
+
+Eigen::Matrix4d PoseMatrix4(const Pose& pose) {
+  return pose.ToIsometry().matrix();
 }
 
 /// Reject values such as ComputeKernel(999) at the language boundary.
@@ -404,4 +432,252 @@ PYBIND11_MODULE(inspect_core, m) {
                   py::arg("robot_text"), py::arg("sensors_text"),
                   py::arg("cell_text"), py::arg("fidelity_text"),
                   py::arg("require_runtime_ready") = false);
+
+  // =======================================================================
+  // T03 evaluation-kernel surface. This is intentionally the narrow subset
+  // needed to exercise sensors / coverage / visibility / kinematics from
+  // Python. Planner, CollisionChecker, CLI and the full result API remain T04
+  // / T05 and are deliberately NOT exposed here.
+  // =======================================================================
+  m.def("t03_info", []() {
+    return std::string("inspect_core T03 kernel | sensors=area+multiline | "
+                       "coverage=greedy_set_cover | visibility=fim_gdop | "
+                       "kinematics=dh+urdf");
+  });
+  m.def("pose_from_matrix", &PoseFromMatrix4, py::arg("matrix4x4"));
+  m.def("pose_matrix", &PoseMatrix4, py::arg("pose"));
+
+  py::enum_<SensorType>(m, "SensorType")
+      .value("AREA_STRUCTURED_LIGHT", SensorType::kAreaStructuredLight)
+      .value("MULTI_LINE_STRUCTURED_LIGHT",
+             SensorType::kMultiLineStructuredLight)
+      .export_values();
+
+  py::class_<Measurability>(m, "Measurability")
+      .def(py::init<>())
+      .def_readwrite("measurable", &Measurability::measurable)
+      .def_readwrite("quality", &Measurability::quality)
+      .def_readwrite("reason", &Measurability::reason)
+      .def("serialize_json",
+           [](const Measurability& value) { return value.Serialize().dump(); });
+
+  py::class_<Footprint>(m, "Footprint")
+      .def(py::init<>())
+      .def_readwrite("points", &Footprint::points)
+      .def_readwrite("normals", &Footprint::normals)
+      .def_readwrite("phases", &Footprint::phases)
+      .def_readwrite("phase", &Footprint::phase)
+      .def("serialize_json",
+           [](const Footprint& value) { return value.Serialize().dump(); });
+
+  py::class_<AreaSensorParams>(m, "AreaSensorParams")
+      .def(py::init<>())
+      .def_readwrite("fov_width_deg", &AreaSensorParams::fovWidthDeg)
+      .def_readwrite("fov_height_deg", &AreaSensorParams::fovHeightDeg)
+      .def_readwrite("dof_min_mm", &AreaSensorParams::dofMinMm)
+      .def_readwrite("dof_max_mm", &AreaSensorParams::dofMaxMm)
+      .def_readwrite("working_distance_mm", &AreaSensorParams::workingDistanceMm)
+      .def_readwrite("max_incidence_deg", &AreaSensorParams::maxIncidenceDeg)
+      .def_readwrite("accuracy_mm", &AreaSensorParams::accuracyMm)
+      .def_readwrite("frame_width_mm", &AreaSensorParams::frameWidthMm)
+      .def_readwrite("frame_height_mm", &AreaSensorParams::frameHeightMm)
+      .def_readwrite("grid_cols", &AreaSensorParams::gridCols)
+      .def_readwrite("grid_rows", &AreaSensorParams::gridRows)
+      .def_static("from_config", [](const std::string& text) {
+        return MakeAreaSensorFromConfig(text)->params();
+      });
+
+  py::class_<MultiLineSensorParams>(m, "MultiLineSensorParams")
+      .def(py::init<>())
+      .def_readwrite("line_count", &MultiLineSensorParams::lineCount)
+      .def_readwrite("line_spacing_deg", &MultiLineSensorParams::lineSpacingDeg)
+      .def_readwrite("sweep_steps", &MultiLineSensorParams::sweepSteps)
+      .def_readwrite("stripe_width_mm", &MultiLineSensorParams::stripeWidthMm)
+      .def_readwrite("dof_min_mm", &MultiLineSensorParams::dofMinMm)
+      .def_readwrite("dof_max_mm", &MultiLineSensorParams::dofMaxMm)
+      .def_readwrite("working_distance_mm",
+                     &MultiLineSensorParams::workingDistanceMm)
+      .def_readwrite("max_incidence_deg",
+                     &MultiLineSensorParams::maxIncidenceDeg)
+      .def_readwrite("accuracy_mm", &MultiLineSensorParams::accuracyMm)
+      .def_readwrite("frame_width_mm", &MultiLineSensorParams::frameWidthMm)
+      .def_readwrite("frame_height_mm", &MultiLineSensorParams::frameHeightMm)
+      .def_readwrite("phase_steps", &MultiLineSensorParams::phaseSteps)
+      .def_readwrite("footprint_cols", &MultiLineSensorParams::footprintCols)
+      .def_readwrite("footprint_rows", &MultiLineSensorParams::footprintRows)
+      .def_static("from_config", [](const std::string& text) {
+        return MakeMultiLineSensorFromConfig(text)->params();
+      });
+
+  py::class_<SensorModel, std::unique_ptr<SensorModel>>(m, "SensorModel")
+      .def("type", &SensorModel::type)
+      .def("is_measurable", &SensorModel::isMeasurable)
+      .def("sample_footprint", &SensorModel::sampleFootprint)
+      .def("set_fidelity", &SensorModel::setFidelity)
+      .def("fidelity_set", &SensorModel::fidelitySet);
+
+  py::class_<AreaStructuredLightSensor, SensorModel>(m,
+                                                     "AreaStructuredLightSensor")
+      .def(py::init<AreaSensorParams>(), py::arg("params"))
+      .def("params", &AreaStructuredLightSensor::params);
+
+  py::class_<MultiLineStructuredLightSensor, SensorModel>(
+      m, "MultiLineStructuredLightSensor")
+      .def(py::init<MultiLineSensorParams>(), py::arg("params"))
+      .def("params", &MultiLineStructuredLightSensor::params)
+      .def("set_phase", &MultiLineStructuredLightSensor::setPhase)
+      .def("phase", &MultiLineStructuredLightSensor::phase);
+
+  m.def("make_area_sensor", &MakeAreaSensorFromConfig, py::arg("sensors_json"));
+  m.def("make_multiline_sensor", &MakeMultiLineSensorFromConfig,
+        py::arg("sensors_json"));
+
+  py::class_<CoverageReport>(m, "CoverageReport")
+      .def(py::init<>())
+      .def_readwrite("per_target_coverage", &CoverageReport::perTargetCoverage)
+      .def_readwrite("global_coverage", &CoverageReport::globalCoverage)
+      .def_readwrite("uncovered_point_ids", &CoverageReport::uncoveredPointIds)
+      .def_readwrite("selected_pose_indices",
+                     &CoverageReport::selectedPoseIndices)
+      .def_readwrite("selected_poses", &CoverageReport::selectedPoses)
+      .def_readwrite("per_point_best_quality",
+                     &CoverageReport::perPointBestQuality)
+      .def_readwrite("per_pose_gain", &CoverageReport::perPoseGain)
+      .def_readwrite("sweep_phases_used", &CoverageReport::sweepPhasesUsed)
+      .def_readwrite("backend_name", &CoverageReport::backendName)
+      .def_readwrite("dispatch_log_json", &CoverageReport::dispatchLogJson)
+      .def_readwrite("diagnostic", &CoverageReport::diagnostic)
+      .def("to_json", [](const CoverageReport& report) {
+        return report.ToJson().dump();
+      });
+
+  py::class_<CoverageEvaluator, std::unique_ptr<CoverageEvaluator>>(
+      m, "CoverageEvaluator")
+      .def("evaluate", &CoverageEvaluator::evaluate)
+      .def("use_backend", &CoverageEvaluator::useBackend)
+      .def("backend_name", &CoverageEvaluator::backendName)
+      .def("dispatch_log_json", &CoverageEvaluator::dispatchLogJson)
+      .def("set_travel_cost_weight", &CoverageEvaluator::setTravelCostWeight)
+      .def("travel_cost_weight", &CoverageEvaluator::travelCostWeight);
+
+  py::class_<AreaCoverageEvaluator, CoverageEvaluator>(m,
+                                                       "AreaCoverageEvaluator")
+      .def(py::init<>());
+  py::class_<MultiLineCoverageEvaluator, CoverageEvaluator>(
+      m, "MultiLineCoverageEvaluator")
+      .def(py::init<>());
+  py::class_<CoverageEvaluatorFactory>(m, "CoverageEvaluatorFactory")
+      .def_static("create", &CoverageEvaluatorFactory::create);
+
+  py::class_<VisibilityResult>(m, "VisibilityResult")
+      .def(py::init<>())
+      .def_readwrite("ok", &VisibilityResult::ok)
+      .def_readwrite("visible_marker_ids", &VisibilityResult::visibleMarkerIds)
+      .def_readwrite("count", &VisibilityResult::count)
+      .def_readwrite("non_coplanar", &VisibilityResult::nonCoplanar)
+      .def_readwrite("fail_reason", &VisibilityResult::failReason)
+      .def_readwrite("probability", &VisibilityResult::probability)
+      .def_readwrite("fim_rank", &VisibilityResult::rank)
+      .def_readwrite("log_det_fim", &VisibilityResult::logDetFim)
+      .def_readwrite("gdop", &VisibilityResult::gdop)
+      .def_readwrite("min_eigenvalue_mm", &VisibilityResult::minEigenvalueMm)
+      .def_readwrite("backend_name", &VisibilityResult::backendName)
+      .def("to_json",
+           [](const VisibilityResult& value) { return value.ToJson().dump(); });
+
+  py::class_<VisibilityFilterReport>(m, "VisibilityFilterReport")
+      .def(py::init<>())
+      .def_readwrite("visible", &VisibilityFilterReport::visible)
+      .def_readwrite("rejected_reasons",
+                     &VisibilityFilterReport::rejectedReasons)
+      .def_readwrite("rejected_indices",
+                     &VisibilityFilterReport::rejectedIndices)
+      .def_readwrite("dispatch_log_json",
+                     &VisibilityFilterReport::dispatchLogJson)
+      .def("to_json", [](const VisibilityFilterReport& value) {
+        return value.ToJson().dump();
+      });
+
+  py::class_<TrackerVisibilityChecker>(m, "TrackerVisibilityChecker")
+      .def(py::init<const std::string&>(), py::arg("backend") = "cpu")
+      .def("is_pose_visible", &TrackerVisibilityChecker::isPoseVisible)
+      .def("filter_candidates", &TrackerVisibilityChecker::filterCandidates)
+      .def("filter_candidates_detailed",
+           &TrackerVisibilityChecker::filterCandidatesDetailed)
+      .def("add_camera", &TrackerVisibilityChecker::addCamera)
+      .def("set_backend", &TrackerVisibilityChecker::setBackend)
+      .def("use_configured_cameras",
+           &TrackerVisibilityChecker::useConfiguredCameras)
+      .def("set_tracker_extrinsic",
+           &TrackerVisibilityChecker::setTrackerExtrinsic)
+      .def("set_sensor_to_cage", &TrackerVisibilityChecker::setSensorToCage)
+      .def("set_cage_markers_are_local",
+           &TrackerVisibilityChecker::setCageMarkersAreLocal)
+      .def("set_required_cameras",
+           &TrackerVisibilityChecker::setRequiredCameras)
+      .def("set_n_min", &TrackerVisibilityChecker::setNMin)
+      .def("set_noncoplanarity_threshold",
+           &TrackerVisibilityChecker::setNoncoplanarityThreshold)
+      .def("set_marker_dropout_probability",
+           &TrackerVisibilityChecker::setMarkerDropoutProbability)
+      .def("backend_name", &TrackerVisibilityChecker::backendName)
+      .def("dispatch_log_json", &TrackerVisibilityChecker::dispatchLogJson)
+      .def("camera_count", &TrackerVisibilityChecker::cameraCount);
+
+  m.def("make_tracker_visibility_checker", &MakeTrackerVisibilityChecker,
+        py::arg("cell_json"), py::arg("fidelity_json"), py::arg("level"),
+        py::arg("backend") = "cpu");
+  m.def("make_fidelity_profile_json", &MakeFidelityProfileJson,
+        py::arg("fidelity_json"), py::arg("level"));
+
+  py::class_<JointSpec>(m, "JointSpec")
+      .def(py::init<>())
+      .def_readwrite("q_min_rad", &JointSpec::qMinRad)
+      .def_readwrite("q_max_rad", &JointSpec::qMaxRad)
+      .def_readwrite("dh_or_urdf_ref", &JointSpec::dhOrUrdfRef);
+
+  py::class_<DhParameters>(m, "DhParameters")
+      .def(py::init<>())
+      .def_readwrite("a_mm", &DhParameters::aMm)
+      .def_readwrite("alpha_rad", &DhParameters::alphaRad)
+      .def_readwrite("d_mm", &DhParameters::dMm)
+      .def_readwrite("theta_offset_rad", &DhParameters::thetaOffsetRad);
+
+  py::class_<ChainJoint>(m, "ChainJoint")
+      .def(py::init<>())
+      .def_readwrite("fixed_after", &ChainJoint::fixedAfter)
+      .def_readwrite("axis", &ChainJoint::axis)
+      .def_readwrite("offset", &ChainJoint::offset)
+      .def_readwrite("q_min", &ChainJoint::qMin)
+      .def_readwrite("q_max", &ChainJoint::qMax)
+      .def_readwrite("revolute", &ChainJoint::revolute);
+
+  py::class_<IkSettings>(m, "IkSettings")
+      .def(py::init<>())
+      .def_readwrite("tolerance_mm", &IkSettings::toleranceMm)
+      .def_readwrite("max_iterations", &IkSettings::maxIterations)
+      .def_readwrite("damping", &IkSettings::damping)
+      .def_readwrite("max_step_rad", &IkSettings::maxStepRad)
+      .def_readwrite("finite_difference_step",
+                     &IkSettings::finiteDifferenceStep);
+
+  py::class_<KinematicChain>(m, "KinematicChain")
+      .def(py::init<>())
+      .def("set_joints", &KinematicChain::setJoints)
+      .def("set_from_dh", &KinematicChain::setFromDH)
+      .def("set_joint_limits", &KinematicChain::setJointLimits)
+      .def("set_tool_transform", &KinematicChain::setToolTransform)
+      .def("set_ik_settings", &KinematicChain::setIkSettings)
+      .def_static("from_parsed_urdf_json", &ChainFromParsedUrdfJson)
+      .def_static("from_simulation_config",
+                  &KinematicChain::FromSimulationConfig)
+      .def("forward_kinematics", &KinematicChain::forwardKinematics)
+      .def("inverse_kinematics", &KinematicChain::inverseKinematics)
+      .def("within_limits", &KinematicChain::withinLimits)
+      .def("add_external_axis", &KinematicChain::addExternalAxis)
+      .def("external_axis_count", &KinematicChain::externalAxisCount)
+      .def("apply_external_axes", &KinematicChain::applyExternalAxes)
+      .def("dof", &KinematicChain::dof)
+      .def("to_json",
+           [](const KinematicChain& chain) { return chain.ToJson().dump(); });
 }

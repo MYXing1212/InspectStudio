@@ -131,6 +131,53 @@
     "source": "TODO_CONFIRM",
     "use_ideal_transform_in_simulation": true
   },
+  "simulation_assumptions": {
+    "_note": "T03 仿真假设值（非实测、非型号参数）：Tracker 外参/视场/相机安装/球笼变换当前未公开，全部由本块读取；正式字段保持 null/TODO_CONFIRM。实机迁移前必须用标定结果回填 tracker.* 与 ball_cage.t_sensor_cage，并删除对本块的依赖。",
+    "tracker": {
+      "t_world_tracker": {
+        "translation_mm": {"x": 0.0, "y": 0.0, "z": 0.0},
+        "rotation_quat": {"qx": 0.0, "qy": 0.0, "qz": 0.0, "qw": 1.0}
+      },
+      "n_min": 4,
+      "required_cameras": 2,
+      "noncoplanarity_threshold_mm": 1.0,
+      "marker_dropout_probability": {
+        "low": 0.0,
+        "mid": 0.02,
+        "high": 0.08
+      },
+      "cameras": [
+        {
+          "id": "sim_cam_left",
+          "attached_to_arm": false,
+          "fov_deg": 60.0,
+          "extrinsic": {
+            "translation_mm": {"x": 250.0, "y": 0.0, "z": 1500.0},
+            "rotation_quat": {"qx": 0.0, "qy": 1.0, "qz": 0.0, "qw": 0.0}
+          }
+        },
+        {
+          "id": "sim_cam_right",
+          "attached_to_arm": false,
+          "fov_deg": 60.0,
+          "extrinsic": {
+            "translation_mm": {"x": -250.0, "y": 0.0, "z": 1500.0},
+            "rotation_quat": {"qx": 0.0, "qy": 1.0, "qz": 0.0, "qw": 0.0}
+          }
+        }
+      ]
+    },
+    "ball_cage": {
+      "t_sensor_cage": {
+        "translation_mm": {"x": 0.0, "y": 0.0, "z": 0.0},
+        "rotation_quat": {"qx": 0.0, "qy": 0.0, "qz": 0.0, "qw": 1.0}
+      },
+      "marker_count": 8,
+      "radius_mm": 60.0,
+      "marker_diameter_mm": 8.0,
+      "id_prefix": "sim_marker"
+    }
+  },
   "_notes": {
     "seed": "架构 §9.7：默认 42（配置项）；所有随机采样经统一 RngFactory(seed)，保证确定性。",
     "ball_cage.n_min": "D3：4~6 且非共面（建议值，按实际型号回填，Q4/Q5）；最终生效值以 fidelity.json 的 tracker_n_min 为准。",

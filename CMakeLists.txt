@@ -37,7 +37,11 @@ pybind11_add_module(inspect_core
         cpp/bindings/bindings.cpp
         cpp/src/DetectionTarget.cpp
         cpp/src/ConfigLoader.cpp
-        cpp/src/ComputeBackend.cpp)
+        cpp/src/ComputeBackend.cpp
+        cpp/src/SensorModel.cpp
+        cpp/src/CoverageEvaluator.cpp
+        cpp/src/TrackerVisibilityChecker.cpp
+        cpp/src/KinematicChain.cpp)
 
 target_include_directories(inspect_core PRIVATE
         "${INSPECT_INCLUDE_DIR}"

@@ -82,6 +82,19 @@
       "coverage_tolerance": null
     }
   },
+  "simulation_assumptions": {
+    "_note": "T03 仿真假设值（非实测）：FIM/GDOP 门限、N_min、非共面阈值与概率可见性下限在正式字段回填前由本块读取；档位强度本身仍由 levels.* 控制。实机标定后必须回填 levels.*.tracker_n_min / noncoplanarity_threshold / coverage_tolerance。",
+    "visibility_quality": {
+      "fim_enabled": true,
+      "log_det_fim_min": 2.0,
+      "min_rank": 3,
+      "gdop_max": 100.0,
+      "probabilistic_visibility_min": 0.5
+    },
+    "tracker_n_min": 4,
+    "noncoplanarity_threshold_mm": 1.0,
+    "coverage_tolerance": 1e-6
+  },
   "_notes": {
     "default_level": "枚举 low | mid | high；架构 §9.9 默认 mid（配置项），CLI 用 --fidelity 覆盖。",
     "levels[].noise.enabled": "低档关闭噪声、中/高档开启，为 D7 的档位策略；具体 sigma 待确认。",
