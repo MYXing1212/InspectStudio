@@ -710,6 +710,27 @@ PYBIND11_MODULE(inspect_core, m) {
              SensorType::kMultiLineStructuredLight)
       .export_values();
 
+  // T06 P0-a1 ⑥: frame-width station semantics + V9-c1 structural check.
+  py::enum_<FrameWidthStation>(m, "FrameWidthStation")
+      .value("UNSPECIFIED", FrameWidthStation::kUnspecified)
+      .value("NOMINAL", FrameWidthStation::kNominal)
+      .value("MAX", FrameWidthStation::kMax)
+      .export_values();
+
+  py::class_<ImagingViolation>(m, "ImagingViolation")
+      .def(py::init<>())
+      .def_readwrite("field", &ImagingViolation::field)
+      .def_readwrite("problem", &ImagingViolation::problem)
+      .def_readwrite("value", &ImagingViolation::value)
+      .def_readwrite("bound", &ImagingViolation::bound)
+      .def_readwrite("message", &ImagingViolation::message)
+      .def("to_json", [](const ImagingViolation& v) { return v.ToJson().dump(); });
+
+  m.def("validate_frame_width_station", &imaging::ValidateFrameWidthStation,
+        py::arg("area_station"), py::arg("multiline_station"),
+        "V9-c1: report a violation for each device whose frame width has no "
+        "station-semantics declaration.");
+
   py::class_<Measurability>(m, "Measurability")
       .def(py::init<>())
       .def_readwrite("measurable", &Measurability::measurable)
@@ -740,6 +761,7 @@ PYBIND11_MODULE(inspect_core, m) {
       .def_readwrite("frame_height_mm", &AreaSensorParams::frameHeightMm)
       .def_readwrite("grid_cols", &AreaSensorParams::gridCols)
       .def_readwrite("grid_rows", &AreaSensorParams::gridRows)
+      .def_readwrite("frame_width_station", &AreaSensorParams::frameWidthStation)
       .def_static("from_config", [](const std::string& text) {
         return MakeAreaSensorFromConfig(text)->params();
       });
@@ -762,6 +784,8 @@ PYBIND11_MODULE(inspect_core, m) {
       .def_readwrite("phase_steps", &MultiLineSensorParams::phaseSteps)
       .def_readwrite("footprint_cols", &MultiLineSensorParams::footprintCols)
       .def_readwrite("footprint_rows", &MultiLineSensorParams::footprintRows)
+      .def_readwrite("frame_width_station",
+                     &MultiLineSensorParams::frameWidthStation)
       .def_static("from_config", [](const std::string& text) {
         return MakeMultiLineSensorFromConfig(text)->params();
       });

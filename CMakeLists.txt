@@ -39,6 +39,7 @@ pybind11_add_module(inspect_core
         cpp/src/ConfigLoader.cpp
         cpp/src/ComputeBackend.cpp
         cpp/src/SensorModel.cpp
+        cpp/src/Imaging.cpp
         cpp/src/CoverageEvaluator.cpp
         cpp/src/TrackerVisibilityChecker.cpp
         cpp/src/KinematicChain.cpp

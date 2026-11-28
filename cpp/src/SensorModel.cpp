@@ -42,6 +42,33 @@ double ApplyFidelity(double quality, const FidelityProfile& fp,
   return detail::Clamp(result, 0.0, 1.0);
 }
 
+/// P0-a1 ⑥: read the frame-width station declaration from the device's own
+/// config block. It is a static semantic declaration, NOT a simulation
+/// assumption, so it is read only from `sensorNode` -- never from the
+/// assumption block (§1.6 "assumptions may compute, never judge"). Missing or
+/// unknown values resolve fail-closed to kUnspecified and are recorded so the
+/// V9-c1 check can report them. `log` may be null (silent resolution).
+inline FrameWidthStation ParseFrameWidthStation(const nlohmann::json& sensorNode,
+                                                ConfigResolutionLog* log,
+                                                const std::string& key) {
+  const nlohmann::json* value = detail::FindJsonPath(sensorNode, "frame_width_station");
+  FrameWidthStation station = FrameWidthStation::kUnspecified;
+  ValueSource source = ValueSource::kBuiltinDefault;
+  if (value != nullptr && value->is_string()) {
+    const std::string text = value->get<std::string>();
+    if (text == "nominal") station = FrameWidthStation::kNominal;
+    if (text == "max") station = FrameWidthStation::kMax;
+    source = ValueSource::kConfig;
+  }
+  // Stored as an integer ordinal so the warning renderer uses the standard
+  // `field '...' missing` sentence -- a custom message breaks the round-trip
+  // contract between the warnings and value_sources outlets (§10.3).
+  if (log != nullptr) {
+    log->RecordInt(key, source, static_cast<int>(station));
+  }
+  return station;
+}
+
 }  // namespace
 
 // ---------------------------------------------------------------------------
@@ -71,6 +98,8 @@ AreaSensorParams AreaSensorParams::FromConfig(
   params.frameHeightMm = num("frame_height_mm", 190.0);
   params.gridCols = integer("footprint_grid_cols", 21);
   params.gridRows = integer("footprint_grid_rows", 12);
+  params.frameWidthStation = ParseFrameWidthStation(
+      sensorNode, log, "sensor.area.frame_width_station");
 
   INSPECT_CHECK(params.dofMaxMm > params.dofMinMm, ErrorCode::kConfigInvalid,
                 "area sensor dof_max_mm must exceed dof_min_mm");
@@ -110,6 +139,8 @@ MultiLineSensorParams MultiLineSensorParams::FromConfig(
   params.phaseSteps = integer("phase_steps", 4);
   params.footprintCols = integer("footprint_grid_cols", 25);
   params.footprintRows = integer("footprint_grid_rows", 25);
+  params.frameWidthStation = ParseFrameWidthStation(
+      sensorNode, log, "sensor.multiline.frame_width_station");
 
   INSPECT_CHECK(params.lineCount >= 2, ErrorCode::kConfigInvalid,
                 "multi-line sensor line_count must be at least 2");
@@ -237,11 +268,15 @@ Measurability MultiLineStructuredLightSensor::isMeasurable(
     return {false, 0.0, "out_of_dof"};
   }
 
+  // P0-a1 ①: the lateral `|x| > halfWidth` test was a dead branch. The fan
+  // clamp below is strictly tighter (half fan angle <= 17.5125 deg => |x| <=
+  // 0.3154*d < 0.5*d), so that comparison could never fire; its only effect
+  // was to make frame_width_mm look like a live criterion. Removed together
+  // with the now-unused halfWidth. The `|y|` branch is LIVE and is kept as-is
+  // (its 1.61x over-width is E13, fixed in a separate P0-a2' commit).
   const double scale = depth / params_.workingDistanceMm;
-  const double halfWidth = 0.5 * params_.frameWidthMm * scale;
   const double halfHeight = 0.5 * params_.frameHeightMm * scale;
-  if (std::abs(p_sensor.x()) > halfWidth ||
-      std::abs(p_sensor.y()) > halfHeight) {
+  if (std::abs(p_sensor.y()) > halfHeight) {
     return {false, 0.0, "out_of_fov"};
   }
 
@@ -260,8 +295,13 @@ Measurability MultiLineStructuredLightSensor::isMeasurable(
   const double centred = azimuth - phaseShift + 0.5 * (params_.lineCount - 1) * spacing;
   const double lineIndex = centred / spacing;
   const double nearest = std::round(lineIndex);
+  // P0-a1 ①: this clamp is the real fan boundary. A point outside the fan
+  // cannot be rescued by moving half a line spacing, so the reason must be
+  // out_of_fov -- not between_lines (which would route diagnosis into the
+  // "nudge slightly" branch). The acceptance set is UNCHANGED: only reason
+  // strings change, never `measurable`/`quality`.
   if (nearest < 0.0 || nearest > static_cast<double>(params_.lineCount - 1)) {
-    return {false, 0.0, "between_lines"};
+    return {false, 0.0, "out_of_fov"};
   }
   const double offsetDeg = std::abs(lineIndex - nearest) * spacing;
   if (offsetDeg > halfStripeDeg) return {false, 0.0, "between_lines"};

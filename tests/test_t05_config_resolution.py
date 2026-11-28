@@ -128,7 +128,7 @@ def fallback_keys(sources: dict) -> set:
     """The keys a warning line can come from: the value came from nowhere.
 
     ``source`` is the right column, not ``origin``. The two are orthogonal: the
-    complete configuration has 52 rows with ``origin == "cpp"`` and *zero*
+    complete configuration has 54 rows with ``origin == "cpp"`` and *zero*
     warnings, so an ``origin``-based criterion is only accidentally true on a
     fixture where every field fell back -- it would go red on any other config.
     """
@@ -252,7 +252,7 @@ def test_the_two_outlets_describe_the_same_fields():
     """``config_warnings`` and the ``builtin_default`` rows of ``value_sources``.
 
     Set equality rather than equal counts on purpose: equal counts is blind to a
-    swap -- dropping one field and adding another keeps the total at 38 while
+    swap -- dropping one field and adding another keeps the total at 40 while
     silently deleting a device's provenance, which is the failure this whole
     change exists to prevent.
     """
@@ -263,7 +263,10 @@ def test_the_two_outlets_describe_the_same_fields():
     warnings = resolved["config_warnings"]
     sources = resolved["value_sources"]
 
-    assert len(warnings) == 38
+    # 38 -> 40: P0-a1 ⑥ added one frame_width_station key per device (§10.5).
+    # This constant is not "the correct count" -- it forces a look at the key
+    # table whenever the parsed key set changes.
+    assert len(warnings) == 40
     assert extract_paths(warnings) == fallback_keys(sources)
     # On this fixture every field fell back, so the criterion collapses to "all
     # of them". Stated so a reader can see the whole row set is involved.
@@ -302,10 +305,10 @@ def test_a_complete_configuration_keeps_the_outlets_consistent():
     assert extract_paths(resolved["config_warnings"]) == fallback_keys(
         resolved["value_sources"]
     ) == set()
-    # The 52 rows are all cpp and all accounted for by the config -- which is
-    # exactly why `origin` cannot be the criterion.
+    # The 54 rows are all cpp and all accounted for by the config -- which is
+    # exactly why `origin` cannot be the criterion. (52 before P0-a1 ⑥.)
     assert {row["origin"] for row in resolved["value_sources"].values()} == {"cpp"}
-    assert len(resolved["value_sources"]) == 52
+    assert len(resolved["value_sources"]) == 54
 
 
 def test_every_warning_names_its_device_with_exactly_one_bracket():
@@ -437,14 +440,17 @@ def test_the_cli_path_resolves_fidelity_once_instead_of_twice(tmp_path):
     before_total, before_counts, before_lines = probe(tmp_path, "before")
     after_total, after_counts, after_lines = probe(tmp_path, "after")
 
-    assert before_total == 41, before_counts
-    assert after_total == 38, after_counts
+    # P0-a1 ⑥ added one frame_width_station key per device: 41->43, 38->40,
+    # sensor_area 11->12, sensor_multiline 14->15. The delta between before and
+    # after is still exactly the three re-resolved fidelity fields.
+    assert before_total == 43, before_counts
+    assert after_total == 40, after_counts
     assert before_counts["checker"] - after_counts["checker"] == 3
     # The sensor groups and the fidelity group are untouched: the delta is the
     # duplicate parse and nothing else.
     assert after_counts["fidelity"] == before_counts["fidelity"] == 3
-    assert after_counts["sensor_area"] == before_counts["sensor_area"] == 11
-    assert after_counts["sensor_multiline"] == before_counts["sensor_multiline"] == 14
+    assert after_counts["sensor_area"] == before_counts["sensor_area"] == 12
+    assert after_counts["sensor_multiline"] == before_counts["sensor_multiline"] == 15
 
     def fidelity_lines(lines):
         return [line for line in lines if any(field in line for field in FIDELITY_FIELDS)]
@@ -1039,7 +1045,7 @@ def test_the_documented_extra_table_covers_the_rest_of_a_full_config():
 
     That difference is the only observable distinction between the two phenomena,
     so the table cannot be allowed to drift from the one set difference that shows
-    it: 52 keys minus 38 keys.
+    it: 54 keys minus 40 keys (52 and 38 before P0-a1 ⑥).
     """
     body = _doc_section("### 10.5", "### 10.6")
     parts = body.split(DOC_EXTRA_CAPTION)

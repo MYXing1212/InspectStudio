@@ -12,6 +12,7 @@
 #define INSPECT_SENSOR_MODEL_H_
 
 #include "inspect/ConfigResolution.h"
+#include "inspect/Imaging.h"
 #include "inspect/Types.h"
 
 #include <algorithm>
@@ -220,6 +221,8 @@ struct AreaSensorParams {
   double frameHeightMm = 0.0;
   int gridCols = 0;
   int gridRows = 0;
+  /// P0-a1 ⑥: station semantics of frame_width_mm (nominal for area).
+  FrameWidthStation frameWidthStation = FrameWidthStation::kUnspecified;
 
   /// Reads home config first, then simulation_assumptions, then uses a
   /// documented fallback. Every field is recorded in `log` (nullptr = resolve
@@ -244,6 +247,8 @@ struct MultiLineSensorParams {
   int phaseSteps = 1;
   int footprintCols = 0;
   int footprintRows = 0;
+  /// P0-a1 ⑥: station semantics of frame_width_mm (max for multi-line).
+  FrameWidthStation frameWidthStation = FrameWidthStation::kUnspecified;
 
   static MultiLineSensorParams FromConfig(const nlohmann::json& sensorNode,
                                           const nlohmann::json& assumptionNode,
