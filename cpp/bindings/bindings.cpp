@@ -1156,6 +1156,10 @@ PYBIND11_MODULE(inspect_core, m) {
              out["sample_pass_queries"] = timing.samplePassQueries;
              out["validate_pass_queries"] = timing.validatePassQueries;
              out["rrt_segments"] = timing.rrtSegments;
+             // Design 03 §3 rule 10: produced-but-rejected paths are counted
+             // here, never in rrt_segments (which must stay the evidence that a
+             // segment was really replaced).
+             out["rrt_paths_produced"] = timing.rrtPathsProduced;
              out["rrt_iterations"] = timing.rrtIterations;
              return out;
            },

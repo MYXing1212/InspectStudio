@@ -120,8 +120,16 @@ struct PlanTiming {
   std::array<int, 3> queriesByMode = {0, 0, 0};  // indexed by CollisionMode
   int samplePassQueries = 0;       // queries issued during the sampling pass
   int validatePassQueries = 0;     // queries issued during terminal validation
-  int rrtSegments = 0;             // L3 fallback segments (filled by T04-2b)
-  int rrtIterations = 0;           // total RRT iterations (filled by T04-2b)
+  /// Segments the L3 fallback actually REPLACED (design 03 §3 rule 10). This is
+  /// the evidence that the fallback ran, so a produced-but-rejected path must
+  /// never be counted here.
+  int rrtSegments = 0;
+  /// Paths the search produced, before terminal validation (rule 10). Together
+  /// with `rrtSegments` it separates "produced but rejected" from "produced and
+  /// used" -- the case that made `rrtSegments` lie in T04-2b.
+  int rrtPathsProduced = 0;
+  /// Total RRT iterations, accumulated over every attempt of every segment.
+  int rrtIterations = 0;
 };
 
 // ---------------------------------------------------------------------------
@@ -495,7 +503,7 @@ class Planner {
   /// axis draw would perturb.
   std::vector<ExtendedConfig> PlanRrtConnectExtended(
       const ExtendedConfig& start, const ExtendedConfig& goal,
-      std::uint32_t seed, int* iterations) const;
+      std::uint32_t seed, int* iterations, int maxIterations) const;
 
   std::vector<ExtendedConfig> ShortcutExtendedPath(
       const std::vector<ExtendedConfig>& path, std::uint32_t seed) const;
@@ -518,11 +526,18 @@ class Planner {
   /// Deterministic bidirectional RRT-Connect in joint space. Returns the full
   /// path [qStart .. qGoal] on success, or an empty vector when the iteration
   /// budget is exhausted (caller turns that into an explicit failure, never a
-  /// fabricated success). `iterations` accumulates the outer-loop iterations
-  /// actually performed. Randomness comes only from `seed`; sampling stays
-  /// inside the joint limits by construction.
+  /// fabricated success). `maxIterations` is the budget for THIS attempt
+  /// (`rrtMaxIterations` is the per-segment total, see the retry loop in
+  /// plan()); `iterations` accumulates the outer-loop iterations actually
+  /// performed. Randomness comes only from `seed`; sampling stays inside the
+  /// joint limits by construction.
+  ///
+  /// Both roots must already be known collision free: a colliding endpoint makes
+  /// the segment infeasible by construction, and the caller checks that before
+  /// spending any budget (design 03 §3 rules 9/10).
   std::vector<VecXd> PlanRrtConnect(const VecXd& qStart, const VecXd& qGoal,
-                                    std::uint32_t seed, int* iterations) const;
+                                    std::uint32_t seed, int* iterations,
+                                    int maxIterations) const;
 
   /// Deterministic shortcut smoothing over an already-valid path: repeatedly
   /// replace a sub-path [i..j] with the direct edge i->j when that edge is

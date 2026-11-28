@@ -53,6 +53,12 @@ constexpr double kIkOrientationToleranceRad = 1e-3;
 /// robot: it is only a different basin for the damped least-squares solver.
 constexpr double kFallbackSeedValues[6] = {0.3, -0.3, 0.3, 0.0, 0.3, 0.0};
 
+/// Per-attempt seed salt for the L3 fallback retry loop (design 03 §3 rule 10).
+/// Attempt 0 keeps the segment seed untouched, so a first-attempt success is
+/// bit-identical to T04-2b; every later attempt gets an independent, still
+/// deterministic random stream.
+constexpr std::uint32_t kRrtAttemptSalt = 0x9e3779b9u;
+
 std::string FormatCollisionProbe(double t, const CollisionHit& hit) {
   std::ostringstream out;
   out << std::fixed << std::setprecision(6);
@@ -1099,7 +1105,8 @@ bool Planner::ValidateJointPath(const std::vector<VecXd>& path,
 std::vector<VecXd> Planner::PlanRrtConnect(const VecXd& qStart,
                                            const VecXd& qGoal,
                                            std::uint32_t seed,
-                                           int* iterations) const {
+                                           int* iterations,
+                                           int maxIterations) const {
   std::vector<VecXd> result;
   const std::size_t dof = chain_.dof();
   if (dof == 0 || qStart.size() != qGoal.size() ||
@@ -1193,6 +1200,15 @@ std::vector<VecXd> Planner::PlanRrtConnect(const VecXd& qStart,
     const int initial = nearest(tree, qTarget);
     if (JointInfinityNorm(tree[static_cast<std::size_t>(initial)].q, qTarget) <=
         settings_.rrtConnectTolRad) {
+      // Design 03 §3 rule 9: this early return also puts an edge into the final
+      // path, so it has to be collision checked like every other one. Skipping
+      // it means the whole segment dies at terminal validation while the budget
+      // is barely used.
+      if (!StraightLineCollisionFree(
+              tree[static_cast<std::size_t>(initial)].q, qTarget,
+              settings_.sampleMode, PassKind::kSample)) {
+        return -1;
+      }
       return initial;
     }
     while (true) {
@@ -1205,7 +1221,9 @@ std::vector<VecXd> Planner::PlanRrtConnect(const VecXd& qStart,
     }
   };
 
-  const int budget = std::max(0, settings_.rrtMaxIterations);
+  // Budget for THIS attempt. The per-segment total is enforced by the retry loop
+  // in plan() (design 03 §3 rule 10), which hands out the remaining budget.
+  const int budget = std::max(0, maxIterations);
   for (int iteration = 0; iteration < budget; ++iteration) {
     if (iterations != nullptr) ++(*iterations);
 
@@ -1302,7 +1320,7 @@ std::vector<VecXd> Planner::ShortcutPath(const std::vector<VecXd>& path,
 
 std::vector<Planner::ExtendedConfig> Planner::PlanRrtConnectExtended(
     const ExtendedConfig& start, const ExtendedConfig& goal,
-    std::uint32_t seed, int* iterations) const {
+    std::uint32_t seed, int* iterations, int maxIterations) const {
   std::vector<ExtendedConfig> result;
   const std::size_t dof = chain_.dof();
   if (dof == 0 || start.q.size() != goal.q.size() ||
@@ -1458,6 +1476,12 @@ std::vector<Planner::ExtendedConfig> Planner::PlanRrtConnectExtended(
     const int initial = nearest(tree, zTarget);
     if (distance(tree[static_cast<std::size_t>(initial)].z, zTarget) <=
         settings_.rrtConnectTolRad) {
+      // Same rule 9 obligation as in the joint-space RRT: the edge implied by
+      // the connect-tolerance early return enters the final path, so it is
+      // checked before being used.
+      if (!edgeFree(tree[static_cast<std::size_t>(initial)].z, zTarget)) {
+        return -1;
+      }
       return initial;
     }
     while (true) {
@@ -1470,7 +1494,7 @@ std::vector<Planner::ExtendedConfig> Planner::PlanRrtConnectExtended(
     }
   };
 
-  const int budget = std::max(0, settings_.rrtMaxIterations);
+  const int budget = std::max(0, maxIterations);
   for (int iteration = 0; iteration < budget; ++iteration) {
     if (iterations != nullptr) ++(*iterations);
 
@@ -2012,30 +2036,82 @@ Trajectory Planner::plan(const std::vector<DetectionTarget>& targets,
 
       if (!check.collisionFree && settings_.enableRrtFallback &&
           settings_.rrtMaxIterations > 0) {
-        int iterations = 0;
         // Per-segment derived seed: changing one segment must not perturb the
-        // random stream of the others (design 03 §3 item 7).
+        // random stream of the others (design 03 §3 item 7). Retry attempt 0 uses
+        // this seed verbatim, so a first-attempt success is bit-identical to
+        // T04-2b.
         const std::uint32_t subSeed =
             settings_.seed ^
             (static_cast<std::uint32_t>(i - 1) * 2654435761u);
-        std::vector<ExtendedConfig> rrtPath =
-            sameAxisValues
-                ? toExtended(PlanRrtConnect(qFrom, qTo, subSeed, &iterations))
-                : PlanRrtConnectExtended(fromConfig, toConfig, subSeed,
-                                         &iterations);
-        timing_.rrtIterations += iterations;
+        const int budget = std::max(0, settings_.rrtMaxIterations);
+
+        // --- Endpoints first (design 03 §3 rule 9 / rule 10 prerequisite) ----
+        // The two segment endpoints are part of the path: a configuration that is
+        // already in collision cannot be the end of any collision-free path, so
+        // the search is infeasible by construction. One query proves it, whereas
+        // searching would burn the whole budget to "discover" it and then label
+        // the result `rrt_exhausted` -- which tells the user to raise the budget
+        // when the real next step is "this station configuration collides".
+        std::string endpointDiagnostic;
+        if (settings_.requireCollisionFree) {
+          const CollisionHit goalHit =
+              QueryConfiguration(toConfig.q, toConfig.axisValues,
+                                 settings_.validateMode, PassKind::kValidate);
+          ++collisionQueryCount;
+          if (goalHit.collided) {
+            endpointDiagnostic = "rrt_goal_in_collision@seg=" +
+                                 std::to_string(segIndex) + " " +
+                                 FormatCollisionProbe(1.0, goalHit);
+          } else {
+            const CollisionHit startHit =
+                QueryConfiguration(fromConfig.q, fromConfig.axisValues,
+                                   settings_.validateMode, PassKind::kValidate);
+            ++collisionQueryCount;
+            if (startHit.collided) {
+              endpointDiagnostic = "rrt_start_in_collision@seg=" +
+                                   std::to_string(segIndex) + " " +
+                                   FormatCollisionProbe(0.0, startHit);
+            }
+          }
+        }
 
         bool replaced = false;
-        if (!rrtPath.empty()) {
-          timing_.rrtSegments += 1;
+        int spent = 0;         // iterations actually consumed, across attempts
+        int attempts = 0;
+        int produced = 0;      // paths the search produced (before validation)
+        bool anyRejected = false;
+        bool shortcutRejectionReported = false;
+
+        // Rule 10: a path that fails terminal validation must NOT end the
+        // segment. Keep searching with the budget that is left, deriving a fresh
+        // sub-seed per attempt (a new random stream, same deterministic
+        // derivation), until either a path passes validation or the budget is
+        // genuinely exhausted.
+        while (endpointDiagnostic.empty() && !replaced && spent < budget) {
+          const std::uint32_t attemptSeed =
+              subSeed ^
+              (static_cast<std::uint32_t>(attempts) * kRrtAttemptSalt);
+          const int remaining = budget - spent;
+          int iterations = 0;
+          std::vector<ExtendedConfig> rrtPath =
+              sameAxisValues
+                  ? toExtended(PlanRrtConnect(qFrom, qTo, attemptSeed,
+                                              &iterations, remaining))
+                  : PlanRrtConnectExtended(fromConfig, toConfig, attemptSeed,
+                                           &iterations, remaining);
+          spent += iterations;
+          ++attempts;
+          if (iterations <= 0) break;   // no progress possible; do not spin
+          if (rrtPath.empty()) continue;  // this attempt used up its share
+          ++produced;
+
           std::vector<ExtendedConfig> chosenPath = rrtPath;
           bool validated = false;
           if (settings_.shortcutIterations > 0) {
-            const std::uint32_t shortcutSeed = subSeed ^ 0x9e3779b9u;
+            const std::uint32_t shortcutSeed = attemptSeed ^ 0x9e3779b9u;
             std::vector<ExtendedConfig> smoothed =
                 sameAxisValues
-                    ? toExtended(
-                          ShortcutPath(toJoint(rrtPath), shortcutSeed))
+                    ? toExtended(ShortcutPath(toJoint(rrtPath), shortcutSeed))
                     : ShortcutExtendedPath(rrtPath, shortcutSeed);
             if (smoothed.size() < rrtPath.size()) {
               const bool smoothedValid =
@@ -2048,16 +2124,22 @@ Trajectory Planner::plan(const std::vector<DetectionTarget>& targets,
               if (smoothedValid) {
                 chosenPath = std::move(smoothed);
                 validated = true;
-              } else {
+              } else if (!shortcutRejectionReported) {
                 // Smoothing failed precise re-validation: discard it, keep the
-                // pre-smoothing path (contract §3 item 6 -- a downgrade, so it
-                // is a warning, not a blocking diagnostic).
+                // pre-smoothing path (design 03 §3 item 6 -- a downgrade, so it
+                // is a warning, not a blocking diagnostic). Reported once per
+                // segment even if several attempts hit it.
                 trajectory.warnings.push_back(
                     "shortcut_rejected@seg=" + std::to_string(segIndex));
+                shortcutRejectionReported = true;
               }
             }
           }
           if (!validated) {
+            // Design 03 §3 rule 9: the whole path is re-checked at validateMode,
+            // including the bridge edge and the edges produced by the
+            // connect-tolerance early return. A rejection is not a verdict, it
+            // just means this attempt produced nothing usable.
             validated = sameAxisValues
                             ? ValidateJointPath(toJoint(chosenPath),
                                                 settings_.validateMode,
@@ -2066,77 +2148,108 @@ Trajectory Planner::plan(const std::vector<DetectionTarget>& targets,
                                                    settings_.validateMode,
                                                    PassKind::kValidate);
           }
-          if (validated) {
-            Pose previous = finalWaypoints.back().sensorPose;
-            const double inheritedCoverage =
-                finalWaypoints.back().cumulativeCoverage;
-            for (std::size_t k = 1; k + 1 < chosenPath.size(); ++k) {
-              Waypoint transition;
-              transition.q = chosenPath[k].q;
-              transition.externalAxisValues = chosenPath[k].axisValues;
-              transition.sensorPose =
-                  SensorPoseFor(chosenPath[k].q, chosenPath[k].axisValues);
-              transition.sourcePoseIndex = -1;
-              transition.isMeasurement = false;
-              transition.coverageGain = 0.0;
-              transition.cumulativeCoverage = inheritedCoverage;
-              transition.travelFromPrevMm =
-                  (transition.sensorPose.position - previous.position).norm();
-              previous = transition.sensorPose;
-              const int startWp = static_cast<int>(finalWaypoints.size()) - 1;
-              finalWaypoints.push_back(transition);
-              TrajectorySegment segment;
-              segment.startWaypoint = startWp;
-              segment.endWaypoint = startWp + 1;
-              segment.cartesianLengthMm = transition.travelFromPrevMm;
-              segment.maxJointSpanRad = JointInfinityNorm(
-                  finalWaypoints[static_cast<std::size_t>(startWp)].q,
-                  transition.q);
-              segment.collisionFree = true;
-              // Marked as part of an RRT-replaced segment so callers can prove
-              // the fallback actually ran (contract §5 item 1).
-              segment.requiresRrtFallback = true;
-              finalSegments.push_back(segment);
-            }
-            Waypoint goal = to;
-            goal.travelFromPrevMm =
-                (goal.sensorPose.position - previous.position).norm();
+          if (!validated) {
+            anyRejected = true;
+            continue;
+          }
+
+          Pose previous = finalWaypoints.back().sensorPose;
+          const double inheritedCoverage =
+              finalWaypoints.back().cumulativeCoverage;
+          for (std::size_t k = 1; k + 1 < chosenPath.size(); ++k) {
+            Waypoint transition;
+            transition.q = chosenPath[k].q;
+            transition.externalAxisValues = chosenPath[k].axisValues;
+            transition.sensorPose =
+                SensorPoseFor(chosenPath[k].q, chosenPath[k].axisValues);
+            transition.sourcePoseIndex = -1;
+            transition.isMeasurement = false;
+            transition.coverageGain = 0.0;
+            transition.cumulativeCoverage = inheritedCoverage;
+            transition.travelFromPrevMm =
+                (transition.sensorPose.position - previous.position).norm();
+            previous = transition.sensorPose;
             const int startWp = static_cast<int>(finalWaypoints.size()) - 1;
-            finalWaypoints.push_back(goal);
+            finalWaypoints.push_back(transition);
             TrajectorySegment segment;
             segment.startWaypoint = startWp;
             segment.endWaypoint = startWp + 1;
-            segment.cartesianLengthMm = goal.travelFromPrevMm;
+            segment.cartesianLengthMm = transition.travelFromPrevMm;
             segment.maxJointSpanRad = JointInfinityNorm(
-                finalWaypoints[static_cast<std::size_t>(startWp)].q, goal.q);
+                finalWaypoints[static_cast<std::size_t>(startWp)].q,
+                transition.q);
             segment.collisionFree = true;
+            // Marked as part of an RRT-replaced segment so callers can prove
+            // the fallback actually ran (contract §5 item 1).
             segment.requiresRrtFallback = true;
             finalSegments.push_back(segment);
-            replaced = true;
           }
-        }
-
-        if (!replaced) {
-          // RRT exhausted its budget (or produced no precise-valid path): record
-          // an explicit failure. Never return an unvalidated "success".
+          Waypoint goal = to;
+          goal.travelFromPrevMm =
+              (goal.sensorPose.position - previous.position).norm();
           const int startWp = static_cast<int>(finalWaypoints.size()) - 1;
-          finalWaypoints.push_back(to);
+          finalWaypoints.push_back(goal);
           TrajectorySegment segment;
           segment.startWaypoint = startWp;
           segment.endWaypoint = startWp + 1;
-          segment.cartesianLengthMm = to.travelFromPrevMm;
-          segment.maxJointSpanRad = JointInfinityNorm(from.q, to.q);
-          segment.collisionFree = false;
+          segment.cartesianLengthMm = goal.travelFromPrevMm;
+          segment.maxJointSpanRad = JointInfinityNorm(
+              finalWaypoints[static_cast<std::size_t>(startWp)].q, goal.q);
+          segment.collisionFree = true;
           segment.requiresRrtFallback = true;
-          segment.diagnostics = check.diagnostics;
-          segment.diagnostics.push_back(
-              "rrt_exhausted@seg=" + std::to_string(segIndex));
           finalSegments.push_back(segment);
-          allSegmentsFree = false;
-          ++blockedSegments;
+          replaced = true;
         }
+
+        timing_.rrtIterations += spent;
+        timing_.rrtPathsProduced += produced;
+        // Design 03 §3 rule 10: `rrtSegments` is the evidence that the fallback
+        // really replaced a segment, so it counts SUCCESSFUL replacements only --
+        // never "produced a path".
+        if (replaced) {
+          timing_.rrtSegments += 1;
+          continue;
+        }
+
+        // --- Explicit failure. Never return an unvalidated "success" --------
+        const int startWp = static_cast<int>(finalWaypoints.size()) - 1;
+        finalWaypoints.push_back(to);
+        TrajectorySegment segment;
+        segment.startWaypoint = startWp;
+        segment.endWaypoint = startWp + 1;
+        segment.cartesianLengthMm = to.travelFromPrevMm;
+        segment.maxJointSpanRad = JointInfinityNorm(from.q, to.q);
+        segment.collisionFree = false;
+        segment.requiresRrtFallback = true;
+        segment.diagnostics = check.diagnostics;
+        if (!endpointDiagnostic.empty()) {
+          // Provable infeasibility: the search was never started.
+          segment.diagnostics.push_back(endpointDiagnostic);
+        } else {
+          if (anyRejected) {
+            std::ostringstream rejected;
+            rejected << "rrt_path_rejected@seg=" << segIndex
+                     << " attempts=" << attempts
+                     << " paths_produced=" << produced
+                     << " iterations=" << spent;
+            segment.diagnostics.push_back(rejected.str());
+          }
+          // Design 03 §3 rule 10: `rrt_exhausted` may only be written when the
+          // iteration budget really was consumed. Writing it for a rejected path
+          // sends the user to raise the budget for the wrong reason.
+          if (spent >= budget) {
+            std::ostringstream exhausted;
+            exhausted << "rrt_exhausted@seg=" << segIndex
+                      << " iterations=" << spent << " budget=" << budget;
+            segment.diagnostics.push_back(exhausted.str());
+          }
+        }
+        finalSegments.push_back(segment);
+        allSegmentsFree = false;
+        ++blockedSegments;
         continue;
       }
+
 
       // Plain straight-line segment: free, or the fallback is off/unavailable.
       Waypoint goal = to;
