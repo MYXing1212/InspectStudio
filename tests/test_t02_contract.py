@@ -106,7 +106,9 @@ def test_build_info_reports_t02_and_cpu_default():
     info = core.build_info()
     assert "inspect_core 0.1.0" in info
     assert "cxxstd=17" in info
-    assert "stage=T02-core" in info
+    # The stage marker advances with the delivered kernel; T03 keeps the whole
+    # frozen T02 contract intact, so this test still verifies the build surface.
+    assert "stage=T03-core" in info
     assert core.version() == "0.1.0"
 
 

@@ -96,8 +96,10 @@ class TrackerVisibilityChecker {
     trackerExtrinsicOverride_ = transform;
     hasTrackerExtrinsicOverride_ = true;
   }
-  void setSensorToCage(const Isometry3d& transform) {
-    sensorToCage_ = transform;
+  /// transform is T_sensor_cage (cage -> sensor), applied after the candidate
+  /// sensor pose: world = sensorPose * T_sensor_cage * p_cage.
+  void setCageToSensor(const Isometry3d& transform) {
+    cageToSensor_ = transform;
   }
   void setCageMarkersAreLocal(bool local) noexcept { cageMarkersAreLocal_ = local; }
   void setRequiredCameras(int count) noexcept { requiredCameras_ = count; }
@@ -126,7 +128,7 @@ class TrackerVisibilityChecker {
 
   TrackerCameraVec cameras_;
   std::shared_ptr<ComputeBackend> backend_;
-  Isometry3d sensorToCage_ = Isometry3d::Identity();
+  Isometry3d cageToSensor_ = Isometry3d::Identity();
   Isometry3d trackerExtrinsicOverride_ = Isometry3d::Identity();
   bool hasTrackerExtrinsicOverride_ = false;
   bool cageMarkersAreLocal_ = true;

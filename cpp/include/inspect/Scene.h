@@ -64,8 +64,10 @@ struct RobotReference {
   }
 };
 
-/// Parametric ball-cage marker set. Positions are already transformed into
-/// world coordinates by the scene builder; ids are stable across runs.
+/// Parametric ball-cage marker set. Positions are expressed in the ball-cage
+/// local frame (sim/scene_builder.py `_marker_layout` emits cage-frame points);
+/// TrackerVisibilityChecker transforms them to world coordinates via
+/// sensorPose * T_sensor_cage. Ids are stable across runs.
 struct MarkerSet {
   Vec3Vec positions;
   StringVec ids;

@@ -55,7 +55,7 @@ std::string BuildInfo() {
   return "inspect_core " + Version() +
          " | cxxstd=" + std::to_string(INSPECT_CXX_STANDARD) +
          " | cuda=" + (INSPECT_USE_CUDA ? "ON" : "OFF") +
-         " | stage=T02-core";
+         " | stage=T03-core";
 }
 
 std::string ErrorCodeName(const InspectError& error) {
@@ -610,7 +610,7 @@ PYBIND11_MODULE(inspect_core, m) {
            &TrackerVisibilityChecker::useConfiguredCameras)
       .def("set_tracker_extrinsic",
            &TrackerVisibilityChecker::setTrackerExtrinsic)
-      .def("set_sensor_to_cage", &TrackerVisibilityChecker::setSensorToCage)
+      .def("set_cage_to_sensor", &TrackerVisibilityChecker::setCageToSensor)
       .def("set_cage_markers_are_local",
            &TrackerVisibilityChecker::setCageMarkersAreLocal)
       .def("set_required_cameras",

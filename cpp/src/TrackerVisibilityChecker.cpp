@@ -201,8 +201,8 @@ VisibilityResult TrackerVisibilityChecker::isPoseVisible(
   // Ball-cage markers are rigidly mounted on the scanner: apply the candidate
   // sensor pose and the configured T_sensor_cage (architecture §9.1).
   const Isometry3d cageTransform =
-      cageMarkersAreLocal_ ? sensorPose.ToIsometry() * sensorToCage_
-                           : sensorToCage_;
+      cageMarkersAreLocal_ ? sensorPose.ToIsometry() * cageToSensor_
+                           : cageToSensor_;
   Vec3Vec worldMarkers;
   worldMarkers.reserve(cageMarkers.size());
   for (const Vec3& marker : cageMarkers) {
@@ -509,7 +509,7 @@ std::unique_ptr<TrackerVisibilityChecker> MakeTrackerVisibilityChecker(
 
   checker->setTrackerExtrinsic(ReadTransform(sim, "tracker.t_world_tracker",
                                               &warnings));
-  checker->setSensorToCage(
+  checker->setCageToSensor(
       ReadTransform(sim, "ball_cage.t_sensor_cage", &warnings));
   checker->setRequiredCameras(detail::IntWithFallback(
       sim, nlohmann::json::object(), "tracker.required_cameras", 2, &warnings,
