@@ -436,6 +436,15 @@ def test_blocked_straight_line_fails_explicitly():
         assert len(blocked_entries) == 1, list(segment.diagnostics)
         assert len(bisected) == 1, list(segment.diagnostics)
         if truncated:
+            # At most one truncation EXISTS today (one `CheckExtendedSegment`
+            # call computes one `SamplePlan`, and the repair path re-assigns
+            # `check` wholesale rather than appending), and the other three
+            # assertions here would all pass with TWO of them. That "at most one"
+            # is a property of the implementation, not a fact anyone asserted --
+            # and this round's whole lesson is that those two drift apart. Hence
+            # the count, inside this branch: this fixture legitimately carries
+            # none (default step), so equality belongs where one is observed.
+            assert len(truncated) == 1, list(segment.diagnostics)
             # Truncation describes the RESOLUTION, not the verdict: it applies to
             # free segments too, so it is written before any verdict and
             # therefore sits at the front. Pinning that order is what stops a
@@ -660,7 +669,13 @@ def test_an_unreachable_station_is_reported_and_dropped():
     # adopted before the drop was known) while its own cumulative curve ended at
     # 0.5 -- a self-contradiction with no warning pointing at it. See the
     # coverage-retraction commit (`cause=station_dropped`).
-    assert trajectory.global_coverage < 1.0
+    # 0.5 exactly: two stations of equal gain, one dropped, so the retraction is
+    # `1.0 * alive/total`. Pinned rather than bounded by `< 1.0` because the
+    # comment at the shortfall guard below quotes this value as the fixture that
+    # proves "estimate below target but not proven => no `coverage_shortfall`".
+    # A comment that quotes a number the test does not assert is the exact
+    # drift this round is cleaning out.
+    assert trajectory.global_coverage == pytest.approx(0.5, abs=1e-12)
     retracted = [warning for warning in trajectory.warnings
                  if warning.startswith("coverage_unverified")]
     assert len(retracted) == 1, list(trajectory.warnings)
@@ -672,6 +687,13 @@ def test_an_unreachable_station_is_reported_and_dropped():
     # `dropped` vs `executed` is the arithmetic, not a sentence to reconstruct.
     assert "dropped=1" in retracted[0], retracted[0]
     assert "executed=1" in retracted[0], retracted[0]
+    # A retracted figure is an ESTIMATE, and an estimate is not a verdict. This
+    # fixture sits at 0.5 against a target of 1.0, so a naive `if (!coverageOk)`
+    # shortfall guard would announce "proven insufficient" here on the strength
+    # of a number nobody proved. The `coverageProven &&` on that guard is what
+    # keeps it silent; see the comment there.
+    assert not any(warning.startswith("coverage_shortfall")
+                   for warning in trajectory.warnings), list(trajectory.warnings)
     # The invariant that holds everywhere else must hold HERE too. It only can
     # if the cumulative curve is normalised by the gain that actually executed:
     # dividing by the selected total caps the curve at 0.5 * global_coverage.

@@ -2211,6 +2211,14 @@ Trajectory Planner::plan(const std::vector<DetectionTarget>& targets,
     // is an ESTIMATE and is labelled as one: assuming removed gain maps linearly
     // to removed coverage is the simplest defensible reading, and the true value
     // is unknowable without re-evaluating the coverage of the executed set.
+    // The linear reading errs in BOTH directions, so this number is neither a
+    // lower nor an upper bound: a dropped high-gain station whose points were
+    // also witnessed by a surviving station barely moves true coverage (the
+    // estimate UNDER-shoots), while dropping the only witness for its points
+    // removes more than its gain share (the estimate OVER-shoots). Do not let a
+    // caller bracket `valid` with it -- it is diagnosis, and the only reason it
+    // is not left at the report's value is that the trajectory would otherwise
+    // contradict its own cumulative curve.
     // Behaviour change, and the reason for the pre-pass: without it the number
     // stayed at the report's value while the emitted cumulative curve ended
     // lower, i.e. the trajectory contradicted itself and said nothing.
@@ -2254,8 +2262,8 @@ Trajectory Planner::plan(const std::vector<DetectionTarget>& targets,
         << " global_coverage=" << trajectory.globalCoverage
         << " dropped=" << droppedStations
         << " executed=" << executedStations
-        << " (an estimate over the stations that actually ran; it cannot be "
-           "used to claim valid)";
+        << " (an estimate over the stations that actually ran; it may "
+           "over- or under-estimate, so it cannot be used to claim valid)";
     trajectory.warnings.push_back(out.str());
   }
 
@@ -2938,6 +2946,20 @@ Trajectory Planner::plan(const std::vector<DetectionTarget>& targets,
         "valid is forced false");
   }
 
+  // --- An estimate is never a verdict (STRUCTURAL) -------------------------
+  // `coverageProven` is written twice below -- once inside `coverageOk`, once
+  // on the shortfall guard -- and both are load-bearing:
+  //   * drop it from `coverageOk` and an ESTIMATED `global_coverage` that
+  //     happens to clear `target_coverage` rescues `valid`, which is the one
+  //     thing `coverage_unverified` exists to prevent;
+  //   * drop it from the guard and an estimate BELOW target gets reported as
+  //     `coverage_shortfall`, i.e. as "proven insufficient" -- a proof nobody
+  //     holds.
+  // Neither half is enforced by the type system or by a single call site, so a
+  // rewrite that loses one `&&` silently promotes an estimate to a judgement.
+  // The dropped-station fixture pins the second half: it sits at 0.5 with
+  // target 1.0 and must NOT emit `coverage_shortfall`
+  // (`test_an_unreachable_station_is_reported_and_dropped`).
   const bool coverageOk =
       coverageProven &&
       (trajectory.globalCoverage + 1e-12 >= settings_.targetCoverage);
