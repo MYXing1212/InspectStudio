@@ -168,9 +168,9 @@ def scene_with(markers: core.MarkerSet, occluder: bool = False) -> core.Scene:
 # ---------------------------------------------------------------------------
 def test_t03_surface_present_without_t04_t05_business_logic():
     assert "T03 kernel" in core.t03_info()
-    # 后续每个任务交付的符号应从这里移出，改由对应任务的测试文件负责；
-    # 本闸门只表达"尚未交付的能力不得提前存在"。
-    for forbidden in ("Planner", "Visualizer", "Trajectory"):
+    # T04-2a 已合法交付 Planner 与 Trajectory，故从本闸门移出；
+    # 闸门只表达"尚未交付的能力不得提前存在"，当前未交付的只剩 T05 的 Visualizer。
+    for forbidden in ("Visualizer",):
         assert not hasattr(core, forbidden), f"{forbidden} belongs to T04/T05"
 
 
