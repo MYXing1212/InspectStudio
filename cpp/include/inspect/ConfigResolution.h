@@ -58,6 +58,17 @@ inline const char* ValueSourceName(ValueSource source) noexcept {
   return "builtin_default";
 }
 
+/// Producer tag for every row this header emits.
+///
+/// There are two producers of configuration provenance: this log (the kernel's
+/// field resolution) and `python/inspect_studio/scenario.py` (its two scene
+/// assumptions). They are counted separately -- adding them together would
+/// compare two different things -- so each row says which one produced it, and
+/// the literal is written here once. A per-row literal in the resolvers would be
+/// wrong the first time someone forgot one, and the resulting set mismatch would
+/// point at an unrelated scenario.
+inline constexpr const char* kConfigOriginCpp = "cpp";
+
 /// Device namespaces a key may be prefixed with.
 ///
 /// The namespace is a closed set rather than "everything before the first dot"
@@ -190,10 +201,15 @@ class ConfigResolutionLog {
   }
 
   /// Structured counterpart of Warnings(), rendered from the same records.
+  ///
+  /// Every row carries its producer (`origin`) so a caller can compare like with
+  /// like: the warnings describe exactly the `origin == "cpp"` rows, never the
+  /// Python-side scene assumptions that share the same dictionary.
   nlohmann::json ValueSourcesJson() const {
     nlohmann::json out = nlohmann::json::object();
     for (const ResolvedValue& field : fields_) {
       out[field.key] = {{"source", ValueSourceName(field.source)},
+                        {"origin", kConfigOriginCpp},
                         {"value", field.ValueJson()}};
     }
     return out;

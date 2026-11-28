@@ -408,7 +408,12 @@ def test_scenario_geometry_matches_the_contract():
     assert dataset["cameras"][0]["id"].startswith("sim_cam")
     assert scenario.profile_payload["tracker_n_min"] == 4
     # Tracker cameras come from the explicitly labelled simulation block.
-    assert scenario.value_sources["tracker.cameras"] == "simulation_assumptions"
+    # The row also carries its producer: these two scene assumptions are the
+    # Python side's own, not the kernel's, and the two are counted separately.
+    assert scenario.value_sources["tracker.cameras"] == {
+        "source": "simulation_assumptions",
+        "origin": "python",
+    }
 
 
 def test_fidelity_profile_follows_the_requested_tier():

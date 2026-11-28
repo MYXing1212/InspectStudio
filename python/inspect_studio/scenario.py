@@ -604,8 +604,12 @@ class Scenario:
         candidate_joint_angles: Joint-space lattice, clamped to the limits.
         candidate_poses: Cartesian poses via forward kinematics of the lattice.
         dataset: JSON-serialisable mirror used by the report and the visualizer.
-        value_sources: ``{field: source}`` for every value that fell back to the
-            ``simulation_assumptions`` block.
+        value_sources: ``{key: {"source": ..., "origin": ..., "value": ...}}``
+            for provenance the kernel or this module resolved. Rows whose
+            ``origin`` is ``"cpp"`` come from the kernel's config resolution and
+            are the ones the config warnings describe; rows whose ``origin`` is
+            ``"python"`` are this module's own scene assumptions. The two are
+            counted separately and must not be added together.
     """
 
     config: LoadedConfig
@@ -619,7 +623,7 @@ class Scenario:
     candidate_joint_angles: List[List[float]]
     candidate_poses: List[core.Pose]
     dataset: Dict[str, Any] = field(default_factory=dict)
-    value_sources: Dict[str, str] = field(default_factory=dict)
+    value_sources: Dict[str, Dict[str, Any]] = field(default_factory=dict)
     _sensor_instance: Any = field(default=None, repr=False, compare=False)
 
     def sensor_model(self) -> Any:
@@ -654,6 +658,33 @@ class Scenario:
             [[float(value) for value in row] for row in matrix]
             for matrix in self.chain.link_frames(q)
         ]
+
+
+#: Producer tag for the provenance rows this module writes itself.
+#:
+#: The kernel's config resolution tags its rows ``"cpp"``; these two scene
+#: assumptions are this module's own, so they are a different producer and are
+#: counted separately. The literal is written here once -- a tag spelled out at
+#: each call site is wrong the first time one is missed, and the resulting set
+#: mismatch shows up somewhere unrelated.
+_PYTHON_ORIGIN = "python"
+
+
+def _python_source(field_name: str, source: str) -> Tuple[str, Dict[str, Any]]:
+    """Builds one ``origin == "python"`` provenance row.
+
+    Args:
+        field_name: The key this row is stored under.
+        source: Which configuration block the value came from, stated by the
+            caller that made the choice.
+
+    Returns:
+        ``(field_name, row)`` so the result can be splatted into the dict. No
+        ``value`` is attached: these rows describe which block an entire group
+        came from, not a single scalar, and inventing a value would make the
+        shape look uniform while carrying nothing.
+    """
+    return field_name, {"source": source, "origin": _PYTHON_ORIGIN}
 
 
 def build_scenario(
@@ -739,6 +770,27 @@ def build_scenario(
         "plate_top_z_mm": PLATE_TOP_Z_MM,
     }
 
+    # Provenance is two ledgers in one dictionary, never one sum. The kernel
+    # resolves every configuration field and tags its rows "cpp"; the two scene
+    # assumptions above are this module's own and are tagged "python". The
+    # config warnings describe exactly the "cpp" rows, so a caller comparing the
+    # two must filter by origin rather than by count -- adding them together
+    # would compare two different things.
+    value_sources: Dict[str, Dict[str, Any]] = dict(
+        [
+            _python_source("ball_cage", marker_source),
+            _python_source("tracker.cameras", camera_source),
+        ]
+    )
+    value_sources.update(
+        core.resolve_config_warnings(
+            config.cell_json(),
+            config.sensors_json(),
+            config.fidelity_json(),
+            config.fidelity_level,
+        )["value_sources"]
+    )
+
     scenario = Scenario(
         config=config,
         sensor_type=resolved_sensor,
@@ -751,10 +803,7 @@ def build_scenario(
         candidate_joint_angles=lattice,
         candidate_poses=candidate_poses,
         dataset=dataset,
-        value_sources={
-            "ball_cage": marker_source,
-            "tracker.cameras": camera_source,
-        },
+        value_sources=value_sources,
     )
     return scenario
 

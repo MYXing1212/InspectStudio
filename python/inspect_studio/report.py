@@ -333,6 +333,61 @@ def _table(headers: Sequence[str], rows: Iterable[Sequence[Any]]) -> List[str]:
     return lines
 
 
+def _value_source_heading(value_sources: Mapping[str, Any]) -> List[str]:
+    """One line saying what the provenance list below actually is.
+
+    The list used to hold two rows and sit under "未回填占位字段：N 个（数值由
+    ``simulation_assumptions`` 块提供）". It is now a full ledger that also
+    contains values which came from the config files, so that sentence would
+    describe the wrong thing. The counts are computed from the rows rather than
+    asserted, and the two producers are reported separately because they answer
+    two different questions.
+    """
+    cpp = python = 0
+    for row in value_sources.values():
+        if not isinstance(row, Mapping):
+            continue
+        if row.get("origin") == "cpp":
+            cpp += 1
+        elif row.get("origin") == "python":
+            python += 1
+    return [
+        f"- 配置溯源：内核解析 {cpp} 条（`解析端 cpp`）、"
+        f"场景假设 {python} 条（`解析端 python`）；两份账分列，不可相加"
+    ]
+
+
+def _value_source_lines(value_sources: Mapping[str, Any]) -> List[str]:
+    """Renders the provenance section of the summary.
+
+    Split out of :func:`render_markdown` so it can be asserted directly. The
+    whole point of this section is to say *where* a value came from, and a
+    renderer that silently drops a field of the provenance row is
+    indistinguishable from one that never had it -- the summary would just say
+    less, and nothing would fail. Keeping it a pure function gives the one place
+    that formats these rows a test of its own.
+
+    Args:
+        value_sources: ``{key: {"source": ..., "origin": ..., ...}}`` as built by
+            :func:`inspect_studio.report.build_report`.
+
+    Returns:
+        One markdown bullet per provenance row, sorted by key.
+    """
+    lines: List[str] = []
+    for source_field, row in sorted(value_sources.items()):
+        if isinstance(row, Mapping):
+            source = row.get("source", "")
+            origin = row.get("origin")
+        else:
+            # Rows written before the origin tag existed, or by a caller that
+            # only knows the source. Rendered as before rather than guessed.
+            source, origin = row, None
+        suffix = "" if origin is None else f"（解析端 {origin}）"
+        lines.append(f"  - `{source_field}` 取自 `{source}`{suffix}")
+    return lines
+
+
 def render_markdown(report: Mapping[str, Any]) -> str:
     """Renders the human-readable summary.
 
@@ -381,16 +436,9 @@ def render_markdown(report: Mapping[str, Any]) -> str:
     lines.append(f"- 命令行覆盖：{len(config['overrides'])} 项")
     for override in config["overrides"]:
         lines.append(f"  - `{override}` → `{config['applied_overrides'].get(override, '')}`")
-    lines.append(
-        f"- 未回填占位字段：{config['unresolved_field_count']} 个"
-        + (
-            "（数值由 `simulation_assumptions` 块提供，来源见下表）"
-            if config["unresolved_field_count"]
-            else ""
-        )
-    )
-    for source_field, source in sorted(report["value_sources"].items()):
-        lines.append(f"  - `{source_field}` 取自 `{source}`")
+    lines.append(f"- 未回填占位字段：{config['unresolved_field_count']} 个")
+    lines.extend(_value_source_heading(report["value_sources"]))
+    lines.extend(_value_source_lines(report["value_sources"]))
     lines.append("")
 
     lines.append("## 2. 场景")

@@ -147,6 +147,7 @@ py::dict ResolveConfigWarningsDict(const std::string& cellText,
     const nlohmann::json& value = entry.value().at("value");
     py::dict row;
     row["source"] = entry.value().at("source").get<std::string>();
+    row["origin"] = entry.value().at("origin").get<std::string>();
     if (value.is_number_integer()) {
       row["value"] = value.get<long long>();
     } else {
@@ -818,23 +819,23 @@ PYBIND11_MODULE(inspect_core, m) {
       .def("dispatch_log_json", &TrackerVisibilityChecker::dispatchLogJson)
       .def("camera_count", &TrackerVisibilityChecker::cameraCount);
 
-  // The explicit function-pointer type keeps this binding pointing at the
-  // level-taking overload now that a profile-taking overload exists. The bound
-  // name, the argument names and the default are unchanged.
+  // `py::overload_cast` pins this binding to the level-taking overload now that
+  // a profile-taking one exists; a bare `&MakeTrackerVisibilityChecker` is
+  // ambiguous. The bound name, the argument names, their order and the default
+  // are unchanged -- cli.py's four positional arguments still land here.
   m.def("make_tracker_visibility_checker",
-        static_cast<std::unique_ptr<TrackerVisibilityChecker> (*)(
-            const std::string&, const std::string&, const std::string&,
-            const std::string&)>(&MakeTrackerVisibilityChecker),
+        py::overload_cast<const std::string&, const std::string&,
+                          const std::string&, const std::string&>(
+            &MakeTrackerVisibilityChecker),
         py::arg("cell_json"), py::arg("fidelity_json"), py::arg("level"),
         py::arg("backend") = "cpu");
-  // Added overload: reuse a FidelityProfile the caller already resolved, so one
-  // run resolves the fidelity fields once instead of twice. The explicit
-  // function-pointer type is what pins the overload -- a bare
-  // `&MakeTrackerVisibilityChecker` is now ambiguous.
-  m.def("make_tracker_visibility_checker",
-        static_cast<std::unique_ptr<TrackerVisibilityChecker> (*)(
-            const std::string&, const FidelityProfile&, const std::string&)>(
-            &MakeTrackerVisibilityChecker),
+  // A separate Python name rather than a second overload on the name above.
+  // Python cannot tell two same-name overloads apart, so a caller that passes
+  // the wrong argument would only find out at run time, from a TypeError in an
+  // unrelated line. Reusing a resolved profile deserves its own name.
+  m.def("make_tracker_visibility_checker_with_profile",
+        py::overload_cast<const std::string&, const FidelityProfile&,
+                          const std::string&>(&MakeTrackerVisibilityChecker),
         py::arg("cell_json"), py::arg("profile"), py::arg("backend") = "cpu");
   m.def("make_fidelity_profile_json", &MakeFidelityProfileJson,
         py::arg("fidelity_json"), py::arg("level"));

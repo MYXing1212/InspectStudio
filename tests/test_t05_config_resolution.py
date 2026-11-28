@@ -47,8 +47,11 @@ import inspect_core as core
 
 ROOT = Path(__file__).resolve().parents[1]
 
-#: A warning line is ``[<scope>] ...`` with exactly one bracket pair.
+#: A warning line is ``[<scope>] field '<path>'; ...`` with exactly one bracket
+#: pair. Parsing it back out is what makes the "two outlets agree" assertion a
+#: real round-trip instead of a count comparison.
 WARNING_LINE_RE = re.compile(r"^\[[^\[\]]+\] ")
+WARNING_FIELD_RE = re.compile(r"^\[(?P<scope>[^\[\]]+)\] field '(?P<path>[^']+)'")
 DOUBLE_BRACKET = "[["
 
 #: The three fidelity fields that made the duplicate-parse defect visible.
@@ -95,6 +98,23 @@ def _real_configs() -> dict:
         name: (ROOT / "configs" / f"{name}.json").read_text("utf-8")
         for name in ("cell", "sensors", "fidelity")
     }
+
+
+def extract_paths(warnings) -> set:
+    """Recovers the namespaced field key from each rendered warning.
+
+    The scope bracket and the field path are rendered as two pieces, so joining
+    them back together is a round-trip test of the renderer: a renderer that
+    dropped or duplicated either piece cannot produce a key that matches
+    ``value_sources``. Every warning must be parseable -- an unparseable line is
+    a formatting regression, not a skipped case.
+    """
+    paths = set()
+    for line in warnings:
+        match = WARNING_FIELD_RE.match(line)
+        assert match is not None, line
+        paths.add(f"{match['scope']}.{match['path']}")
+    return paths
 
 
 #: Probe run in a subprocess so ``std::cerr`` reaches a real file descriptor.
@@ -148,7 +168,7 @@ print("@@checker", file=sys.stderr, flush=True)
 if mode == "before":
     core.make_tracker_visibility_checker(cell_text, fidelity_text, "mid", "cpu")
 else:
-    core.make_tracker_visibility_checker(cell_text, profile, "cpu")
+    core.make_tracker_visibility_checker_with_profile(cell_text, profile, "cpu")
 
 print("@@sensor_area", file=sys.stderr, flush=True)
 core.make_area_sensor(sensors_text)
@@ -189,14 +209,16 @@ def probe(tmp_path: Path, mode: str) -> tuple:
 
 
 # ---------------------------------------------------------------------------
-# 1. One pass, two outlets, same fields
+# 1. One pass, two outlets, the same field identities
 # ---------------------------------------------------------------------------
-def test_the_two_outlets_describe_the_same_number_of_fields():
-    """``value_sources`` and ``config_warnings`` come from the same records.
+def test_the_two_outlets_describe_the_same_fields():
+    """``config_warnings`` and the ``cpp`` rows of ``value_sources`` agree.
 
-    On the sparse fixture every field falls back, so the two outlets must be
-    exactly the same size. A structured view built by a second, parallel code
-    path would not stay in step -- that is the defect this pins.
+    On the sparse fixture every field falls back, so the two outlets must
+    describe exactly the same set of keys. Set equality rather than equal counts
+    on purpose: equal counts is blind to a swap -- dropping one field and adding
+    another keeps the total at 38 while silently deleting a device's provenance,
+    which is the failure this whole change exists to prevent.
     """
     configs = _sparse_configs()
     resolved = core.resolve_config_warnings(
@@ -205,10 +227,52 @@ def test_the_two_outlets_describe_the_same_number_of_fields():
     warnings = resolved["config_warnings"]
     sources = resolved["value_sources"]
 
-    assert len(warnings) == len(sources) == 38
-    assert [row["source"] for row in sources.values()] == ["builtin_default"] * 38
-    # Nothing was resolvable, so nothing may claim to come from a config file.
+    assert len(warnings) == 38
+    # Every row here was defaulted, so "the cpp rows" and "the fallbacks" are the
+    # same set; on a complete config only the latter form is non-empty.
+    assert extract_paths(warnings) == {
+        key for key, row in sources.items() if row["origin"] == "cpp"
+    }
+    assert extract_paths(warnings) == {
+        key
+        for key, row in sources.items()
+        if row["origin"] == "cpp" and row["source"] == "builtin_default"
+    }
     assert {row["source"] for row in sources.values()} == {"builtin_default"}
+
+
+def test_every_row_says_which_side_produced_it():
+    """`origin` is a real dimension, and the kernel only ever writes one value.
+
+    A row without a producer cannot be counted against anything, so the tag is
+    generated in one place and checked here rather than trusted.
+    """
+    configs = _sparse_configs()
+    resolved = core.resolve_config_warnings(
+        configs["cell"], configs["sensors"], configs["fidelity"], "mid"
+    )
+    origins = {row["origin"] for row in resolved["value_sources"].values()}
+    assert origins == {"cpp"}
+
+
+def test_a_complete_configuration_keeps_the_outlets_consistent():
+    """The same invariant on a config where nothing fell back.
+
+    Zero warnings must still match "no cpp row is a builtin_default". Stating it
+    on both fixtures is what makes the invariant a property of the code rather
+    than of one fixture's accident.
+    """
+    configs = _real_configs()
+    resolved = core.resolve_config_warnings(
+        configs["cell"], configs["sensors"], configs["fidelity"], "mid"
+    )
+    assert resolved["config_warnings"] == []
+    assert extract_paths(resolved["config_warnings"]) == set()
+    assert [
+        key
+        for key, row in resolved["value_sources"].items()
+        if row["origin"] == "cpp" and row["source"] == "builtin_default"
+    ] == []
 
 
 def test_every_warning_names_its_device_with_exactly_one_bracket():
@@ -379,13 +443,14 @@ def test_a_complete_configuration_has_no_fallback_but_still_reports_sources():
 
 
 # ---------------------------------------------------------------------------
-# 5. The profile-taking overload builds the same checker
+# 5. The profile-taking entry point builds the same checker
 # ---------------------------------------------------------------------------
-def test_the_profile_overload_builds_the_same_checker_as_the_level_overload():
+def test_the_profile_entry_point_builds_the_same_checker_as_the_level_one():
     """Reusing a resolved profile must not change what the checker is.
 
-    The overload exists only to avoid a second parse; if it also changed the
-    configuration, the duplicate-parse removal would be a behaviour change.
+    The profile entry point exists only to avoid a second parse; if it also
+    changed the configuration, the duplicate-parse removal would be a behaviour
+    change.
     """
     configs = _real_configs()
     level_checker = core.make_tracker_visibility_checker(
@@ -401,7 +466,7 @@ def test_the_profile_overload_builds_the_same_checker_as_the_level_overload():
         ("coverage_tolerance", "coverage_tolerance"),
     ):
         setattr(profile, name, payload[payload_key])
-    profile_checker = core.make_tracker_visibility_checker(
+    profile_checker = core.make_tracker_visibility_checker_with_profile(
         configs["cell"], profile, "cpu"
     )
 
@@ -409,13 +474,35 @@ def test_the_profile_overload_builds_the_same_checker_as_the_level_overload():
     assert level_checker.backend_name() == profile_checker.backend_name() == "cpu"
 
 
-def test_the_level_overload_still_wins_on_four_arguments():
-    """The pre-existing call shape must keep resolving to the level overload."""
+def test_the_level_entry_point_still_takes_four_positional_arguments():
+    """The pre-existing call shape is part of the contract and must not move.
+
+    The profile-taking path got its own name precisely so this one could stay
+    put: same name, same argument count, same order.
+    """
     configs = _real_configs()
     checker = core.make_tracker_visibility_checker(
         configs["cell"], configs["fidelity"], "high", "cpu"
     )
     assert checker.camera_count() == 2
+
+
+def test_the_profile_entry_point_has_its_own_name():
+    """No same-name overloading: Python cannot tell two of those apart.
+
+    Asserted on the docstring because that is the signature a Python caller
+    actually sees -- `inspect.signature` refuses pybind11 builtins. The
+    parameter list and the order are the contract: the four-argument call has to
+    keep landing on the level-taking function.
+    """
+    assert core.make_tracker_visibility_checker.__doc__.startswith(
+        "make_tracker_visibility_checker(cell_json: str, fidelity_json: str, "
+        "level: str, backend: str = 'cpu')"
+    )
+    assert core.make_tracker_visibility_checker_with_profile.__doc__.startswith(
+        "make_tracker_visibility_checker_with_profile(cell_json: str, "
+        "profile: inspect_core.FidelityProfile, backend: str = 'cpu')"
+    )
 
 
 @pytest.mark.parametrize("level", ["low", "mid", "high"])
@@ -443,3 +530,108 @@ def test_the_same_level_selects_the_same_dropout_field(level):
         resolved["value_sources"][f"tracker.marker_dropout_probability.{level}"]["source"]
         == "builtin_default"
     )
+
+
+# ---------------------------------------------------------------------------
+# 6. Two producers, one dictionary, two ledgers
+# ---------------------------------------------------------------------------
+def test_the_two_producers_share_one_dictionary_without_being_summed():
+    """`origin` is what keeps the two ledgers apart.
+
+    The kernel resolves configuration fields; `scenario.py` makes two scene
+    assumptions of its own. Both land in one `value_sources` dictionary because
+    that is what the report reads, so the distinction has to be carried by the
+    row and not by the container.
+    """
+    from inspect_studio.config import load_config
+    from inspect_studio.scenario import build_scenario
+
+    config = load_config()
+    scenario = build_scenario(config)
+    sources = scenario.value_sources
+
+    # Both producers are actually wired up: only "cpp" would mean the scene
+    # assumptions were dropped, only "python" would mean the kernel's rows never
+    # arrived.
+    assert {row["origin"] for row in sources.values()} == {"cpp", "python"}
+    assert sources["ball_cage"]["origin"] == "python"
+    assert sources["tracker.cameras"]["origin"] == "python"
+    # The two scene assumptions kept the claim they always made.
+    assert sources["tracker.cameras"]["source"] == "simulation_assumptions"
+
+    kernel_rows = core.resolve_config_warnings(
+        config.cell_json(),
+        config.sensors_json(),
+        config.fidelity_json(),
+        config.fidelity_level,
+    )["value_sources"]
+    # The merge is exact: the cpp side of the dictionary is the kernel's answer,
+    # nothing added, nothing dropped, nothing rewritten on the way in.
+    merged_cpp = {k: v for k, v in sources.items() if v["origin"] == "cpp"}
+    assert merged_cpp == kernel_rows
+
+
+def test_the_summary_reports_which_side_produced_each_value():
+    """The report must not silently drop `origin`.
+
+    Nothing else in the suite looks at the summary text -- there is no snapshot
+    of it -- so a renderer that reads only `source` would keep every test green
+    while quietly printing less than it knows. That is the failure mode this
+    whole change is about, so the renderer gets its own assertion.
+    """
+    from inspect_studio import report
+
+    rows = {
+        "sensor.area.fov_width_deg": {
+            "source": "config",
+            "origin": "cpp",
+            "value": 38.26,
+        },
+        "ball_cage": {"source": "simulation_assumptions", "origin": "python"},
+    }
+    lines = report._value_source_lines(rows)
+    text = "\n".join(lines)
+
+    assert len(lines) == 2
+    assert text.count("解析端") == 2, text
+    assert "解析端 cpp" in text
+    assert "解析端 python" in text
+    assert "`sensor.area.fov_width_deg` 取自 `config`" in text
+    assert "`ball_cage` 取自 `simulation_assumptions`" in text
+
+
+def test_the_summary_heading_counts_the_two_ledgers_separately():
+    """The heading must describe the list that follows it.
+
+    The list is a full ledger now, so "数值由 simulation_assumptions 块提供"
+    would be describing the wrong thing -- most rows say the value came from the
+    config. The counts are computed, not asserted, and the two producers are
+    reported apart because adding them together compares two different things.
+    """
+    from inspect_studio import report
+
+    rows = {
+        "sensor.area.fov_width_deg": {"source": "config", "origin": "cpp",
+                                      "value": 38.26},
+        "sensor.area.accuracy_mm": {"source": "builtin_default", "origin": "cpp",
+                                    "value": 0.015},
+        "ball_cage": {"source": "simulation_assumptions", "origin": "python"},
+    }
+    heading = "\n".join(report._value_source_heading(rows))
+    assert "内核解析 2 条" in heading
+    assert "场景假设 1 条" in heading
+    assert "不可相加" in heading
+
+
+def test_a_row_without_an_origin_renders_as_it_used_to():
+    """A caller that only knows the source is not guessed at.
+
+    Omitting the suffix is the honest rendering of "no producer recorded"; the
+    assertion is that it is omitted deliberately and not turned into a literal
+    `None`.
+    """
+    from inspect_studio import report
+
+    lines = report._value_source_lines({"ball_cage": "simulation_assumptions"})
+    assert lines == ["  - `ball_cage` 取自 `simulation_assumptions`"]
+    assert "None" not in lines[0]
