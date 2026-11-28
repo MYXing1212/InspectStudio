@@ -101,6 +101,32 @@ inline double NumberWithFallbackKeyed(const nlohmann::json& primary,
   return fallback;
 }
 
+/// Config-first lookup for a non-numeric JSON value (string or array), logged
+/// under an explicit key for the same reason as the numeric variant.
+inline nlohmann::json JsonWithFallbackKeyed(const nlohmann::json& primary,
+                                            const nlohmann::json& assumption,
+                                            const std::string& path,
+                                            nlohmann::json fallback,
+                                            ConfigResolutionLog* log,
+                                            const std::string& key) {
+  const nlohmann::json* a = FindJsonPath(primary, path);
+  if (a != nullptr && !a->is_null()) {
+    const nlohmann::json value = *a;
+    if (log != nullptr) log->RecordJson(key, ValueSource::kConfig, value);
+    return value;
+  }
+  const nlohmann::json* b = FindJsonPath(assumption, path);
+  if (b != nullptr && !b->is_null()) {
+    const nlohmann::json value = *b;
+    if (log != nullptr) {
+      log->RecordJson(key, ValueSource::kSimulationAssumption, value);
+    }
+    return value;
+  }
+  if (log != nullptr) log->RecordJson(key, ValueSource::kBuiltinDefault, fallback);
+  return fallback;
+}
+
 /// Same, for an integer field.
 inline int IntWithFallbackKeyed(const nlohmann::json& primary,
                                 const nlohmann::json& assumption,

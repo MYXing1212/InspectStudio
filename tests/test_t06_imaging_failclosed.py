@@ -22,8 +22,16 @@ def _pose():
     return core.pose_from_matrix(np.eye(4))
 
 
+def _proxy_sensor(sensor):
+    """Pin the explicit compatibility mode; radiometric is the shipped default."""
+    params = core.ImagingParams()
+    params.mode = core.ImagingMode.GEOMETRIC_PROXY
+    sensor.set_imaging(params)
+    return sensor
+
+
 def test_proxy_prediction_matches_is_measurable():
-    sensor = core.make_area_sensor(SENSORS)
+    sensor = _proxy_sensor(core.make_area_sensor(SENSORS))
     point = [0.0, 0.0, 490.0]
     normal = [0.0, 0.0, 1.0]
     pred = sensor.predict_measurement(point, normal, _pose(),
@@ -37,7 +45,7 @@ def test_proxy_prediction_matches_is_measurable():
 
 
 def test_proxy_prediction_serializes_with_unit_suffixes():
-    sensor = core.make_area_sensor(SENSORS)
+    sensor = _proxy_sensor(core.make_area_sensor(SENSORS))
     pred = sensor.predict_measurement([0.0, 0.0, 490.0], [0.0, 0.0, 1.0],
                                       _pose(), core.FidelityProfile())
     payload = json.loads(pred.serialize_json())
@@ -63,7 +71,7 @@ def test_radiometric_mode_without_optical_config_refuses_to_judge():
 
 
 def test_empty_scene_capture_reports_no_surface_hit():
-    sensor = core.make_area_sensor(SENSORS)
+    sensor = _proxy_sensor(core.make_area_sensor(SENSORS))
     capture = sensor.simulate_capture(_pose(), core.Scene(),
                                       core.FidelityProfile())
     assert capture.availability == core.CaptureFidelity.GEOMETRIC_APPROXIMATION
@@ -78,7 +86,7 @@ def test_empty_scene_capture_reports_no_surface_hit():
 
 
 def test_capture_serializes_stable_shape():
-    sensor = core.make_multiline_sensor(SENSORS)
+    sensor = _proxy_sensor(core.make_multiline_sensor(SENSORS))
     capture = sensor.simulate_capture(_pose(), core.Scene(), core.FidelityProfile())
     payload = json.loads(capture.serialize_json())
     assert payload["availability"] == "geometric_approximation"
@@ -89,10 +97,12 @@ def test_capture_serializes_stable_shape():
                             "model_status"}
 
 
-def test_imaging_params_roundtrip_and_proxy_default():
+def test_imaging_params_roundtrip_and_radiometric_default():
     params = core.ImagingParams()
-    # Default stays geometric proxy until P0-c (design §1.3.4).
-    assert params.mode == core.ImagingMode.GEOMETRIC_PROXY
+    # P0-c (D-T06-1 选 B): radiometric ships as the default; geometric_proxy
+    # remains an explicit opt-out for compatibility tests.
+    assert params.mode == core.ImagingMode.RADIOMETRIC
+    params.mode = core.ImagingMode.GEOMETRIC_PROXY
     params.modulation_min_grey = 9.0
     params.pattern.steps = 5
     params.pattern.periods_px = [8, 64, 512]

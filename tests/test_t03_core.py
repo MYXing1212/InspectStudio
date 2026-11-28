@@ -262,6 +262,12 @@ def test_occluded_pose_is_pruned_before_coverage_with_reason():
     # not projector geometry.
     target = plane_target(z_mm=100.0, half_x=40.0, half_y=40.0)
     sensor = core.make_area_sensor(SENSORS)
+    # This test isolates Tracker visibility pruning, not radiometric depth
+    # response: pin the imaging mode so a future optical backfill cannot turn
+    # it into a second, unrelated rejection source.
+    proxy = core.ImagingParams()
+    proxy.mode = core.ImagingMode.GEOMETRIC_PROXY
+    sensor.set_imaging(proxy)
     evaluator = core.AreaCoverageEvaluator()
 
     clean_scene = scene_with(sphere_markers())

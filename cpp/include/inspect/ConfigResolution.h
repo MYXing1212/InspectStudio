@@ -87,16 +87,24 @@ struct ResolvedValue {
   std::string key;
   ValueSource source = ValueSource::kBuiltinDefault;
   bool isInteger = false;
-  double number = 0.0;  ///< valid when isInteger == false
-  int integer = 0;      ///< valid when isInteger == true
+  bool isRawJson = false;  ///< string/array/enum value; not a numeric scalar
+  double number = 0.0;     ///< valid when !isInteger && !isRawJson
+  int integer = 0;         ///< valid when isInteger
   /// Warning body for a field that is not a scalar (an orientation is a
   /// quaternion, not a number). Empty means "render the standard sentence".
   /// The record still exists either way, so the text outlet and the JSON outlet
   /// always describe the same set of fields.
   std::string message;
+  /// Non-numeric value (enum string, period array, ...). Kept as JSON so the
+  /// structured outlet never coerces it into a number.
+  nlohmann::json rawValue = nullptr;
 
-  /// The value as a JSON number (integer or floating point, never coerced).
+  /// The value as JSON. Numeric fields stay numbers; string/array fields stay
+  /// exactly as recorded. This matters for `imaging.mode` and
+  /// `imaging.fringe_periods_px`: coercing either would make the provenance
+  /// claim disagree with the value the kernel actually used.
   nlohmann::json ValueJson() const {
+    if (isRawJson) return rawValue;
     return isInteger ? nlohmann::json(integer) : nlohmann::json(number);
   }
 };
@@ -124,6 +132,22 @@ inline std::string PathOfKey(const std::string& key) {
 }
 
 inline std::string ValueText(const ResolvedValue& field) {
+  if (field.isRawJson) {
+    if (field.rawValue.is_string()) return field.rawValue.get<std::string>();
+    if (field.rawValue.is_array()) {
+      // Brackets would be mistaken for a second scope marker by the warning
+      // renderer's "exactly one ]" contract. The structured outlet keeps the
+      // real array; the human sentence only needs the values.
+      std::string text;
+      for (const auto& item : field.rawValue) {
+        if (!text.empty()) text += ", ";
+        text += item.is_number() ? std::to_string(item.get<double>())
+                                 : item.dump();
+      }
+      return text;
+    }
+    return field.rawValue.dump();
+  }
   return field.isInteger ? std::to_string(field.integer)
                          : std::to_string(field.number);
 }
@@ -186,6 +210,19 @@ class ConfigResolutionLog {
     field.isInteger = false;
     field.number = value;
     field.message = std::move(message);
+    return Upsert(std::move(field));
+  }
+
+  /// Records a JSON value that is not a scalar: an enum string (`imaging.mode`)
+  /// or an array (`imaging.fringe_periods_px`). It goes through the same single
+  /// record set, so the two outlets still describe the same field identity.
+  ResolvedValue& RecordJson(const std::string& key, ValueSource source,
+                            nlohmann::json value) {
+    ResolvedValue field;
+    field.key = key;
+    field.source = source;
+    field.isRawJson = true;
+    field.rawValue = std::move(value);
     return Upsert(std::move(field));
   }
 

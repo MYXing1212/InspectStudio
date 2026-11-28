@@ -91,6 +91,7 @@ def fine_step_run(tmp_path_factory):
         "--backend", "cpu",
         "--headless",
         "--out", str(out),
+        "--set", "sensors.simulation_assumptions.area_structured_light.imaging.mode=geometric_proxy",
         "--set", "cell.planner.joint_sample_step_rad=1e-05",
     )
     return result, out
@@ -107,6 +108,7 @@ def factory_step_run(tmp_path_factory):
         "--backend", "cpu",
         "--headless",
         "--out", str(out),
+        "--set", "sensors.simulation_assumptions.area_structured_light.imaging.mode=geometric_proxy",
     )
     return result, out
 

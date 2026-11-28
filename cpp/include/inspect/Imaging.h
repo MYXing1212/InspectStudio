@@ -120,8 +120,10 @@ struct ImagingParams {
   double calibRotationSigmaRad = 0.0;
   double calibFocalSigmaPx = 0.0;
 
-  // Mode default stays kGeometricProxy until P0-c.
-  Mode mode = Mode::kGeometricProxy;
+  // P0-c (D-T06-1 选 B): radiometric is the shipped default. A caller that
+  // has no calibrated optics still fails closed inside RadiometricPrediction;
+  // configuring `imaging.mode: geometric_proxy` remains an explicit override.
+  Mode mode = Mode::kRadiometric;
 
   nlohmann::json Serialize() const {
     return {{"mode", mode == Mode::kRadiometric ? "radiometric"
@@ -426,6 +428,17 @@ std::vector<ImagingViolation> ValidateImagingParams(
     const ImagingParams& ip, const AreaSensorParams& legacy);
 std::vector<ImagingViolation> ValidateImagingParams(
     const ImagingParams& ip, const MultiLineSensorParams& legacy);
+
+/// Resolve every `imaging.*` field once, from the formal sensor block first
+/// and from `simulation_assumptions.<device>.imaging` second. Every field is
+/// recorded in `log` (when non-null) regardless of its source, so the report
+/// can say which numbers were calibrated and which were computed assumptions.
+/// `keyPrefix` is `sensor.area` or `sensor.multiline`; the two devices have
+/// identically named optical fields and must never collapse onto one key.
+ImagingParams ResolveImagingParams(const nlohmann::json& sensorBlock,
+                                   const nlohmann::json& assumptionBlock,
+                                   const std::string& keyPrefix,
+                                   ConfigResolutionLog* log);
 
 }  // namespace imaging
 

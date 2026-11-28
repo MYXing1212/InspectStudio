@@ -389,5 +389,214 @@ std::vector<ImagingViolation> ValidateImagingParams(
   return out;
 }
 
+// ---------------------------------------------------------------------------
+// P0-c: one eager resolver for every imaging.* field.
+// ---------------------------------------------------------------------------
+namespace {
+
+bool IsUsableJson(const nlohmann::json* value) noexcept {
+  return value != nullptr && !value->is_null();
+}
+
+/// Like NumberWithFallbackKeyed, but the formal and assumption JSON paths are
+/// allowed to differ: `phase_steps` is a legacy top-level formal field while
+/// the imaging assumptions are nested under `imaging.*` (design §1.6).
+double NumberTwoPaths(const nlohmann::json& primary,
+                      const nlohmann::json& assumption,
+                      const std::string& primaryPath,
+                      const std::string& assumptionPath, double fallback,
+                      ConfigResolutionLog* log, const std::string& key) {
+  const nlohmann::json* a = detail::FindJsonPath(primary, primaryPath);
+  if (detail::IsFiniteNumber(a)) {
+    const double value = a->get<double>();
+    if (log != nullptr) log->Record(key, ValueSource::kConfig, value);
+    return value;
+  }
+  const nlohmann::json* b = detail::FindJsonPath(assumption, assumptionPath);
+  if (detail::IsFiniteNumber(b)) {
+    const double value = b->get<double>();
+    if (log != nullptr) {
+      log->Record(key, ValueSource::kSimulationAssumption, value);
+    }
+    return value;
+  }
+  if (log != nullptr) log->Record(key, ValueSource::kBuiltinDefault, fallback);
+  return fallback;
+}
+
+nlohmann::json JsonTwoPaths(const nlohmann::json& primary,
+                            const nlohmann::json& assumption,
+                            const std::string& primaryPath,
+                            const std::string& assumptionPath,
+                            nlohmann::json fallback,
+                            ConfigResolutionLog* log, const std::string& key) {
+  const nlohmann::json* a = detail::FindJsonPath(primary, primaryPath);
+  if (IsUsableJson(a)) {
+    const nlohmann::json value = *a;
+    if (log != nullptr) log->RecordJson(key, ValueSource::kConfig, value);
+    return value;
+  }
+  const nlohmann::json* b = detail::FindJsonPath(assumption, assumptionPath);
+  if (IsUsableJson(b)) {
+    const nlohmann::json value = *b;
+    if (log != nullptr) {
+      log->RecordJson(key, ValueSource::kSimulationAssumption, value);
+    }
+    return value;
+  }
+  if (log != nullptr) {
+    log->RecordJson(key, ValueSource::kBuiltinDefault, fallback);
+  }
+  return fallback;
+}
+
+double JsonNumber(const nlohmann::json& value, std::size_t index,
+                  double fallback) {
+  if (value.is_number()) return value.get<double>();
+  if (value.is_array() && value.size() > index &&
+      value[index].is_number()) {
+    return value[index].get<double>();
+  }
+  return fallback;
+}
+
+void ApplyPinholePair(const nlohmann::json& value, double* first,
+                      double* second, double fallback) {
+  const double a = JsonNumber(value, 0, fallback);
+  const double b = JsonNumber(value, 1, fallback);
+  *first = a;
+  *second = b;
+}
+
+}  // namespace
+
+ImagingParams ResolveImagingParams(const nlohmann::json& sensorBlock,
+                                   const nlohmann::json& assumptionBlock,
+                                   const std::string& keyPrefix,
+                                   ConfigResolutionLog* log) {
+  ImagingParams ip;
+  const auto key = [&keyPrefix](const char* path) {
+    return MakeConfigKey(keyPrefix, std::string("imaging.") + path);
+  };
+  const auto num = [&](const char* path, double fallback) {
+    const std::string jsonPath = std::string("imaging.") + path;
+    return NumberTwoPaths(sensorBlock, assumptionBlock, jsonPath, jsonPath,
+                          fallback, log, key(path));
+  };
+  const auto integer = [&](const char* path, int fallback) {
+    const std::string jsonPath = std::string("imaging.") + path;
+    return detail::IntWithFallbackKeyed(sensorBlock, assumptionBlock, jsonPath,
+                                        fallback, log, key(path));
+  };
+  const auto raw = [&](const char* path, nlohmann::json fallback) {
+    const std::string jsonPath = std::string("imaging.") + path;
+    return JsonTwoPaths(sensorBlock, assumptionBlock, jsonPath, jsonPath,
+                        std::move(fallback), log, key(path));
+  };
+
+  // Enum strings are recorded verbatim: a numeric enum would make the
+  // provenance row unreadable and would not survive adding a new mode.
+  const std::string modeName =
+      JsonTwoPaths(sensorBlock, assumptionBlock, "imaging.mode", "imaging.mode",
+                   nlohmann::json("radiometric"), log, key("mode"))
+          .get<std::string>();
+  ip.mode = modeName == "geometric_proxy" ? ImagingParams::Mode::kGeometricProxy
+                                          : ImagingParams::Mode::kRadiometric;
+
+  const std::string patternName =
+      JsonTwoPaths(sensorBlock, assumptionBlock, "pattern", "imaging.pattern",
+                   nlohmann::json("phase_shift_with_codeword"), log,
+                   MakeConfigKey(keyPrefix, "imaging.pattern"))
+          .get<std::string>();
+  ip.pattern.kind = patternName == "phase_shift"
+                        ? PatternPlan::Kind::kPhaseShift
+                        : PatternPlan::Kind::kPhaseShiftWithCodeword;
+  ip.pattern.steps = static_cast<int>(NumberTwoPaths(
+      sensorBlock, assumptionBlock, "phase_steps", "imaging.phase_steps", 4.0,
+      log, MakeConfigKey(keyPrefix, "imaging.phase_steps")));
+  const nlohmann::json periods =
+      raw("fringe_periods_px", nlohmann::json::array({8, 64}));
+  if (periods.is_array()) {
+    for (const nlohmann::json& period : periods) {
+      if (period.is_number_integer()) {
+        ip.pattern.periodsPx.push_back(period.get<int>());
+      }
+    }
+  }
+  ip.pattern.codewordBits = integer("codeword_bits", 10);
+
+  const nlohmann::json projectorPrincipal =
+      raw("projector_principal_px", nlohmann::json::array({2125.0, 1412.0}));
+  ApplyPinholePair(projectorPrincipal, &ip.projector.intrinsics.cxPx,
+                   &ip.projector.intrinsics.cyPx, 0.0);
+  const nlohmann::json projectorResolution =
+      raw("projector_resolution_px", nlohmann::json::array({4250.0, 2824.0}));
+  double projectorWidth = 0.0;
+  double projectorHeight = 0.0;
+  ApplyPinholePair(projectorResolution, &projectorWidth, &projectorHeight, 0.0);
+  ip.projector.intrinsics.widthPx = static_cast<int>(projectorWidth);
+  ip.projector.intrinsics.heightPx = static_cast<int>(projectorHeight);
+  ip.projector.intrinsics.fxPx = num("projector_focal_px", 6125.0);
+  ip.projector.intrinsics.fyPx = ip.projector.intrinsics.fxPx;
+  // The chain evaluates blur against the Euclidean projector-to-point range,
+  // so the documented assumption focuses at hypot(333, 490) = 592.7 mm, not at
+  // the camera working distance. Otherwise the default MTF is numerically zero
+  // at the nominal station and radiometric mode rejects every point.
+  ip.projector.apertureNa = num("projector_aperture_na", 0.002);
+  ip.projector.focusDistanceMm = num("projector_focus_distance_mm", 592.7);
+  ip.projector.gamma = num("projector_gamma", 1.0);
+  ip.projector.greyLevels = integer("projector_grey_levels", 255);
+  ip.projector.blackLevelGrey = 0.0;  // no measured black level; never assumed
+
+  const nlohmann::json cameraPrincipal =
+      raw("camera_principal_px", nlohmann::json::array({2125.0, 1412.0}));
+  ApplyPinholePair(cameraPrincipal, &ip.camera.intrinsics.cxPx,
+                   &ip.camera.intrinsics.cyPx, 0.0);
+  const nlohmann::json cameraResolution =
+      raw("camera_resolution_px", nlohmann::json::array({4250.0, 2824.0}));
+  double cameraWidth = 0.0;
+  double cameraHeight = 0.0;
+  ApplyPinholePair(cameraResolution, &cameraWidth, &cameraHeight, 0.0);
+  ip.camera.intrinsics.widthPx = static_cast<int>(cameraWidth);
+  ip.camera.intrinsics.heightPx = static_cast<int>(cameraHeight);
+  ip.camera.intrinsics.fxPx = num("camera_focal_px", 6125.0);
+  ip.camera.intrinsics.fyPx = ip.camera.intrinsics.fxPx;
+  ip.camera.apertureNa = num("camera_aperture_na", 0.002);
+  ip.camera.focusDistanceMm = num("camera_focus_distance_mm", 490.0);
+  ip.camera.readNoiseGrey = num("camera_read_noise_grey", 3.0);
+  ip.camera.fullWellGrey = num("camera_full_well_grey", 255.0);
+  ip.camera.shotNoiseGreyRef = num("camera_shot_noise_grey_ref", 3.0);
+  ip.camera.exposureGain = num("camera_exposure_gain", 1.0);
+
+  ip.modulationMinGrey = num("modulation_min_grey", 6.0);
+  ip.contrastMinRatio = num("contrast_min_ratio", 0.02);
+  ip.saturationGrey = num("saturation_grey", 250.0);
+  ip.ambientOffsetGrey = num("ambient_offset_grey", 0.0);
+  ip.interreflectionK = num("interreflection_k", 0.0);
+  ip.unwrapMarginDiv = integer("unwrap_margin_div", 6);
+
+  ip.modulationReferenceGrey = num("modulation_reference_grey", 180.0);
+  ip.qualityReferenceMm = num("quality_reference_mm", 0.015);
+  ip.blurCoefficient = num("blur_coefficient", 1.0);
+  ip.referenceDistanceMm = num("reference_distance_mm", 490.0);
+  ip.interreflectionPhaseRad = num("interreflection_phase_rad", 0.0);
+
+  ip.calibBaselineSigmaMm = num("calib_baseline_sigma_mm", 0.0);
+  ip.calibRotationSigmaRad = num("calib_rotation_sigma_rad", 0.0);
+  ip.calibFocalSigmaPx = num("calib_focal_sigma_px", 0.0);
+
+  const std::string brdf =
+      JsonTwoPaths(sensorBlock, assumptionBlock, "imaging.default_brdf",
+                   "imaging.default_brdf", nlohmann::json("lambert"), log,
+                   key("default_brdf"))
+          .get<std::string>();
+  ip.defaultMaterial.brdf = brdf == "phong" ? MaterialOptics::Brdf::kPhong
+                                            : MaterialOptics::Brdf::kLambert;
+  ip.defaultMaterial.albedo = num("default_albedo", 0.8);
+  ip.defaultMaterial.specularFraction = num("default_specular_fraction", 0.0);
+  ip.defaultMaterial.roughnessRad = num("default_roughness_rad", 0.0);
+  return ip;
+}
+
 }  // namespace imaging
 }  // namespace inspect_studio

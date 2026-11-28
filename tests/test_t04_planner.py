@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 from pathlib import Path
 
@@ -258,7 +259,11 @@ def test_golden_scenario_yields_valid_trajectory():
     assert trajectory.ordering_method in {
         "held_karp", "nearest_neighbor+2opt", "none"}
     assert trajectory.rng_seed == 42
-    assert trajectory.total_travel_mm > 0.0
+    # P0-c's radiometric model can cover the whole grid from one station,
+    # so zero travel is a legitimate optimum; the old geometric proxy
+    # needed three stations. What must hold is a non-negative, finite cost.
+    assert trajectory.total_travel_mm >= 0.0
+    assert math.isfinite(trajectory.total_travel_mm)
     assert trajectory.ik_solve_count >= trajectory.measurement_station_count
     assert trajectory.collision_query_count > 0
     assert list(trajectory.warnings) == []
@@ -1090,7 +1095,12 @@ def test_default_modes_keep_precise_out_of_the_sampling_loop():
     # fail.  Contract: design 03 §3 item 8 --
     #   queries_by_mode[kFast] == sample_pass_queries
     #   queries_by_mode[kPrecise] == validate_pass_queries
-    scene, target, poses, report = golden_scene()
+    scene, target, poses, _ = golden_scene()
+    # This assertion is about query placement on a SEGMENT. The radiometric
+    # default can cover the grid in one station (no segment), so pin the
+    # historical three-station selection with a hand-shaped report.
+    report = fabricated_report([22, 16, 17], poses,
+                               [1.0, 1.0, 1.0], [1.0], 1.0)
     default = make_planner(scene, report)
     default_trajectory = default.plan([target], poses, scene,
                                       core.RuleBasedPolicy())
@@ -1265,8 +1275,9 @@ def test_golden_trajectory_matches_the_stored_payload():
     assert structural(payload) == structural(stored)
 
     # Effort fields are asserted explicitly, so a change is visible as itself.
-    assert payload["collision_query_count"] == stored["collision_query_count"] == 35
-    assert payload["ik_solve_count"] == stored["ik_solve_count"] == 3
+    # P0-c's radiometric selection needs one station instead of the old three.
+    assert payload["collision_query_count"] == stored["collision_query_count"] == 1
+    assert payload["ik_solve_count"] == stored["ik_solve_count"] == 1
 
 
 def test_t04_2b_fallback_is_deterministic():

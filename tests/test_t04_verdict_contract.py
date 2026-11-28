@@ -78,8 +78,9 @@ def test_opt_out_is_announced_on_the_trajectory():
     ever starts moving here, someone has "fixed" E6 by measuring anyway, and
     `test_opt_out_never_issues_a_query` (I1-b) is the trip wire.
     """
-    scene, _, _, report = golden_scene()
-    _, trajectory = _payload(scene, report, require_collision_free=False)
+    scene, _, _, _ = golden_scene()
+    _, trajectory = _payload(scene, _multi_station_report(),
+                             require_collision_free=False)
 
     aggregate = [warning for warning in trajectory.warnings
                  if warning.startswith("collision_check_disabled:")]
@@ -109,12 +110,25 @@ def test_a_scene_without_geometry_is_never_a_certificate():
     assert "not a collision certificate" in aggregate[0], aggregate[0]
 
 
-#: The golden happy path's effort, measured once and used as E8's yardstick: an
-#: empty scene must cost exactly this much and conclude nothing from it.
-GOLDEN_QUERY_COUNT = 35
-GOLDEN_BY_MODE = [17, 0, 18]
-GOLDEN_SAMPLE_QUERIES = 17
-GOLDEN_VALIDATE_QUERIES = 18
+def _multi_station_report():
+    """A hand-shaped report for the tests that need segments.
+
+    P0-c's radiometric default can cover the golden grid from a single station,
+    which removes every segment. The verdict-contract claims about per-segment
+    diagnostics must stay testable, so those tests supply a report with the
+    historical three-station selection instead of depending on imaging values.
+    """
+    _, _, poses, _ = golden_scene()
+    return fabricated_report([22, 16, 17], poses, [1.0, 1.0, 1.0], [1.0], 1.0)
+
+
+#: The golden happy path's effort after P0-c (one radiometric station), measured
+#: once and used as E8's yardstick: an empty scene must cost exactly this much
+#: and conclude nothing from it. Before P0-c: 35 / [17, 0, 18] / 17 / 18.
+GOLDEN_QUERY_COUNT = 1
+GOLDEN_BY_MODE = [0, 0, 1]
+GOLDEN_SAMPLE_QUERIES = 0
+GOLDEN_VALIDATE_QUERIES = 1
 
 
 def test_the_empty_scene_paid_the_full_price_for_nothing():
@@ -127,8 +141,8 @@ def test_the_empty_scene_paid_the_full_price_for_nothing():
 
         | scene           | queries | kFast | kPrecise | fk_capsule_calls | triangles |
         |-----------------|---------|-------|----------|------------------|-----------|
-        | golden (2 tri)  |      35 |    17 |       18 |               35 |         2 |
-        | empty (0 tri)   |      35 |    17 |       18 |               35 |         0 |
+        | golden (2 tri)  |       1 |     0 |        1 |                1 |         2 |
+        | empty (0 tri)   |       1 |     0 |        1 |                1 |         0 |
 
     Same cost, opposite conclusion. That is what "checked and found free" versus
     "there was nothing to check" looks like from the inside: the counters cannot
@@ -136,12 +150,12 @@ def test_the_empty_scene_paid_the_full_price_for_nothing():
     verdict text. A cheap empty-scene run would have been a hint, but a hint is
     not a guarantee -- and here there is not even a hint.
 
-    DO NOT treat 35 as a universal constant. The query count grows with the number
+    DO NOT treat 1 as a universal constant. The query count grows with the number
     of stations, not with the number of triangles: the same E8 defect measured on
-    a single-station fixture gives `cqc=1`, on this three-station/two-segment one
-    35, and on a two-station detour fixture 71. What is constant is the RELATION
-    (empty scene == golden scene, per-scenario), which is why it is asserted that
-    way here.
+    the pre-P0-c three-station fixture gave `cqc=35`, on the current one-station
+    fixture it is 1, and on a two-station detour fixture 71. What is constant is
+    the RELATION (empty scene == golden scene, per-scenario), which is why it is
+    asserted that way here.
     """
     empty = core.Scene()
     report = golden_scene()[3]
@@ -238,8 +252,9 @@ def test_the_two_certificate_warnings_are_independent():
 
 def test_an_unchecked_valid_trajectory_still_plans_real_waypoints():
     """The caveat must qualify a real trajectory, not mask an empty one."""
-    scene, _, _, report = golden_scene()
-    _, trajectory = _payload(scene, report, require_collision_free=False)
+    scene, _, _, _ = golden_scene()
+    _, trajectory = _payload(scene, _multi_station_report(),
+                             require_collision_free=False)
 
     assert trajectory.measurement_station_count >= 1
     assert len(trajectory.segments) == len(trajectory.waypoints) - 1
@@ -259,7 +274,7 @@ def test_opt_out_is_the_only_thing_that_changes_the_query_count(
 
     assert trajectory.valid is True
     if require_collision_free:
-        assert trajectory.collision_query_count == 35
+        assert trajectory.collision_query_count == GOLDEN_QUERY_COUNT
         assert not [warning for warning in trajectory.warnings
                     if warning.startswith(CERTIFICATE_WARNINGS)]
     else:

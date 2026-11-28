@@ -304,8 +304,12 @@ def test_report_records_the_configuration_digest(closed_loop):
 # 3. Infeasible scenarios: non-zero exit + structured code
 # ---------------------------------------------------------------------------
 def test_collision_infeasible_is_structured_and_writes_artefacts(tmp_path):
+    # Pin the compatibility imaging mode: this test is about the structured
+    # COLLISION_DETECTED verdict, whose fixtures were built on the multi-station
+    # geometric-proxy selection.
     result = run_cli(
         "run",
+        "--set", "sensors.simulation_assumptions.area_structured_light.imaging.mode=geometric_proxy",
         "--set", "robot.collision.safety_margin_mm=100000",
         "--out", str(tmp_path),
         "--headless",
@@ -334,8 +338,11 @@ def test_collision_infeasible_is_structured_and_writes_artefacts(tmp_path):
 
 
 def test_coverage_shortfall_is_structured():
+    # The dof_max override is a geometric-proxy input. Radiometric mode derives
+    # depth of field from the MTF chain, so pin the mode that this test measures.
     result = run_cli(
         "run",
+        "--set", "sensors.simulation_assumptions.area_structured_light.imaging.mode=geometric_proxy",
         "--set", "sensors.simulation_assumptions.area_structured_light.dof_max_mm=400",
     )
     assert result.returncode == EXIT_INFEASIBLE, result.stderr

@@ -87,19 +87,27 @@ LINK_RADII = [70.0, 65.0, 55.0, 45.0, 38.0, 32.0, 30.0]
 #: (docs/design/03 §7, 2026-11-28 "黄金轨迹基线更新").
 BASELINE_SHA256 = (
     "7fa01976b32d1c2ea920bdacc2d13421785c428f56b4f2296f055335854eca71")
-#: T06 P0-a3 added two CoverageReport keys, P0-b added three more. With all
-#: five present (but the T04-2c axis key still stripped) the digest moves to
-#: this value; stripping exactly those five byte-for-byte must return to
-#: BASELINE_SHA256. Each stage is kept separate so an attribution failure is
-#: visible as "which stage moved the hash", not just "the hash moved".
+#: T06 P0-a3 added two CoverageReport keys, P0-b added three more, P0-c
+#: flipped the default to radiometric. BASELINE_SHA256 / P0B_SHA256 are kept as
+#: the historical stages for the attribution table in docs/design/03; after
+#: P0-c the five keys carry NEW VALUES, so "strip keys -> old baseline" is no
+#: longer true. The current five keys must strip to P0C_STRIPPED_SHA256.
 A3_KEYS = ('"footprintBasis":"kNominalPlane",',
            '"standoffDeviationMm":0.0,')
-P0B_KEYS = ('"imagingDiagnostic":"geometric_proxy",',
-            '"per_point_best_sigma_mm":[0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0],',
-            '"per_point_worst_failure":[3,3,3,3,3,3,3,3,3],')
+P0B_KEYS = (
+    '"imagingDiagnostic":"radiometric",',
+    '"per_point_best_sigma_mm":[0.004272799955462904,0.0033473258462562053,'
+    '0.004895021938237843,0.004765722282876934,0.003427050054518451,'
+    '0.003757653630711721,0.0055140615655534225,0.0037416693236062646,'
+    '0.003390809285629662],',
+    '"per_point_worst_failure":[10,10,10,10,10,10,10,10,10],')
 REPORT_KEYS = A3_KEYS + P0B_KEYS
-CURRENT_SHA256 = (
+P0B_SHA256 = (
     "733889646008c358afd326f016a3a98a6f87393a5d04e9f0400e278c9d2e1501")
+P0C_STRIPPED_SHA256 = (
+    "2bc3f44a07c088b385a3c62c232e5a4f648b3706dcbdee926eac6b429745965c")
+CURRENT_SHA256 = (
+    "edb444da7ca998a6745e79053a94546f868dee3c74372c4ea57549f6e3375b48")
 AXIS_KEY = "external_axis_values"
 
 
@@ -238,14 +246,17 @@ def test_axis_free_trajectory_matches_the_t04_2b_baseline():
     digest = hashlib.sha256(stripped.encode("utf-8")).hexdigest()
     assert digest == CURRENT_SHA256
 
-    # P0-a3/P0-b hard gate: removing ONLY the five new report keys at the byte
-    # level must reproduce the frozen pre-P0-a3 baseline (no re-serialisation).
+    # P0-c hard gate: the five report keys are still the ONLY added keys, but
+    # their values now come from the radiometric chain. Stripping them must
+    # reproduce the P0-c stripped baseline; the older baselines are attribution
+    # records in docs/design/03, not reachable by byte stripping any more.
     for key in REPORT_KEYS:
         assert text.count(key) == 1
     before_a3 = stripped
     for key in REPORT_KEYS:
         before_a3 = before_a3.replace(key, "")
-    assert hashlib.sha256(before_a3.encode("utf-8")).hexdigest() == BASELINE_SHA256
+    assert (hashlib.sha256(before_a3.encode("utf-8")).hexdigest()
+            == P0C_STRIPPED_SHA256)
 
     # And with the key present the digest is stable across processes as well.
     scene_b, target_b, poses_b, report_b = golden_scene()

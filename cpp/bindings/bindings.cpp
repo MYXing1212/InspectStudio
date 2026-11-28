@@ -157,14 +157,21 @@ nlohmann::json ResolveConfigWarnings(const std::string& cellText,
   // both, and a report has to be able to explain either of them.
   const nlohmann::json sensors =
       ConfigLoader::ParseJson(sensorsText, "sensors.json");
-  (void)AreaSensorParams::FromConfig(
-      detail::SensorConfigBlock(sensors, "area_structured_light"),
-      detail::SensorAssumptionBlock(sensors, "area_structured_light"),
-      &resolution);
-  (void)MultiLineSensorParams::FromConfig(
-      detail::SensorConfigBlock(sensors, "multi_line_structured_light"),
-      detail::SensorAssumptionBlock(sensors, "multi_line_structured_light"),
-      &resolution);
+  const nlohmann::json areaSensor =
+      detail::SensorConfigBlock(sensors, "area_structured_light");
+  const nlohmann::json areaAssumption =
+      detail::SensorAssumptionBlock(sensors, "area_structured_light");
+  (void)AreaSensorParams::FromConfig(areaSensor, areaAssumption, &resolution);
+  (void)imaging::ResolveImagingParams(areaSensor, areaAssumption, "sensor.area",
+                                      &resolution);
+  const nlohmann::json multiSensor =
+      detail::SensorConfigBlock(sensors, "multi_line_structured_light");
+  const nlohmann::json multiAssumption =
+      detail::SensorAssumptionBlock(sensors, "multi_line_structured_light");
+  (void)MultiLineSensorParams::FromConfig(multiSensor, multiAssumption,
+                                          &resolution);
+  (void)imaging::ResolveImagingParams(multiSensor, multiAssumption,
+                                      "sensor.multiline", &resolution);
 
   const nlohmann::json cell = ConfigLoader::ParseJson(cellText, "cell.json");
   (void)MakeFidelityFromConfig(fidelityText, level, &resolution);
@@ -176,6 +183,30 @@ nlohmann::json ResolveConfigWarnings(const std::string& cellText,
   }
   return {{"config_warnings", warnings},
           {"value_sources", resolution.ValueSourcesJson()}};
+}
+
+/// Recursively copy a JSON value into Python objects. Scalars keep their type;
+/// arrays/objects are represented as list/dict so provenance rows can carry
+/// enum strings and pixel-period arrays without coercion.
+py::object JsonToPy(const nlohmann::json& value) {
+  if (value.is_null()) return py::none();
+  if (value.is_boolean()) return py::bool_(value.get<bool>());
+  if (value.is_string()) return py::str(value.get<std::string>());
+  if (value.is_number_integer()) return py::int_(value.get<long long>());
+  if (value.is_number_unsigned()) {
+    return py::int_(static_cast<long long>(value.get<unsigned long long>()));
+  }
+  if (value.is_number_float()) return py::float_(value.get<double>());
+  if (value.is_array()) {
+    py::list out;
+    for (const nlohmann::json& item : value) out.append(JsonToPy(item));
+    return out;
+  }
+  py::dict out;
+  for (auto entry = value.begin(); entry != value.end(); ++entry) {
+    out[py::str(entry.key())] = JsonToPy(entry.value());
+  }
+  return out;
 }
 
 /// Adapter only: nlohmann::json has no pybind11 caster in this module (the rest
@@ -194,15 +225,10 @@ py::dict ResolveConfigWarningsDict(const std::string& cellText,
   py::dict sources;
   for (auto entry = payload.at("value_sources").begin();
        entry != payload.at("value_sources").end(); ++entry) {
-    const nlohmann::json& value = entry.value().at("value");
     py::dict row;
     row["source"] = entry.value().at("source").get<std::string>();
     row["origin"] = entry.value().at("origin").get<std::string>();
-    if (value.is_number_integer()) {
-      row["value"] = value.get<long long>();
-    } else {
-      row["value"] = value.get<double>();
-    }
+    row["value"] = JsonToPy(entry.value().at("value"));
     sources[py::str(entry.key())] = row;
   }
   py::dict out;

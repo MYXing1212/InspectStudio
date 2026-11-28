@@ -82,17 +82,26 @@ from test_t04_external_axis import (  # noqa: I001  (one fixture borrowed, see E
 #: (docs/design/03 §7). The L3 fix must not touch the no-fallback path.
 BASELINE_SHA256 = (
     "7fa01976b32d1c2ea920bdacc2d13421785c428f56b4f2296f055335854eca71")
-#: T06 P0-a3 added two CoverageReport keys, P0-b added three more. Stripping
-#: all five byte-for-byte returns to BASELINE_SHA256; the current digest is
-#: pinned separately so the two stages stay attributable.
+#: T06 P0-a3 added two CoverageReport keys, P0-b added three more, P0-c
+#: flipped the default to radiometric. The historical stages stay in the
+#: attribution table (docs/design/03); after P0-c stripping the five current
+#: keys must return P0C_STRIPPED_SHA256, not the old baseline.
 A3_KEYS = ('"footprintBasis":"kNominalPlane",',
            '"standoffDeviationMm":0.0,')
-P0B_KEYS = ('"imagingDiagnostic":"geometric_proxy",',
-            '"per_point_best_sigma_mm":[0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0],',
-            '"per_point_worst_failure":[3,3,3,3,3,3,3,3,3],')
+P0B_KEYS = (
+    '"imagingDiagnostic":"radiometric",',
+    '"per_point_best_sigma_mm":[0.004272799955462904,0.0033473258462562053,'
+    '0.004895021938237843,0.004765722282876934,0.003427050054518451,'
+    '0.003757653630711721,0.0055140615655534225,0.0037416693236062646,'
+    '0.003390809285629662],',
+    '"per_point_worst_failure":[10,10,10,10,10,10,10,10,10],')
 REPORT_KEYS = A3_KEYS + P0B_KEYS
-CURRENT_SHA256 = (
+P0B_SHA256 = (
     "733889646008c358afd326f016a3a98a6f87393a5d04e9f0400e278c9d2e1501")
+P0C_STRIPPED_SHA256 = (
+    "2bc3f44a07c088b385a3c62c232e5a4f648b3706dcbdee926eac6b429745965c")
+CURRENT_SHA256 = (
+    "edb444da7ca998a6745e79053a94546f868dee3c74372c4ea57549f6e3375b48")
 
 #: QA's enclosure reproducer (a 12-triangle axis-aligned box).
 ENCLOSURE_CENTRE = (177.224, -207.435, 782.342)
@@ -203,13 +212,14 @@ def test_golden_trajectory_is_unchanged_by_the_l3_fix():
     stripped = trajectory.to_json().replace('"external_axis_values":[],', "")
     assert hashlib.sha256(stripped.encode("utf-8")).hexdigest() == CURRENT_SHA256
 
-    # P0-a3/P0-b hard gate: only the five newly added keys are responsible for
-    # the digest change; removing them byte-for-byte restores the old baseline.
+    # P0-c hard gate: only the five added keys exist, but their values now
+    # come from radiometrics; stripping them returns the P0-c stripped baseline.
     before_a3 = stripped
     for key in REPORT_KEYS:
         assert trajectory.to_json().count(key) == 1
         before_a3 = before_a3.replace(key, "")
-    assert hashlib.sha256(before_a3.encode("utf-8")).hexdigest() == BASELINE_SHA256
+    assert (hashlib.sha256(before_a3.encode("utf-8")).hexdigest()
+            == P0C_STRIPPED_SHA256)
 
     # No fallback ran, so the new counters stay at zero and the query totals are
     # exactly what T04-2a/2b produced (the endpoint pre-check only runs on a
@@ -218,8 +228,10 @@ def test_golden_trajectory_is_unchanged_by_the_l3_fix():
     assert timing["rrt_segments"] == 0
     assert timing["rrt_paths_produced"] == 0
     assert timing["rrt_iterations"] == 0
-    assert timing["collision_query_calls"] == 35
-    assert timing["queries_by_mode"] == [17, 0, 18]
+    # P0-c: the radiometric report selects one station instead of the former
+    # three; the no-fallback path still issues exactly one query per station.
+    assert timing["collision_query_calls"] == 1
+    assert timing["queries_by_mode"] == [0, 0, 1]
 
 
 def test_a_sealed_first_station_is_reported_at_zero_cost():

@@ -883,24 +883,38 @@ std::unique_ptr<AreaStructuredLightSensor> MakeAreaSensorFromConfig(
     const std::string& sensorsJsonText) {
   const nlohmann::json root = ConfigLoader::ParseJson(sensorsJsonText, "sensors.json");
   ConfigResolutionLog log;
-  AreaSensorParams params = AreaSensorParams::FromConfig(
-      detail::SensorConfigBlock(root, "area_structured_light"),
-      detail::SensorAssumptionBlock(root, "area_structured_light"), &log);
+  const nlohmann::json sensorBlock =
+      detail::SensorConfigBlock(root, "area_structured_light");
+  const nlohmann::json assumptionBlock =
+      detail::SensorAssumptionBlock(root, "area_structured_light");
+  AreaSensorParams params =
+      AreaSensorParams::FromConfig(sensorBlock, assumptionBlock, &log);
+  const ImagingParams imaging = imaging::ResolveImagingParams(
+      sensorBlock, assumptionBlock, "sensor.area", &log);
   log.EmitTo(std::cerr);
-  return std::unique_ptr<AreaStructuredLightSensor>(
+  std::unique_ptr<AreaStructuredLightSensor> sensor(
       new AreaStructuredLightSensor(params));
+  sensor->setImaging(imaging);
+  return sensor;
 }
 
 std::unique_ptr<MultiLineStructuredLightSensor> MakeMultiLineSensorFromConfig(
     const std::string& sensorsJsonText) {
   const nlohmann::json root = ConfigLoader::ParseJson(sensorsJsonText, "sensors.json");
   ConfigResolutionLog log;
-  MultiLineSensorParams params = MultiLineSensorParams::FromConfig(
-      detail::SensorConfigBlock(root, "multi_line_structured_light"),
-      detail::SensorAssumptionBlock(root, "multi_line_structured_light"), &log);
+  const nlohmann::json sensorBlock =
+      detail::SensorConfigBlock(root, "multi_line_structured_light");
+  const nlohmann::json assumptionBlock =
+      detail::SensorAssumptionBlock(root, "multi_line_structured_light");
+  MultiLineSensorParams params =
+      MultiLineSensorParams::FromConfig(sensorBlock, assumptionBlock, &log);
+  const ImagingParams imaging = imaging::ResolveImagingParams(
+      sensorBlock, assumptionBlock, "sensor.multiline", &log);
   log.EmitTo(std::cerr);
-  return std::unique_ptr<MultiLineStructuredLightSensor>(
+  std::unique_ptr<MultiLineStructuredLightSensor> sensor(
       new MultiLineStructuredLightSensor(params));
+  sensor->setImaging(imaging);
+  return sensor;
 }
 
 }  // namespace inspect_studio
