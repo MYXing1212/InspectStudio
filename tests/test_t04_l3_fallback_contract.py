@@ -69,6 +69,14 @@ from test_t04_planner import (  # noqa: I001  (helpers live next to us)
     make_planner,
     toy_target,
 )
+from test_t04_external_axis import (  # noqa: I001  (one fixture borrowed, see E1)
+    Q_FAR,
+    Q_FIRST,
+    axis_planner,
+    pose_matrix,
+    rotary_chain,
+    station_pose,
+)
 
 #: SHA256 of the golden trajectory JSON with the T04-2c key stripped
 #: (docs/design/03 §7). The L3 fix must not touch the no-fallback path.
@@ -581,10 +589,42 @@ def test_rrt_segments_counts_only_successful_replacements():
     assert axis_free_scenarios >= 1, (
         "every scenario now carries an external axis, so the identity arm is "
         "vacuous -- add an axis-free fallback scenario")
-    # `axis_scenarios` is 0 on this scenario list (none of them enables an axis),
-    # so the weaker arm is a placeholder for the day one does. That is stated
-    # rather than asserted: demanding an axis scenario here would be demanding a
-    # fixture this test file does not own (see test_t04_external_axis.py).
+
+    # The weaker arm needs a blocked segment WITH an enabled axis, and none of
+    # `_scenarios()` has one. The scenario is built HERE rather than added to
+    # `_scenarios()` on purpose: that list is shared by five other tests, so a new
+    # entry would move E2's `seen`, the `== len(_scenarios())` accounting and every
+    # per-scenario assertion at once, and nothing about this change would be
+    # attributable afterwards. Borrowed verbatim from
+    # `test_t04_external_axis.py::test_blocked_extended_segment_uses_the_extended_rrt_fallback`.
+    axis_chain = rotary_chain()
+    axis_first = station_pose(axis_chain, Q_FIRST)
+    axis_second = station_pose(axis_chain, Q_FAR)
+    axis_poses = [axis_first, axis_second]
+    axis_report = fabricated_report([0, 1], axis_poses, [1.0, 1.0], [1.0], 1.0)
+    midpoint = (pose_matrix(axis_first)[:3, 3] + pose_matrix(axis_second)[:3, 3]) / 2.0
+    axis_scene = core.Scene()
+    axis_scene.workpiece = box(tuple(float(value) for value in midpoint), 25.0,
+                               "barrier")
+    axis_planner_instance = axis_planner(axis_scene, axis_report, axis_chain)
+    axis_trajectory = axis_planner_instance.plan(
+        [toy_target()], axis_poses, axis_scene, core.RuleBasedPolicy())
+    axis_timing = axis_planner_instance.last_timing()
+
+    # It really is the axis case, and the extended search really ran (a segment
+    # with no fallback would make the comparison below trivially 0 >= 0).
+    assert any(waypoint.external_axis_values
+               for waypoint in axis_trajectory.waypoints)
+    assert axis_trajectory.valid is True, list(axis_trajectory.warnings)
+    assert axis_timing["rrt_iterations"] > 0
+    assert axis_timing["rrt_segments"] >= 1
+    # The weaker form, because this is the branch where `fromZ(toZ(x))` can differ
+    # from `x` by 1 ulp on the two edges that touch the rewritten endpoints.
+    # The four assertions above are what makes the axis arm non-vacuous: without
+    # `rrt_iterations > 0` the comparison below could pass as `0 >= 0`.
+    assert axis_timing["rrt_paths_produced"] >= axis_timing["rrt_segments"], (
+        f"axis scenario: {axis_timing['rrt_paths_produced']} produced, "
+        f"{axis_timing['rrt_segments']} replaced")
 
 
 def test_every_failed_segment_carries_exactly_one_main_cause():

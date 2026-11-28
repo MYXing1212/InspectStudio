@@ -2173,7 +2173,7 @@ Trajectory Planner::plan(const std::vector<DetectionTarget>& targets,
   // useless.
   bool anyEndpointInfeasible = false;
   bool anyExhausted = false;
-  bool anyAllRejected = false;
+  bool anyPathsAllRejected = false;
   bool anyReturnedEarly = false;
 
   // Rebuild the waypoint/segment chain so an RRT-replaced segment can splice in
@@ -2317,7 +2317,12 @@ Trajectory Planner::plan(const std::vector<DetectionTarget>& targets,
 
         bool replaced = false;
         int spent = 0;         // iterations actually consumed, across attempts
-        int lastIterations = 0;  // what the LAST attempt reported (level 4)
+        // Captured at the fail-closed break ONLY (see `lastZeroProgress` below).
+        // -1 means "never captured": if the level-4 label ever prints -1 the
+        // ladder reached it without going through that break, which is itself a
+        // finding. A hoisted running value would silently print "the previous
+        // attempt's count" the first time an assignment was missed.
+        int lastZeroProgressIterations = -1;
         int attempts = 0;
         int produced = 0;      // paths the search produced (before validation)
         bool anyRejected = false;  // terminal validation refused a produced path
@@ -2340,9 +2345,13 @@ Trajectory Planner::plan(const std::vector<DetectionTarget>& targets,
                   : PlanRrtConnectExtended(fromConfig, toConfig, attemptSeed,
                                            &iterations, remaining);
           spent += iterations;
-          lastIterations = iterations;
           ++attempts;
-          if (iterations <= 0) break;   // fail-closed; see the proof below
+          if (iterations <= 0) {
+            // Capture point and decision point are the same line on purpose: the
+            // value cannot drift away from the condition that gives it meaning.
+            lastZeroProgressIterations = iterations;
+            break;   // fail-closed; see the proof below
+          }
           // Why this break is not dead code, and why it cannot fire in `plan()`
           // (design 03 §3.2 -- read this before deleting it):
           //
@@ -2636,7 +2645,7 @@ Trajectory Planner::plan(const std::vector<DetectionTarget>& targets,
                       << " iterations=" << spent
                       << " budget=" << budget;
           segment.diagnostics.push_back(allRejected.str());
-          anyAllRejected = true;
+          anyPathsAllRejected = true;
         } else {
           // The only remaining state: the loop left through `iterations <= 0`
           // while the budget still had room, having produced nothing. Cannot
@@ -2654,7 +2663,7 @@ Trajectory Planner::plan(const std::vector<DetectionTarget>& targets,
           std::ostringstream returnedEarly;
           returnedEarly << "rrt_search_returned_early@seg=" << segIndex
                         << " attempts=" << attempts
-                        << " last_iterations=" << lastIterations
+                        << " last_iterations=" << lastZeroProgressIterations
                         << " spent=" << spent << " budget=" << budget
                         << " (PlanRrtConnect* returned without consuming its "
                            "budget; a caller invariant is broken - please "
@@ -2748,15 +2757,15 @@ Trajectory Planner::plan(const std::vector<DetectionTarget>& targets,
       cause = "proved infeasible - see segment diagnostics";
     } else if (anyExhausted) {
       cause = "exhausted budget";
-    } else if (anyAllRejected) {
+    } else if (anyPathsAllRejected) {
       // Reachable only through the extended-space 1 ulp hole, so it reads like a
       // defect too -- but it is not "the search never ran", so it gets its own
       // suffix instead of borrowing the one below.
-      cause = "all produced paths rejected - see segment diagnostics";
+      cause = "all produced paths were rejected - see segment diagnostics";
     } else if (anyReturnedEarly) {
       // A search that returned without consuming its budget is not a user
       // problem: the suffix must not suggest one. It points at the defect.
-      cause = "search returned early - see segment diagnostics";
+      cause = "a caller invariant is broken - see segment diagnostics";
     } else {
       cause = "see segment diagnostics";
     }
