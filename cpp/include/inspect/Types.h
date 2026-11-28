@@ -61,6 +61,8 @@ using AlignedVec = std::vector<T, Eigen::aligned_allocator<T>>;
 
 using Vec3Vec = AlignedVec<Vec3>;
 using QuatVec = AlignedVec<Quat>;
+/// Aligned 3x3 matrices for per-point covariance (T06 CaptureResult).
+using Mat3Vec = AlignedVec<Mat3>;
 using DoubleVec = std::vector<double>;
 using IntVec = std::vector<int>;
 using StringVec = std::vector<std::string>;

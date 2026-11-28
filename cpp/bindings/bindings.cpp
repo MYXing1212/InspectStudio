@@ -731,6 +731,163 @@ PYBIND11_MODULE(inspect_core, m) {
         "V9-c1: report a violation for each device whose frame width has no "
         "station-semantics declaration.");
 
+  // ---- T06 imaging forward-model vocabulary (P0-a1 skeleton) -------------
+  py::enum_<CaptureFidelity>(m, "CaptureFidelity")
+      .value("GEOMETRIC_APPROXIMATION", CaptureFidelity::kGeometricApproximation)
+      .value("RADIOMETRIC", CaptureFidelity::kRadiometric)
+      .value("FULL_PHASE", CaptureFidelity::kFullPhase)
+      .export_values();
+
+  py::enum_<MeasurementFailure>(m, "MeasurementFailure")
+      .value("NONE", MeasurementFailure::kNone)
+      .value("BEHIND_SENSOR", MeasurementFailure::kBehindSensor)
+      .value("OUT_OF_DOF", MeasurementFailure::kOutOfDof)
+      .value("OUT_OF_FOV", MeasurementFailure::kOutOfFov)
+      .value("INCIDENCE", MeasurementFailure::kIncidence)
+      .value("LOW_QUALITY", MeasurementFailure::kLowQuality)
+      .value("BETWEEN_LINES", MeasurementFailure::kBetweenLines)
+      .value("PROJECTOR_OUTSIDE_FOV", MeasurementFailure::kProjectorOutsideFov)
+      .value("PROJECTOR_SHADOW", MeasurementFailure::kProjectorShadow)
+      .value("FAN_NOT_REACHED", MeasurementFailure::kFanNotReached)
+      .value("LOW_MODULATION", MeasurementFailure::kLowModulation)
+      .value("LOW_CONTRAST", MeasurementFailure::kLowContrast)
+      .value("SATURATED", MeasurementFailure::kSaturated)
+      .value("UNWRAP_ORDER_AMBIGUITY", MeasurementFailure::kUnwrapOrderAmbiguity)
+      .value("UNWRAP_RESIDUAL", MeasurementFailure::kUnwrapResidual)
+      .value("DISCONTINUITY_BEYOND_RANGE",
+             MeasurementFailure::kDiscontinuityBeyondRange)
+      .value("DEFOCUS_BEYOND_LIMIT", MeasurementFailure::kDefocusBeyondLimit)
+      .value("SPECULAR_GLARE", MeasurementFailure::kSpecularGlare)
+      .value("INTERREFLECTION_LIMITED",
+             MeasurementFailure::kInterreflectionLimited)
+      .value("TRIANGULATION_DEGENERATE",
+             MeasurementFailure::kTriangulationDegenerate)
+      .value("CONFIG_INCOMPLETE", MeasurementFailure::kConfigIncomplete)
+      .value("IMAGING_NOT_IMPLEMENTED", MeasurementFailure::kImagingNotImplemented)
+      .export_values();
+  m.def("measurement_failure_name", &MeasurementFailureName,
+        py::arg("failure"));
+
+  py::enum_<FootprintBasis>(m, "FootprintBasis")
+      .value("NOMINAL_PLANE", FootprintBasis::kNominalPlane)
+      .value("SCENE_SURFACE", FootprintBasis::kSceneSurface)
+      .export_values();
+
+  py::class_<PinholeBlock>(m, "PinholeBlock")
+      .def(py::init<>())
+      .def_readwrite("width_px", &PinholeBlock::widthPx)
+      .def_readwrite("height_px", &PinholeBlock::heightPx)
+      .def_readwrite("fx_px", &PinholeBlock::fxPx)
+      .def_readwrite("fy_px", &PinholeBlock::fyPx)
+      .def_readwrite("cx_px", &PinholeBlock::cxPx)
+      .def_readwrite("cy_px", &PinholeBlock::cyPx)
+      .def_readwrite("k1", &PinholeBlock::k1)
+      .def("serialize_json", [](const PinholeBlock& b) { return b.Serialize().dump(); });
+
+  py::class_<ProjectorBlock>(m, "ProjectorBlock")
+      .def(py::init<>())
+      .def_readwrite("intrinsics", &ProjectorBlock::intrinsics)
+      .def_readwrite("aperture_na", &ProjectorBlock::apertureNa)
+      .def_readwrite("focus_distance_mm", &ProjectorBlock::focusDistanceMm)
+      .def_readwrite("gamma", &ProjectorBlock::gamma)
+      .def_readwrite("grey_levels", &ProjectorBlock::greyLevels)
+      .def_readwrite("black_level_grey", &ProjectorBlock::blackLevelGrey);
+
+  py::class_<CameraBlock>(m, "CameraBlock")
+      .def(py::init<>())
+      .def_readwrite("intrinsics", &CameraBlock::intrinsics)
+      .def_readwrite("aperture_na", &CameraBlock::apertureNa)
+      .def_readwrite("focus_distance_mm", &CameraBlock::focusDistanceMm)
+      .def_readwrite("read_noise_grey", &CameraBlock::readNoiseGrey)
+      .def_readwrite("full_well_grey", &CameraBlock::fullWellGrey)
+      .def_readwrite("shot_noise_grey_ref", &CameraBlock::shotNoiseGreyRef)
+      .def_readwrite("exposure_gain", &CameraBlock::exposureGain);
+
+  py::enum_<PatternPlan::Kind>(m, "PatternKind")
+      .value("PHASE_SHIFT", PatternPlan::Kind::kPhaseShift)
+      .value("PHASE_SHIFT_WITH_CODEWORD",
+             PatternPlan::Kind::kPhaseShiftWithCodeword)
+      .export_values();
+
+  py::class_<PatternPlan>(m, "PatternPlan")
+      .def(py::init<>())
+      .def_readwrite("kind", &PatternPlan::kind)
+      .def_readwrite("steps", &PatternPlan::steps)
+      .def_readwrite("periods_px", &PatternPlan::periodsPx)
+      .def_readwrite("phase_offset_rad0", &PatternPlan::phaseOffsetRad0)
+      .def_readwrite("codeword_bits", &PatternPlan::codewordBits)
+      .def_readwrite("codeword_inverted", &PatternPlan::codewordInverted);
+
+  py::enum_<MaterialOptics::Brdf>(m, "Brdf")
+      .value("LAMBERT", MaterialOptics::Brdf::kLambert)
+      .value("PHONG", MaterialOptics::Brdf::kPhong)
+      .export_values();
+
+  py::class_<MaterialOptics>(m, "MaterialOptics")
+      .def(py::init<>())
+      .def_readwrite("brdf", &MaterialOptics::brdf)
+      .def_readwrite("albedo", &MaterialOptics::albedo)
+      .def_readwrite("specular_fraction", &MaterialOptics::specularFraction)
+      .def_readwrite("roughness_rad", &MaterialOptics::roughnessRad);
+
+  py::enum_<ImagingParams::Mode>(m, "ImagingMode")
+      .value("GEOMETRIC_PROXY", ImagingParams::Mode::kGeometricProxy)
+      .value("RADIOMETRIC", ImagingParams::Mode::kRadiometric)
+      .export_values();
+
+  py::class_<ImagingParams>(m, "ImagingParams")
+      .def(py::init<>())
+      .def_readwrite("projector", &ImagingParams::projector)
+      .def_readwrite("camera", &ImagingParams::camera)
+      .def_readwrite("pattern", &ImagingParams::pattern)
+      .def_readwrite("default_material", &ImagingParams::defaultMaterial)
+      .def_readwrite("modulation_min_grey", &ImagingParams::modulationMinGrey)
+      .def_readwrite("contrast_min_ratio", &ImagingParams::contrastMinRatio)
+      .def_readwrite("saturation_grey", &ImagingParams::saturationGrey)
+      .def_readwrite("ambient_offset_grey", &ImagingParams::ambientOffsetGrey)
+      .def_readwrite("interreflection_k", &ImagingParams::interreflectionK)
+      .def_readwrite("unwrap_margin_div", &ImagingParams::unwrapMarginDiv)
+      .def_readwrite("calib_baseline_sigma_mm",
+                     &ImagingParams::calibBaselineSigmaMm)
+      .def_readwrite("calib_rotation_sigma_rad",
+                     &ImagingParams::calibRotationSigmaRad)
+      .def_readwrite("calib_focal_sigma_px", &ImagingParams::calibFocalSigmaPx)
+      .def_readwrite("mode", &ImagingParams::mode)
+      .def("serialize_json", [](const ImagingParams& p) { return p.Serialize().dump(); });
+
+  py::enum_<MeasurementPrediction::Availability>(m, "MeasurementAvailability")
+      .value("NOT_PROVIDED", MeasurementPrediction::Availability::kNotProvided)
+      .value("GEOMETRIC_APPROXIMATION",
+             MeasurementPrediction::Availability::kGeometricApproximation)
+      .value("RADIOMETRIC", MeasurementPrediction::Availability::kRadiometric)
+      .value("FULL_PHASE", MeasurementPrediction::Availability::kFullPhase)
+      .export_values();
+
+  py::class_<MeasurementPrediction>(m, "MeasurementPrediction")
+      .def(py::init<>())
+      .def_readwrite("availability", &MeasurementPrediction::availability)
+      .def_readwrite("measurable", &MeasurementPrediction::measurable)
+      .def_readwrite("reason", &MeasurementPrediction::reason)
+      .def_readwrite("quality", &MeasurementPrediction::quality)
+      .def_readwrite("depth_mm", &MeasurementPrediction::depthMm)
+      .def_readwrite("modulation_grey", &MeasurementPrediction::modulationGrey)
+      .def_readwrite("sigma_normal_mm", &MeasurementPrediction::sigmaNormalMm)
+      .def("serialize_json", [](const MeasurementPrediction& p) {
+        return p.Serialize().dump();
+      });
+
+  py::class_<CaptureResult>(m, "CaptureResult")
+      .def(py::init<>())
+      .def_readwrite("availability", &CaptureResult::availability)
+      .def_readwrite("valid_count", &CaptureResult::validCount)
+      .def_readwrite("invalid_count", &CaptureResult::invalidCount)
+      .def_readwrite("measured_points", &CaptureResult::measuredPoints)
+      .def_readwrite("failure_code", &CaptureResult::failureCode)
+      .def("summary_json", [](const CaptureResult& c) { return c.summary.dump(); })
+      .def_readwrite("model_diagnostic", &CaptureResult::modelDiagnostic)
+      .def_readwrite("model_status", &CaptureResult::modelStatus)
+      .def("serialize_json", [](const CaptureResult& c) { return c.Serialize().dump(); });
+
   py::class_<Measurability>(m, "Measurability")
       .def(py::init<>())
       .def_readwrite("measurable", &Measurability::measurable)
@@ -795,7 +952,15 @@ PYBIND11_MODULE(inspect_core, m) {
       .def("is_measurable", &SensorModel::isMeasurable)
       .def("sample_footprint", &SensorModel::sampleFootprint)
       .def("set_fidelity", &SensorModel::setFidelity)
-      .def("fidelity_set", &SensorModel::fidelitySet);
+      .def("fidelity_set", &SensorModel::fidelitySet)
+      .def("predict_measurement", &SensorModel::predictMeasurement,
+           py::arg("p_world"), py::arg("n_world"), py::arg("sensor_pose"),
+           py::arg("fidelity"))
+      .def("simulate_capture", &SensorModel::simulateCapture,
+           py::arg("sensor_pose"), py::arg("scene"), py::arg("fidelity"))
+      .def("set_imaging", &SensorModel::setImaging, py::arg("params"))
+      .def("imaging", &SensorModel::imaging,
+           py::return_value_policy::reference_internal);
 
   py::class_<AreaStructuredLightSensor, SensorModel>(m,
                                                      "AreaStructuredLightSensor")

@@ -19,6 +19,297 @@
 
 namespace inspect_studio {
 
+// ---------------------------------------------------------------------------
+// T06 §1.3: optical chain, pattern, material, aggregate params
+// ---------------------------------------------------------------------------
+
+/// Pinhole calibration. Length mm, angles rad, focal in px.
+struct PinholeBlock {
+  int widthPx = 0;
+  int heightPx = 0;
+  double fxPx = 0.0;
+  double fyPx = 0.0;  // 0 means "use fx"
+  double cxPx = 0.0;
+  double cyPx = 0.0;
+  double k1 = 0.0;  // radial distortion, ignored at first order (recorded only)
+
+  nlohmann::json Serialize() const {
+    return {{"width_px", widthPx}, {"height_px", heightPx},
+            {"fx_px", fxPx},       {"fy_px", fyPx},
+            {"cx_px", cxPx},       {"cy_px", cyPx},
+            {"k1", k1}};
+  }
+};
+
+/// Projector intrinsics + sensor-relative transform + radiometric constants.
+struct ProjectorBlock {
+  PinholeBlock intrinsics;
+  Isometry3d tSensorProjector = Isometry3d::Identity();  // T_sensor_proj
+  double apertureNa = 0.0;
+  double focusDistanceMm = 0.0;
+  double gamma = 1.0;
+  int greyLevels = 255;
+  double blackLevelGrey = 0.0;
+};
+
+/// Camera intrinsics + radiometric constants.
+struct CameraBlock {
+  PinholeBlock intrinsics;
+  double apertureNa = 0.0;
+  double focusDistanceMm = 0.0;
+  double readNoiseGrey = 0.0;
+  double fullWellGrey = 0.0;
+  double shotNoiseGreyRef = 0.0;
+  double exposureGain = 0.0;
+};
+
+/// Fringe / codeword pattern plan. Needs validation (§2.3.5).
+struct PatternPlan {
+  enum class Kind { kPhaseShift, kPhaseShiftWithCodeword };
+  Kind kind = Kind::kPhaseShift;
+  int steps = 4;                 // N (phase-shift count)
+  IntVec periodsPx;              // T_k, projector pixels, ascending
+  double phaseOffsetRad0 = 0.0;
+  int codewordBits = 0;
+  bool codewordInverted = true;
+};
+
+/// Per-target surface optics.
+struct MaterialOptics {
+  enum class Brdf { kLambert, kPhong };
+  Brdf brdf = Brdf::kLambert;
+  double albedo = 0.0;           // rho in (0, 1]
+  double specularFraction = 0.0;
+  double roughnessRad = 0.0;
+};
+
+/// Aggregate imaging parameters, resolved once at SensorModel construction.
+/// P0-a1 lands the skeleton with fail-closed defaults; the optical chain is
+/// populated from config in later steps and never from an assumption when the
+/// value is used to judge (design §1.6).
+struct ImagingParams {
+  enum class Mode { kGeometricProxy, kRadiometric };
+
+  ProjectorBlock projector;
+  CameraBlock camera;
+  PatternPlan pattern;
+  MaterialOptics defaultMaterial;
+
+  // Decision thresholds -- defaults on the fail-closed side (design §2.0).
+  double modulationMinGrey = 6.0;
+  double contrastMinRatio = 0.02;
+  double saturationGrey = 250.0;
+  double ambientOffsetGrey = 0.0;
+  double interreflectionK = 0.0;
+  int unwrapMarginDiv = 6;
+
+  // Calibration error (random, first order into covariance).
+  double calibBaselineSigmaMm = 0.0;
+  double calibRotationSigmaRad = 0.0;
+  double calibFocalSigmaPx = 0.0;
+
+  // Mode default stays kGeometricProxy until P0-c.
+  Mode mode = Mode::kGeometricProxy;
+
+  nlohmann::json Serialize() const {
+    return {{"mode", mode == Mode::kRadiometric ? "radiometric"
+                                                : "geometric_proxy"},
+            {"modulation_min_grey", modulationMinGrey},
+            {"contrast_min_ratio", contrastMinRatio},
+            {"saturation_grey", saturationGrey},
+            {"unwrap_margin_div", unwrapMarginDiv}};
+  }
+};
+
+// ---------------------------------------------------------------------------
+// T06 §1.3.5-1.3.6: per-point / per-frame outputs
+// ---------------------------------------------------------------------------
+
+/// Sensor footprint at one pose. `phases[i]` is the phase of point i; `phase`
+/// is the number of sweep phases represented by this footprint. Moved here
+/// from SensorModel.h so CaptureResult can hold it by value.
+struct Footprint {
+  Vec3Vec points;
+  Vec3Vec normals;
+  DoubleVec phases;
+  double phase = 0.0;
+
+  nlohmann::json Serialize() const {
+    return {{"point_count", points.size()},
+            {"phase_count", phase},
+            {"reason", "footprint"}};
+  }
+};
+
+enum class CaptureFidelity {
+  kGeometricApproximation,
+  kRadiometric,
+  kFullPhase,
+};
+
+enum class MeasurementFailure {
+  kNone = 0,
+  kBehindSensor,
+  kOutOfDof,
+  kOutOfFov,
+  kIncidence,
+  kLowQuality,
+  kBetweenLines,
+  kProjectorOutsideFov,
+  kProjectorShadow,
+  kFanNotReached,
+  kLowModulation,
+  kLowContrast,
+  kSaturated,
+  kUnwrapOrderAmbiguity,
+  kUnwrapResidual,
+  kDiscontinuityBeyondRange,
+  kDefocusBeyondLimit,
+  kSpecularGlare,
+  kInterreflectionLimited,
+  kTriangulationDegenerate,
+  kConfigIncomplete,
+  kImagingNotImplemented,  // T06 P0-a1 fail-closed sentinel
+};
+
+inline const char* MeasurementFailureName(MeasurementFailure failure) noexcept {
+  switch (failure) {
+    case MeasurementFailure::kNone: return "none";
+    case MeasurementFailure::kBehindSensor: return "behind_sensor";
+    case MeasurementFailure::kOutOfDof: return "out_of_dof";
+    case MeasurementFailure::kOutOfFov: return "out_of_fov";
+    case MeasurementFailure::kIncidence: return "incidence";
+    case MeasurementFailure::kLowQuality: return "quality";
+    case MeasurementFailure::kBetweenLines: return "between_lines";
+    case MeasurementFailure::kProjectorOutsideFov: return "projector_outside_fov";
+    case MeasurementFailure::kProjectorShadow: return "projector_shadow";
+    case MeasurementFailure::kFanNotReached: return "fan_not_reached";
+    case MeasurementFailure::kLowModulation: return "low_modulation";
+    case MeasurementFailure::kLowContrast: return "low_contrast";
+    case MeasurementFailure::kSaturated: return "saturated";
+    case MeasurementFailure::kUnwrapOrderAmbiguity: return "unwrap_order_ambiguity";
+    case MeasurementFailure::kUnwrapResidual: return "unwrap_residual";
+    case MeasurementFailure::kDiscontinuityBeyondRange:
+      return "discontinuity_beyond_range";
+    case MeasurementFailure::kDefocusBeyondLimit: return "defocus_beyond_limit";
+    case MeasurementFailure::kSpecularGlare: return "specular_glare";
+    case MeasurementFailure::kInterreflectionLimited:
+      return "interreflection_limited";
+    case MeasurementFailure::kTriangulationDegenerate:
+      return "triangulation_degenerate";
+    case MeasurementFailure::kConfigIncomplete: return "config_incomplete";
+    case MeasurementFailure::kImagingNotImplemented: return "imaging_not_implemented";
+  }
+  return "imaging_not_implemented";
+}
+
+enum class FootprintBasis { kNominalPlane, kSceneSurface };
+
+/// Per-point measurement prediction. Default = fail-closed: "not provided".
+struct MeasurementPrediction {
+  enum class Availability {
+    kNotProvided,
+    kGeometricApproximation,
+    kRadiometric,
+    kFullPhase,
+  };
+
+  Availability availability = Availability::kNotProvided;
+  bool measurable = false;
+  std::string reason = "not_evaluated";
+  double quality = 0.0;
+
+  // Geometry (all modes).
+  double depthMm = 0.0;
+  double incidenceRad = 0.0;
+  double projectorIncidenceRad = 0.0;
+  double rayNorm = 1.0;
+
+  // Radiometry (meaningful only at availability >= kRadiometric).
+  double modulationGrey = 0.0;
+  double backgroundGrey = 0.0;
+  double phaseNoiseRad = 0.0;
+  double unwrapMarginPeriods = 0.0;
+
+  // Output position.
+  Mat3 covarianceMm2 = Mat3::Zero();
+  Vec3 biasMm = Vec3::Zero();
+  double sigmaNormalMm = 0.0;
+  double biasNormalMm = 0.0;
+  double lateralLimitMm = 0.0;
+
+  nlohmann::json varianceTerms = nlohmann::json::object();
+  nlohmann::json biasTerms = nlohmann::json::object();
+
+  /// JSON output uses unit suffixes consistently (design §1.3.5).
+  nlohmann::json Serialize() const {
+    const char* availabilityText = "not_provided";
+    switch (availability) {
+      case Availability::kGeometricApproximation:
+        availabilityText = "geometric_approximation"; break;
+      case Availability::kRadiometric:
+        availabilityText = "radiometric"; break;
+      case Availability::kFullPhase:
+        availabilityText = "full_phase"; break;
+      default: break;
+    }
+    return {{"availability", availabilityText},
+            {"measurable", measurable},
+            {"reason", reason},
+            {"quality", quality},
+            {"depth_mm", depthMm},
+            {"incidence_rad", incidenceRad},
+            {"projector_incidence_rad", projectorIncidenceRad},
+            {"ray_norm", rayNorm},
+            {"modulation_grey", modulationGrey},
+            {"background_grey", backgroundGrey},
+            {"phase_noise_rad", phaseNoiseRad},
+            {"unwrap_margin_periods", unwrapMarginPeriods},
+            {"sigma_normal_mm", sigmaNormalMm},
+            {"bias_normal_mm", biasNormalMm},
+            {"lateral_limit_mm", lateralLimitMm},
+            {"variance_terms", varianceTerms},
+            {"bias_terms", biasTerms}};
+  }
+};
+
+/// Frame-level capture result. Default arrays are empty (fail-closed).
+struct CaptureResult {
+  CaptureFidelity availability = CaptureFidelity::kGeometricApproximation;
+  Footprint footprint;
+  DoubleVec modulation;
+  DoubleVec incidentCos;
+  double coverageDelta = 0.0;
+
+  Vec3Vec measuredPoints;
+  Mat3Vec covarianceMm2;
+  Vec3Vec biasMm;
+  DoubleVec phaseAbsoluteRad;
+  IntVec failureCode;
+  StringVec failureReason;
+  int validCount = 0;
+  int invalidCount = 0;
+  nlohmann::json summary = nlohmann::json::object();
+  std::string modelDiagnostic = "";
+  std::string modelStatus = "not_evaluated";
+
+  nlohmann::json Serialize() const {
+    const char* fidelityText = "geometric_approximation";
+    switch (availability) {
+      case CaptureFidelity::kRadiometric: fidelityText = "radiometric"; break;
+      case CaptureFidelity::kFullPhase: fidelityText = "full_phase"; break;
+      default: break;
+    }
+    return {{"availability", fidelityText},
+            {"valid_count", validCount},
+            {"invalid_count", invalidCount},
+            {"coverage_delta", coverageDelta},
+            {"summary", summary},
+            {"model_diagnostic", modelDiagnostic},
+            {"model_status", modelStatus}};
+  }
+};
+
 /// Station semantics of a declared frame width/height (V9-c1, §2.5.4.1).
 /// The same key name `frame_width_mm` carries different meanings on the two
 /// devices: nominal (area, derived from 340@490) vs max (multi-line, the

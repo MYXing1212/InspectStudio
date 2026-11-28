@@ -23,6 +23,8 @@
 
 namespace inspect_studio {
 
+struct Scene;  // forward declaration; simulateCapture takes const Scene&
+
 // ---------------------------------------------------------------------------
 // Shared, header-only helpers (used by T03 modules; no duplicate definitions)
 // ---------------------------------------------------------------------------
@@ -190,20 +192,8 @@ struct Measurability {
   }
 };
 
-/// Sensor footprint at one pose. `phases[i]` is the phase of point i; `phase`
-/// is the number of sweep phases represented by this footprint.
-struct Footprint {
-  Vec3Vec points;
-  Vec3Vec normals;
-  DoubleVec phases;
-  double phase = 0.0;
-
-  nlohmann::json Serialize() const {
-    return {{"point_count", points.size()},
-            {"phase_count", phase},
-            {"reason", "footprint"}};
-  }
-};
+// Footprint is defined in Imaging.h (included above); it lives there so
+// CaptureResult can hold it without a circular dependency.
 
 // ---------------------------------------------------------------------------
 // Configuration-derived parameter blocks
@@ -270,6 +260,28 @@ class SensorModel {
   virtual Footprint sampleFootprint(const Pose& sensor_pose,
                                     const FidelityProfile& fp) const = 0;
 
+  /// T06 P0-a1 ⑤: point-level imaging entry point. The base implementation is
+  /// fail-closed (availability kNotProvided, measurable=false,
+  /// reason="imaging_not_implemented") and emits a warning. Derived classes
+  /// override only after the radiometric chain lands (P0-b); before that, a
+  /// caller that switches to this entry gets a loud, honest failure rather
+  /// than a plausible-looking default (design §1.4.1 D-T06-7).
+  virtual MeasurementPrediction predictMeasurement(
+      const Vec3& p_world, const Vec3& n_world, const Pose& sensor_pose,
+      const FidelityProfile& fp) const;
+
+  /// T06 P0-a1 ⑤: frame-level imaging entry point. Base implementation is
+  /// fail-closed: no measured points, validCount=0,
+  /// summary.failure_counts={"imaging_not_implemented": N}, warning emitted.
+  virtual CaptureResult simulateCapture(const Pose& sensor_pose,
+                                        const Scene& scene,
+                                        const FidelityProfile& fp) const;
+
+  /// Imaging params are set once; non-virtual so the validation runs exactly
+  /// once. Unconfigured params stay kGeometricProxy.
+  void setImaging(const ImagingParams& params);
+  const ImagingParams& imaging() const noexcept { return imaging_; }
+
   /// Non-virtual unified fidelity entry point (contract §2.2).
   void setFidelity(const FidelityProfile& fp) {
     fidelity_ = fp;
@@ -277,6 +289,9 @@ class SensorModel {
   }
   const FidelityProfile& fidelity() const noexcept { return fidelity_; }
   bool fidelitySet() const noexcept { return fidelitySet_; }
+
+ protected:
+  ImagingParams imaging_;
 
  private:
   FidelityProfile fidelity_;

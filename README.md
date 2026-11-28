@@ -79,6 +79,7 @@ InspectStudio/
 │                                                # T03：SensorModel / CoverageEvaluator / TrackerVisibilityChecker / KinematicChain
 │                                                # T04-1：GeometryPrimitives / CollisionChecker
 │                                                # T04-2a：Trajectory / Planner
+│                                                # T06-P0-a1：Imaging（成像骨架 / V9-c1 / fail-closed）
 ├── cpp/src/                                     # T02：DetectionTarget / ConfigLoader / ComputeBackend
 │                                                # T04-1：GeometryPrimitives / CollisionChecker
 │                                                # T04-2a：Planner
@@ -109,6 +110,9 @@ InspectStudio/
 ├── tests/test_t06_interactive.py                 # T06-UI：纯交互状态转移单测
 ├── tests/test_t06_interactive_view.py            # T06-UI：假窗口驱动的 GUI 接线单测
 ├── tests/test_t06_interactive_cli.py             # T06-UI：CLI 档位重规划接线单测
+├── tests/test_t06_imaging_geometry.py            # T06-P0-a1：扇面标签修正的集合相等（V3a）
+├── tests/test_t06_imaging_config.py              # T06-P0-a1：frame_width_station 站位语义（V9-c1）
+├── tests/test_t06_imaging_failclosed.py          # T06-P0-a1：成像类型骨架与 fail-closed 入口
 ├── third_party/                                 # 离线构建所需绿灯头文件（Eigen / nlohmann-json）
 ├── CMakeLists.txt                               # C++17 + pybind11 + USE_CUDA + EIGEN_MPL2_ONLY
 ├── pyproject.toml                               # PEP 517, scikit-build-core
