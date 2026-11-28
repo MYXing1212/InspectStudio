@@ -1,6 +1,6 @@
 # InspectStudio — 结构光三维测量路径规划软件
 
-> 阶段状态：**T01（项目基础设施与构建骨架）已完成**；T02–T05 的业务逻辑尚未实现。
+> 阶段状态：**T01（构建骨架）与 T02（核心数据模型 / 场景构建 / 确定性后端）已完成**；T03–T05 的业务逻辑尚未实现。
 > 仓库策略：单仓 monorepo，需求/设计/代码/配置同仓（决策 D10）。
 > 技术路线：C++17 算法内核 + pybind11 绑定（`inspect_core`），Python 只做配置、CLI、Agent 契约与 Open3D 可视化（决策 D8）。
 
@@ -8,7 +8,9 @@
 
 以仿真为先：对「机械臂（可带外部轴）搭载结构光传感器 + 球笼标志点 + 固定式双目 Tracker」的测量单元，输入待测特征/待扫区域后，规划出无碰撞、每个检测位 Tracker 均可稳定定位、且测量结果满足全部检测需求的机械臂轨迹，并为规则/RL 策略与 Agent 工具契约预留可插拔接口。
 
-**本阶段（T01）只交付**：可构建、可安装、可导入的构建链，4 份字段齐全的配置骨架，以及接口契约文档。**不包含**任何规划算法、CLI 功能或可视化实现。
+**T01 交付**：可构建、可安装、可导入的构建链，4 份字段齐全的配置骨架，以及接口契约文档。
+**T02 交付**：公共类型/枚举/错误码、Scene 聚合体、三类检测目标归一化（确定性采样）、配置加载与两层校验、CPU 后端 + CUDA 调度/对拍框架、Python 侧 URDF/STEP/IGES/STL 场景构建器。
+**不包含**：T03 传感器/覆盖/可见性算法、T04 碰撞/规划/完整绑定、T05 CLI/可视化/报告。
 
 ## 2. 环境准备
 
@@ -72,19 +74,24 @@ InspectStudio/
 │   └── design/
 │       ├── 01-系统架构与任务分解.md             # 架构、类图、T01–T05
 │       └── 02-接口契约与配置规范.md             # T01：接口/配置字段字典
-├── cpp/bindings/bindings.cpp                    # T01：inspect_core 最小绑定
+├── cpp/include/inspect/                         # T02：Types / Scene / DetectionTarget / ComputeBackend / ConfigLoader
+├── cpp/src/                                     # T02：DetectionTarget / ConfigLoader / ComputeBackend
+├── cpp/bindings/bindings.cpp                    # T01 最小集 + T02 契约子集（完整绑定属 T04）
 ├── python/inspect_studio/__init__.py            # T01：包初始化与版本号
-├── configs/                                     # T01：4 份配置骨架
+├── configs/                                     # T01 骨架 + T02 参考值回填
 │   ├── robot.json
 │   ├── sensors.json
 │   ├── cell.json
 │   └── fidelity.json
-├── CMakeLists.txt                               # C++17 + pybind11 + USE_CUDA
+├── sim/scene_builder.py                         # T02：URDF / OCP B-rep / Open3D 场景构建
+├── tests/test_t02_contract.py                   # T02：契约与确定性测试
+├── third_party/                                 # 离线构建所需绿灯头文件（Eigen / nlohmann-json）
+├── CMakeLists.txt                               # C++17 + pybind11 + USE_CUDA + EIGEN_MPL2_ONLY
 ├── pyproject.toml                               # PEP 517, scikit-build-core
 └── README.md
 ```
 
-后续任务将补齐 `cpp/include/inspect/`、`cpp/src/`、`sim/`、`tests/` 与 `python/inspect_studio/` 的其余模块。
+后续任务将补齐 T03/T04 头文件、`python/inspect_studio/` 的 CLI/报告/Agent 契约，以及 `sim/visualizer.py`。
 
 ## 5. CLI 用法（规划中 — CLI 本体在 T05）
 
@@ -144,6 +151,26 @@ python -c "import inspect_studio; print(inspect_studio.__version__)"
 
 ## 8. 已知限制
 
-- `inspect_core` 仅暴露 `version()` / `build_info()`；完整绑定属 T04。
-- 无 CLI、无算法、无可视化；配置中的待确认参数尚未回填，直接运行规划会因 `CONFIG_INVALID` 失败（T02 的 `ConfigLoader` 实现后生效）。
-- `USE_CUDA=ON` 当前只切换编译宏，不含任何 CUDA kernel 实体。
+- `inspect_core` 暴露 T02 的数据模型/配置/后端契约子集；规划、覆盖、可见性的完整绑定属 T04。
+- 无 CLI、无传感器/覆盖/可见性/规划算法、无可视化；配置中的待确认参数尚未回填，规划前 `ConfigLoader` 的运行就绪校验会抛 `CONFIG_INVALID`。
+- `USE_CUDA=ON` 只切换调度框架编译宏，不含任何 CUDA kernel 实体（P1）；无 GPU 时 `--verify-cuda` 优雅跳过。
+- 工件 STEP/IGES 三角化依赖 OCP/OCCT（黄灯），须遵守下方第三方许可声明。
+
+## 9. 第三方许可声明
+
+本产品使用了下列第三方组件；其许可与合规义务记录于 `docs/许可证审查记录.md`。
+
+**Open CASCADE Technology（OCCT）** — 通过 `cadquery-ocp-novtk` / `cadquery-ocp-proxy` 绑定提供 STEP/IGES 精确 B-rep 读取与曲面三角化。
+- 许可：OCCT 采用 **LGPL-2.1 + OCCT exception**；绑定代码为 Apache-2.0。
+- 本产品使用方式：以独立 Python 扩展模块动态加载，**未修改 OCCT 源码**。
+- 合规义务（LGPL section 6）：
+  1. 本声明即在产品文档/About 中显著标明使用了 OCCT；
+  2. 随产品提供所用 OCCT 版本的源码或获取方式（上游源码：<https://dev.opencascade.org/release>，对应 OCP 7.9.3.1.1 内置 OCCT 版本）；
+  3. 用户可用修改版 OCCT 重新运行/重链接（动态加载，不静态链接）；
+  4. 若后续对 OCCT 自身作出修改，将以 LGPL 公开该修改；
+  5. OCCT exception 仅放宽“头文件内容并入目标代码并显著署名”，**不豁免**上述 LGPL 常规义务。
+- 完全豁免上述义务需向 Open CASCADE 购买商业许可。
+
+**未引入项（合规规避）**：未引入 `cadquery` 本体，因此未传递引入 casadi（LGPL）、VTK 等依赖；使用 `-novtk` 分发以保持依赖面最小。PyPI 上同名但无关的 `OCP==0.1.x` 是 Node.js IoT 平台，**不是** OCCT 绑定，禁止混用。
+
+**绿灯组件**：Eigen 3.4.0（MPL-2.0，构建时定义 `EIGEN_MPL2_ONLY`，源码随 `third_party/` 提供）、nlohmann/json 3.11.3（MIT）、Open3D 0.20.0（MIT）、pybind11（BSD-3）、urdf_parser_py（BSD-3）、PyYAML（MIT）、lxml（BSD-3）。

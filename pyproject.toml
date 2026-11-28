@@ -19,6 +19,13 @@ authors = [{ name = "InspectStudio Team" }]
 dependencies = [
     "numpy>=2.0",
     "open3d==0.20.0",
+    # URDF is the preferred robot input format (开发规则 规则 3); BSD-3 green.
+    "urdf_parser_py==0.0.4",
+    # OCCT Python binding for STEP/IGES exact B-rep (D-LIC-1, yellowlight).
+    # The "novtk" distribution avoids VTK/casadi/cadquery transitive deps.
+    # NOTE: PyPI's similarly named `OCP==0.1.x` is an unrelated Node.js IoT
+    # package, NOT the OCCT binding -- do not substitute it.
+    "cadquery-ocp-novtk==7.9.3.1.1",
 ]
 
 [project.optional-dependencies]

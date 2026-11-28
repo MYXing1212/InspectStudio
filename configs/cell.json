@@ -115,6 +115,12 @@
   "scene": {
     "workpiece_mesh_path": null,
     "workpiece_format": "TODO_CONFIRM",
+    "workpiece_dimensions_mm": {
+      "length_mm": 400.0,
+      "width_mm": 300.0,
+      "height_mm": 200.0
+    },
+    "brep_triangulation_tolerance_mm": 0.02,
     "obstacle_mesh_paths": [],
     "dimension_scale_mm": null,
     "sampling_density_per_mm2": null,
@@ -136,7 +142,10 @@
     "tracker.cameras": "恰好 2 项对应固定式双目（D4）；后续多目扩展追加元素即可，不改结构。",
     "tracker.cameras[].attached_to_arm": "D4 固定式 => false；预留随臂时置 true。",
     "tracker.cameras[].intrinsic": "fx/fy 焦距像素，cx/cy 主点像素，k1/k2 径向畸变；Q5 待确认。",
+    "scene.workpiece_dimensions_mm": "仿真工件默认包络 400×300×200 mm（长×宽×高，规则 4 / 调研 §5.4）；允许范围 300~600 × 200~400 × 100~300 mm，按实际工件回填。",
+    "scene.brep_triangulation_tolerance_mm": "STEP/IGES 经 OCP 三角化的弦高误差（mm），默认 0.02mm ≈ 面结构光点间距 0.08mm 的 1/4；防止网格粗糙造成伪未覆盖区。可配置，范围 (0,1] mm。",
     "scene.sampling_density_per_mm2": "检测目标采样密度（点/mm²），Q8 待确认；T02 归一化前必须回填。",
+    "tracker.intrinsics_are_simulation_assumptions": "Tracker 基线/视场/外参/相机内参均未公开，当前保持 null 与 TODO_CONFIRM，属仿真假设值（见调研 §5A）；不得当作实测值，实机迁移前必须标定。",
     "scene.workpiece_format": "枚举 STL | STEP | PLY | OBJ，Q6 待确认。",
     "calibration.use_ideal_transform_in_simulation": "仿真阶段默认 true（Q7）；实机迁移时置 false 并回填真实标定值。"
   }
