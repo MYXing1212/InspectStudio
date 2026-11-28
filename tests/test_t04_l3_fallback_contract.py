@@ -76,6 +76,9 @@ MARGIN_MM = 5.0  # configs/robot.json collision.safety_margin_mm
 
 MIN_DISTANCE_RE = re.compile(r"min_distance_mm=(-?\d+\.\d+|-?inf)")
 
+#: `branches_tried=<n>` payload of the endpoint diagnostics (design 03 §3 rule 11).
+BRANCHES_TRIED_RE = re.compile(r"branches_tried=(\d+)")
+
 #: A step size small enough that the enclosure detour at `half = 63` no longer
 #: fits into the iteration budget: the honest "budget really ran out" case.
 TINY_STEP_RAD = 0.01
@@ -127,10 +130,11 @@ def transitions(trajectory: core.Trajectory) -> list:
             if not waypoint.is_measurement]
 
 
-def clearance_mm(kinematics, q, half: float) -> float:
+def clearance_mm(kinematics, q, half: float,
+                 centre=ENCLOSURE_CENTRE) -> float:
     """Independent clearance probe of one configuration (kPrecise)."""
     scene = core.Scene()
-    scene.workpiece = box(ENCLOSURE_CENTRE, half, "blocker")
+    scene.workpiece = box(centre, half, "blocker")
     checker = collision_checker(scene)
     frames = kinematics.link_frames(np.array(q, dtype=float))
     capsules = checker.build_link_capsules(frames, 0.0)
@@ -162,12 +166,157 @@ def test_golden_trajectory_is_unchanged_by_the_l3_fix():
     assert timing["queries_by_mode"] == [17, 0, 18]
 
 
+def test_a_sealed_first_station_is_reported_at_zero_cost():
+    """Waypoint 0 gets the same treatment, and the search never starts.
+
+    Sealing station 0's tool makes every branch of its pose collide, so the
+    station-level repair fails. Segment 0 must then NOT run 5000 iterations from a
+    configuration it already knows is in collision: the start probe is reused
+    (not re-issued) and the label carries the branch count that proves the
+    enumeration actually happened.
+    """
+    kinematics, poses, report = enclosure_report()
+    station_position = tuple(np.array(poses[0].position))
+    scene = core.Scene()
+    scene.workpiece = box(station_position, 50.0, "sealed0")
+    planner = _fallback_planner(scene, report, kinematics, seed=42)
+    trajectory = planner.plan([toy_target()], poses, scene,
+                              core.RuleBasedPolicy())
+    timing = planner.last_timing()
+    text = diagnostics_text(trajectory)
+
+    assert trajectory.valid is False
+    warnings = " ".join(trajectory.warnings)
+    assert "station_collision: waypoint=0" in warnings, trajectory.warnings
+    assert "branches_tried=9" in warnings, trajectory.warnings
+
+    assert "rrt_start_in_collision@seg=0" in text, text
+    start = segment_diagnostics(trajectory, "rrt_start_in_collision@seg=0")
+    assert len(start) == 1, start
+    branches = BRANCHES_TRIED_RE.search(start[0])
+    assert branches is not None, start[0]
+    # Same number as the station-level repair: the verdict was reused, not
+    # re-derived, and the claim is still backed by a real enumeration.
+    assert int(branches.group(1)) == 9, start[0]
+
+    # Rule 11 corollary: no budget is spent on a search whose root cannot exist.
+    assert timing["rrt_iterations"] == 0
+    assert timing["rrt_paths_produced"] == 0
+    assert timing["rrt_segments"] == 0
+    assert "rrt_exhausted" not in text, text
+    assert transitions(trajectory) == []
+
+
+def test_t04_2b_detour_numbers_are_pinned():
+    """The detour is the only evidence that attempt 0's random stream is intact.
+
+    Every number here is a fingerprint of the RRT sampling stream: the iteration
+    count, the sample-query count and the travel length all move if the stream,
+    the seed derivation or the step logic is perturbed. Nothing else in the suite
+    notices that, so it is pinned here.
+
+    T04-2d moved exactly one of them, by exactly one query: the *validate* count
+    went 131 -> 130, because the start-side endpoint probe at segment 0 used to
+    re-measure waypoint 0 -- the very configuration the station-level block had
+    already probed with the same mode. It is the same query charged twice, so it
+    was removed. The RNG fingerprint (434 iterations, 3879 sample queries) and
+    the travel length are unchanged, which is what "attempt 0 was not disturbed"
+    actually means.
+    """
+    scene, target, poses, report, kinematics = blocked_setup()
+    planner = _fallback_planner(scene, report, kinematics)
+    trajectory = planner.plan([target], poses, scene, core.RuleBasedPolicy())
+    timing = planner.last_timing()
+
+    assert trajectory.valid is True, list(trajectory.warnings)
+    assert len(trajectory.waypoints) == 5
+    assert len(trajectory.segments) == 4
+    assert trajectory.total_travel_mm == pytest.approx(1177.066977, abs=1e-6)
+    assert timing["rrt_segments"] == 1
+    assert timing["rrt_paths_produced"] == 1
+    assert timing["rrt_iterations"] == 434
+    assert timing["collision_query_calls"] == 4009
+    assert timing["queries_by_mode"] == [3879, 0, 130]
+
+
 # ---------------------------------------------------------------------------
-# QA's enclosure case: the truth is "the goal configuration collides"
+# QA's enclosure case: a colliding endpoint is a WRONG BRANCH, not a dead end
 # ---------------------------------------------------------------------------
-@pytest.mark.parametrize("half", [65.0, 70.0, 75.0])
-def test_enclosure_reports_a_colliding_goal_not_a_false_exhaustion(half):
+@pytest.mark.parametrize("half", [64.0, 65.0, 70.0, 75.0])
+def test_enclosure_goal_branch_is_repaired_not_declared_infeasible(half):
+    """T04-2d (design 03 §3 rule 11): lazy endpoint branch repair.
+
+    Before the repair these halves reported "the goal configuration collides",
+    which was true but incomplete: the SAME sensor pose has another IK branch with
+    80+ mm clearance. The planner picked the first branch that converged, not the
+    first that was free.
+    """
     planner, scene, poses = enclosure_planner(half)
+    trajectory = planner.plan([toy_target()], poses, scene,
+                              core.RuleBasedPolicy())
+    timing = planner.last_timing()
+    text = diagnostics_text(trajectory)
+    kinematics = chain()
+
+    # The instance is solvable again, and the detour really was re-planned.
+    assert trajectory.valid is True, list(trajectory.warnings)
+    assert all(segment.collision_free for segment in trajectory.segments)
+    assert len(trajectory.segments) == len(trajectory.waypoints) - 1
+    assert timing["rrt_segments"] == 1
+    assert timing["rrt_paths_produced"] >= 1
+    assert timing["rrt_iterations"] > 0
+    assert transitions(trajectory)
+
+    # The repair is announced, never silent: a different IK branch is a real
+    # change of what the machine will do.
+    repaired = [warning for warning in trajectory.warnings
+                if warning.startswith("station_branch_repaired@seg=0")]
+    assert len(repaired) == 1, list(trajectory.warnings)
+    assert "branches_tried=2" in repaired[0], repaired[0]
+    assert "station_collision" not in " ".join(trajectory.warnings)
+    assert "rrt_goal_in_collision" not in text, text
+    assert "rrt_exhausted" not in text, text
+
+    goal = trajectory.waypoints[-1]
+    goal_q = np.array(goal.q, dtype=float)
+    goal_pose = poses[1]
+    first_q = np.array(trajectory.waypoints[0].q, dtype=float)
+
+    # Claim 1 (independent): the configuration that is emitted is free.
+    assert clearance_mm(kinematics, goal_q, half) > MARGIN_MM
+
+    # Claim 2: the repair did not move the station -- FK(q) is still the pose the
+    # report asked for, to the IK tolerance.
+    achieved = kinematics.forward_kinematics(goal_q)
+    residual = float(np.linalg.norm(np.array(achieved.position) -
+                                    np.array(goal_pose.position)))
+    assert residual < 1e-3, residual
+
+    # Claim 3: the branch the planner originally took really does collide. This
+    # re-derives it instead of trusting the diagnostic: the warm start of station
+    # 1 is station 0's configuration, so solving with that seed reproduces the
+    # branch the plan used before the repair.
+    original = kinematics.inverse_kinematics(goal_pose, first_q)
+    assert original is not None, "the original branch must be reproducible"
+    original_q = np.array(original, dtype=float)
+    assert clearance_mm(kinematics, original_q, half) <= MARGIN_MM
+    # ... and the two branches are genuinely different, not a rounding artefact.
+    assert float(np.max(np.abs(original_q - goal_q))) > 0.1
+
+
+def test_a_pose_whose_every_branch_collides_still_reports_infeasibility():
+    """The `rrt_goal_in_collision` label must stay reachable after T04-2d.
+
+    Sealing the goal station inside a solid box makes every IK branch of that
+    pose collide, so the repair has nothing to offer and the honest verdict is
+    "this station configuration cannot exist" -- with the branch count that proves
+    the enumeration was actually run.
+    """
+    kinematics, poses, report = enclosure_report()
+    goal_position = tuple(np.array(poses[1].position))
+    scene = core.Scene()
+    scene.workpiece = box(goal_position, 50.0, "sealed")
+    planner = _fallback_planner(scene, report, kinematics, seed=42)
     trajectory = planner.plan([toy_target()], poses, scene,
                               core.RuleBasedPolicy())
     timing = planner.last_timing()
@@ -175,28 +324,45 @@ def test_enclosure_reports_a_colliding_goal_not_a_false_exhaustion(half):
 
     assert trajectory.valid is False
     assert "rrt_goal_in_collision@seg=0" in text, text
-    # Rule 10: the budget was not consumed, so "exhausted" would be a lie.
-    assert "rrt_exhausted" not in text, text
+    assert transitions(trajectory) == []
+    # The search was never started: an endpoint that cannot exist cannot be the
+    # end of a path, and spending the budget to "discover" it would be theatre.
     assert timing["rrt_iterations"] == 0
     assert timing["rrt_paths_produced"] == 0
     assert timing["rrt_segments"] == 0
-    assert transitions(trajectory) == []
+    assert "rrt_exhausted" not in text, text
 
-    # The claim is checkable, not narrative: the goal configuration the planner
-    # actually used is in collision, measured independently with kPrecise.
-    goal_q = np.array(trajectory.waypoints[-1].q, dtype=float)
-    kinematics = chain()
-    clearance = clearance_mm(kinematics, goal_q, half)
-    assert clearance <= MARGIN_MM, (clearance, half)
-
-    # ... and the number in the diagnostic is that same measurement. Read it from
-    # the endpoint diagnostic itself: `segment_blocked` above is a kFast probe of
-    # a different configuration and must not be mistaken for it.
     endpoint = segment_diagnostics(trajectory, "rrt_goal_in_collision@seg=0")
     assert len(endpoint) == 1, endpoint
+    branches = BRANCHES_TRIED_RE.search(endpoint[0])
+    assert branches is not None, endpoint[0]
+    assert int(branches.group(1)) >= 3, endpoint[0]
+
+    # The reported depth is a measurement of that same configuration, not a
+    # narrative: recompute it with an independent kPrecise probe.
     match = MIN_DISTANCE_RE.search(endpoint[0])
     assert match is not None, endpoint[0]
-    assert float(match.group(1)) == pytest.approx(clearance, abs=1e-6)
+    goal_q = np.array(trajectory.waypoints[-1].q, dtype=float)
+    assert float(match.group(1)) == pytest.approx(
+        clearance_mm(kinematics, goal_q, 50.0, centre=goal_position), abs=1e-6)
+
+    # Independent recount: no seed finds a free configuration at this pose, so
+    # "every branch collides" is a measurement, not the planner's opinion.
+    goal_pose = poses[1]
+    rng = np.random.default_rng(20260101)
+    free = []
+    for _ in range(120):
+        seed = rng.uniform(-1.5, 1.5, size=6)
+        solution = kinematics.inverse_kinematics(goal_pose, seed)
+        if solution is None:
+            continue
+        candidate = np.array(solution, dtype=float)
+        if not bool(kinematics.within_limits(candidate)):
+            continue
+        if clearance_mm(kinematics, candidate, 50.0,
+                        centre=goal_position) > MARGIN_MM:
+            free.append(candidate.tolist())
+    assert free == [], free
 
 
 @pytest.mark.parametrize("half", [60.0, 63.0])
@@ -218,14 +384,25 @@ def test_enclosure_below_the_threshold_still_produces_a_detour(half):
 
 
 def test_enclosure_verdict_is_stable_across_seeds():
+    """The branch repair is a property of the geometry, not of the RNG.
+
+    IK is deterministic, so every seed must land on the same repaired goal
+    configuration; only the detour itself may differ (different random stream).
+    """
+    goals = []
     for seed in (42, 7, 99, 123, 2024):
         planner, scene, poses = enclosure_planner(65.0, seed=seed)
         trajectory = planner.plan([toy_target()], poses, scene,
                                   core.RuleBasedPolicy())
         text = diagnostics_text(trajectory)
-        assert trajectory.valid is False
-        assert "rrt_goal_in_collision@seg=0" in text, (seed, text)
+        assert trajectory.valid is True, (seed, list(trajectory.warnings))
+        assert "rrt_goal_in_collision" not in text, (seed, text)
         assert "rrt_exhausted" not in text, (seed, text)
+        assert len(trajectory.segments) == len(trajectory.waypoints) - 1
+        assert all(segment.collision_free for segment in trajectory.segments)
+        goals.append(np.round(np.array(trajectory.waypoints[-1].q,
+                                       dtype=float), 6).tolist())
+    assert goals[1:] == goals[:-1], goals
 
 
 # ---------------------------------------------------------------------------

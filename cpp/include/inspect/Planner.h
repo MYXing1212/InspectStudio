@@ -379,7 +379,6 @@ class Planner {
     bool collisionFree = false;
     bool requiresRrtFallback = false;
     StringVec diagnostics;
-    int queryCount = 0;
   };
 
   /// Outcome of the L1 replay (design 03 §3: the policy decides the station
@@ -414,21 +413,43 @@ class Planner {
   /// enabled every report station is expanded over the axis grid and filtered
   /// on reachability + station configuration collision (design 03 §6.3 item 1).
   std::vector<Station> BuildStationCandidates(
-      const PoseVec& poses, int* ikSolveCount, int* queryCount,
-      StringVec* warnings) const;
+      const PoseVec& poses, int* ikSolveCount, StringVec* warnings) const;
 
   /// IK for one station; returns false (and the caller records a warning) when
   /// no seed converges or the solution violates the joint limits.
   bool SolveStationJoints(const Pose& pose, const VecXd& seed, int* solveCount,
                           VecXd* qOut) const;
 
+  /// T04-2d: same IK contract, but a candidate is only accepted when its
+  /// configuration is collision free at `settings_.validateMode`.
+  ///
+  /// This is the LAZY repair path: it is called only after an endpoint has been
+  /// proved to collide, never during station selection, so the happy path issues
+  /// no extra collision query (design 03 §3 rule 11 -- the query count is part of
+  /// the frozen trajectory JSON, so a happy-path tax would move the golden hash).
+  ///
+  /// Seed order is contract: {`seed`, zeros, `kFallbackSeedValues`} first -- the
+  /// exact order of `SolveStationJoints`, so an endpoint whose first branch is
+  /// already free keeps its original configuration bit for bit -- then a fixed
+  /// constant table covering the shoulder/elbow/wrist flips. The first admissible
+  /// seed wins, so the result is deterministic and priority-ordered.
+  ///
+  /// @param qOut on success the first collision-free branch; on failure the first
+  ///        branch that at least solved kinematically (or untouched when there is
+  ///        none), so the caller can tell "reachable but every branch collides"
+  ///        apart from "not reachable at all".
+  /// @param branchesTried number of seeds the solver actually attempted.
+  /// @return true when a collision-free branch was found.
+  bool SolveStationJointsFree(const Pose& pose, const VecXd& seed,
+                              const DoubleVec& axisValues, VecXd* qOut,
+                              int* branchesTried, int* solveCount) const;
+
   /// L3 straight-line joint interpolation + adaptive collision bisection.
   /// Unified with the extended space (T04-2c): when both endpoints carry the
   /// same axis values -- always true when no axis is enabled -- the axis terms
   /// contribute nothing and the result is bit-identical to T04-2a/2b.
   SegmentCheck CheckExtendedSegment(const ExtendedConfig& from,
-                                    const ExtendedConfig& to,
-                                    int* queryCount) const;
+                                    const ExtendedConfig& to) const;
 
   /// Which pass issued a collision query. Drives the correctness counters in
   /// PlanTiming (`samplePassQueries` vs `validatePassQueries`), so the split is

@@ -53,6 +53,26 @@ constexpr double kIkOrientationToleranceRad = 1e-3;
 /// robot: it is only a different basin for the damped least-squares solver.
 constexpr double kFallbackSeedValues[6] = {0.3, -0.3, 0.3, 0.0, 0.3, 0.0};
 
+/// T04-2d: extra branch seeds for the lazy endpoint repair (design 03 §3 rule
+/// 11). Only consulted AFTER the three seeds above -- which keep their T04-2a
+/// order -- and only when an endpoint has already been proved to collide, so the
+/// happy path never pays for them.
+///
+/// The table is a fixed constant, not a random draw: the row order IS the
+/// branch priority, so "the first collision-free branch wins" is reproducible to
+/// the bit. The rows are deliberately boring poses covering the elbow flip
+/// (q2), the shoulder flip (q1) and a base rotation (q0); every entry is inside
+/// `simulation_assumptions.joint_limits_rad`. Enumeration is best effort: a 6R
+/// arm has up to 8 IK branches and this table makes no claim to find them all.
+constexpr double kBranchSeedValues[6][6] = {
+    {0.0, 1.5, -1.0, 0.0, 1.0, 0.0},    // shoulder forward, elbow below
+    {0.0, 1.5, 1.0, 0.0, 1.0, 0.0},     // shoulder forward, elbow above
+    {0.0, -1.5, 1.0, 0.0, 1.0, 0.0},    // shoulder back, elbow flipped
+    {0.0, -1.5, -1.0, 0.0, 1.0, 0.0},   // shoulder back, elbow below
+    {1.5, 1.5, -1.4, 0.0, 1.5, 0.0},    // base rotated, elbow below
+    {-1.5, 1.5, -1.4, 0.0, 1.5, 0.0},   // base rotated the other way
+};
+
 /// Per-attempt seed salt for the L3 fallback retry loop (design 03 §3 rule 10).
 /// Attempt 0 keeps the segment seed untouched, so a first-attempt success is
 /// bit-identical to T04-2b; every later attempt gets an independent, still
@@ -70,6 +90,56 @@ std::string FormatCollisionProbe(double t, const CollisionHit& hit) {
     out << "inf";
   }
   return out.str();
+}
+
+/// One station IK attempt, accepted purely on kinematics: converged, inside the
+/// joint limits, and actually at the requested pose. The last check matters
+/// because a damped least-squares solve can converge to a *different* pose -- the
+/// residual is then millimetres, not micrometres.
+///
+/// Shared by `SolveStationJoints` and `SolveStationJointsFree` so the definition
+/// of "this seed produced a usable configuration" exists exactly once; the two
+/// differ only in what they do with the result (first kinematic solution vs.
+/// first collision-free solution).
+bool SolveStationSeed(const KinematicChain& chain, const Pose& pose,
+                      const VecXd& candidateSeed, VecXd* qOut) {
+  const std::optional<VecXd> solution = chain.inverseKinematics(pose, candidateSeed);
+  if (!solution.has_value()) return false;
+  if (!chain.withinLimits(*solution)) return false;
+  const Pose achieved = chain.forwardKinematics(*solution);
+  if ((achieved.position - pose.position).norm() > kIkPositionToleranceMm) {
+    return false;
+  }
+  if (achieved.orientation.angularDistance(pose.orientation) >
+      kIkOrientationToleranceRad) {
+    return false;
+  }
+  *qOut = *solution;
+  return true;
+}
+
+/// Seed rows that follow the caller's warm start, in contract order:
+/// `0` -> zeros, `1` -> `kFallbackSeedValues`, `2..7` -> `kBranchSeedValues`.
+/// Together with the warm start that is the 9-seed budget of the repair.
+/// A chain shorter than 6 DOF only uses the rows it can fill, and rows that the
+/// chain cannot use are dropped by the DOF check in the caller -- the table never
+/// invents values for a robot it does not know.
+int StationBranchSeedCount(std::size_t dof) {
+  if (dof == 0) return 0;
+  return dof >= 6 ? 8 : 2;
+}
+
+VecXd StationBranchSeed(std::size_t dof, int row) {
+  const Eigen::Index size = static_cast<Eigen::Index>(dof);
+  VecXd value = VecXd::Zero(size);
+  for (Eigen::Index i = 0; i < size && i < 6; ++i) {
+    if (row == 1) {
+      value[i] = kFallbackSeedValues[i];
+    } else if (row >= 2) {
+      value[i] = kBranchSeedValues[row - 2][i];
+    }
+  }
+  return value;
 }
 
 }  // namespace
@@ -651,8 +721,7 @@ std::vector<DoubleVec> Planner::ExternalAxisGrid() const {
 }
 
 std::vector<Planner::Station> Planner::BuildStationCandidates(
-    const PoseVec& poses, int* ikSolveCount, int* queryCount,
-    StringVec* warnings) const {
+    const PoseVec& poses, int* ikSolveCount, StringVec* warnings) const {
   const std::vector<ExternalAxisSpec> enabled = EnabledExternalAxes();
 
   // Base list: the T03 report stations in pose-index order (the ordering and the
@@ -705,10 +774,12 @@ std::vector<Planner::Station> Planner::BuildStationCandidates(
       if (SolveStationJoints(target, seed, ikSolveCount, &q)) {
         bool collides = false;
         if (settings_.requireCollisionFree) {
+          // Counted inside QueryConfiguration (timing_.collisionQueryCalls), the
+          // single place that issues a query. There is deliberately no local
+          // mirror here: a second counter is a second truth.
           collides = QueryConfiguration(q, axisValues, settings_.validateMode,
                                        PassKind::kValidate)
                          .collided;
-          if (queryCount != nullptr) ++(*queryCount);
         }
         if (!collides) {
           Station feasibleStation = station;
@@ -828,21 +899,53 @@ bool Planner::SolveStationJoints(const Pose& pose, const VecXd& seed,
   for (const VecXd& candidateSeed : seeds) {
     if (candidateSeed.size() != size) continue;
     if (solveCount != nullptr) ++(*solveCount);
-    const std::optional<VecXd> solution =
-        chain_.inverseKinematics(pose, candidateSeed);
-    if (!solution.has_value()) continue;
-    if (!chain_.withinLimits(*solution)) continue;
-    const Pose achieved = chain_.forwardKinematics(*solution);
-    if ((achieved.position - pose.position).norm() > kIkPositionToleranceMm) {
-      continue;
+    if (SolveStationSeed(chain_, pose, candidateSeed, qOut)) return true;
+  }
+  return false;
+}
+
+bool Planner::SolveStationJointsFree(const Pose& pose, const VecXd& seed,
+                                     const DoubleVec& axisValues, VecXd* qOut,
+                                     int* branchesTried, int* solveCount) const {
+  const std::size_t dof = chain_.dof();
+  if (branchesTried != nullptr) *branchesTried = 0;
+  if (dof == 0 || qOut == nullptr) return false;
+  const Eigen::Index size = static_cast<Eigen::Index>(dof);
+
+  // "Reachable at all" is answered separately from "reachable and free": the
+  // caller needs the distinction for its diagnostics, and merging the two would
+  // turn "every branch of a reachable pose collides" into a silent
+  // `ik_unreachable`.
+  bool haveKinematic = false;
+  VecXd firstKinematic = VecXd::Zero(size);
+  const int rows = StationBranchSeedCount(dof);
+  for (int row = -1; row < rows; ++row) {
+    // Row -1 is the caller's warm start: keeping it first is what makes a pose
+    // whose first branch is already free come back bit-identical to
+    // SolveStationJoints (design 03 §3 rule 11).
+    const VecXd candidateSeed = row < 0 ? seed : StationBranchSeed(dof, row);
+    if (candidateSeed.size() != size) continue;
+    if (branchesTried != nullptr) ++(*branchesTried);
+    if (solveCount != nullptr) ++(*solveCount);
+    VecXd candidate = VecXd::Zero(size);
+    if (!SolveStationSeed(chain_, pose, candidateSeed, &candidate)) continue;
+    if (!haveKinematic) {
+      firstKinematic = candidate;
+      haveKinematic = true;
     }
-    if (achieved.orientation.angularDistance(pose.orientation) >
-        kIkOrientationToleranceRad) {
-      continue;
-    }
-    *qOut = *solution;
+    // The lazy part: a collision query is issued only for a pose that already
+    // reached this path, i.e. only for an endpoint that was proved to collide.
+    const bool collides =
+        settings_.requireCollisionFree &&
+        QueryConfiguration(candidate, axisValues, settings_.validateMode,
+                           PassKind::kValidate)
+            .collided;
+    if (collides) continue;
+    *qOut = candidate;
     return true;
   }
+
+  if (haveKinematic) *qOut = firstKinematic;
   return false;
 }
 
@@ -900,8 +1003,7 @@ CollisionHit Planner::QueryConfiguration(const VecXd& q,
 }
 
 Planner::SegmentCheck Planner::CheckExtendedSegment(const ExtendedConfig& from,
-                                                   const ExtendedConfig& to,
-                                                   int* queryCount) const {
+                                                   const ExtendedConfig& to) const {
   SegmentCheck result;
   const std::size_t dof = chain_.dof();
   if (from.q.size() != to.q.size() ||
@@ -940,7 +1042,6 @@ Planner::SegmentCheck Planner::CheckExtendedSegment(const ExtendedConfig& from,
     const CollisionHit hit =
         QueryConfiguration(sample.q, sample.axisValues, settings_.sampleMode,
                            PassKind::kSample);
-    if (queryCount != nullptr) ++(*queryCount);
     if (hit.collided) {
       firstBlockedStep = step;
       blockHit = hit;
@@ -963,7 +1064,6 @@ Planner::SegmentCheck Planner::CheckExtendedSegment(const ExtendedConfig& from,
       const CollisionHit hit =
           QueryConfiguration(sample.q, sample.axisValues, settings_.sampleMode,
                              PassKind::kSample);
-      if (queryCount != nullptr) ++(*queryCount);
       if (hit.collided) {
         highT = midT;
         refined = hit;
@@ -980,7 +1080,6 @@ Planner::SegmentCheck Planner::CheckExtendedSegment(const ExtendedConfig& from,
     CollisionHit exact =
         QueryConfiguration(blockedAt.q, blockedAt.axisValues,
                            settings_.validateMode, PassKind::kValidate);
-    if (queryCount != nullptr) ++(*queryCount);
     if (!exact.collided) exact = refined;
 
     result.collisionFree = false;
@@ -1025,7 +1124,6 @@ Planner::SegmentCheck Planner::CheckExtendedSegment(const ExtendedConfig& from,
       const CollisionHit hit =
           QueryConfiguration(sample.q, sample.axisValues, settings_.validateMode,
                              PassKind::kValidate);
-      if (queryCount != nullptr) ++(*queryCount);
       if (hit.collided) {
         // A coarse tier missed something the exact tier catches: never let the
         // segment through, but record the disagreement for triage.
@@ -1826,10 +1924,9 @@ Trajectory Planner::plan(const std::vector<DetectionTarget>& targets,
   // With no enabled external axis this is the report station list verbatim and
   // produces no warnings, so the axis-free trajectory stays bit-identical.
   int ikSolveCount = 0;
-  int collisionQueryCount = 0;
   StringVec candidateWarnings;
-  const std::vector<Station> candidates = BuildStationCandidates(
-      poses, &ikSolveCount, &collisionQueryCount, &candidateWarnings);
+  const std::vector<Station> candidates =
+      BuildStationCandidates(poses, &ikSolveCount, &candidateWarnings);
   for (const std::string& warning : candidateWarnings) {
     trajectory.warnings.push_back(warning);
   }
@@ -1977,17 +2074,54 @@ Trajectory Planner::plan(const std::vector<DetectionTarget>& targets,
   trajectory.totalTravelMm = travelSum;
 
   // --- L3: station configurations + inter-station segments ---------------
+  // Waypoint 0's verdict is remembered: it IS the start of segment 0, so the
+  // segment loop can reuse it instead of issuing the same query twice, and it can
+  // still refuse to search from a configuration that is known to collide.
+  bool stationStartColliding = false;
+  int stationBranchesTried = 0;
+  CollisionHit stationStartHit;
   if (settings_.requireCollisionFree && !trajectory.waypoints.empty()) {
-    const Waypoint& first = trajectory.waypoints.front();
-    const bool collides =
+    Waypoint& first = trajectory.waypoints.front();
+    const CollisionHit firstHit =
         QueryConfiguration(first.q, first.externalAxisValues,
-                           settings_.validateMode, PassKind::kValidate)
-            .collided;
-    ++collisionQueryCount;
+                           settings_.validateMode, PassKind::kValidate);
+    const bool collides = firstHit.collided;
     if (collides) {
-      stationConfigurationFree = false;
-      trajectory.warnings.push_back(
-          "station_collision: waypoint=0 configuration is already in collision");
+      // T04-2d (design 03 §3 rule 11): a colliding station configuration is not
+      // by itself proof that the station is unusable -- the same sensor pose can
+      // have another IK branch that is free. The repair is lazy: it only runs
+      // here because the query above already proved a collision, so the happy
+      // path pays nothing and `collision_query_calls` (part of the frozen
+      // trajectory JSON) does not move. Waypoint 0 is the only station that can
+      // still be re-configured at this point: every later waypoint is pinned by
+      // the incoming segment that precedes it.
+      VecXd repaired = VecXd::Zero(static_cast<Eigen::Index>(chain_.dof()));
+      int branchesTried = 0;
+      if (SolveStationJointsFree(first.sensorPose, first.q,
+                                 first.externalAxisValues, &repaired,
+                                 &branchesTried, &ikSolveCount)) {
+        std::ostringstream out;
+        out << "station_branch_repaired: waypoint=0 branches_tried="
+            << branchesTried
+            << " (the warm-start branch collides; a free IK branch of the same "
+               "sensor pose was used instead)";
+        trajectory.warnings.push_back(out.str());
+        first.q = repaired;
+        // Contract §2 constraint 3: sensorPose is exactly FK(q) (with the axis
+        // motion layered on the flange). Recomputing keeps that identity exact
+        // for the new branch instead of inheriting the old branch's pose.
+        first.sensorPose = SensorPoseFor(repaired, first.externalAxisValues);
+      } else {
+        stationConfigurationFree = false;
+        stationStartColliding = true;
+        stationBranchesTried = branchesTried;
+        stationStartHit = firstHit;
+        std::ostringstream out;
+        out << "station_collision: waypoint=0 configuration is already in "
+               "collision (branches_tried="
+            << branchesTried << ", no free IK branch for this sensor pose)";
+        trajectory.warnings.push_back(out.str());
+      }
     }
   }
 
@@ -2002,20 +2136,92 @@ Trajectory Planner::plan(const std::vector<DetectionTarget>& targets,
     finalWaypoints.push_back(trajectory.waypoints.front());
     for (std::size_t i = 1; i < trajectory.waypoints.size(); ++i) {
       const Waypoint& from = trajectory.waypoints[i - 1];
-      const Waypoint& to = trajectory.waypoints[i];
+      // T04-2d: the target is a mutable COPY because a lazy branch repair may
+      // replace its joint configuration. It stays byte-identical to the original
+      // waypoint unless a repair actually happens.
+      Waypoint target = trajectory.waypoints[i];
       const VecXd& qFrom = from.q;
-      const VecXd& qTo = to.q;
       const ExtendedConfig fromConfig{qFrom, from.externalAxisValues};
-      const ExtendedConfig toConfig{qTo, to.externalAxisValues};
+      ExtendedConfig toConfig{target.q, target.externalAxisValues};
       // Equal axis values (always the case when no axis is enabled) degenerate
       // the extended space to the joint space: the joint-only routines are then
       // used verbatim so the RNG stream, the query counts and every diagnostic
       // string stay identical to T04-2a/2b.
       const bool sameAxisValues =
-          from.externalAxisValues == to.externalAxisValues;
-      const SegmentCheck check =
-          CheckExtendedSegment(fromConfig, toConfig, &collisionQueryCount);
+          from.externalAxisValues == target.externalAxisValues;
+      SegmentCheck check = CheckExtendedSegment(fromConfig, toConfig);
       const std::size_t segIndex = finalSegments.size();
+
+      // --- T04-2d: lazy endpoint branch repair (design 03 §3 rule 11) -------
+      // A colliding endpoint is not a verdict on the station: the same sensor
+      // pose can have another IK branch that is free (the warm start picks the
+      // first branch that converges, not the first that is free). The repair runs
+      // only inside a segment that is already blocked, so the happy path issues
+      // no extra query and `collision_query_calls` -- frozen into the trajectory
+      // JSON -- does not move.
+      std::string endpointDiagnostic;
+      bool targetRepaired = false;
+      if (settings_.requireCollisionFree && !check.collisionFree) {
+        const CollisionHit goalHit =
+            QueryConfiguration(toConfig.q, toConfig.axisValues,
+                               settings_.validateMode, PassKind::kValidate);
+        if (goalHit.collided) {
+          VecXd repaired = VecXd::Zero(static_cast<Eigen::Index>(chain_.dof()));
+          int branchesTried = 0;
+          // Warm start = the configuration the original station solve used (the
+          // previous waypoint), so the branch that is already known to collide is
+          // the first one tried and the order stays the T04-2a one.
+          if (SolveStationJointsFree(target.sensorPose, fromConfig.q,
+                                     toConfig.axisValues, &repaired,
+                                     &branchesTried, &ikSolveCount)) {
+            target.q = repaired;
+            // Contract §2 constraint 3: sensorPose IS FK(q); recomputing keeps
+            // that identity exact for the new branch instead of inheriting the
+            // old branch's pose (the branches agree only to the IK tolerance).
+            target.sensorPose =
+                SensorPoseFor(repaired, target.externalAxisValues);
+            toConfig = ExtendedConfig{target.q, target.externalAxisValues};
+            check = CheckExtendedSegment(fromConfig, toConfig);
+            targetRepaired = true;
+            std::ostringstream repairedNote;
+            repairedNote
+                << "station_branch_repaired@seg=" << segIndex
+                << " branches_tried=" << branchesTried
+                << " (the warm-start branch of the goal station collides; a "
+                   "free IK branch of the same sensor pose was used instead)";
+            trajectory.warnings.push_back(repairedNote.str());
+          } else {
+            std::ostringstream out;
+            out << "rrt_goal_in_collision@seg=" << segIndex
+                << " branches_tried=" << branchesTried << " "
+                << FormatCollisionProbe(1.0, goalHit);
+            endpointDiagnostic = out.str();
+          }
+        } else if (segIndex > 0 || stationStartColliding) {
+          // Segment i starts at station waypoint i. A repair there would move a
+          // configuration that an already finalised segment has consumed, so it
+          // is deliberately not attempted (rule 11: no cross-segment repair) --
+          // `branches_tried=0` says exactly that. At segIndex 0 the start IS
+          // waypoint 0: its verdict, its probe payload and the number of branches
+          // the repair already tried there are REUSED instead of re-measured
+          // (same configuration, same mode, same answer -- a second query would be
+          // the same fact charged twice).
+          const CollisionHit startHit =
+              segIndex == 0
+                  ? stationStartHit
+                  : QueryConfiguration(fromConfig.q, fromConfig.axisValues,
+                                       settings_.validateMode,
+                                       PassKind::kValidate);
+          if (startHit.collided) {
+            std::ostringstream out;
+            out << "rrt_start_in_collision@seg=" << segIndex
+                << " branches_tried="
+                << (segIndex == 0 ? stationBranchesTried : 0) << " "
+                << FormatCollisionProbe(0.0, startHit);
+            endpointDiagnostic = out.str();
+          }
+        }
+      }
 
       // Axis values are carried alongside the joint path in both cases, so the
       // splicing code below has exactly one shape.
@@ -2045,36 +2251,6 @@ Trajectory Planner::plan(const std::vector<DetectionTarget>& targets,
             (static_cast<std::uint32_t>(i - 1) * 2654435761u);
         const int budget = std::max(0, settings_.rrtMaxIterations);
 
-        // --- Endpoints first (design 03 §3 rule 9 / rule 10 prerequisite) ----
-        // The two segment endpoints are part of the path: a configuration that is
-        // already in collision cannot be the end of any collision-free path, so
-        // the search is infeasible by construction. One query proves it, whereas
-        // searching would burn the whole budget to "discover" it and then label
-        // the result `rrt_exhausted` -- which tells the user to raise the budget
-        // when the real next step is "this station configuration collides".
-        std::string endpointDiagnostic;
-        if (settings_.requireCollisionFree) {
-          const CollisionHit goalHit =
-              QueryConfiguration(toConfig.q, toConfig.axisValues,
-                                 settings_.validateMode, PassKind::kValidate);
-          ++collisionQueryCount;
-          if (goalHit.collided) {
-            endpointDiagnostic = "rrt_goal_in_collision@seg=" +
-                                 std::to_string(segIndex) + " " +
-                                 FormatCollisionProbe(1.0, goalHit);
-          } else {
-            const CollisionHit startHit =
-                QueryConfiguration(fromConfig.q, fromConfig.axisValues,
-                                   settings_.validateMode, PassKind::kValidate);
-            ++collisionQueryCount;
-            if (startHit.collided) {
-              endpointDiagnostic = "rrt_start_in_collision@seg=" +
-                                   std::to_string(segIndex) + " " +
-                                   FormatCollisionProbe(0.0, startHit);
-            }
-          }
-        }
-
         bool replaced = false;
         int spent = 0;         // iterations actually consumed, across attempts
         int attempts = 0;
@@ -2095,7 +2271,7 @@ Trajectory Planner::plan(const std::vector<DetectionTarget>& targets,
           int iterations = 0;
           std::vector<ExtendedConfig> rrtPath =
               sameAxisValues
-                  ? toExtended(PlanRrtConnect(qFrom, qTo, attemptSeed,
+                  ? toExtended(PlanRrtConnect(qFrom, toConfig.q, attemptSeed,
                                               &iterations, remaining))
                   : PlanRrtConnectExtended(fromConfig, toConfig, attemptSeed,
                                            &iterations, remaining);
@@ -2184,7 +2360,7 @@ Trajectory Planner::plan(const std::vector<DetectionTarget>& targets,
             segment.requiresRrtFallback = true;
             finalSegments.push_back(segment);
           }
-          Waypoint goal = to;
+          Waypoint goal = target;
           goal.travelFromPrevMm =
               (goal.sensorPose.position - previous.position).norm();
           const int startWp = static_cast<int>(finalWaypoints.size()) - 1;
@@ -2213,12 +2389,22 @@ Trajectory Planner::plan(const std::vector<DetectionTarget>& targets,
 
         // --- Explicit failure. Never return an unvalidated "success" --------
         const int startWp = static_cast<int>(finalWaypoints.size()) - 1;
-        finalWaypoints.push_back(to);
+        if (targetRepaired) {
+          // A repaired target may have a slightly different sensorPose than the
+          // station table entry (the IK branches agree only to the tolerance), so
+          // the travel figure is taken from the pose that is actually emitted.
+          // Untouched otherwise: the unrepaired path keeps its original number.
+          target.travelFromPrevMm =
+              (target.sensorPose.position -
+               finalWaypoints.back().sensorPose.position)
+                  .norm();
+        }
+        finalWaypoints.push_back(target);
         TrajectorySegment segment;
         segment.startWaypoint = startWp;
         segment.endWaypoint = startWp + 1;
-        segment.cartesianLengthMm = to.travelFromPrevMm;
-        segment.maxJointSpanRad = JointInfinityNorm(from.q, to.q);
+        segment.cartesianLengthMm = target.travelFromPrevMm;
+        segment.maxJointSpanRad = JointInfinityNorm(from.q, target.q);
         segment.collisionFree = false;
         segment.requiresRrtFallback = true;
         segment.diagnostics = check.diagnostics;
@@ -2252,14 +2438,14 @@ Trajectory Planner::plan(const std::vector<DetectionTarget>& targets,
 
 
       // Plain straight-line segment: free, or the fallback is off/unavailable.
-      Waypoint goal = to;
+      Waypoint goal = target;
       const int startWp = static_cast<int>(finalWaypoints.size()) - 1;
       finalWaypoints.push_back(goal);
       TrajectorySegment segment;
       segment.startWaypoint = startWp;
       segment.endWaypoint = startWp + 1;
       segment.cartesianLengthMm = goal.travelFromPrevMm;
-      segment.maxJointSpanRad = JointInfinityNorm(from.q, to.q);
+      segment.maxJointSpanRad = JointInfinityNorm(from.q, target.q);
       segment.collisionFree = check.collisionFree;
       segment.requiresRrtFallback = check.requiresRrtFallback;
       segment.diagnostics = check.diagnostics;
