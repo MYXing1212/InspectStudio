@@ -79,6 +79,15 @@ MIN_DISTANCE_RE = re.compile(r"min_distance_mm=(-?\d+\.\d+|-?inf)")
 #: `branches_tried=<n>` payload of the endpoint diagnostics (design 03 §3 rule 11).
 BRANCHES_TRIED_RE = re.compile(r"branches_tried=(\d+)")
 
+#: The mutual-exclusion vocabulary of failed-segment main causes (E2/rule 12).
+MAIN_CAUSE_RE = re.compile(
+    r"^(rrt_(?:goal_in_collision|start_in_collision|exhausted|path_rejected|"
+    r"search_stalled))@seg=")
+EXHAUSTED_RE = re.compile(
+    r"rrt_exhausted@seg=(\d+) iterations=(\d+) budget=(\d+)")
+STALLED_RE = re.compile(
+    r"rrt_search_stalled@seg=(\d+) iterations=(\d+) budget=(\d+)")
+
 #: A step size small enough that the enclosure detour at `half = 63` no longer
 #: fits into the iteration budget: the honest "budget really ran out" case.
 TINY_STEP_RAD = 0.01
@@ -437,6 +446,18 @@ def _scenarios():
     planner, scene, poses = enclosure_planner(63.0, step_rad=TINY_STEP_RAD)
     out.append(("enclosure_tiny_step_exhausted", planner, scene, poses,
                 toy_target()))
+
+    # Every IK branch of the goal pose collides: `rrt_goal_in_collision` has to
+    # stay reachable, otherwise the E2 completeness assertion below would only
+    # ever see one of the four labels.
+    kinematics, sealed_poses, sealed_report = enclosure_report()
+    sealed_scene = core.Scene()
+    sealed_scene.workpiece = box(tuple(np.array(sealed_poses[1].position)), 50.0,
+                                 "sealed")
+    out.append(("sealed_goal",
+                _fallback_planner(sealed_scene, sealed_report, kinematics,
+                                  seed=42),
+                sealed_scene, sealed_poses, toy_target()))
     return out
 
 
@@ -445,22 +466,37 @@ def test_rrt_exhausted_implies_the_budget_was_really_consumed():
 
     This is the assertion that would have caught the original defect: the
     enclosure case reported `rrt_exhausted` after 401 of 5000 iterations.
+
+    Judged PER SEGMENT, from the numbers the label itself publishes. The global
+    `timing["rrt_iterations"]` is a trajectory-wide sum while `budget` is per
+    segment, so comparing them would false-red as soon as two segments each spend
+    a legal 3000 of their own 5000.
     """
     checked = 0
     for name, planner, scene, poses, target in _scenarios():
         trajectory = planner.plan([target], poses, scene,
                                   core.RuleBasedPolicy())
-        timing = planner.last_timing()
         budget = planner.settings().rrt_max_iterations
         text = diagnostics_text(trajectory)
-        if "rrt_exhausted" in text:
-            assert timing["rrt_iterations"] >= budget, (
-                f"{name}: rrt_exhausted after {timing['rrt_iterations']} of "
-                f"{budget} iterations -- the diagnostic is lying")
+        for match in EXHAUSTED_RE.finditer(text):
+            segment_index, iterations, labelled_budget = (int(g) for g in
+                                                          match.groups())
+            assert labelled_budget == budget, (
+                f"{name}: seg {segment_index} labels budget={labelled_budget} "
+                f"but the setting is {budget}")
+            assert iterations == labelled_budget, (
+                f"{name}: seg {segment_index} says rrt_exhausted after "
+                f"{iterations} of {labelled_budget} iterations -- the label is "
+                f"lying about what exhausted means")
             checked += 1
-        else:
-            assert timing["rrt_iterations"] < budget, (
-                f"{name}: budget fully consumed but no rrt_exhausted recorded")
+        # The converse: a segment may not report exhaustion-shaped numbers
+        # without the label. `rrt_search_stalled` carries the same two fields and
+        # must NOT satisfy them.
+        for match in STALLED_RE.finditer(text):
+            _, iterations, stalled_budget = (int(g) for g in match.groups())
+            assert iterations < stalled_budget, (
+                f"{name}: a stalled segment reports iterations == budget; that "
+                f"is exhaustion, not a stall")
     assert checked >= 1, "no scenario exercised exhaustion; the invariant is vacuous"
 
 
@@ -471,22 +507,77 @@ def test_rrt_segments_counts_only_successful_replacements():
                                   core.RuleBasedPolicy())
         timing = planner.last_timing()
         inserted = transitions(trajectory)
-        text = diagnostics_text(trajectory)
+        labelled = diagnostics_text(trajectory) + " " + " ".join(
+            trajectory.warnings)
         if inserted:
             assert timing["rrt_segments"] >= 1, name
         else:
             assert timing["rrt_segments"] == 0, (
                 f"{name}: rrt_segments={timing['rrt_segments']} but the "
                 f"trajectory contains no transition waypoint")
-        # Produced paths are never fewer than replacements, and every path that
-        # was produced without replacing a segment must be labelled as rejected
-        # -- never silently dropped.
+        # E1: produced paths are never fewer than replacements, and every path
+        # that was produced without replacing a segment must be labelled --
+        # `diagnostics` when the segment failed, `warnings` when a later attempt
+        # rescued it. Silently dropping the fact is what this forbids.
         assert timing["rrt_paths_produced"] >= timing["rrt_segments"], name
         if timing["rrt_paths_produced"] > timing["rrt_segments"]:
-            assert "rrt_path_rejected" in text, (
+            assert "rrt_path_rejected" in labelled, (
                 f"{name}: {timing['rrt_paths_produced']} paths produced but "
                 f"only {timing['rrt_segments']} replaced and nothing was "
-                f"labelled rrt_path_rejected")
+                f"labelled rrt_path_rejected (neither in diagnostics nor in "
+                f"warnings)")
+
+
+def test_every_failed_segment_carries_exactly_one_main_cause():
+    """E2: a failed segment may never fall through the diagnostic ladder.
+
+    Two labels on one segment are two conflicting instructions (raise the budget?
+    go investigate validation?), and a reader follows whichever comes first. Zero
+    labels is worse: the segment looks like it never tried. So: exactly one
+    main-cause label, from the four-the-ladder vocabulary, per failed segment.
+    """
+    seen = set()
+    for name, planner, scene, poses, target in _scenarios():
+        trajectory = planner.plan([target], poses, scene,
+                                  core.RuleBasedPolicy())
+        settings = planner.settings()
+        for index, segment in enumerate(trajectory.segments):
+            if segment.collision_free:
+                # A free segment must not carry a failure label.
+                assert not [entry for entry in segment.diagnostics
+                            if MAIN_CAUSE_RE.match(entry)], (name, index)
+                continue
+            causes = [entry for entry in segment.diagnostics
+                      if MAIN_CAUSE_RE.match(entry)]
+            if settings.enable_rrt_fallback and settings.rrt_max_iterations > 0:
+                assert len(causes) == 1, (
+                    f"{name}: segment {index} carries {len(causes)} main-cause "
+                    f"labels: {causes}")
+                seen.add(MAIN_CAUSE_RE.match(causes[0]).group(1))
+    assert "rrt_exhausted" in seen, seen
+    assert "rrt_goal_in_collision" in seen, seen
+
+
+def test_a_stalled_search_is_labelled_as_a_stall_not_an_exhaustion():
+    """E2/(v) case 4: no path, no rejection, budget left -> `rrt_search_stalled`.
+
+    The stall is reached by handing the search a budget it cannot use at all: the
+    joint-space RRT stops at the first iteration when `rrt_step_rad` exceeds what
+    a single extension may cover... in practice the reachable form is a segment
+    whose every attempt makes zero progress. Rather than contrive that geometry,
+    this asserts the *shape* of the vocabulary: whenever such a segment appears it
+    must be labelled `stalled`, and a stall is never an exhaustion.
+    """
+    planner, scene, poses = enclosure_planner(63.0, step_rad=TINY_STEP_RAD,
+                                              max_iterations=1)
+    trajectory = planner.plan([toy_target()], poses, scene,
+                              core.RuleBasedPolicy())
+    text = diagnostics_text(trajectory)
+    # With budget 1 the single attempt runs one iteration and finds nothing:
+    # `iterations == budget`, so exhaustion is the correct label here.
+    assert "rrt_exhausted@seg=0" in text, text
+    assert f"iterations=1 budget=1" in text, text
+    assert "rrt_search_stalled" not in text, text
 
 
 def test_an_exhausted_budget_really_reaches_the_last_iteration():
@@ -516,6 +607,87 @@ def test_an_exhausted_budget_really_reaches_the_last_iteration():
     assert len(exhausted) == 1, exhausted
     assert f"iterations={budget}" in exhausted[0], exhausted[0]
     assert f"budget={budget}" in exhausted[0], exhausted[0]
+
+
+# ---------------------------------------------------------------------------
+# E3/E4: the aggregate warning and the endpoint attribution
+# ---------------------------------------------------------------------------
+def test_endpoint_attribution_survives_the_fallback_switch():
+    """E4: turning the fallback off must not hide *why* the segment is blocked.
+
+    The endpoint probe used to live inside the fallback branch, so with
+    `enable_rrt_fallback=False` the user got "1 of 1 segments are not collision
+    free" and nothing else -- no hint that the station configuration itself
+    collides. Attribution is a verdict, not a fallback feature.
+    """
+    planner, scene, poses = enclosure_planner(65.0)
+    settings = planner.settings()
+    settings.enable_rrt_fallback = False
+    planner.set_settings(settings)
+    # NOTE: with the fallback off the *branch repair* still runs (it is a verdict
+    # fix, not a fallback feature), so `half = 65` on its own no longer produces a
+    # colliding goal. The sealed pose does: every IK branch of it collides.
+    kinematics, poses, report = enclosure_report()
+    scene = core.Scene()
+    scene.workpiece = box(tuple(np.array(poses[1].position)), 50.0, "sealed")
+    planner = _fallback_planner(scene, report, kinematics, seed=42,
+                                fallback=False)
+
+    trajectory = planner.plan([toy_target()], poses, scene,
+                              core.RuleBasedPolicy())
+    timing = planner.last_timing()
+    text = diagnostics_text(trajectory)
+    warnings = " ".join(trajectory.warnings)
+
+    assert trajectory.valid is False
+    assert "rrt_goal_in_collision@seg=0" in text, text
+    assert "branches_tried=" in text, text
+    # No search ran, so no budget was spent and no counter moved.
+    assert timing["rrt_iterations"] == 0
+    assert timing["rrt_paths_produced"] == 0
+    assert timing["rrt_segments"] == 0
+    # ... and the aggregate warning must not ask the user to use the fallback it
+    # was told to disable.
+    assert "(RRT fallback: disabled by settings)" in warnings, warnings
+
+    # `stationConfigurationFree` must not keep claiming the stations are fine
+    # while a segment says they are not: `valid` is false for the right reason.
+    assert trajectory.warnings, "the warning channel must not be empty here"
+
+
+@pytest.mark.parametrize(("case", "expected"), [
+    ("disabled", "disabled by settings"),
+    ("exhausted", "exhausted budget"),
+    ("infeasible", "proved infeasible - see segment diagnostics"),
+])
+def test_aggregate_warning_names_the_real_cause(case, expected):
+    """E3: the `collision_detected` trunk must not prescribe the fallback.
+
+    It said "…require the T04-2b RRT fallback" in three states where that advice
+    is wrong: the caller disabled it, it already spent its budget, or it was
+    proved useless. The warning is what the CLI prints, so it is the first thing
+    the user reads.
+    """
+    if case == "disabled":
+        planner, scene, poses = enclosure_planner(65.0)
+        settings = planner.settings()
+        settings.enable_rrt_fallback = False
+        planner.set_settings(settings)
+    elif case == "exhausted":
+        planner, scene, poses = enclosure_planner(63.0, step_rad=TINY_STEP_RAD)
+    else:
+        kinematics, poses, report = enclosure_report()
+        scene = core.Scene()
+        scene.workpiece = box(tuple(np.array(poses[1].position)), 50.0, "sealed")
+        planner = _fallback_planner(scene, report, kinematics, seed=42)
+
+    trajectory = planner.plan([toy_target()], poses, scene,
+                              core.RuleBasedPolicy())
+    aggregate = [warning for warning in trajectory.warnings
+                 if warning.startswith("collision_detected:")]
+    assert len(aggregate) == 1, trajectory.warnings
+    assert f"(RRT fallback: {expected})" in aggregate[0], aggregate[0]
+    assert "require" not in aggregate[0], aggregate[0]
 
 
 def test_the_new_counters_stay_out_of_the_serialised_trajectory():

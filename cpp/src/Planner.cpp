@@ -861,6 +861,10 @@ bool Planner::ExtendedLineCollisionFree(const ExtendedConfig& a,
                                         const ExtendedConfig& b,
                                         CollisionMode mode,
                                         PassKind pass) const {
+  // `true` here means "NOT CHECKED", not "checked and free". Every caller is
+  // already guarded on `requireCollisionFree`, so this is unreachable today; it
+  // exists only to keep the predicates total. Do not read it as a checker -- the
+  // trajectory-level verdict carries `collision_check_disabled` for this case.
   if (!settings_.requireCollisionFree) return true;
   const int steps = ExtendedSampleSteps(a, b);
   for (int step = 1; step <= steps; ++step) {
@@ -935,6 +939,8 @@ bool Planner::SolveStationJointsFree(const Pose& pose, const VecXd& seed,
     }
     // The lazy part: a collision query is issued only for a pose that already
     // reached this path, i.e. only for an endpoint that was proved to collide.
+    // `requireCollisionFree == false` means "not checked", not "checked and
+    // free": the caller is responsible for having guarded on it.
     const bool collides =
         settings_.requireCollisionFree &&
         QueryConfiguration(candidate, axisValues, settings_.validateMode,
@@ -945,6 +951,12 @@ bool Planner::SolveStationJointsFree(const Pose& pose, const VecXd& seed,
     return true;
   }
 
+  // Failure path: `*qOut` is the first configuration that solved
+  // KINEMATICALLY (converged + inside the joint limits + at the requested pose).
+  // It is NOT collision free -- do not rename this to something that suggests it
+  // is. Handing it back lets the caller tell "every branch of a reachable pose
+  // collides" apart from "this pose has no IK solution at all", which are
+  // different next steps for the user.
   if (haveKinematic) *qOut = firstKinematic;
   return false;
 }
@@ -1159,6 +1171,8 @@ double Planner::JointInfinityNorm(const VecXd& a, const VecXd& b) {
 bool Planner::StraightLineCollisionFree(const VecXd& qA, const VecXd& qB,
                                         CollisionMode mode,
                                         PassKind pass) const {
+  // Same as ExtendedLineCollisionFree: `true` means "NOT CHECKED". Callers are
+  // guarded; this branch is a totality guard, not a verdict.
   if (!settings_.requireCollisionFree) return true;
   const std::size_t dof = chain_.dof();
   if (qA.size() != qB.size() ||
@@ -1629,6 +1643,18 @@ std::vector<Planner::ExtendedConfig> Planner::PlanRrtConnectExtended(
         result.reserve(head.size() + tail.size());
         for (const VecXd& z : head) result.push_back(fromZ(z));
         for (const VecXd& z : tail) result.push_back(fromZ(z));
+        // The endpoints are written into the trajectory verbatim, so they must be
+        // the caller's own configurations, not their z-round-trip: `x / s * s` is
+        // not guaranteed to be bit-identical for a non-power-of-two step, and the
+        // contract is "the object that was validated is the object that is
+        // written" (design 03 §3 rule 9). `startTree`/`goalTree` already resolve
+        // the aIsStart swap, so head always begins at `start` and tail always ends
+        // at `goal`. The interior nodes keep the round-trip: for them there is no
+        // original matrix to prefer.
+        if (!result.empty()) {
+          result.front() = start;
+          result.back() = goal;
+        }
         return result;
       }
     }
@@ -2127,6 +2153,13 @@ Trajectory Planner::plan(const std::vector<DetectionTarget>& targets,
 
   bool allSegmentsFree = true;
   int blockedSegments = 0;
+  // Why the blocked segments are blocked. Used by the aggregate
+  // `collision_detected` warning (E3), which must NOT tell the user to "use the
+  // RRT fallback" when the fallback is disabled, already spent, or proved
+  // useless.
+  bool anyEndpointInfeasible = false;
+  bool anyExhausted = false;
+  bool anyStalled = false;
 
   // Rebuild the waypoint/segment chain so an RRT-replaced segment can splice in
   // transition waypoints while keeping segments.size() == waypoints.size() - 1.
@@ -2181,6 +2214,12 @@ Trajectory Planner::plan(const std::vector<DetectionTarget>& targets,
             target.sensorPose =
                 SensorPoseFor(repaired, target.externalAxisValues);
             toConfig = ExtendedConfig{target.q, target.externalAxisValues};
+            // MANDATORY: `check` is the verdict for `toConfig`. Rebuilding the
+            // configuration without recomputing the verdict would leave
+            // `segment.diagnostics` describing a configuration that is no longer
+            // in the trajectory, and `maxJointSpanRad` measuring a span that is
+            // no longer travelled. The dependency is one-way and total: config
+            // changes -> check changes, in the same statement block.
             check = CheckExtendedSegment(fromConfig, toConfig);
             targetRepaired = true;
             std::ostringstream repairedNote;
@@ -2255,8 +2294,7 @@ Trajectory Planner::plan(const std::vector<DetectionTarget>& targets,
         int spent = 0;         // iterations actually consumed, across attempts
         int attempts = 0;
         int produced = 0;      // paths the search produced (before validation)
-        bool anyRejected = false;
-        bool shortcutRejectionReported = false;
+        bool anyRejected = false;  // terminal validation refused a produced path
 
         // Rule 10: a path that fails terminal validation must NOT end the
         // segment. Keep searching with the budget that is left, deriving a fresh
@@ -2300,14 +2338,23 @@ Trajectory Planner::plan(const std::vector<DetectionTarget>& targets,
               if (smoothedValid) {
                 chosenPath = std::move(smoothed);
                 validated = true;
-              } else if (!shortcutRejectionReported) {
+              } else {
                 // Smoothing failed precise re-validation: discard it, keep the
                 // pre-smoothing path (design 03 §3 item 6 -- a downgrade, so it
-                // is a warning, not a blocking diagnostic). Reported once per
-                // segment even if several attempts hit it.
-                trajectory.warnings.push_back(
-                    "shortcut_rejected@seg=" + std::to_string(segIndex));
-                shortcutRejectionReported = true;
+                // is a warning, not a blocking diagnostic). One warning per
+                // rejected attempt, carrying the attempt index and BOTH tiers:
+                // `ShortcutExtendedPath` only deletes nodes and collision-checks
+                // every new chord at `sampleMode`, so the honest reading is "the
+                // coarse tier said yes, the exact tier said no" -- not "the
+                // geometry collided".
+                std::ostringstream shortcutRejected;
+                shortcutRejected << "shortcut_rejected@seg=" << segIndex
+                                 << " attempt=" << (attempts - 1)
+                                 << " sample_mode="
+                                 << CollisionModeToString(settings_.sampleMode)
+                                 << " validate_mode="
+                                 << CollisionModeToString(settings_.validateMode);
+                trajectory.warnings.push_back(shortcutRejected.str());
               }
             }
           }
@@ -2384,6 +2431,22 @@ Trajectory Planner::plan(const std::vector<DetectionTarget>& targets,
         // never "produced a path".
         if (replaced) {
           timing_.rrtSegments += 1;
+          if (anyRejected) {
+            // E1: `anyRejected` must never be dropped. The segment was saved by a
+            // later attempt, so this is not a failure attribution -- it is a
+            // "succeeded, but the contract was violated on the way" event, which
+            // is exactly the `warnings` bucket (same shape as
+            // `shortcut_rejected`). Without this line the counters would report
+            // `paths_produced=2, segments=1` with zero labels, i.e. one produced
+            // path would vanish from the record.
+            std::ostringstream rejected;
+            rejected << "rrt_path_rejected@seg=" << segIndex
+                     << " attempts=" << attempts
+                     << " paths_produced=" << produced
+                     << " iterations=" << spent
+                     << " (a later attempt replaced the segment)";
+            trajectory.warnings.push_back(rejected.str());
+          }
           continue;
         }
 
@@ -2408,27 +2471,58 @@ Trajectory Planner::plan(const std::vector<DetectionTarget>& targets,
         segment.collisionFree = false;
         segment.requiresRrtFallback = true;
         segment.diagnostics = check.diagnostics;
+        // --- Exactly ONE main-cause label per failed segment -----------------
+        // E2/(v): two labels on one segment are two conflicting instructions
+        // ("raise rrt_max_iterations" vs "go find out why validation refused
+        // this path"), and a reader follows whichever comes first. Secondary
+        // facts ride along as fields of the ONE label instead.
+        //
+        // Priority: (1) endpoint infeasible -- the search never started, so no
+        // amount of budget helps; (2) budget consumed -- money ran out;
+        // (3) produced-but-rejected with budget left -- not a money problem, the
+        // path was wrong; (4) stalled -- no path, no rejection, budget left
+        // (e.g. the first attempt made zero progress). Case (4) exists so the
+        // ladder can never fall through silently: a failed segment always carries
+        // exactly one `rrt_` label.
         if (!endpointDiagnostic.empty()) {
           // Provable infeasibility: the search was never started.
           segment.diagnostics.push_back(endpointDiagnostic);
-        } else {
-          if (anyRejected) {
-            std::ostringstream rejected;
-            rejected << "rrt_path_rejected@seg=" << segIndex
-                     << " attempts=" << attempts
-                     << " paths_produced=" << produced
-                     << " iterations=" << spent;
-            segment.diagnostics.push_back(rejected.str());
-          }
+          anyEndpointInfeasible = true;
+          // E4: a station configuration that cannot exist is not "free", whatever
+          // the station-level pre-check said about waypoint 0. The flag feeds
+          // `valid`, and its name must describe every station, not just the first.
+          stationConfigurationFree = false;
+        } else if (spent >= budget) {
           // Design 03 §3 rule 10: `rrt_exhausted` may only be written when the
-          // iteration budget really was consumed. Writing it for a rejected path
-          // sends the user to raise the budget for the wrong reason.
-          if (spent >= budget) {
-            std::ostringstream exhausted;
-            exhausted << "rrt_exhausted@seg=" << segIndex
-                      << " iterations=" << spent << " budget=" << budget;
-            segment.diagnostics.push_back(exhausted.str());
-          }
+          // iteration budget really was consumed. `rejected_paths` absorbs the
+          // "we also produced paths that were refused" fact, so it does not have
+          // to occupy a second line.
+          std::ostringstream exhausted;
+          exhausted << "rrt_exhausted@seg=" << segIndex
+                    << " iterations=" << spent << " budget=" << budget
+                    << " attempts=" << attempts
+                    << " rejected_paths=" << (anyRejected ? 1 : 0);
+          segment.diagnostics.push_back(exhausted.str());
+          anyExhausted = true;
+        } else if (anyRejected) {
+          std::ostringstream rejected;
+          rejected << "rrt_path_rejected@seg=" << segIndex
+                   << " attempts=" << attempts
+                   << " paths_produced=" << produced
+                   << " iterations=" << spent;
+          segment.diagnostics.push_back(rejected.str());
+        } else {
+          // No path, no rejection, budget left: the search made no usable
+          // progress. Named `stalled`, never `exhausted` -- the budget is NOT the
+          // problem, so pointing at `rrt_max_iterations` would be a lie.
+          std::ostringstream stalled;
+          stalled << "rrt_search_stalled@seg=" << segIndex
+                  << " iterations=" << spent << " budget=" << budget
+                  << " attempts=" << attempts
+                  << " paths_produced=" << produced
+                  << " reason=no_progress";
+          segment.diagnostics.push_back(stalled.str());
+          anyStalled = true;
         }
         finalSegments.push_back(segment);
         allSegmentsFree = false;
@@ -2449,6 +2543,16 @@ Trajectory Planner::plan(const std::vector<DetectionTarget>& targets,
       segment.collisionFree = check.collisionFree;
       segment.requiresRrtFallback = check.requiresRrtFallback;
       segment.diagnostics = check.diagnostics;
+      if (!segment.collisionFree && !endpointDiagnostic.empty()) {
+        // E4: the endpoint attribution is computed for every blocked segment,
+        // whether or not the fallback is enabled. With the fallback off this is
+        // the ONLY way the user learns that the station configuration itself
+        // collides instead of just "some segment is blocked" -- and it costs
+        // nothing on the happy path, because a free segment never runs the probe.
+        segment.diagnostics.push_back(endpointDiagnostic);
+        anyEndpointInfeasible = true;
+        stationConfigurationFree = false;
+      }
       finalSegments.push_back(segment);
       if (!segment.collisionFree) {
         allSegmentsFree = false;
@@ -2492,11 +2596,29 @@ Trajectory Planner::plan(const std::vector<DetectionTarget>& targets,
     trajectory.warnings.push_back(out.str());
   }
   if (!allSegmentsFree) {
+    // E3: the neutral trunk plus a cause-specific suffix. "…and require the
+    // T04-2b RRT fallback" was false in three different states: the fallback was
+    // switched off by the caller, it already ran and ran out, or it was proved
+    // useless (the station configuration cannot exist). Sending the user to "use
+    // the fallback" in all three is the same misattribution this round is
+    // cleaning out of the diagnostics -- the warning is the CLI's main output, so
+    // it has to carry the same truth.
+    std::string cause;
+    if (!settings_.enableRrtFallback || settings_.rrtMaxIterations <= 0) {
+      cause = "disabled by settings";
+    } else if (anyEndpointInfeasible) {
+      cause = "proved infeasible - see segment diagnostics";
+    } else if (anyExhausted) {
+      cause = "exhausted budget";
+    } else if (anyStalled) {
+      cause = "no progress - see segment diagnostics";
+    } else {
+      cause = "see segment diagnostics";
+    }
     std::ostringstream out;
     out << "collision_detected: " << blockedSegments << " of "
         << trajectory.segments.size()
-        << " segments are not collision free and require the T04-2b RRT "
-           "fallback";
+        << " segments are not collision free (RRT fallback: " << cause << ")";
     trajectory.warnings.push_back(out.str());
   }
 
