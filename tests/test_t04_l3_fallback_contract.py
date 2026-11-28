@@ -710,3 +710,258 @@ def test_the_new_counters_stay_out_of_the_serialised_trajectory():
     assert "rrt_paths_produced" not in payload
     assert "rrt_iterations" not in payload
     assert "rrt_segments" not in payload
+
+
+# ---------------------------------------------------------------------------
+# T1: the travel figure must belong to the waypoint that is actually emitted
+# ---------------------------------------------------------------------------
+# The fixture is a thin plate that blocks exactly one IK branch of the second
+# station's sensor pose and leaves another branch of the SAME pose free. That
+# makes the segment *survive*, so it exercises the success path -- and before T1
+# the success path emitted the station table's travel figure, computed between
+# the ORIGINAL branch poses, while the waypoint that went into the trajectory was
+# the repaired branch. The two branches reach the same pose only to the IK
+# tolerance, so the stale number is wrong by ~2e-11 mm: too small to see at any
+# "is the geometry consistent" tolerance, large enough to be detected with a
+# discriminant tightened to 1e-12 (see `test_a_repaired_waypoint_reports_...`).
+T1_PLATE_CENTRE = (34.888, -80.849, 724.057)
+T1_PLATE_HALF = (3.0, 10.0, 10.0)
+
+#: Where the goal-branch repair of the enclosed plate lands when the STATION is
+#: the colliding branch instead of the goal (single-station fixture below).
+T1_STATION0_PLATE_CENTRE = (76.477, 121.226, 774.139)
+
+#: Pre-fix clearance measurements of the two branches of the fixture's goal pose,
+#: taken with an independent kPrecise probe (margin 0). The warm-start branch is
+#: INSIDE the plate, the branch the repair picks is well clear of it.
+T1_ORIGINAL_BRANCH_CLEARANCE_MM = -55.0
+T1_REPAIRED_BRANCH_CLEARANCE_MM = 122.5357
+
+#: `abs=` for the "geometry is consistent" claim.
+T1_GEOMETRY_TOLERANCE_MM = 1e-9
+
+#: `abs=` for the "the number was recomputed" claim. See the long comment in
+#: `test_a_repaired_waypoint_reports_the_travel_of_the_pose_it_emits`.
+T1_RECOMPUTE_TOLERANCE_MM = 1e-12
+
+
+def slab(centre: tuple[float, float, float],
+         half: tuple[float, float, float],
+         mesh_id: str = "plate") -> core.Mesh:
+    """Axis-aligned box with PER-AXIS half extents (12 triangles).
+
+    `box()` from `test_t04_planner` takes a single `half`, so it cannot express
+    the 3 x 10 x 10 mm plate this fixture needs.
+    """
+    cx, cy, cz = centre
+    half_x, half_y, half_z = half
+    vertices = []
+    for sign_x in (-1.0, 1.0):
+        for sign_y in (-1.0, 1.0):
+            for sign_z in (-1.0, 1.0):
+                vertices.append([cx + sign_x * half_x,
+                                 cy + sign_y * half_y,
+                                 cz + sign_z * half_z])
+    mesh = core.Mesh()
+    mesh.id = mesh_id
+    mesh.vertices = vertices
+    mesh.normals = [[0.0, 0.0, 1.0]] * 8
+    mesh.triangles = [
+        [0, 1, 3], [0, 3, 2], [4, 6, 7], [4, 7, 5],
+        [0, 4, 5], [0, 5, 1], [2, 3, 7], [2, 7, 6],
+        [0, 2, 6], [0, 6, 4], [1, 5, 7], [1, 7, 3],
+    ]
+    return mesh
+
+
+def slab_clearance_mm(kinematics, q, centre, half) -> float:
+    """Independent clearance probe of one configuration against a slab."""
+    scene = core.Scene()
+    scene.workpiece = slab(centre, half)
+    checker = collision_checker(scene)
+    frames = kinematics.link_frames(np.array(q, dtype=float))
+    capsules = checker.build_link_capsules(frames, 0.0)
+    query = checker.make_query(capsules)
+    query.mode = core.CollisionMode.PRECISE
+    return float(checker.query(query).min_distance_mm)
+
+
+def t1_planner(require_collision_free: bool = True):
+    """The T1 fixture: two stations, the plate blocks one branch of the goal."""
+    kinematics, poses, report = enclosure_report()
+    scene = core.Scene()
+    scene.workpiece = slab(T1_PLATE_CENTRE, T1_PLATE_HALF)
+    planner = _fallback_planner(scene, report, kinematics)
+    if not require_collision_free:
+        # Turning the checks off is the cheapest oracle for the state T1 is about:
+        # the same planner, the same scene, no repair -- i.e. the travel figure as
+        # the station table computed it.
+        settings = planner.settings()
+        settings.require_collision_free = False
+        planner.set_settings(settings)
+    return planner, scene, poses
+
+
+def t1_run(require_collision_free: bool = True):
+    planner, scene, poses = t1_planner(require_collision_free)
+    trajectory = planner.plan([toy_target()], poses, scene,
+                              core.RuleBasedPolicy())
+    return planner, scene, trajectory
+
+
+def test_the_t1_fixture_saves_the_segment_without_any_rrt():
+    """Group 1: the repair alone turns an infeasible goal into a valid segment.
+
+    This is the case the lazy repair exists for, and it must not need the RRT
+    fallback: the endpoint was the problem, so fixing the endpoint fixed the
+    segment. Pinning `rrt_segments == rrt_iterations == 0` is what separates
+    "the branch repair worked" from "the search papered over it".
+    """
+    planner, _, trajectory = t1_run()
+    timing = planner.last_timing()
+
+    assert trajectory.valid is True, list(trajectory.warnings)
+    assert len(trajectory.segments) == 1
+    assert len(transitions(trajectory)) == 0, "the segment must be a straight line"
+    assert trajectory.segments[0].collision_free is True
+    assert trajectory.segments[0].diagnostics == []
+    assert trajectory.segments[0].requires_rrt_fallback is False
+
+    warning = " ".join(trajectory.warnings)
+    assert "station_branch_repaired@seg=0" in warning, trajectory.warnings
+    # Two seeds converged (warm start = the colliding branch, zeros = the free
+    # one), so the repair stopped at the second -- it does not enumerate the table
+    # once it has a free branch.
+    assert "branches_tried=2" in warning, trajectory.warnings
+
+    assert timing["rrt_segments"] == 0
+    assert timing["rrt_paths_produced"] == 0
+    assert timing["rrt_iterations"] == 0
+    # Cost of the repair, pinned: one verdict query for the goal, one probe that
+    # proves the goal branch itself collides, then the free branch's own verdict
+    # and the terminal validation. Nothing on this path is priced per station.
+    assert timing["collision_query_calls"] == 66
+    assert timing["queries_by_mode"] == [43, 0, 23]
+    assert timing["sample_pass_queries"] == 43
+    assert timing["validate_pass_queries"] == 23
+
+
+def test_the_repaired_branch_is_a_different_branch_of_the_same_pose():
+    """Group 2: prove the repair is a branch change, not a numerical nudge.
+
+    Without this, group 3 could be satisfied by an IK solution that is 1e-9 away
+    from the original -- which would make the travel difference meaningless.
+    """
+    kinematics, _, _ = enclosure_report()
+    _, _, unchecked = t1_run(require_collision_free=False)
+    _, _, repaired = t1_run()
+
+    original_q = np.array(unchecked.waypoints[1].q, dtype=float)
+    repaired_q = np.array(repaired.waypoints[1].q, dtype=float)
+
+    # The original branch is inside the plate; the repaired one is clear of it.
+    assert slab_clearance_mm(kinematics, original_q, T1_PLATE_CENTRE,
+                             T1_PLATE_HALF) == pytest.approx(
+        T1_ORIGINAL_BRANCH_CLEARANCE_MM, abs=1e-3)
+    assert slab_clearance_mm(kinematics, repaired_q, T1_PLATE_CENTRE,
+                             T1_PLATE_HALF) == pytest.approx(
+        T1_REPAIRED_BRANCH_CLEARANCE_MM, abs=1e-3)
+
+    # A genuine branch change: the joints differ by ~0.94 rad, i.e. an elbow /
+    # shoulder flip, not solver noise.
+    assert np.max(np.abs(repaired_q - original_q)) > 0.5
+
+    # ... and yet both branches describe the SAME sensor pose, to IK tolerance.
+    # That is exactly why the travel figure can be off by 2e-11 mm and still look
+    # right at any ordinary tolerance.
+    original_pose = np.array(unchecked.waypoints[1].sensor_pose.position,
+                             dtype=float)
+    repaired_pose = np.array(repaired.waypoints[1].sensor_pose.position,
+                             dtype=float)
+    assert np.linalg.norm(repaired_pose - original_pose) < 1e-6
+
+
+def test_a_repaired_waypoint_reports_the_travel_of_the_pose_it_emits():
+    """Group 3 (T1): the emitted travel must be measured on the emitted pose.
+
+    Why `abs=1e-12` and not the usual `1e-9`:
+
+      * `1e-9` is a *geometry consistency* tolerance -- "these two numbers describe
+        the same motion". The stale figure (computed from the original branch) and
+        the recomputed one differ by ~2.3e-11 mm, so at `1e-9` BOTH pass and the
+        assertion cannot tell them apart. A test written that way would have been
+        green before the fix, i.e. it would not have been a test.
+      * `1e-12` is the *recompute-vs-no-recompute discriminant*. It is smaller
+        than the only difference the fix can produce (the FK residual between two
+        IK branches of one pose, ~1e-11 mm here) and far larger than the
+        accumulation noise of the same expression computed twice, so it separates
+        the two hypotheses and nothing else.
+
+    The claim is therefore stated twice, on purpose: the emitted value equals the
+    distance between the poses in the trajectory (at 1e-12), and it differs from
+    the station table's value by more than 1e-12 (which is only true if the
+    recompute happened). The extra `1e-9` assertion is not redundant -- it records
+    WHY the sharper tolerance is needed.
+    """
+    _, _, unchecked = t1_run(require_collision_free=False)
+    _, _, repaired = t1_run()
+
+    previous_pose = np.array(repaired.waypoints[0].sensor_pose.position,
+                             dtype=float)
+    emitted_pose = np.array(repaired.waypoints[1].sensor_pose.position,
+                            dtype=float)
+    emitted_travel = repaired.waypoints[1].travel_from_prev_mm
+    stale_travel = unchecked.waypoints[1].travel_from_prev_mm
+
+    # 1. The number matches the motion of the waypoint chain that is emitted.
+    assert emitted_travel == pytest.approx(
+        float(np.linalg.norm(emitted_pose - previous_pose)),
+        abs=T1_RECOMPUTE_TOLERANCE_MM)
+    assert repaired.segments[0].cartesian_length_mm == emitted_travel
+
+    # 2. It is NOT the station table's figure: the recompute really happened.
+    assert abs(emitted_travel - stale_travel) > T1_RECOMPUTE_TOLERANCE_MM
+
+    # 3. But the stale figure is consistent with the same geometry at the usual
+    #    tolerance -- which is the whole reason this test needs the discriminant.
+    assert stale_travel == pytest.approx(emitted_travel,
+                                         abs=T1_GEOMETRY_TOLERANCE_MM)
+
+    # The motion itself is unchanged by the branch repair (same pose, same
+    # straight line), so the total travel stays the pinned value.
+    assert emitted_travel == pytest.approx(447.216068, abs=1e-6)
+    assert repaired.total_travel_mm == pytest.approx(447.216068, abs=1e-6)
+
+
+def test_a_sealed_first_station_is_repaired_before_any_search():
+    """The station-0 form of the same repair, and it needs no RRT either.
+
+    Waypoint 0 has no warm start from a previous waypoint, so its first seed is
+    the zero configuration, which converges to the branch the plate blocks. The
+    repair then walks the seed table and finds a free branch of the same pose --
+    4 seeds deep here, i.e. it really did enumerate.
+    """
+    kinematics, poses, _ = enclosure_report()
+    report = fabricated_report([1], poses, [1.0], [1.0], 1.0)
+    scene = core.Scene()
+    scene.workpiece = slab(T1_STATION0_PLATE_CENTRE, T1_PLATE_HALF)
+    planner = _fallback_planner(scene, report, kinematics)
+    trajectory = planner.plan([toy_target()], poses, scene,
+                              core.RuleBasedPolicy())
+    timing = planner.last_timing()
+
+    assert trajectory.valid is True, list(trajectory.warnings)
+    warning = " ".join(trajectory.warnings)
+    assert "station_branch_repaired: waypoint=0" in warning, trajectory.warnings
+    assert "branches_tried=4" in warning, trajectory.warnings
+    assert "no free IK branch" not in warning, trajectory.warnings
+
+    emitted_q = np.array(trajectory.waypoints[0].q, dtype=float)
+    assert slab_clearance_mm(kinematics, emitted_q, T1_STATION0_PLATE_CENTRE,
+                             T1_PLATE_HALF) > 0.0
+
+    # The repair, not the fallback: one station, no segment, zero iterations.
+    assert timing["rrt_segments"] == 0
+    assert timing["rrt_iterations"] == 0
+    assert timing["collision_query_calls"] == 5
+    assert timing["queries_by_mode"] == [0, 0, 5]

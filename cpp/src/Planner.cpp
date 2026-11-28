@@ -2207,7 +2207,6 @@ Trajectory Planner::plan(const std::vector<DetectionTarget>& targets,
       // no extra query and `collision_query_calls` -- frozen into the trajectory
       // JSON -- does not move.
       std::string endpointDiagnostic;
-      bool targetRepaired = false;
       if (settings_.requireCollisionFree && !check.collisionFree) {
         const CollisionHit goalHit =
             QueryConfiguration(toConfig.q, toConfig.axisValues,
@@ -2235,7 +2234,18 @@ Trajectory Planner::plan(const std::vector<DetectionTarget>& targets,
             // no longer travelled. The dependency is one-way and total: config
             // changes -> check changes, in the same statement block.
             check = CheckExtendedSegment(fromConfig, toConfig);
-            targetRepaired = true;
+            // T1: the travel figure belongs to the waypoint that is actually
+            // emitted, so it is recomputed ONCE, here, where the pose changes.
+            // The station table computed it between the ORIGINAL branch poses;
+            // the IK branches agree only to the solver tolerance, so after a
+            // repair the stored number no longer measures the motion that is
+            // travelled. Done at the mutation site (not at the two emission
+            // sites) so an unrepaired waypoint keeps its original value and no
+            // code path can forget to refresh it.
+            target.travelFromPrevMm =
+                (target.sensorPose.position -
+                 finalWaypoints.back().sensorPose.position)
+                    .norm();
             std::ostringstream repairedNote;
             repairedNote
                 << "station_branch_repaired@seg=" << segIndex
@@ -2335,6 +2345,11 @@ Trajectory Planner::plan(const std::vector<DetectionTarget>& targets,
 
           std::vector<ExtendedConfig> chosenPath = rrtPath;
           bool validated = false;
+          // S1: whether THIS attempt's smoothed path failed terminal validation.
+          // The verdict is recorded here but reported only after the source path
+          // has been validated on its own (see below) -- the timing of the write
+          // is the whole point.
+          bool shortcutDropped = false;
           if (settings_.shortcutIterations > 0) {
             const std::uint32_t shortcutSeed = attemptSeed ^ 0x9e3779b9u;
             std::vector<ExtendedConfig> smoothed =
@@ -2353,22 +2368,16 @@ Trajectory Planner::plan(const std::vector<DetectionTarget>& targets,
                 chosenPath = std::move(smoothed);
                 validated = true;
               } else {
-                // Smoothing failed precise re-validation: discard it, keep the
-                // pre-smoothing path (design 03 §3 item 6 -- a downgrade, so it
-                // is a warning, not a blocking diagnostic). One warning per
-                // rejected attempt, carrying the attempt index and BOTH tiers:
-                // `ShortcutExtendedPath` only deletes nodes and collision-checks
-                // every new chord at `sampleMode`, so the honest reading is "the
-                // coarse tier said yes, the exact tier said no" -- not "the
-                // geometry collided".
-                std::ostringstream shortcutRejected;
-                shortcutRejected << "shortcut_rejected@seg=" << segIndex
-                                 << " attempt=" << (attempts - 1)
-                                 << " sample_mode="
-                                 << CollisionModeToString(settings_.sampleMode)
-                                 << " validate_mode="
-                                 << CollisionModeToString(settings_.validateMode);
-                trajectory.warnings.push_back(shortcutRejected.str());
+                // Design 03 §3 item 6 -- a downgrade, so it is a warning, not a
+                // blocking diagnostic. The LABEL is not written here: at this
+                // point the source path (the RRT output) has not been validated
+                // yet, so `smoothedValid == false` may simply be inheriting a
+                // bad edge from an input that is itself unusable. Writing now
+                // would blame smoothing for a defect of the search (that is
+                // exactly the mis-attribution that produced the old
+                // "65/70 归因到平滑" readings). Defer to the statement after the
+                // source validation below.
+                shortcutDropped = true;
               }
             }
           }
@@ -2388,6 +2397,27 @@ Trajectory Planner::plan(const std::vector<DetectionTarget>& targets,
           if (!validated) {
             anyRejected = true;
             continue;
+          }
+
+          if (shortcutDropped) {
+            // S1: reachable only when `smoothedValid == false && validated ==
+            // true`, i.e. the smoothing output was refused while its own input
+            // passed the same check. `ShortcutExtendedPath` only deletes nodes
+            // and collision-checks every new chord at `sampleMode`, and the
+            // surviving path is the input itself, so a child that fails where
+            // the parent passes cannot be explained by the geometry: the strong
+            // proposition is "平滑不通过 ⟺ 输入不通过" (design 03 §3 item 6), and
+            // this line is its counter-example. Kept as a SENTINEL, not as an
+            // instruction: there is no setting to raise and no user action that
+            // makes sense, so the text says defect.
+            std::ostringstream shortcutRejected;
+            shortcutRejected
+                << "shortcut_rejected@seg=" << segIndex
+                << " attempt=" << (attempts - 1)
+                << " (smoothed path failed terminal validation while the "
+                   "source path passed -- this should be impossible, treat as a "
+                   "defect)";
+            trajectory.warnings.push_back(shortcutRejected.str());
           }
 
           Pose previous = finalWaypoints.back().sensorPose;
@@ -2466,16 +2496,6 @@ Trajectory Planner::plan(const std::vector<DetectionTarget>& targets,
 
         // --- Explicit failure. Never return an unvalidated "success" --------
         const int startWp = static_cast<int>(finalWaypoints.size()) - 1;
-        if (targetRepaired) {
-          // A repaired target may have a slightly different sensorPose than the
-          // station table entry (the IK branches agree only to the tolerance), so
-          // the travel figure is taken from the pose that is actually emitted.
-          // Untouched otherwise: the unrepaired path keeps its original number.
-          target.travelFromPrevMm =
-              (target.sensorPose.position -
-               finalWaypoints.back().sensorPose.position)
-                  .norm();
-        }
         finalWaypoints.push_back(target);
         TrajectorySegment segment;
         segment.startWaypoint = startWp;
