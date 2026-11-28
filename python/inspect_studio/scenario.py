@@ -610,6 +610,13 @@ class Scenario:
             are the ones the config warnings describe; rows whose ``origin`` is
             ``"python"`` are this module's own scene assumptions. The two are
             counted separately and must not be added together.
+
+            Only ``cpp`` rows carry ``value``, because only they describe a
+            scalar field. A ``python`` row says which configuration block a whole
+            group came from (``ball_cage`` / ``tracker.cameras``), so there is no
+            number to put there; ``"value": null`` would look uniform while
+            carrying nothing. The difference is a contract, asserted in both
+            directions by ``tests/test_t05_config_resolution.py``.
     """
 
     config: LoadedConfig

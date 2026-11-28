@@ -635,3 +635,35 @@ def test_a_row_without_an_origin_renders_as_it_used_to():
     lines = report._value_source_lines({"ball_cage": "simulation_assumptions"})
     assert lines == ["  - `ball_cage` 取自 `simulation_assumptions`"]
     assert "None" not in lines[0]
+
+
+def _assert_row_shape(value_sources: dict) -> None:
+    """Asserts the per-row contract of `value_sources`.
+
+    The two producers do not have the same shape: a `cpp` row is a scalar field
+    and must carry `value`; a `python` row names a whole configuration block and
+    must not. That difference is deliberate, so it needs a guard in *both*
+    directions -- a `cpp` row that forgot `value` would have a reader treat a
+    missing number as "this field has no value", and a `python` row that grew one
+    would be inventing a scalar that does not exist.
+    """
+    assert value_sources, "expected at least one provenance row"
+    for key, row in value_sources.items():
+        assert row["origin"] in {"cpp", "python"}, (key, row)
+        assert ("value" in row) == (row["origin"] == "cpp"), (key, row)
+        assert isinstance(row["source"], str) and row["source"], (key, row)
+
+
+def test_a_row_carries_a_value_exactly_when_it_describes_a_scalar():
+    """The shape difference is asserted, not just documented."""
+    configs = _sparse_configs()
+    kernel_rows = core.resolve_config_warnings(
+        configs["cell"], configs["sensors"], configs["fidelity"], "mid"
+    )["value_sources"]
+    _assert_row_shape(kernel_rows)
+    assert {row["origin"] for row in kernel_rows.values()} == {"cpp"}
+
+    from inspect_studio.config import load_config
+    from inspect_studio.scenario import build_scenario
+
+    _assert_row_shape(build_scenario(load_config()).value_sources)
