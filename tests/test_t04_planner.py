@@ -778,9 +778,47 @@ def test_default_modes_keep_precise_out_of_the_sampling_loop():
     assert settings.use_exact_ordering is True
     assert settings.require_collision_free is True
 
+    # "Precise stays out of the sampling loop" is a claim about *where the
+    # queries happen*, so it is asserted on the per-call-site counters. Reading
+    # it off the settings would only restate the defaults above and could never
+    # fail.  Contract: design 03 §3 item 8 --
+    #   queries_by_mode[kFast] == sample_pass_queries
+    #   queries_by_mode[kPrecise] == validate_pass_queries
+    scene, target, poses, report = golden_scene()
+    default = make_planner(scene, report)
+    default_trajectory = default.plan([target], poses, scene,
+                                      core.RuleBasedPolicy())
+    assert default_trajectory.valid is True, list(default_trajectory.warnings)
+    timing = default.last_timing()
+    modes = timing["queries_by_mode"]
+    assert timing["collision_query_calls"] == sum(modes)
+    assert timing["sample_pass_queries"] > 0
+    assert timing["validate_pass_queries"] > 0, (
+        "no precise query was issued; the equality below would be vacuous")
+    assert modes[0] == timing["sample_pass_queries"], timing
+    assert modes[2] == timing["validate_pass_queries"], timing
+    assert modes[1] == 0, timing
+
+    # Move the sampling tier to BALANCED.  If the counters are attributed at the
+    # call site, every sampling query must move to index 1 and kFast must drop
+    # to zero; a counter back-filled from the settings would keep reporting the
+    # old tier.
+    relocated = make_planner(scene, report)
+    relocated_settings = relocated.settings()
+    relocated_settings.sample_mode = core.CollisionMode.BALANCED
+    relocated.set_settings(relocated_settings)
+    relocated_trajectory = relocated.plan([target], poses, scene,
+                                         core.RuleBasedPolicy())
+    assert relocated_trajectory.valid is True, list(relocated_trajectory.warnings)
+    moved = relocated.last_timing()
+    moved_modes = moved["queries_by_mode"]
+    assert moved["sample_pass_queries"] > 0
+    assert moved_modes[1] == moved["sample_pass_queries"], moved
+    assert moved_modes[2] == moved["validate_pass_queries"], moved
+    assert moved_modes[0] == 0, moved
+
     # A smaller joint step samples more configurations and therefore issues more
     # collision queries (that is what bounds the CCD step in T04-2b).
-    scene, target, poses, report = golden_scene()
     coarse = make_planner(scene, report)
     coarse_settings = coarse.settings()
     coarse_settings.joint_sample_step_rad = 0.20
