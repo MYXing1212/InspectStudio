@@ -77,9 +77,14 @@ def plane_target(z_mm: float, half_x: float = 120.0, half_y: float = 60.0,
     return target
 
 
-def fidelity_profile(level: str = "mid") -> core.FidelityProfile:
-    """Fidelity profile with config-driven visibility thresholds."""
-    payload = json.loads(core.make_fidelity_profile_json(FIDELITY, level))
+def profile_from_text(text: str, level: str = "mid") -> core.FidelityProfile:
+    """Fidelity profile built from an arbitrary fidelity.json text.
+
+    Values come from the kernel's own resolver (make_fidelity_profile_json), so
+    the JSON text stays the single source of truth and no threshold is
+    duplicated here.
+    """
+    payload = json.loads(core.make_fidelity_profile_json(text, level))
     profile = core.FidelityProfile()
     profile.level = {
         "low": core.FidelityLevel.LOW,
@@ -100,6 +105,11 @@ def fidelity_profile(level: str = "mid") -> core.FidelityProfile:
         "probabilistic_visibility_min"]
     profile.visibility = quality
     return profile
+
+
+def fidelity_profile(level: str = "mid") -> core.FidelityProfile:
+    """Fidelity profile with config-driven visibility thresholds."""
+    return profile_from_text(FIDELITY, level)
 
 
 def sphere_markers(count: int = 8, radius: float = 60.0) -> core.MarkerSet:
@@ -502,6 +512,74 @@ def test_empty_tier_field_is_really_null_and_uses_simulation_value():
     payload = resolved(FIDELITY, "mid")
     assert payload["tracker_n_min"] == 4      # simulation_assumptions value
     assert payload["noncoplanarity_threshold"] == pytest.approx(1.0)
+
+
+# ---------------------------------------------------------------------------
+# 7b. Interface trap: the caller-supplied profile is what takes effect
+# ---------------------------------------------------------------------------
+def test_caller_profile_wins_over_checker_internal_parse_interface_trap():
+    """is_pose_visible() 只认调用方传入的 fp，checker 自己解析的那份被静默丢弃。
+
+    ⚠ 本用例把一个**已知接口陷阱显式化**，不是在规定期望行为。
+
+    现状（读码 + 本用例实证）：make_tracker_visibility_checker(cell, fidelity,
+    level) 内部会按 fidelity 文本解析出一个 FidelityProfile，但该对象在工厂
+    返回时即被丢弃 —— TrackerVisibilityChecker 里没有任何 FidelityProfile 成员。
+    其后 is_pose_visible(pose, scene, fp) 的全部阈值都只看 fp，且 fp 中缺省的
+    字段退到内置默认值（tracker_n_min = 4），而不是工厂那份解析结果。
+    于是"调用方 A 造 checker、B 造 profile"时 A 的配置直接被忽略，而**结果看
+    起来完全正常**——这正是"两处来源、其中一处被静默丢弃"的典型形态。
+
+    若将来内核改为让 checker 内部 profile 生效（即消除该陷阱），本用例会变红：
+    届时请把断言改成"A 生效"并删掉这段说明，**不要**为了留住本用例而回退内核。
+    """
+    pose = looking_down(490.0)
+    scene = scene_with(sphere_markers())                     # exactly 8 markers
+    permissive = fidelity_variant("mid", "tracker_n_min", 4)   # 4 <= 8 -> pass
+    impossible = fidelity_variant("mid", "tracker_n_min", 9)   # 9 >  8 -> reject
+
+    fp_permissive = profile_from_text(permissive)
+    fp_impossible = profile_from_text(impossible)
+    assert fp_permissive.tracker_n_min == 4
+    assert fp_impossible.tracker_n_min == 9
+
+    checker_from_permissive = core.make_tracker_visibility_checker(
+        CELL, permissive, "mid")
+    checker_from_impossible = core.make_tracker_visibility_checker(
+        CELL, impossible, "mid")
+
+    # (trap) 两份配置各自的 checker，在同一个 fp 下判决完全一致 —— 说明 checker
+    # 内部那次解析对结果零贡献，外壳只贡献 cell 侧配置（外参/相机/丢点率）。
+    for checker in (checker_from_permissive, checker_from_impossible):
+        assert checker.is_pose_visible(pose, scene, fp_permissive).ok is True
+        rejected = checker.is_pose_visible(pose, scene, fp_impossible)
+        assert rejected.ok is False
+        assert rejected.fail_reason == "vis_count"
+        assert rejected.count == 8
+
+    # (trap) 用默认构造的 fp 调用 impossible 配置的 checker：拿到的是内置默认
+    # N_min = 4 的判决，与配置里的 9 无关 —— 被丢弃的配置不会报错，只会"看起来
+    # 正常"。这条断言就是该陷阱的可观测后果。
+    assert core.FidelityProfile().tracker_n_min == 4
+    default_verdict = checker_from_impossible.is_pose_visible(
+        pose, scene, core.FidelityProfile())
+    assert default_verdict.ok is True, (
+        "default-constructed FidelityProfile should behave exactly like the "
+        "N_min=4 profile; if it does not, the built-in defaults changed")
+    assert default_verdict.ok == checker_from_impossible.is_pose_visible(
+        pose, scene, fp_permissive).ok
+
+    # 第二条轴（共面性阈值）证明不是单字段巧合：同样只认 fp。
+    for checker in (checker_from_permissive, checker_from_impossible):
+        loose = profile_from_text(permissive)
+        loose.noncoplanarity_threshold = 1e-3                 # 30.06 mm >> 1e-3
+        assert checker.is_pose_visible(pose, scene, loose).ok is True
+
+        tight = profile_from_text(permissive)
+        tight.noncoplanarity_threshold = 1e6
+        coplanar = checker.is_pose_visible(pose, scene, tight)
+        assert coplanar.ok is False
+        assert coplanar.fail_reason == "vis_coplanar"
 
 
 # ---------------------------------------------------------------------------
