@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <iomanip>
@@ -450,6 +451,8 @@ std::size_t Planner::collisionTriangleCount() const noexcept {
   return checker_ != nullptr ? checker_->triangleCount() : 0U;
 }
 
+PlanTiming Planner::lastTiming() const { return timing_; }
+
 bool Planner::SolveStationJoints(const Pose& pose, const VecXd& seed,
                                  int* solveCount, VecXd* qOut) const {
   const std::size_t dof = chain_.dof();
@@ -483,14 +486,41 @@ bool Planner::SolveStationJoints(const Pose& pose, const VecXd& seed,
   return false;
 }
 
-CollisionHit Planner::QueryConfiguration(const VecXd& q,
-                                        CollisionMode mode) const {
+CollisionHit Planner::QueryConfiguration(const VecXd& q, CollisionMode mode,
+                                        PassKind pass) const {
+  // Timing and pass attribution are recorded here, at the single point that
+  // actually performs the work. This is the whole reason the counters are
+  // trustworthy: there is exactly one place to update, so a query cannot be
+  // issued without being counted, and the sample/validate split is bound to the
+  // real call site rather than inferred from settings_.
+  const auto fkStart = std::chrono::steady_clock::now();
   const std::vector<Isometry3d> frames = chain_.linkFrames(q);
   const std::vector<LinkCapsule> capsules =
       checker_->buildLinkCapsules(frames, sensorOffsetMm_);
+  const auto fkEnd = std::chrono::steady_clock::now();
+  timing_.fkCapsuleMs +=
+      std::chrono::duration<double, std::milli>(fkEnd - fkStart).count();
+  timing_.fkCapsuleCalls += 1;
+
   CollisionQuery query = checker_->makeQuery(capsules);
   query.mode = mode;
-  return checker_->query(query);
+  const auto queryStart = std::chrono::steady_clock::now();
+  const CollisionHit hit = checker_->query(query);
+  const auto queryEnd = std::chrono::steady_clock::now();
+  timing_.collisionQueryMs +=
+      std::chrono::duration<double, std::milli>(queryEnd - queryStart).count();
+  timing_.collisionQueryCalls += 1;
+
+  const int modeIndex = static_cast<int>(mode);
+  if (modeIndex >= 0 && modeIndex < 3) {
+    timing_.queriesByMode[static_cast<std::size_t>(modeIndex)] += 1;
+  }
+  if (pass == PassKind::kSample) {
+    timing_.samplePassQueries += 1;
+  } else {
+    timing_.validatePassQueries += 1;
+  }
+  return hit;
 }
 
 Planner::SegmentCheck Planner::CheckJointLineSegment(const VecXd& qFrom,
@@ -539,7 +569,7 @@ Planner::SegmentCheck Planner::CheckJointLineSegment(const VecXd& qFrom,
   for (int step = 1; step <= steps; ++step) {
     const CollisionHit hit =
         QueryConfiguration(configurationAt(parameterAt(step)),
-                           settings_.sampleMode);
+                           settings_.sampleMode, PassKind::kSample);
     if (queryCount != nullptr) ++(*queryCount);
     if (hit.collided) {
       firstBlockedStep = step;
@@ -560,7 +590,8 @@ Planner::SegmentCheck Planner::CheckJointLineSegment(const VecXd& qFrom,
          ++iterations) {
       const double midT = 0.5 * (lowT + highT);
       const CollisionHit hit =
-          QueryConfiguration(configurationAt(midT), settings_.sampleMode);
+          QueryConfiguration(configurationAt(midT), settings_.sampleMode,
+                             PassKind::kSample);
       if (queryCount != nullptr) ++(*queryCount);
       if (hit.collided) {
         highT = midT;
@@ -575,7 +606,8 @@ Planner::SegmentCheck Planner::CheckJointLineSegment(const VecXd& qFrom,
     // query per blocked segment is negligible and it is what makes the failure
     // actionable instead of just "something collided".
     CollisionHit exact =
-        QueryConfiguration(configurationAt(highT), settings_.validateMode);
+        QueryConfiguration(configurationAt(highT), settings_.validateMode,
+                           PassKind::kValidate);
     if (queryCount != nullptr) ++(*queryCount);
     if (!exact.collided) exact = refined;
 
@@ -603,7 +635,8 @@ Planner::SegmentCheck Planner::CheckJointLineSegment(const VecXd& qFrom,
     for (int step = 1; step <= steps; ++step) {
       const double t = parameterAt(step);
       const CollisionHit hit =
-          QueryConfiguration(configurationAt(t), settings_.validateMode);
+          QueryConfiguration(configurationAt(t), settings_.validateMode,
+                             PassKind::kValidate);
       if (queryCount != nullptr) ++(*queryCount);
       if (hit.collided) {
         // A coarse tier missed something the exact tier catches: never let the
@@ -760,15 +793,30 @@ Planner::Selection Planner::SelectStations(
     chosenIndices.push_back(station.poseIndex);
   }
   std::sort(chosenIndices.begin(), chosenIndices.end());
+  chosenIndices.erase(std::unique(chosenIndices.begin(), chosenIndices.end()),
+                      chosenIndices.end());
   IntVec reportIndices = report_.selectedPoseIndices;
   std::sort(reportIndices.begin(), reportIndices.end());
+  reportIndices.erase(std::unique(reportIndices.begin(), reportIndices.end()),
+                      reportIndices.end());
   selection.sameSetAsReport = chosenIndices == reportIndices;
+  // Design 03 §2 constraint 7: the report's globalCoverage is a proven lower
+  // bound for this trajectory only when every report station is actually
+  // visited (report set is a subset of the visited set). std::includes requires
+  // both ranges sorted (they are) and treats an empty report as a subset of
+  // anything, which is exactly the intended semantics.
+  selection.reportSetIsSubset =
+      std::includes(chosenIndices.begin(), chosenIndices.end(),
+                    reportIndices.begin(), reportIndices.end());
   return selection;
 }
 
 Trajectory Planner::plan(const std::vector<DetectionTarget>& targets,
                          const PoseVec& poses, const Scene& scene,
                          PlannerPolicy& policy) {
+  // Reset attribution counters for this run only (design 03 §3 item 8).
+  timing_ = PlanTiming{};
+
   // --- Preconditions ------------------------------------------------------
   if (!kinematicsSet_ || chain_.dof() == 0) {
     throw InspectError(
@@ -853,20 +901,42 @@ Trajectory Planner::plan(const std::vector<DetectionTarget>& targets,
     trajectory.warnings.push_back(
         "policy_stopped_early: decide() returned -1 while candidates remained");
   }
-  if (!selection.sameSetAsReport) {
-    // Visiting fewer (or different) stations than the report covered means the
-    // report's globalCoverage no longer describes this trajectory.
+  // --- Coverage: proven lower bound vs. diagnostic estimate ---------------
+  // Design 03 §2 constraint 7. `trajectory.coverage` / `report_.globalCoverage`
+  // describe the report's station set, so they only describe THIS trajectory
+  // when the visited set contains every report station.
+  bool coverageProven = false;
+  if (selection.reportSetIsSubset) {
+    // Proven floor: coverage is monotone non-decreasing in the visited pose set
+    // (union only grows), and visited ⊇ report, so true coverage >= report
+    // value. Use it directly as a lower bound.
+    trajectory.globalCoverage = report_.globalCoverage;
+    coverageProven = true;
+    if (!selection.sameSetAsReport) {
+      // Visited a strict superset: still a proven lower bound, but not the
+      // exact value of this trajectory.
+      trajectory.warnings.push_back(
+          "coverage_lower_bound: policy visited a superset of the report "
+          "stations; global_coverage is a proven lower bound");
+    }
+  } else {
+    // The report no longer describes this trajectory. `gainSum / totalWeight`
+    // re-sums marginal gains over a different subset, double-counting points
+    // already covered, so it can OVER-estimate; min(report, estimate) cannot
+    // stop an inflated estimate from crossing the threshold. Keep it for
+    // diagnosis only and never let it certify validity.
     const double estimate =
-        totalWeight > 0.0 ? std::min(report_.globalCoverage,
-                                     selection.gainSum / totalWeight)
-                          : 0.0;
+        totalWeight > 0.0
+            ? std::min(report_.globalCoverage, selection.gainSum / totalWeight)
+            : 0.0;
     trajectory.globalCoverage = std::max(0.0, estimate);
+    coverageProven = false;
     std::ostringstream out;
     out << std::fixed << std::setprecision(6)
-        << "policy_selection_differs_from_coverage_report: stations="
-        << selection.stations.size() << " report_stations="
-        << report_.selectedPoseIndices.size()
-        << " estimated_global_coverage=" << trajectory.globalCoverage;
+        << "coverage_unverified: policy selection is not a superset of the "
+           "coverage report station set; global_coverage="
+        << trajectory.globalCoverage
+        << " is an estimate and cannot be used to claim valid";
     trajectory.warnings.push_back(out.str());
   }
 
@@ -955,7 +1025,8 @@ Trajectory Planner::plan(const std::vector<DetectionTarget>& targets,
   // --- L3: station configurations + inter-station segments ---------------
   if (settings_.requireCollisionFree && !trajectory.waypoints.empty()) {
     const bool collides =
-        QueryConfiguration(trajectory.waypoints.front().q, settings_.validateMode)
+        QueryConfiguration(trajectory.waypoints.front().q,
+                           settings_.validateMode, PassKind::kValidate)
             .collided;
     ++collisionQueryCount;
     if (collides) {
@@ -997,9 +1068,19 @@ Trajectory Planner::plan(const std::vector<DetectionTarget>& targets,
     if (waypoint.isMeasurement) ++trajectory.measurementStationCount;
   }
 
+  if (trajectory.measurementStationCount == 0) {
+    // Design 03 §2 constraint 8: an empty trajectory silently satisfies
+    // `allSegmentsFree` (vacuously true over zero segments), so without this
+    // gate a trajectory that measured nothing would be reported as valid.
+    trajectory.warnings.push_back(
+        "no_measurement_station: trajectory contains zero measurement stations; "
+        "valid is forced false");
+  }
+
   const bool coverageOk =
-      trajectory.globalCoverage + 1e-12 >= settings_.targetCoverage;
-  if (!coverageOk) {
+      coverageProven &&
+      (trajectory.globalCoverage + 1e-12 >= settings_.targetCoverage);
+  if (coverageProven && !coverageOk) {
     std::ostringstream out;
     out << std::fixed << std::setprecision(6)
         << "coverage_shortfall: global_coverage=" << trajectory.globalCoverage
@@ -1015,8 +1096,9 @@ Trajectory Planner::plan(const std::vector<DetectionTarget>& targets,
     trajectory.warnings.push_back(out.str());
   }
 
-  trajectory.valid = allSegmentsFree && coverageOk && !stationDropped &&
-                     stationConfigurationFree;
+  trajectory.valid = allSegmentsFree && coverageOk && coverageProven &&
+                     !stationDropped && stationConfigurationFree &&
+                     trajectory.measurementStationCount > 0;
   trajectory.ikSolveCount = ikSolveCount;
   trajectory.collisionQueryCount = collisionQueryCount;
   return trajectory;

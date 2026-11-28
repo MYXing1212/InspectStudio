@@ -64,7 +64,7 @@ std::string BuildInfo() {
   return "inspect_core " + Version() +
          " | cxxstd=" + std::to_string(INSPECT_CXX_STANDARD) +
          " | cuda=" + (INSPECT_USE_CUDA ? "ON" : "OFF") +
-         " | stage=T04-2a";
+         " | stage=T04-2a2";
 }
 
 std::string ErrorCodeName(const InspectError& error) {
@@ -1108,5 +1108,27 @@ PYBIND11_MODULE(inspect_core, m) {
       .def("sensor_offset_mm", &Planner::sensorOffsetMm)
       .def("collision_configured", &Planner::collisionConfigured)
       .def("collision_bvh_node_count", &Planner::collisionBvhNodeCount)
-      .def("collision_triangle_count", &Planner::collisionTriangleCount);
+      .def("collision_triangle_count", &Planner::collisionTriangleCount)
+      // T04-2a2 performance attribution (design 03 §3 item 8). Returned as a
+      // plain dict so it stays a diagnostic side channel: it is never a field of
+      // Trajectory and never appears in Trajectory.to_json() (byte stability).
+      .def("last_timing",
+           [](const Planner& self) {
+             const PlanTiming timing = self.lastTiming();
+             py::dict out;
+             out["fk_capsule_ms"] = timing.fkCapsuleMs;
+             out["collision_query_ms"] = timing.collisionQueryMs;
+             out["fk_capsule_calls"] = timing.fkCapsuleCalls;
+             out["collision_query_calls"] = timing.collisionQueryCalls;
+             py::list queriesByMode;
+             for (int value : timing.queriesByMode) queriesByMode.append(value);
+             out["queries_by_mode"] = queriesByMode;
+             out["sample_pass_queries"] = timing.samplePassQueries;
+             out["validate_pass_queries"] = timing.validatePassQueries;
+             out["rrt_segments"] = timing.rrtSegments;
+             out["rrt_iterations"] = timing.rrtIterations;
+             return out;
+           },
+           "Performance attribution for the most recent plan() call. "
+           "queries_by_mode is indexed [fast, balanced, precise].");
 }

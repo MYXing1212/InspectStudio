@@ -49,6 +49,7 @@
 #include "inspect/Trajectory.h"
 #include "inspect/Types.h"
 
+#include <array>
 #include <cstddef>
 #include <limits>
 #include <memory>
@@ -69,6 +70,32 @@ struct PlannerSettings {
   CollisionMode validateMode = CollisionMode::kPrecise;  // 终验期
   std::uint32_t seed = 42;
   bool requireCollisionFree = true;
+};
+
+// ---------------------------------------------------------------------------
+// Performance attribution (design 03 §3 item 8, verbatim)
+//
+// Diagnostics only: it is refreshed by every plan() and exposed through
+// Planner::lastTiming(). It is deliberately NOT a field of Trajectory and never
+// reaches Trajectory::ToJson(), because byte-identical JSON is an acceptance
+// requirement and wall-clock values would break it.
+//
+// `queriesByMode` / `samplePassQueries` / `validatePassQueries` are correctness
+// counters, not performance counters: they make "the sampling loop never issued
+// a kPrecise query" a testable property. They are accumulated per real call
+// site (see QueryConfiguration), never inferred from settings_.
+// ---------------------------------------------------------------------------
+
+struct PlanTiming {
+  double fkCapsuleMs = 0.0;        // cumulative: FK + linkCapsules construction
+  double collisionQueryMs = 0.0;   // cumulative: query / querySwept wall clock
+  int fkCapsuleCalls = 0;
+  int collisionQueryCalls = 0;
+  std::array<int, 3> queriesByMode = {0, 0, 0};  // indexed by CollisionMode
+  int samplePassQueries = 0;       // queries issued during the sampling pass
+  int validatePassQueries = 0;     // queries issued during terminal validation
+  int rrtSegments = 0;             // L3 fallback segments (filled by T04-2b)
+  int rrtIterations = 0;           // total RRT iterations (filled by T04-2b)
 };
 
 // ---------------------------------------------------------------------------
@@ -279,6 +306,11 @@ class Planner {
   std::size_t collisionBvhNodeCount() const noexcept;
   std::size_t collisionTriangleCount() const noexcept;
 
+  /// T04-2a2 performance attribution (design 03 §3 item 8). Refreshed by the
+  /// most recent plan() call. Diagnostics only -- never part of the trajectory
+  /// contract and never serialised.
+  PlanTiming lastTiming() const;
+
  private:
   /// One selected measurement station.
   struct Station {
@@ -302,6 +334,13 @@ class Planner {
     std::vector<Station> stations;      ///< decision order
     double gainSum = 0.0;               ///< sum of the chosen marginal gains
     bool sameSetAsReport = false;       ///< equal to CoverageReport's set
+    /// Every CoverageReport station index is also in the chosen set
+    /// (report set is a subset of the visited set). Only then is the report's
+    /// globalCoverage a *proven lower bound* for this trajectory: coverage is
+    /// monotone non-decreasing in the pose set, so a superset covers at least as
+    /// much. An empty report counts as a subset of anything (design 03 §2
+    /// constraint 7).
+    bool reportSetIsSubset = false;
     bool policyStoppedEarly = false;    ///< the policy returned -1 early
   };
 
@@ -324,7 +363,14 @@ class Planner {
   bool ConfigurationCollides(const VecXd& q, CollisionMode mode,
                              CollisionHit* hit, int* queryCount) const;
 
-  CollisionHit QueryConfiguration(const VecXd& q, CollisionMode mode) const;
+  /// Which pass issued a collision query. Drives the correctness counters in
+  /// PlanTiming (`samplePassQueries` vs `validatePassQueries`), so the split is
+  /// recorded where the query actually happens rather than derived from the
+  /// settings (design 03 §3 item 8: inference would let the test self-certify).
+  enum class PassKind { kSample, kValidate };
+
+  CollisionHit QueryConfiguration(const VecXd& q, CollisionMode mode,
+                                  PassKind pass) const;
 
   const Scene& scene_;
   PlannerSettings settings_;
@@ -334,6 +380,8 @@ class Planner {
   bool coverageReportSet_ = false;
   std::unique_ptr<CollisionChecker> checker_;
   double sensorOffsetMm_ = 0.0;
+  /// Mutable because the query path is const but must accumulate counters.
+  mutable PlanTiming timing_;
 };
 
 }  // namespace inspect_studio
