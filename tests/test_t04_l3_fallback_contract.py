@@ -787,9 +787,13 @@ def test_aggregate_warning_names_the_real_cause(case, expected):
     proved useless. The warning is what the CLI prints, so it is the first thing
     the user reads.
 
-    A fourth suffix exists for `rrt_search_returned_early` ("search returned
-    early - see segment diagnostics") and has no case here: that rung cannot be
-    reached from any legal input, so there is no scene that could produce it.
+    Two further suffixes exist and have no case here, because no legal input
+    produces the rungs they belong to: `rrt_paths_all_rejected` ("all produced
+    paths were rejected - see segment diagnostics", reachable only through the
+    axis-path 1 ulp hole) and `rrt_search_returned_early` ("a caller invariant is
+    broken - see segment diagnostics", unreachable by the proof at the
+    `iterations <= 0` break). The sixth suffix, the bare "see segment
+    diagnostics", is the fallthrough and is likewise unexercised.
     """
     if case == "disabled":
         planner, scene, poses = enclosure_planner(65.0)

@@ -420,6 +420,45 @@ def test_blocked_straight_line_fails_explicitly():
         first_blocked = float(probe["t"])
         assert 0.0 < first_blocked < 1.0, text
 
+        # Design 03 §3.6 rows 11-12 are the ONLY two entries a
+        # sample-pass-blocked segment carries, and they are written one after
+        # the other with no branch between them. Pinning the pair (not just the
+        # presence of the first) is what keeps the bisection bracket from
+        # silently disappearing: without it the diagnostics would still pass
+        # every assertion above while `t_blocked` stopped being reproducible.
+        assert len(segment.diagnostics) == 2, list(segment.diagnostics)
+        assert segment.diagnostics[0].startswith("segment_blocked "), (
+            segment.diagnostics[0])
+        assert segment.diagnostics[1].startswith("bisection "), (
+            segment.diagnostics[1])
+        bracket = dict(item.split("=", 1)
+                       for item in segment.diagnostics[1].split()
+                       if "=" in item)
+        t_free = float(bracket["t_free"])
+        t_blocked = float(bracket["t_blocked"])
+        samples = int(bracket["samples"])
+        assert 0.0 <= t_free < t_blocked <= 1.0, segment.diagnostics[1]
+        # The site reported by `segment_blocked` IS the upper end of the
+        # bracket (the code formats `highT`), so the two lines must agree on
+        # it. A regression that reported a bisection midpoint here would make
+        # the diagnostic point at a parameter the sampler never visited.
+        assert t_blocked == first_blocked, (segment.diagnostics[1], text)
+        # Both stop conditions of the loop (interval <= 1e-4, or 24 halvings)
+        # leave the bracket at most 1e-4 wide: 24 halvings shrink anything
+        # <= 1 to <= 6e-8, so the iteration cap can never be the looser one.
+        assert t_blocked - t_free <= 1e-4 + 1e-12, segment.diagnostics[1]
+        assert int(bracket["iterations"]) <= 24, segment.diagnostics[1]
+        assert samples >= 1, segment.diagnostics[1]
+        # The field must quote the mode that was actually in force (`sampleMode`,
+        # not `validateMode`): this fixture runs the default kFast sampler, and
+        # a regression that printed the validation tier here would send the
+        # reader to the wrong half of the two-pass design.
+        expected_mode = {core.CollisionMode.FAST: "fast",
+                         core.CollisionMode.BALANCED: "balanced",
+                         core.CollisionMode.PRECISE: "precise"}[
+                             planner.settings().sample_mode]
+        assert bracket["sample_mode"] == expected_mode, segment.diagnostics[1]
+
     assert trajectory.warnings, "a blocked trajectory must carry a warning"
     assert any("collision_detected" in warning
                for warning in trajectory.warnings), list(trajectory.warnings)
@@ -626,6 +665,22 @@ def test_python_policy_can_replace_the_rule_policy():
     assert stopped.measurement_station_count == 0
     assert stopped.valid is False
     assert any("no_station_selected" in warning
+               for warning in stopped.warnings), list(stopped.warnings)
+    # `policy_stopped_early` is a DIFFERENT fact from `no_station_selected`, and
+    # the two must not be collapsed: "nothing was selected" is true whenever the
+    # outcome is empty, while "the policy returned -1 with candidates left" says
+    # why. Here two report stations remain untouched when `decide` answers -1 at
+    # step 0, so the label has to be there -- otherwise a reader who sees an
+    # empty trajectory cannot tell "the scene had nothing to measure" from "the
+    # policy declined", which are opposite next steps.
+    assert any("policy_stopped_early" in warning
+               for warning in stopped.warnings), list(stopped.warnings)
+    # Design 03 §2 constraint 8: zero measurement stations is the state in which
+    # `allSegmentsFree` is vacuously true (no segments), so `valid` would fall
+    # through as true without a dedicated gate. The gate is a warning, and it
+    # must fire even when `valid` is already false for another reason -- the
+    # warning is what tells the operator the trajectory measured nothing.
+    assert any("no_measurement_station" in warning
                for warning in stopped.warnings), list(stopped.warnings)
 
     # A policy returning something outside the remaining set is a contract

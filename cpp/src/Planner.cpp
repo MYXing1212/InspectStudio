@@ -1151,8 +1151,23 @@ Planner::SegmentCheck Planner::CheckExtendedSegment(const ExtendedConfig& from,
           QueryConfiguration(sample.q, sample.axisValues, settings_.validateMode,
                              PassKind::kValidate);
       if (hit.collided) {
-        // A coarse tier missed something the exact tier catches: never let the
-        // segment through, but record the disagreement for triage.
+        // The two tiers return different verdicts for the SAME configuration,
+        // which rule 9 says cannot happen -- this is a collision-kernel defect,
+        // not a sampling-density complaint. Never let the segment through;
+        // report it.
+        //
+        // Why it is a defect and not a triage event: this loop re-queries the
+        // very configurations the sample loop just cleared (same `steps`, same
+        // `parameterAt`, same `configurationAt`), so the only difference between
+        // the two verdicts is `mode`. Design 03 §3 rule 9 and
+        // CollisionChecker.h's numeric contract ("collided: fast == balanced ==
+        // precise") say the mode may change how much work is done and whether
+        // provenance is resolved, never the verdict: the broadphase only prunes
+        // at `radius + margin`, and the surviving candidates go through the
+        // exact `CapsuleTriangleDistance`. A disagreement therefore means the
+        // pruning rejected a real hit (a false negative). Do NOT read this
+        // label as "use a finer tier" -- raising `collision.mode` cannot fix a
+        // kernel that answers differently for identical input.
         result.collisionFree = false;
         result.requiresRrtFallback = true;
         result.diagnostics.push_back(
