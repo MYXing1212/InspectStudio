@@ -178,8 +178,12 @@
       "id_prefix": "sim_marker"
     }
   },
+  "planner": {
+    "joint_sample_step_rad": 0.05
+  },
   "_notes": {
     "seed": "架构 §9.7：默认 42（配置项）；所有随机采样经统一 RngFactory(seed)，保证确定性。",
+    "planner.joint_sample_step_rad": "关节空间采样步长的**目标值**（rad），不是上界。默认 0.05 是把 PlannerSettings 的内建默认值显式化，**不是实测值**。上层不设下界是刻意的：没有实测依据的下界会拒掉今天合法的配置，代价改由 `joint_sampling_truncated` 诊断承担（每段超过 kMaxSamplesPerSegment=20000 时报告 configured_step_rad 与 effective_step_rad，说明实际分辨率比申报的粗）。范围校验的单一来源是内核 Planner::setSettings，Python 侧只传值。",
     "ball_cage.n_min": "D3：4~6 且非共面（建议值，按实际型号回填，Q4/Q5）；最终生效值以 fidelity.json 的 tracker_n_min 为准。",
     "ball_cage.layout": "枚举 spherical_grid | ring | custom；D3 参考原理 + 参数化自定排布，Q4 待确认。",
     "ball_cage.t_sensor_cage": "球笼系 cage → 传感器系 sensor 的刚性变换（架构 §9.1）；仿真阶段可用理想变换（Q7）。",

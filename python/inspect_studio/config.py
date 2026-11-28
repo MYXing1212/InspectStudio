@@ -782,6 +782,25 @@ class LoadedConfig:
         """Global determinism seed (contract §5); always an ``int``."""
         return int(_get(self.documents["cell"], "seed", 42))
 
+    def joint_sample_step_rad(self) -> float:
+        """Target joint sampling step in rad -- a goal, not an upper bound.
+
+        ``Planner::setSettings`` only requires the value to be finite and
+        positive; it deliberately imposes no lower bound, because a floor with
+        no measured basis would reject configurations that are legal today.
+        The cost of a very fine step is paid explicitly instead: when a segment
+        would need more than ``kMaxSamplesPerSegment`` samples the kernel emits
+        ``joint_sampling_truncated`` with both ``configured_step_rad`` and
+        ``effective_step_rad``, so the caller can see the resolution it actually
+        got (see ``cpp/src/Planner.cpp:469``).
+
+        No range check here: the single source of validation is the kernel. This
+        accessor only carries the value. ``0.05`` matches ``Planner.h``'s
+        built-in default and is a control resolution, not a measured quantity.
+        """
+        value = _get(self.documents["cell"], "planner.joint_sample_step_rad")
+        return 0.05 if value is None else float(value)
+
     def dof(self) -> int:
         """Degrees of freedom of the arm (fixed at 6 by decision D1)."""
         return int(_get(self.documents["robot"], "robot.dof", 6))

@@ -816,6 +816,12 @@ def _command_run(args: argparse.Namespace) -> int:
     settings = core.PlannerSettings()
     settings.target_coverage = float(args.target_coverage)
     settings.seed = config.seed()
+    # Carried, not validated: `setSettings` rejects non-finite / non-positive
+    # values with CONFIG_INVALID, and it deliberately imposes no lower bound.
+    # A step fine enough to exceed the per-segment sample cap is reported as
+    # `joint_sampling_truncated` rather than silently clamped, so the config
+    # value reaches the trajectory record either way (Planner.cpp:469, :1125).
+    settings.joint_sample_step_rad = config.joint_sample_step_rad()
     settings.sample_mode = core.CollisionMode.FAST
     settings.validate_mode = getattr(
         core.CollisionMode, _FIDELITY_COLLISION_MODE[config.fidelity_level]
