@@ -442,6 +442,13 @@ def test_blocked_straight_line_fails_explicitly():
             # future edit from moving it after the verdict, where a reader would
             # take it for a consequence rather than a precondition.
             assert segment.diagnostics[0] is truncated[0], list(segment.diagnostics)
+        else:
+            # Without truncation these two ARE the whole list. The per-prefix
+            # counts above would tolerate a third, unrelated entry appearing on a
+            # blocked segment, so the total is asserted exactly where it still
+            # holds -- otherwise the prefix rewrite would be weaker than the
+            # positional check it replaced.
+            assert len(segment.diagnostics) == 2, list(segment.diagnostics)
         bracket = dict(item.split("=", 1)
                        for item in bisected[0].split()
                        if "=" in item)
