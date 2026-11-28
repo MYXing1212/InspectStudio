@@ -73,13 +73,16 @@ InspectStudio/
 │   ├── requirements/00-需求澄清与决策清单.md   # 需求基线 + D1–D12
 │   └── design/
 │       ├── 01-系统架构与任务分解.md             # 架构、类图、T01–T05
-│       └── 02-接口契约与配置规范.md             # T01：接口/配置字段字典
+│       ├── 02-接口契约与配置规范.md             # T01：接口/配置字段字典
+│       └── 03-轨迹规划层设计.md                 # T04-2：轨迹契约与三层规划方法论
 ├── cpp/include/inspect/                         # T02：Types / Scene / DetectionTarget / ComputeBackend / ConfigLoader
 │                                                # T03：SensorModel / CoverageEvaluator / TrackerVisibilityChecker / KinematicChain
-│                                                # T04：GeometryPrimitives / CollisionChecker
+│                                                # T04-1：GeometryPrimitives / CollisionChecker
+│                                                # T04-2a：Trajectory / Planner
 ├── cpp/src/                                     # T02：DetectionTarget / ConfigLoader / ComputeBackend
-│                                                # T04：GeometryPrimitives / CollisionChecker
-├── cpp/bindings/bindings.cpp                    # T01 最小集 + T02 契约子集 + T03 评估内核 + T04-1 碰撞内核
+│                                                # T04-1：GeometryPrimitives / CollisionChecker
+│                                                # T04-2a：Planner
+├── cpp/bindings/bindings.cpp                    # T01 最小集 + T02 契约子集 + T03 评估内核 + T04-1 碰撞内核 + T04-2a 规划层
 ├── python/inspect_studio/__init__.py            # T01：包初始化与版本号
 ├── configs/                                     # T01 骨架 + T02 参考值回填 + T04 碰撞段
 │   ├── robot.json
@@ -90,13 +93,14 @@ InspectStudio/
 ├── tests/test_t02_contract.py                   # T02：契约与确定性测试
 ├── tests/test_t03_core.py                       # T03：传感器 / 覆盖 / 可见性 / FK-IK
 ├── tests/test_t04_collision.py                  # T04-1：几何原语 / BVH 对拍 / 三档精度 / CCD
+├── tests/test_t04_planner.py                    # T04-2a：轨迹契约 / L2 排序 / L3 分段碰撞
 ├── third_party/                                 # 离线构建所需绿灯头文件（Eigen / nlohmann-json）
 ├── CMakeLists.txt                               # C++17 + pybind11 + USE_CUDA + EIGEN_MPL2_ONLY
 ├── pyproject.toml                               # PEP 517, scikit-build-core
 └── README.md
 ```
 
-后续任务将补齐 T03/T04 头文件、`python/inspect_studio/` 的 CLI/报告/Agent 契约，以及 `sim/visualizer.py`。
+后续任务将补齐 `python/inspect_studio/` 的 CLI/报告/Agent 契约、`sim/visualizer.py`（T05），以及 T04-2b 的 RRT-Connect 段内回退与 T04-2c 的外部轴离散化。
 
 ## 5. CLI 用法（规划中 — CLI 本体在 T05）
 
