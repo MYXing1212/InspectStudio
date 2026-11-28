@@ -1,0 +1,699 @@
+# Copyright (c) 2026 InspectStudio Team. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""Result export: deterministic JSON artefacts plus a human-readable summary.
+
+Contract sources
+----------------
+* ``docs/design/01`` §9.10: JSON first, CSV secondary; the report must carry
+  ``backend``, ``fidelity``, ``schema_version``, the uncovered point id list and
+  the visibility-rejection statistics.
+* ``docs/design/01`` §7 T05: "结果导出" and the reproducibility acceptance item.
+* ``docs/design/02`` §2.3: the CLI's machine-readable output is JSON.
+
+Reproducibility rule (hard)
+---------------------------
+Same configuration in, byte-identical JSON out. Concretely, no artefact written
+by this module contains a wall-clock timestamp, a host name, an absolute path, a
+process id, or a random value. Configuration provenance is recorded as *file
+names plus SHA-256 digests*, never as directories, so moving the repository does
+not change a single exported byte.
+
+The one genuinely non-deterministic quantity in a run is the planner wall-clock
+attribution (``Planner.last_timing()``). It is therefore written to its own
+``timing.json``, explicitly flagged ``"deterministic": false``, and kept out of
+``report.json``. That keeps the reproducibility guarantee meaningful instead of
+quietly degrading it: everything that can be byte-identical is, and the one
+diagnostic that cannot be says so in the file itself.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+
+__all__ = [
+    "ARTIFACT_COVERAGE",
+    "ARTIFACT_REPORT",
+    "ARTIFACT_SUMMARY",
+    "ARTIFACT_TIMING",
+    "ARTIFACT_TRAJECTORY",
+    "ARTIFACT_UNCOVERED",
+    "REPORT_SCHEMA",
+    "SCHEMA_VERSION",
+    "artifact_paths",
+    "build_report",
+    "dumps",
+    "render_markdown",
+    "write_artifacts",
+]
+
+SCHEMA_VERSION = "0.1"
+REPORT_SCHEMA = "inspect_studio.t05.report/1"
+
+ARTIFACT_REPORT = "report.json"
+ARTIFACT_TRAJECTORY = "trajectory.json"
+ARTIFACT_COVERAGE = "coverage.json"
+ARTIFACT_UNCOVERED = "uncovered_points.json"
+ARTIFACT_TIMING = "timing.json"
+ARTIFACT_SUMMARY = "summary.md"
+
+#: Artefacts whose bytes are guaranteed stable for identical inputs.
+DETERMINISTIC_ARTIFACTS: Tuple[str, ...] = (
+    ARTIFACT_REPORT,
+    ARTIFACT_TRAJECTORY,
+    ARTIFACT_COVERAGE,
+    ARTIFACT_UNCOVERED,
+    ARTIFACT_SUMMARY,
+)
+
+
+def dumps(payload: Any) -> str:
+    """Serialises ``payload`` canonically: sorted keys, 2-space indent, UTF-8.
+
+    Sorting keys and fixing the indentation is what makes two runs comparable
+    with ``cmp``/SHA-256 rather than a semantic diff.
+
+    Args:
+        payload: Any JSON-serialisable value.
+
+    Returns:
+        The JSON text, terminated by a single newline.
+    """
+    return (
+        json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
+    )
+
+
+def _digest(payload: Any) -> str:
+    """SHA-256 of the canonical serialisation of ``payload``."""
+    text = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+# ---------------------------------------------------------------------------
+# Run outcome
+# ---------------------------------------------------------------------------
+@dataclass
+class PlanningOutcome:
+    """Everything one CLI run produced.
+
+    Holds the kernel result objects next to the provenance needed to interpret
+    them, so :func:`build_report` is a pure transformation with no hidden state.
+
+    Attributes:
+        config: The loaded configuration.
+        scenario: The assembled scenario.
+        backend: Name of the compute backend actually used (``cpu``).
+        visibility: ``VisibilityFilterReport`` from the hard pruning stage.
+        visible_indices: Candidate indices that survived pruning, ascending.
+        trajectory: ``Trajectory`` from the planner.
+        coverage: ``CoverageReport`` the planner consumed.
+        timing: ``Planner.last_timing()`` dictionary.
+        cuda_verification: ``--verify-cuda`` probe result, or ``None``.
+        visualization: Visualization status block, or ``None``.
+        backend_probe_skipped: Human-readable reason when ``--verify-cuda`` was
+            skipped, so the skip is recorded in the artefacts too.
+    """
+
+    config: Any
+    scenario: Any
+    backend: str
+    visibility: Any
+    visible_indices: List[int]
+    trajectory: Any
+    coverage: Any
+    timing: Dict[str, Any]
+    cuda_verification: Optional[Dict[str, Any]] = None
+    visualization: Optional[Dict[str, Any]] = None
+    backend_probe_skipped: Optional[str] = None
+
+
+# ---------------------------------------------------------------------------
+# Report assembly
+# ---------------------------------------------------------------------------
+def _scene_summary(scenario: Any) -> Dict[str, Any]:
+    """Summarises the scene without dumping geometry into the report."""
+    dataset = scenario.dataset
+    workpiece = dataset.get("workpiece", {})
+    obstacles = dataset.get("obstacles", [])
+    markers = dataset.get("markers", {})
+    targets = dataset.get("targets", [])
+    point_count = sum(len(target.get("point_ids", [])) for target in targets)
+    triangle_count = len(workpiece.get("triangles", []))
+    triangle_count += sum(len(item.get("triangles", [])) for item in obstacles)
+    return {
+        "workpiece": {
+            "id": workpiece.get("id", ""),
+            "vertex_count": len(workpiece.get("vertices", [])),
+            "triangle_count": len(workpiece.get("triangles", [])),
+        },
+        "obstacles": {
+            "count": len(obstacles),
+            "ids": [item.get("id", "") for item in obstacles],
+            "triangle_count": sum(
+                len(item.get("triangles", [])) for item in obstacles
+            ),
+        },
+        "total_triangle_count": triangle_count,
+        "ball_cage": {
+            "marker_count": len(markers.get("positions", [])),
+            "diameter_mm": markers.get("diameter_mm"),
+            "layout": markers.get("layout"),
+            "radius_mm": markers.get("radius_mm"),
+        },
+        "targets": {
+            "count": len(targets),
+            "ids": [target.get("id", "") for target in targets],
+            "point_count": point_count,
+        },
+    }
+
+
+def _visibility_summary(outcome: PlanningOutcome) -> Dict[str, Any]:
+    """Normalises the pruning report into a stable, sorted dictionary."""
+    report = outcome.visibility
+    payload = json.loads(report.to_json())
+    rejected = sorted(int(index) for index in report.rejected_indices)
+    reasons = list(report.rejected_reasons)
+    reason_counts: Dict[str, int] = {}
+    for reason in reasons:
+        if reason:
+            reason_counts[reason] = reason_counts.get(reason, 0) + 1
+    return {
+        "candidate_count": len(reasons),
+        "visible_count": len(outcome.visible_indices),
+        "rejected_count": len(rejected),
+        "reason_counts": dict(sorted(reason_counts.items())),
+        "rejected_indices": rejected,
+        "visible_indices": list(outcome.visible_indices),
+        "dispatch": payload.get("dispatch", {}),
+    }
+
+
+def _coverage_quality(outcome: PlanningOutcome, point_ids: Sequence[str]) -> Dict[str, Any]:
+    """Exports the per-point quality vector used by the coverage heat-map.
+
+    ``per_point_best_quality`` is a member of the C++ ``CoverageReport`` but is
+    *not* part of ``CoverageReport.to_json()`` (the binding deliberately omits
+    the per-point array from the serialised object). Without it the exported
+    heat-map would be unauditable, so it is recorded here alongside the stable
+    sample-point ids. ``coverage.json`` itself stays a verbatim copy of
+    ``CoverageReport.to_json()``.
+
+    Args:
+        outcome: The completed run.
+        point_ids: Stable sample-point ids, in kernel order.
+
+    Returns:
+        ``{"point_ids": [...], "per_point_best_quality": [...], "note": ...}``.
+    """
+    quality = [float(value) for value in outcome.coverage.per_point_best_quality]
+    ids = list(point_ids)
+    return {
+        "point_ids": ids if len(ids) == len(quality) else [],
+        "per_point_best_quality": quality,
+        "note": "per_point_best_quality is a CoverageReport member that "
+        "CoverageReport.to_json() does not serialise; exported here so the "
+        "coverage heat-map can be audited without re-running the kernel.",
+    }
+
+
+def _collision_summary(trajectory: Any) -> Dict[str, Any]:
+    """Summarises the swept-collision outcome per segment."""
+    segments = list(trajectory.segments)
+    blocked = [
+        index for index, segment in enumerate(segments)
+        if not segment.collision_free
+    ]
+    return {
+        "segment_count": len(segments),
+        "collision_free": not blocked,
+        "blocked_segment_indices": blocked,
+        "rrt_fallback_segment_indices": [
+            index for index, segment in enumerate(segments)
+            if segment.requires_rrt_fallback
+        ],
+    }
+
+
+def build_report(outcome: PlanningOutcome) -> Dict[str, Any]:
+    """Builds the deterministic report dictionary for one run.
+
+    The ``trajectory`` and ``coverage`` sections are the *verbatim* payloads of
+    ``Trajectory.to_json()`` and ``CoverageReport.to_json()``: field names are
+    never renamed, so a consumer that already parses those objects needs no
+    second schema. Everything this module adds lives outside those two sections.
+
+    Args:
+        outcome: The completed run.
+
+    Returns:
+        A JSON-serialisable report dictionary.
+    """
+    scenario = outcome.scenario
+    config = outcome.config
+    trajectory_json = json.loads(outcome.trajectory.to_json())
+    coverage_json = json.loads(outcome.coverage.to_json())
+    uncovered_ids = list(outcome.coverage.uncovered_point_ids)
+    point_ids: List[str] = []
+    for target in scenario.dataset.get("targets", []):
+        point_ids.extend(str(item) for item in target.get("point_ids", []))
+    point_count = len(point_ids)
+
+    report: Dict[str, Any] = {
+        "schema_version": SCHEMA_VERSION,
+        "report_schema": REPORT_SCHEMA,
+        "status": "ok" if bool(outcome.trajectory.valid) else "infeasible",
+        "tool": {
+            "name": "inspect-studio",
+            "version": _package_version(),
+            "core_build_info": _core_build_info(),
+        },
+        "backend": outcome.backend,
+        "seed": config.seed(),
+        "fidelity": {
+            "level": config.fidelity_level,
+            "profile": dict(scenario.profile_payload),
+        },
+        "config": config.to_dict(),
+        "value_sources": dict(sorted(scenario.value_sources.items())),
+        "sensor": {
+            "type": scenario.sensor_type,
+            "source": scenario.sensor_source,
+            "sweep_phases_used": list(outcome.coverage.sweep_phases_used),
+        },
+        "scene": _scene_summary(scenario),
+        "candidates": {
+            "count": len(scenario.candidate_poses),
+            "joint_space_lattice": config.candidate_pose_count(),
+            "lattice_digest": _digest(scenario.candidate_joint_angles),
+            "source": "reference_lattice_forward_kinematics",
+        },
+        "visibility": _visibility_summary(outcome),
+        "coverage": coverage_json,
+        "coverage_quality": _coverage_quality(outcome, point_ids),
+        "uncovered_points": {
+            "uncovered_point_ids": uncovered_ids,
+            "uncovered_count": len(uncovered_ids),
+            "total_point_count": point_count,
+        },
+        "trajectory": trajectory_json,
+        "collision": _collision_summary(outcome.trajectory),
+        "warnings": list(outcome.trajectory.warnings),
+        "reproducibility": {
+            "deterministic_artifacts": list(DETERMINISTIC_ARTIFACTS),
+            "non_deterministic_artifacts": [ARTIFACT_TIMING],
+            "note": "identical configuration + seed produce byte-identical "
+            "artefacts; timing.json is a wall-clock diagnostic and is excluded",
+        },
+    }
+    if outcome.cuda_verification is not None:
+        report["cuda_verification"] = dict(outcome.cuda_verification)
+    if outcome.backend_probe_skipped is not None:
+        report["cuda_verification_skipped"] = outcome.backend_probe_skipped
+    if outcome.visualization is not None:
+        report["visualization"] = dict(outcome.visualization)
+    return report
+
+
+def _package_version() -> str:
+    """Returns ``inspect_studio.__version__`` without a circular import."""
+    try:
+        from . import __version__
+
+        return str(__version__)
+    except Exception:  # pragma: no cover - defensive
+        return "0.0.0"
+
+
+def _core_build_info() -> str:
+    """Returns ``inspect_core.build_info()`` or an explicit marker."""
+    try:
+        import inspect_core as core
+
+        return str(core.build_info())
+    except Exception as exc:  # pragma: no cover - extension unavailable
+        return f"inspect_core unavailable: {type(exc).__name__}"
+
+
+# ---------------------------------------------------------------------------
+# Markdown summary
+# ---------------------------------------------------------------------------
+def _format_float(value: Any, digits: int = 3) -> str:
+    """Formats a number for the summary; placeholders pass through as text."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return "n/a" if value is None else str(value)
+    return f"{float(value):.{digits}f}"
+
+
+def _table(headers: Sequence[str], rows: Iterable[Sequence[Any]]) -> List[str]:
+    """Renders a GitHub-flavoured markdown table."""
+    lines = ["| " + " | ".join(headers) + " |"]
+    lines.append("|" + "|".join("---" for _ in headers) + "|")
+    for row in rows:
+        lines.append("| " + " | ".join(str(cell) for cell in row) + " |")
+    return lines
+
+
+def render_markdown(report: Mapping[str, Any]) -> str:
+    """Renders the human-readable summary.
+
+    Deterministic by construction: every value comes from :func:`build_report`
+    and no clock, host or path information is introduced.
+
+    Args:
+        report: The dictionary returned by :func:`build_report`.
+
+    Returns:
+        Markdown text terminated by a single newline.
+    """
+    trajectory = report["trajectory"]
+    coverage = report["coverage"]
+    visibility = report["visibility"]
+    scene = report["scene"]
+    config = report["config"]
+    collision = report["collision"]
+    status = report["status"]
+
+    lines: List[str] = []
+    lines.append("# InspectStudio 规划报告")
+    lines.append("")
+    lines.append(
+        f"- 状态：**{status}**"
+        + ("" if status == "ok" else "（未满足验收条件，详见警告与碰撞段）")
+    )
+    lines.append(f"- backend：`{report['backend']}` ｜ 保真度档位：`{report['fidelity']['level']}`")
+    lines.append(f"- 传感器：`{report['sensor']['type']}`（来源 `{report['sensor']['source']}`）")
+    lines.append(f"- seed：`{report['seed']}` ｜ 内核：`{report['tool']['core_build_info']}`")
+    lines.append("")
+
+    lines.append("## 1. 配置溯源")
+    lines.append("")
+    lines.extend(
+        _table(
+            ("配置", "文件名", "SHA-256"),
+            [
+                (root, name, config["file_digests"].get(name, ""))
+                for root, name in sorted(config["files"].items())
+            ],
+        )
+    )
+    lines.append("")
+    lines.append(f"- 合并摘要：`{config['combined_digest']}`")
+    lines.append(f"- 命令行覆盖：{len(config['overrides'])} 项")
+    for override in config["overrides"]:
+        lines.append(f"  - `{override}` → `{config['applied_overrides'].get(override, '')}`")
+    lines.append(
+        f"- 未回填占位字段：{config['unresolved_field_count']} 个"
+        + (
+            "（数值由 `simulation_assumptions` 块提供，来源见下表）"
+            if config["unresolved_field_count"]
+            else ""
+        )
+    )
+    for source_field, source in sorted(report["value_sources"].items()):
+        lines.append(f"  - `{source_field}` 取自 `{source}`")
+    lines.append("")
+
+    lines.append("## 2. 场景")
+    lines.append("")
+    lines.extend(
+        _table(
+            ("项目", "数值"),
+            [
+                ("工件三角面", scene["workpiece"]["triangle_count"]),
+                ("障碍物数量", scene["obstacles"]["count"]),
+                ("场景三角面总数", scene["total_triangle_count"]),
+                ("球笼标志点", scene["ball_cage"]["marker_count"]),
+                ("检测目标", scene["targets"]["count"]),
+                ("目标采样点", scene["targets"]["point_count"]),
+            ],
+        )
+    )
+    lines.append("")
+
+    lines.append("## 3. Tracker 可见性硬剪枝")
+    lines.append("")
+    lines.append(
+        f"候选位姿 {visibility['candidate_count']} 个 → 通过 {visibility['visible_count']} 个 → "
+        f"剔除 {visibility['rejected_count']} 个（在覆盖评估前完成）。"
+    )
+    lines.append("")
+    if visibility["reason_counts"]:
+        lines.extend(
+            _table(
+                ("剔除原因", "数量"),
+                sorted(visibility["reason_counts"].items()),
+            )
+        )
+    else:
+        lines.append("无剔除。")
+    lines.append("")
+    if visibility["rejected_indices"]:
+        lines.append(
+            "- 被剔除的候选索引："
+            + ", ".join(str(index) for index in visibility["rejected_indices"])
+        )
+        lines.append("")
+
+    lines.append("## 4. 覆盖率")
+    lines.append("")
+    lines.extend(
+        _table(
+            ("指标", "数值"),
+            [
+                ("全局覆盖率", _format_float(coverage["global_coverage"], 6)),
+                ("单目标覆盖率", ", ".join(
+                    _format_float(value, 6) for value in coverage["per_target_coverage"]
+                ) or "n/a"),
+                ("选中的检测位数量", len(coverage["selected_pose_indices"])),
+                ("诊断", coverage["diagnostic"]),
+                ("扫掠相位", ", ".join(str(v) for v in coverage["sweep_phases_used"])),
+            ],
+        )
+    )
+    lines.append("")
+    uncovered = report["uncovered_points"]
+    if uncovered["uncovered_count"]:
+        lines.append(
+            f"未覆盖点 {uncovered['uncovered_count']} / {uncovered['total_point_count']}："
+        )
+        for point_id in uncovered["uncovered_point_ids"]:
+            lines.append(f"- `{point_id}`")
+    else:
+        lines.append(f"未覆盖点：0 / {uncovered['total_point_count']}（全部覆盖）。")
+    lines.append("")
+
+    lines.append("## 5. 规划轨迹")
+    lines.append("")
+    lines.extend(
+        _table(
+            ("指标", "数值"),
+            [
+                ("valid", trajectory["valid"]),
+                ("测量站点数", trajectory["measurement_station_count"]),
+                ("路径总长 (mm)", _format_float(trajectory["total_travel_mm"])),
+                ("站点排序方法", trajectory["ordering_method"]),
+                ("策略", trajectory["planner_name"]),
+                ("IK 求解次数", trajectory["ik_solve_count"]),
+                ("碰撞查询次数", trajectory["collision_query_count"]),
+            ],
+        )
+    )
+    lines.append("")
+    if trajectory["waypoints"]:
+        rows = []
+        for index, waypoint in enumerate(trajectory["waypoints"]):
+            rows.append(
+                (
+                    index,
+                    waypoint["source_pose_index"],
+                    _format_float(waypoint["travel_from_prev_mm"]),
+                    _format_float(waypoint["coverage_gain"], 4),
+                    _format_float(waypoint["cumulative_coverage"], 4),
+                )
+            )
+        lines.extend(
+            _table(
+                ("站点", "候选位姿索引", "行程 (mm)", "本段增量", "累计覆盖率"),
+                rows,
+            )
+        )
+        lines.append("")
+
+    lines.append("## 6. 碰撞检查")
+    lines.append("")
+    lines.append(
+        f"- 轨迹段数 {collision['segment_count']} ｜ 无碰撞：`{collision['collision_free']}`"
+    )
+    if collision["blocked_segment_indices"]:
+        lines.append(
+            "- 碰撞段索引：" + ", ".join(str(i) for i in collision["blocked_segment_indices"])
+        )
+        lines.append("")
+        lines.extend(
+            _table(
+                ("段", "起-止站点", "诊断"),
+                [
+                    (
+                        index,
+                        f"{trajectory['segments'][index]['start_waypoint']}-"
+                        f"{trajectory['segments'][index]['end_waypoint']}",
+                        "; ".join(trajectory["segments"][index]["diagnostics"]) or "-",
+                    )
+                    for index in collision["blocked_segment_indices"]
+                ],
+            )
+        )
+    else:
+        lines.append("- 没有碰撞段。")
+    lines.append("")
+
+    lines.append("## 7. 警告")
+    lines.append("")
+    if report["warnings"]:
+        for warning in report["warnings"]:
+            lines.append(f"- `{warning}`")
+    else:
+        lines.append("无警告。")
+    lines.append("")
+
+    if "cuda_verification" in report or "cuda_verification_skipped" in report:
+        lines.append("## 8. CUDA 对拍")
+        lines.append("")
+        if "cuda_verification" in report:
+            payload = report["cuda_verification"]
+            for key in sorted(payload):
+                lines.append(f"- `{key}`: `{payload[key]}`")
+        if "cuda_verification_skipped" in report:
+            lines.append(f"- 已跳过：{report['cuda_verification_skipped']}")
+        lines.append("")
+
+    if "visualization" in report:
+        lines.append("## 9. 可视化")
+        lines.append("")
+        payload = report["visualization"]
+        for key in sorted(payload):
+            lines.append(f"- `{key}`: `{payload[key]}`")
+        lines.append("")
+
+    lines.append("## 附：可复现性")
+    lines.append("")
+    lines.append(
+        "同一配置（相同 `combined_digest`）与相同 seed 下，"
+        + "、".join(f"`{name}`" for name in report["reproducibility"]["deterministic_artifacts"])
+        + " 逐字节相同。"
+    )
+    lines.append(
+        f"`{ARTIFACT_TIMING}` 记录 `Planner.last_timing()` 的墙钟耗时归因，"
+        "天然不可复现，故单列并标注 `deterministic=false`，不参与字节级比对。"
+    )
+    lines.append("")
+    return "\n".join(lines) + "\n"
+
+
+# ---------------------------------------------------------------------------
+# Writing
+# ---------------------------------------------------------------------------
+def artifact_paths(out_dir: str | Path) -> Dict[str, Path]:
+    """Returns the artefact name → path mapping for ``out_dir``."""
+    directory = Path(out_dir)
+    return {
+        "report": directory / ARTIFACT_REPORT,
+        "trajectory": directory / ARTIFACT_TRAJECTORY,
+        "coverage": directory / ARTIFACT_COVERAGE,
+        "uncovered_points": directory / ARTIFACT_UNCOVERED,
+        "timing": directory / ARTIFACT_TIMING,
+        "summary": directory / ARTIFACT_SUMMARY,
+    }
+
+
+def build_timing_payload(outcome: PlanningOutcome) -> Dict[str, Any]:
+    """Wraps ``Planner.last_timing()`` with an explicit determinism flag.
+
+    Args:
+        outcome: The completed run.
+
+    Returns:
+        The ``timing.json`` payload.
+    """
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "report_schema": "inspect_studio.t05.timing/1",
+        "deterministic": False,
+        "diagnostic_only": True,
+        "note": "Planner.last_timing() wall-clock attribution. Excluded from "
+        "report.json because milliseconds differ between runs even when every "
+        "geometric result is identical.",
+        "backend": outcome.backend,
+        "fidelity_level": outcome.config.fidelity_level,
+        "planning": dict(outcome.timing),
+    }
+
+
+def write_artifacts(
+    outcome: PlanningOutcome,
+    out_dir: str | Path,
+    *,
+    report: Optional[Mapping[str, Any]] = None,
+    extra_files: Optional[Mapping[str, bytes]] = None,
+) -> Dict[str, Path]:
+    """Writes every artefact for one run into ``out_dir``.
+
+    Args:
+        outcome: The completed run.
+        out_dir: Target directory; created if missing.
+        report: Pre-built report, so the CLI does not build it twice.
+        extra_files: Additional ``{file_name: bytes}`` payloads (for example a
+            rendered PNG). They are written verbatim and are not part of the
+            byte-identical guarantee unless the caller guarantees determinism.
+
+    Returns:
+        ``{"report": path, "trajectory": path, ...}`` plus one entry per entry in
+        ``extra_files`` keyed by its file name.
+    """
+    directory = Path(out_dir)
+    directory.mkdir(parents=True, exist_ok=True)
+    payload = dict(report) if report is not None else build_report(outcome)
+
+    def write_text_lf(path: Path, text: str) -> None:
+        """Writes UTF-8 with LF endings on every platform.
+
+        ``Path.write_text`` translates ``\n`` to ``os.linesep`` unless a newline
+        is given, so the same run would produce CRLF bytes on Windows and LF
+        bytes elsewhere. For an artefact whose contract is *byte* reproducibility
+        (and whose bytes must equal what the CLI wrote to stdout) that is a bug,
+        so the encoded bytes are written directly.
+        """
+        path.write_bytes(text.encode("utf-8"))
+
+    paths = artifact_paths(directory)
+    write_text_lf(paths["report"], dumps(payload))
+    write_text_lf(
+        paths["trajectory"], dumps(json.loads(outcome.trajectory.to_json()))
+    )
+    write_text_lf(paths["coverage"], dumps(json.loads(outcome.coverage.to_json())))
+    write_text_lf(
+        paths["uncovered_points"],
+        dumps(
+            {
+                "schema_version": SCHEMA_VERSION,
+                "uncovered_point_ids": list(outcome.coverage.uncovered_point_ids),
+                "uncovered_count": len(outcome.coverage.uncovered_point_ids),
+                "total_point_count": int(
+                    payload.get("uncovered_points", {}).get("total_point_count", 0)
+                ),
+            }
+        ),
+    )
+    write_text_lf(paths["timing"], dumps(build_timing_payload(outcome)))
+    write_text_lf(paths["summary"], render_markdown(payload))
+
+    for name, content in (extra_files or {}).items():
+        target = directory / name
+        target.write_bytes(content)
+        paths[name] = target
+    return paths

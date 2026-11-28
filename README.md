@@ -84,38 +84,63 @@ InspectStudio/
 │                                                # T04-2a：Planner
 ├── cpp/bindings/bindings.cpp                    # T01 最小集 + T02 契约子集 + T03 评估内核 + T04-1 碰撞内核 + T04-2a 规划层
 ├── python/inspect_studio/__init__.py            # T01：包初始化与版本号
+├── python/inspect_studio/config.py              # T05：配置加载 / 点路径覆盖 / 结构校验
+├── python/inspect_studio/scenario.py            # T05：确定性参考场景装配（配置 → 内核对象）
+├── python/inspect_studio/cli.py                 # T05：离线 CLI（run / validate / schema）
+├── python/inspect_studio/report.py              # T05：结果导出（JSON + Markdown，字节可复现）
+├── python/inspect_studio/agent.py               # T05：Agent 工具契约（仅 schema，D12 预留）
+├── python/inspect_studio/__main__.py            # T05：python -m inspect_studio 入口
 ├── configs/                                     # T01 骨架 + T02 参考值回填 + T04 碰撞段
 │   ├── robot.json
 │   ├── sensors.json
 │   ├── cell.json
 │   └── fidelity.json
 ├── sim/scene_builder.py                         # T02：URDF / OCP B-rep / Open3D 场景构建
+├── sim/visualizer.py                            # T05：Open3D 离屏可视化（覆盖热图/可见标志点/轨迹/碰撞段）
 ├── tests/test_t02_contract.py                   # T02：契约与确定性测试
 ├── tests/test_t03_core.py                       # T03：传感器 / 覆盖 / 可见性 / FK-IK
 ├── tests/test_t04_collision.py                  # T04-1：几何原语 / BVH 对拍 / 三档精度 / CCD
 ├── tests/test_t04_planner.py                    # T04-2a：轨迹契约 / L2 排序 / L3 分段碰撞
+├── tests/test_t05_config.py                     # T05：配置校验 / 覆盖 / 场景确定性
+├── tests/test_t05_cli.py                        # T05：CLI 闭环 / 退出码 / 字节可复现 / 截图
+├── tests/test_t05_agent_contract.py             # T05：Agent 工具 schema 与"仅契约"闸门
 ├── third_party/                                 # 离线构建所需绿灯头文件（Eigen / nlohmann-json）
 ├── CMakeLists.txt                               # C++17 + pybind11 + USE_CUDA + EIGEN_MPL2_ONLY
 ├── pyproject.toml                               # PEP 517, scikit-build-core
 └── README.md
 ```
 
-后续任务将补齐 `python/inspect_studio/` 的 CLI/报告/Agent 契约、`sim/visualizer.py`（T05），以及 T04-2b 的 RRT-Connect 段内回退与 T04-2c 的外部轴离散化。
+后续任务将补齐 T04-2b 的 RRT-Connect 段内回退与 T04-2c 的外部轴离散化；`python/inspect_studio/` 的 CLI/报告/Agent 契约与 `sim/visualizer.py` 已随 T05 交付。
 
-## 5. CLI 用法（规划中 — CLI 本体在 T05）
+## 5. CLI 用法（T05 已交付）
 
 ```bash
-python -m inspect_studio.cli run \
+# 一条命令完成：配置 → 场景 → 可见性剪枝 → 覆盖 → 规划 → 碰撞 → 导出/截图
+python -m inspect_studio run \
   --config   configs/cell.json \
   --robot    configs/robot.json \
   --sensors  configs/sensors.json \
   --fidelity mid \
   --backend  cpu \
+  --verify-cuda \
   --out      results/
 ```
 
-可选：`--verify-cuda`（CPU/CUDA 双跑对拍）、`--fidelity low|mid|high`、`--backend cpu|cuda`。
-入口点 `inspect-studio` 已在 `pyproject.toml` 中声明。当前执行会因 `cli.py` 尚未交付而失败，这是预期行为。
+- `python -m inspect_studio` 与 `inspect-studio`（`pyproject.toml` 声明的入口点）等价；`python -m inspect_studio.cli` 亦可。
+- **stdout 只输出一份 JSON**（成功为报告、失败为结构化错误），可 `| jq`；人读日志与规划摘要行都走 stderr。
+- 常用参数：`--fidelity low|mid|high`（档位切换）、`--backend cpu|cuda`、`--sensor area_structured_light|multi_line_structured_light`、`--target-coverage 0.95`、`--tracker-n-min N`、`--set robot.collision.safety_margin_mm=8`（点路径覆盖，`ROOT` 取 `cell|robot|sensors|fidelity`）、`--headless`（不弹窗，仅导出）、`--screenshot PATH`、`--visualize`。
+- `--out DIR` 产出：`report.json`、`trajectory.json`、`coverage.json`、`uncovered_points.json`、`timing.json`、`summary.md`、`scene.png`。除 `timing.json`（墙钟耗时归因，标注 `deterministic=false`）外，同一配置两次运行**逐字节相同**。
+- 其他子命令：`python -m inspect_studio validate`（只做配置校验并打印溯源摘要）、`python -m inspect_studio schema`（打印 Agent 工具 schema，仅契约不实现）。
+
+**退出码（"参数错误"与"不可行"严格区分）**
+
+| 码 | 含义 | 典型 `code` |
+|---|---|---|
+| 0 | 成功 | — |
+| 2 | 参数/配置错误 | `CONFIG_INVALID` |
+| 3 | 场景不可行 | `COVERAGE_SHORTFALL` / `COLLISION_DETECTED` / `VISIBILITY_FAIL` / `IK_UNREACHABLE` / `INFEASIBLE` |
+| 4 | 后端不匹配（CUDA 构建缺失） | `BACKEND_MISMATCH` |
+| 5 | 内部错误 | `INTERNAL` |
 
 当前可用的 Python API：
 
@@ -160,8 +185,9 @@ python -c "import inspect_studio; print(inspect_studio.__version__)"
 
 ## 8. 已知限制
 
-- `inspect_core` 暴露 T02 的数据模型/配置/后端契约子集；规划、覆盖、可见性的完整绑定属 T04。
-- 无 CLI、无传感器/覆盖/可见性/规划算法、无可视化；配置中的待确认参数尚未回填，规划前 `ConfigLoader` 的运行就绪校验会抛 `CONFIG_INVALID`。
+- `inspect_core` 暴露 T02 的数据模型/配置/后端契约、T03 传感器/覆盖/可见性、T04-1 碰撞与 T04-2a 规划层。
+- 配置中的待确认参数仍未回填（`null` / `"TODO_CONFIRM"`）：CLI 不做静默兜底，而是把它们逐条列在报告的 `config.unresolved_fields` 里；内核当前实际消费的是各配置文件中**显式标注**的 `simulation_assumptions` 仿真假设块，报告用 `value_sources` 记录每个回退值的来源。实机迁移前必须用标定结果回填正式字段。
+- 可视化在无 GPU/无显示器环境下走 Open3D 离屏渲染；若离屏渲染不可用，会降级为 PLY 导出并把原因写进 `visualization.reason`（不假装成功）。交互式窗口仅在显式 `--visualize` 且未加 `--headless` 时尝试。
 - `USE_CUDA=ON` 只切换调度框架编译宏，不含任何 CUDA kernel 实体（P1）；无 GPU 时 `--verify-cuda` 优雅跳过。
 - 工件 STEP/IGES 三角化依赖 OCP/OCCT（黄灯），须遵守下方第三方许可声明。
 - 碰撞检测（T04-1）为自研 BVH + capsule-vs-triangle 近似，**不引入 hpp-fcl/OMPL**（D14）：`configs/robot.json` 的 `collision.link_radii_mm` 为 `TODO_CONFIRM` 待标定占位值；`querySwept` 的连通域检查是粗筛（两端点球扫掠为精确包络，连杆体中部依赖旋转矢高修正），长步长仍需规划器用 `precise` 档逐帧复验。

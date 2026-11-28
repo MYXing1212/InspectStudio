@@ -1,0 +1,778 @@
+# Copyright (c) 2026 InspectStudio Team. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""Deterministic reference scenario assembly for the offline CLI.
+
+This module turns the four configuration documents into the objects the kernels
+consume: a :class:`inspect_core.KinematicChain`, a :class:`inspect_core.Scene`,
+a list of :class:`inspect_core.DetectionTarget`, a :class:`SensorModel` and the
+Cartesian candidate pose set.
+
+Why a dedicated module
+----------------------
+The CLI has to complete the whole chain
+``config -> scene -> visibility pruning -> coverage -> planning -> collision``
+from a shell command, with no test fixture in sight. Keeping the assembly here
+(rather than inside ``cli.py``) means the scenario is unit-testable on its own
+and that the CLI stays a thin orchestration layer. It is an addition to the
+file list in ``docs/design/01`` §7 T05 (which names ``cli.py``/``config.py``/
+``report.py``/``agent.py``/``sim/visualizer.py``); the alternative was a
+1000-line CLI, so the split is deliberate and documented.
+
+Determinism
+-----------
+Everything here is a pure function of the configuration documents:
+
+* the candidate set is a fixed joint-space lattice, clamped to the joint limits
+  declared in ``robot.json``;
+* the ball-cage marker layout is the same Fibonacci sphere the T03 tests use;
+* no ``time``, ``random`` or environment lookups are involved.
+
+Two runs with the same configuration therefore produce byte-identical candidate
+poses, and hence byte-identical exports.
+
+Placeholders
+------------
+``configs/*.json`` ships with ``null`` / ``"TODO_CONFIRM"`` in the *formal*
+fields (robot model, FOV, calibration, ...) and with concrete values in the
+``simulation_assumptions`` blocks, which are explicitly labelled as simulation
+assumptions in the JSON itself. This module reads the formal fields first and
+only falls back to the ``simulation_assumptions`` block, recording which source
+each value came from in :attr:`Scenario.value_sources` so the report can print
+it instead of hiding a default.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+from dataclasses import dataclass, field
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+
+import numpy as np
+
+import inspect_core as core
+
+from .config import (
+    FIDELITY_LEVELS,
+    ConfigError,
+    LoadedConfig,
+    PLACEHOLDER_STRING,
+)
+
+__all__ = [
+    "PLATE_TOP_Z_MM",
+    "REFERENCE_TARGET_COLUMNS",
+    "REFERENCE_TARGET_ROWS",
+    "Scenario",
+    "build_fidelity_profile",
+    "build_kinematics",
+    "build_scenario",
+    "build_sensor",
+    "candidate_joint_angles",
+    "fidelity_level_enum",
+    "probe_kernel_params",
+]
+
+#: Number of markers in the reference ball cage when the config is silent.
+_DEFAULT_MARKER_COUNT = 8
+
+#: Height of the workpiece top face in the world frame (mm). The workpiece box
+#: sits on the cell floor, so its top face is at ``height_mm / 2`` when the box
+#: is centred on the origin in Z; the reference cell lifts it to this value so
+#: the sensor's 350-650 mm depth of field is usable.
+PLATE_TOP_Z_MM = 100.0
+
+#: Reference sampling window on the workpiece top face, in mm, expressed as
+#: (x0, x1, y0, y1). Three rows by three columns of points is enough to exercise
+#: multi-station ordering (a single station cannot cover it) while keeping the
+#: CLI fast enough for the test suite.
+REFERENCE_TARGET_COLUMNS: Tuple[float, ...] = (220.0, 340.0, 460.0)
+REFERENCE_TARGET_ROWS: Tuple[float, ...] = (-280.0, -180.0, -80.0)
+
+#: Joint-space lattice used to generate Cartesian candidate poses. The values
+#: cover the shoulder/elbow/wrist span that the reference cell can reach; each
+#: lattice point is pushed through forward kinematics, so ``q -> pose`` is exact
+#: by construction and the planner's IK never chases an unreachable pose.
+_LATTICE_JOINT_0: Tuple[float, ...] = (-0.6, -0.3, 0.0, 0.3, 0.6, 0.9, 1.2)
+_LATTICE_JOINT_1: Tuple[float, ...] = (1.2, 1.5)
+_LATTICE_JOINT_2: Tuple[float, ...] = (-1.4, -0.9)
+_LATTICE_FIXED_TAIL: Tuple[float, float, float] = (0.0, 1.4, 0.0)
+
+
+# ---------------------------------------------------------------------------
+# Fidelity
+# ---------------------------------------------------------------------------
+def fidelity_level_enum(level: str) -> core.FidelityLevel:
+    """Maps a tier name to :class:`inspect_core.FidelityLevel`.
+
+    Args:
+        level: ``"low"``, ``"mid"`` or ``"high"``.
+
+    Returns:
+        The matching enum member.
+
+    Raises:
+        ConfigError: On an unknown tier name.
+    """
+    mapping = {
+        "low": core.FidelityLevel.LOW,
+        "mid": core.FidelityLevel.MID,
+        "high": core.FidelityLevel.HIGH,
+    }
+    if level not in mapping:
+        raise ConfigError(
+            f"unknown fidelity level {level!r}",
+            field="fidelity.default_level",
+            violations=[
+                {
+                    "field": "fidelity.default_level",
+                    "message": f"unknown fidelity level {level!r}",
+                    "allowed": list(FIDELITY_LEVELS),
+                }
+            ],
+        )
+    return mapping[level]
+
+
+def build_fidelity_profile(
+    config: LoadedConfig,
+    level: Optional[str] = None,
+) -> Tuple[core.FidelityProfile, Dict[str, Any]]:
+    """Builds the kernel :class:`FidelityProfile` for one tier.
+
+    Thresholds come from ``fidelity.json`` through
+    :func:`inspect_core.make_fidelity_profile_json`, which already resolves the
+    ``simulation_assumptions`` fallbacks. Nothing is invented here.
+
+    Args:
+        config: The loaded configuration.
+        level: Tier override; defaults to ``config.fidelity_level``.
+
+    Returns:
+        ``(profile, payload)`` where ``payload`` is the plain dictionary the
+        kernel produced (embedded in the report for auditability).
+    """
+    tier = level or config.fidelity_level
+    payload = json.loads(core.make_fidelity_profile_json(config.fidelity_json(), tier))
+    profile = core.FidelityProfile()
+    profile.level = fidelity_level_enum(tier)
+    profile.occlusion_enabled = bool(payload["occlusion_enabled"])
+    profile.occlusion_ray_cast = bool(payload["occlusion_ray_cast"])
+    profile.occlusion_margin_mm = float(payload["occlusion_margin_mm"])
+    profile.tracker_n_min = int(payload["tracker_n_min"])
+    profile.noncoplanarity_threshold = float(payload["noncoplanarity_threshold"])
+    profile.coverage_tolerance = float(payload["coverage_tolerance"])
+    quality = core.VisibilityQuality()
+    quality_payload = payload["visibility_quality"]
+    quality.fim_enabled = bool(quality_payload["fim_enabled"])
+    quality.log_det_fim_min = float(quality_payload["log_det_fim_min"])
+    quality.min_rank = int(quality_payload["min_rank"])
+    quality.gdop_max = float(quality_payload["gdop_max"])
+    quality.probabilistic_visibility_min = float(
+        quality_payload["probabilistic_visibility_min"]
+    )
+    profile.visibility = quality
+    return profile, dict(payload)
+
+
+# ---------------------------------------------------------------------------
+# Robot / kinematics
+# ---------------------------------------------------------------------------
+def build_kinematics(config: LoadedConfig) -> core.KinematicChain:
+    """Builds the 6-axis chain from ``robot.json``.
+
+    ``KinematicChain.from_simulation_config`` reads the formal ``dh_parameters``
+    / ``joints`` fields and falls back to ``simulation_assumptions`` only for the
+    values that are still placeholders, which is exactly the behaviour the T03
+    and T04 kernels already rely on.
+
+    Args:
+        config: The loaded configuration.
+
+    Returns:
+        The chain, with ``dof()`` equal to ``robot.dof``.
+    """
+    chain = core.KinematicChain.from_simulation_config(config.robot_json())
+    dof = config.dof()
+    if chain.dof() != dof:
+        raise ConfigError(
+            f"kinematics chain reports dof={chain.dof()} but robot.json declares "
+            f"dof={dof}",
+            field="robot.robot.dof",
+            violations=[
+                {
+                    "field": "robot.robot.dof",
+                    "message": f"chain dof {chain.dof()} != configured dof {dof}",
+                }
+            ],
+        )
+    return chain
+
+
+def _joint_limits(config: LoadedConfig) -> List[Tuple[float, float]]:
+    """Reads joint limits, preferring the formal fields over the assumptions.
+
+    Returns:
+        One ``(q_min, q_max)`` tuple per joint; joints without limits fall back
+        to a full turn, which is what "no limit declared" means for a revolute
+        joint.
+    """
+    joints = config.documents["robot"].get("joints", [])
+    limits: List[Tuple[float, float]] = []
+    for index, joint in enumerate(joints if isinstance(joints, list) else []):
+        if not isinstance(joint, Mapping):
+            continue
+        low = joint.get("q_min_rad")
+        high = joint.get("q_max_rad")
+        if isinstance(low, (int, float)) and isinstance(high, (int, float)):
+            limits.append((float(low), float(high)))
+            continue
+        assumed = config.simulation_assumptions("robot").get("joint_limits_rad")
+        if isinstance(assumed, list) and index < len(assumed):
+            pair = assumed[index]
+            if isinstance(pair, list) and len(pair) == 2:
+                limits.append((float(pair[0]), float(pair[1])))
+                continue
+        limits.append((-math.pi, math.pi))
+    return limits
+
+
+def candidate_joint_angles(config: LoadedConfig) -> List[List[float]]:
+    """Returns the deterministic joint-space candidate lattice.
+
+    The lattice is clamped into the declared joint limits, so a tighter
+    ``robot.json`` shrinks the candidate set rather than producing poses the arm
+    cannot reach. The order of the lattice is fixed and is part of the input
+    signature recorded in the report.
+
+    Args:
+        config: The loaded configuration.
+
+    Returns:
+        A list of joint vectors, each of length ``dof``.
+    """
+    limits = _joint_limits(config)
+    dof = config.dof()
+
+    def clamp(index: int, value: float) -> float:
+        if index >= len(limits):
+            return value
+        low, high = limits[index]
+        return min(max(value, low), high)
+
+    lattice: List[List[float]] = []
+    for q0 in _LATTICE_JOINT_0:
+        for q1 in _LATTICE_JOINT_1:
+            for q2 in _LATTICE_JOINT_2:
+                values = [q0, q1, q2] + list(_LATTICE_FIXED_TAIL)
+                lattice.append([clamp(index, values[index]) for index in range(dof)])
+    return lattice
+
+
+# ---------------------------------------------------------------------------
+# Sensors and scene
+# ---------------------------------------------------------------------------
+def build_sensor(config: LoadedConfig, sensor_type: str) -> core.SensorModel:
+    """Builds one structured-light sensor model from ``sensors.json``.
+
+    Args:
+        config: The loaded configuration.
+        sensor_type: ``area_structured_light`` or ``multi_line_structured_light``.
+
+    Returns:
+        The sensor model.
+
+    Raises:
+        ConfigError: On an unsupported sensor type.
+    """
+    if sensor_type == "area_structured_light":
+        return core.make_area_sensor(config.sensors_json())
+    if sensor_type == "multi_line_structured_light":
+        return core.make_multiline_sensor(config.sensors_json())
+    raise ConfigError(
+        f"unknown sensor type {sensor_type!r}",
+        field="sensors.active_sensor",
+        violations=[
+            {
+                "field": "sensors.active_sensor",
+                "message": f"unknown sensor type {sensor_type!r}",
+            }
+        ],
+    )
+
+
+def _box_mesh(
+    mesh_id: str,
+    center: Tuple[float, float, float],
+    half_extents: Tuple[float, float, float],
+) -> Tuple[core.Mesh, Dict[str, Any]]:
+    """Builds a closed axis-aligned box (12 triangles) plus its plain dict.
+
+    Args:
+        mesh_id: Stable mesh identifier.
+        center: Box centre in the world frame (mm).
+        half_extents: Half sizes along X, Y and Z (mm).
+
+    Returns:
+        ``(mesh, dataset)``; the dataset form is JSON-serialisable for the
+        report and the visualizer.
+    """
+    cx, cy, cz = center
+    hx, hy, hz = half_extents
+    vertices: List[List[float]] = []
+    for z_sign in (-1.0, 1.0):
+        for x_sign, y_sign in ((-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)):
+            vertices.append(
+                [cx + x_sign * hx, cy + y_sign * hy, cz + z_sign * hz]
+            )
+    triangles = [
+        [0, 1, 2], [0, 2, 3],        # bottom
+        [4, 6, 5], [4, 7, 6],        # top
+        [0, 4, 5], [0, 5, 1],        # -Y
+        [1, 5, 6], [1, 6, 2],        # +X
+        [2, 6, 7], [2, 7, 3],        # +Y
+        [3, 7, 4], [3, 4, 0],        # -X
+    ]
+    mesh = core.Mesh()
+    mesh.id = mesh_id
+    mesh.vertices = vertices
+    mesh.normals = [[0.0, 0.0, 1.0] for _ in vertices]
+    mesh.triangles = triangles
+    dataset = {
+        "id": mesh_id,
+        "vertices": vertices,
+        "triangles": triangles,
+    }
+    return mesh, dataset
+
+
+def _ball_cage_markers(config: LoadedConfig) -> Tuple[core.MarkerSet, Dict[str, Any], str]:
+    """Builds the deterministic Fibonacci-sphere ball cage (cage-local frame).
+
+    Formal fields (``ball_cage.marker_count`` / ``layout_params``) win when they
+    are filled in; otherwise the explicitly-labelled ``simulation_assumptions``
+    block is used.
+
+    Args:
+        config: The loaded configuration.
+
+    Returns:
+        ``(marker_set, dataset, source)`` where ``source`` names the block the
+        values came from.
+    """
+    cage = config.documents["cell"].get("ball_cage", {}) or {}
+    assumptions = config.simulation_assumptions("cell").get("ball_cage", {}) or {}
+
+    def pick(formal_key: str, assumption_key: Optional[str] = None) -> Tuple[Any, str]:
+        value = cage.get(formal_key)
+        if value is not None and value != PLACEHOLDER_STRING:
+            return value, "ball_cage"
+        key = assumption_key or formal_key
+        return assumptions.get(key), "simulation_assumptions"
+
+    layout_params = cage.get("layout_params", {}) or {}
+    count, count_source = pick("marker_count")
+    radius, _ = pick("radius_mm", "radius_mm")
+    diameter, _ = pick("marker_diameter_mm")
+    prefix = layout_params.get("id_prefix")
+    prefix_source = "ball_cage.layout_params"
+    if not isinstance(prefix, str) or prefix == PLACEHOLDER_STRING:
+        prefix, prefix_source = assumptions.get("id_prefix"), "simulation_assumptions"
+    if isinstance(layout_params.get("radius_mm"), (int, float)):
+        radius = layout_params["radius_mm"]
+
+    if not isinstance(count, int) or count <= 0:
+        count = _DEFAULT_MARKER_COUNT
+        count_source = "reference_default"
+    if not isinstance(radius, (int, float)) or radius <= 0:
+        radius = 60.0
+    if not isinstance(diameter, (int, float)) or diameter <= 0:
+        diameter = 8.0
+    if not isinstance(prefix, str) or not prefix:
+        prefix = "sim_marker"
+
+    golden_angle = math.pi * (3.0 - math.sqrt(5.0))
+    positions: List[List[float]] = []
+    ids: List[str] = []
+    for index in range(int(count)):
+        y = 1.0 - (2.0 * index) / max(1, int(count) - 1) if count > 1 else 0.0
+        ring = math.sqrt(max(0.0, 1.0 - y * y))
+        theta = golden_angle * index
+        positions.append(
+            [
+                float(radius) * ring * math.cos(theta),
+                float(radius) * y,
+                float(radius) * ring * math.sin(theta),
+            ]
+        )
+        ids.append(f"{prefix}:{index:04d}")
+
+    markers = core.MarkerSet()
+    markers.positions = positions
+    markers.ids = ids
+    markers.diameter_mm = float(diameter)
+    dataset = {
+        "ids": ids,
+        "positions": positions,
+        "diameter_mm": float(diameter),
+        "layout": "fibonacci_sphere",
+        "radius_mm": float(radius),
+    }
+    source = (
+        "simulation_assumptions"
+        if count_source == "simulation_assumptions"
+        else count_source
+    )
+    if prefix_source == "simulation_assumptions":
+        source = "simulation_assumptions"
+    return markers, dataset, source
+
+
+def _tracker_cameras(config: LoadedConfig) -> Tuple[List[Dict[str, Any]], str]:
+    """Returns the Tracker camera poses used for visualization.
+
+    The cameras are placed in the *dataset* only; they are not written into
+    ``Scene.cameras`` because the visibility checker is already configured from
+    ``cell.json`` and a second registration of the same hardware would be
+    ambiguous.
+
+    Args:
+        config: The loaded configuration.
+
+    Returns:
+        ``(cameras, source)`` with each camera as
+        ``{id, position_mm, quaternion_wxyz, fov_deg, attached_to_arm}``.
+    """
+    tracker = config.documents["cell"].get("tracker", {}) or {}
+    assumptions = config.simulation_assumptions("cell").get("tracker", {}) or {}
+
+    formal = tracker.get("cameras")
+    use_formal = (
+        isinstance(formal, list)
+        and len(formal) > 0
+        and all(
+            isinstance(item, Mapping) and item.get("id") != PLACEHOLDER_STRING
+            for item in formal
+        )
+    )
+    source_list = formal if use_formal else assumptions.get("cameras", [])
+    source = "tracker.cameras" if use_formal else "simulation_assumptions"
+
+    cameras: List[Dict[str, Any]] = []
+    for index, camera in enumerate(source_list if isinstance(source_list, list) else []):
+        if not isinstance(camera, Mapping):
+            continue
+        extrinsic = camera.get("extrinsic", {}) or {}
+        translation = extrinsic.get("translation_mm", {}) or {}
+        rotation = extrinsic.get("rotation_quat", {}) or {}
+        position = [
+            float(translation.get("x", 0.0) or 0.0),
+            float(translation.get("y", 0.0) or 0.0),
+            float(translation.get("z", 0.0) or 0.0),
+        ]
+        quaternion = [
+            float(rotation.get("qw", 1.0) or 1.0),
+            float(rotation.get("qx", 0.0) or 0.0),
+            float(rotation.get("qy", 0.0) or 0.0),
+            float(rotation.get("qz", 0.0) or 0.0),
+        ]
+        cameras.append(
+            {
+                "id": str(camera.get("id") or f"camera_{index}"),
+                "position_mm": position,
+                "quaternion_wxyz": quaternion,
+                "fov_deg": float(camera.get("fov_deg") or 60.0),
+                "attached_to_arm": bool(camera.get("attached_to_arm", False)),
+            }
+        )
+    return cameras, source
+
+
+def build_targets(config: LoadedConfig) -> Tuple[List[core.DetectionTarget], Dict[str, Any]]:
+    """Builds the reference detection target (a 3x3 grid on the top face).
+
+    Args:
+        config: The loaded configuration.
+
+    Returns:
+        ``(targets, dataset)``; the dataset holds the point ids and positions
+        for the report and the coverage heat-map.
+    """
+    positions: List[List[float]] = []
+    normals: List[List[float]] = []
+    weights: List[float] = []
+    ids: List[str] = []
+    for row in REFERENCE_TARGET_ROWS:
+        for column in REFERENCE_TARGET_COLUMNS:
+            positions.append([float(column), float(row), PLATE_TOP_Z_MM])
+            normals.append([0.0, 0.0, 1.0])
+            weights.append(1.0)
+            ids.append(f"p{len(ids):02d}")
+
+    samples = core.SamplePointSet()
+    samples.positions = positions
+    samples.normals = normals
+    samples.weights = weights
+    samples.ids = ids
+
+    tolerance = core.Tolerance()
+    tolerance.position_tol_mm = 0.05
+    tolerance.angular_tol_rad = 0.35
+    tolerance.coverage_threshold = 1.0
+
+    target = core.DetectionTarget()
+    target.id = "reference_top_face"
+    target.kind = core.TargetKind.CAD_FACE
+    target.samples = samples
+    target.tolerance = tolerance
+
+    dataset = {
+        "id": target.id,
+        "kind": "CAD_FACE",
+        "point_ids": ids,
+        "positions": positions,
+        "normals": normals,
+        "coverage_threshold": 1.0,
+    }
+    return [target], dataset
+
+
+def _obstacles(config: LoadedConfig) -> Tuple[List[core.Mesh], List[Dict[str, Any]]]:
+    """Loads configured obstacle meshes, if any.
+
+    Mesh I/O lives in ``sim.scene_builder`` (Open3D / OCP). It is imported
+    lazily so a configuration without obstacles never touches Open3D from the
+    CLI path.
+
+    Args:
+        config: The loaded configuration.
+
+    Returns:
+        ``(meshes, datasets)``.
+    """
+    paths = config.obstacle_mesh_paths()
+    if not paths:
+        return [], []
+    try:  # pragma: no cover - depends on sim being importable from CWD
+        from sim.scene_builder import SceneBuilder
+    except ImportError as exc:  # pragma: no cover
+        raise ConfigError(
+            "obstacle meshes are configured but sim.scene_builder is not "
+            "importable; run the CLI from the repository root",
+            field="cell.scene.obstacle_mesh_paths",
+        ) from exc
+
+    builder = SceneBuilder(config.brep_triangulation_tolerance_mm())
+    meshes: List[core.Mesh] = []
+    datasets: List[Dict[str, Any]] = []
+    for index, path in enumerate(paths):
+        loaded = builder.load_mesh(path)
+        loaded.id = loaded.id or f"obstacle_{index:03d}"
+        mesh = core.Mesh()
+        mesh.id = loaded.id
+        mesh.vertices = loaded.vertices
+        mesh.normals = loaded.normals
+        mesh.triangles = loaded.triangles
+        meshes.append(mesh)
+        datasets.append(
+            {
+                "id": loaded.id,
+                "vertices": loaded.vertices,
+                "triangles": loaded.triangles,
+            }
+        )
+    return meshes, datasets
+
+
+# ---------------------------------------------------------------------------
+# Scenario bundle
+# ---------------------------------------------------------------------------
+@dataclass
+class Scenario:
+    """Everything one planning run needs, plus the plain-data mirror.
+
+    Attributes:
+        config: The loaded configuration.
+        sensor_type: Resolved structured-light type.
+        sensor_source: Why that type was chosen (``requested`` / ``config`` /
+            ``enabled_default``).
+        profile: Kernel fidelity profile.
+        profile_payload: Plain dictionary the profile was built from.
+        chain: The 6-axis kinematic chain.
+        scene: The kernel scene (workpiece + obstacles + ball cage).
+        targets: Detection targets.
+        candidate_joint_angles: Joint-space lattice, clamped to the limits.
+        candidate_poses: Cartesian poses via forward kinematics of the lattice.
+        dataset: JSON-serialisable mirror used by the report and the visualizer.
+        value_sources: ``{field: source}`` for every value that fell back to the
+            ``simulation_assumptions`` block.
+    """
+
+    config: LoadedConfig
+    sensor_type: str
+    sensor_source: str
+    profile: core.FidelityProfile
+    profile_payload: Dict[str, Any]
+    chain: core.KinematicChain
+    scene: core.Scene
+    targets: List[core.DetectionTarget]
+    candidate_joint_angles: List[List[float]]
+    candidate_poses: List[core.Pose]
+    dataset: Dict[str, Any] = field(default_factory=dict)
+    value_sources: Dict[str, str] = field(default_factory=dict)
+    _sensor_instance: Any = field(default=None, repr=False, compare=False)
+
+    def sensor_model(self) -> Any:
+        """Returns the scenario's sensor model, creating it on first use.
+
+        The model is cached because it carries mutable sweep-phase state and the
+        coverage evaluator expects a single instance per run.
+
+        Returns:
+            The ``inspect_core`` sensor model for :attr:`sensor_type`.
+        """
+        if self._sensor_instance is None:
+            self._sensor_instance = build_sensor(self.config, self.sensor_type)
+        return self._sensor_instance
+
+    def link_frames(self, joint_angles: Optional[Sequence[float]] = None) -> List[Any]:
+        """Returns the ``dof + 1`` link frames for a configuration.
+
+        Args:
+            joint_angles: Joint vector; defaults to all zeros (the arm's
+                ``q = 0`` configuration).
+
+        Returns:
+            A list of 4x4 homogeneous matrices, ``[0]`` = base, ``back()`` = tool.
+        """
+        q = (
+            np.zeros(self.chain.dof(), dtype=float)
+            if joint_angles is None
+            else np.array(list(joint_angles), dtype=float)
+        )
+        return [
+            [[float(value) for value in row] for row in matrix]
+            for matrix in self.chain.link_frames(q)
+        ]
+
+
+def build_scenario(
+    config: LoadedConfig,
+    sensor_type: Optional[str] = None,
+    *,
+    profile: Optional[core.FidelityProfile] = None,
+    profile_payload: Optional[Mapping[str, Any]] = None,
+) -> Scenario:
+    """Assembles the full reference scenario from a loaded configuration.
+
+    Args:
+        config: Loaded + validated configuration.
+        sensor_type: Explicit sensor type (``--sensor``); resolved from config
+            when ``None``.
+        profile: Pre-built fidelity profile; built for ``config.fidelity_level``
+            when ``None``.
+        profile_payload: Plain dictionary describing ``profile``; re-derived from
+            ``fidelity.json`` when ``None``. Callers that adjusted the profile
+            (for example ``--tracker-n-min``) must pass their updated payload so
+            the report documents what actually ran.
+
+    Returns:
+        A fully populated :class:`Scenario`.
+
+    Raises:
+        ConfigError: On sensor/kinematics inconsistencies.
+    """
+    resolved_sensor, sensor_source = config.resolve_active_sensor(sensor_type)
+    if profile is None:
+        resolved_profile, resolved_payload = build_fidelity_profile(
+            config, config.fidelity_level
+        )
+    else:
+        resolved_profile = profile
+        resolved_payload = dict(profile_payload) if profile_payload is not None else (
+            json.loads(
+                core.make_fidelity_profile_json(
+                    config.fidelity_json(), config.fidelity_level
+                )
+            )
+        )
+
+    chain = build_kinematics(config)
+    lattice = candidate_joint_angles(config)
+    candidate_poses: List[core.Pose] = [
+        chain.forward_kinematics(np.array(angles, dtype=float)) for angles in lattice
+    ]
+
+    markers, marker_dataset, marker_source = _ball_cage_markers(config)
+    cameras, camera_source = _tracker_cameras(config)
+
+    dimensions = config.workpiece_dimensions_mm()
+    workpiece, workpiece_dataset = _box_mesh(
+        "workpiece_box",
+        center=(320.0, -130.0, PLATE_TOP_Z_MM - dimensions["height_mm"] * 0.5),
+        half_extents=(
+            dimensions["length_mm"] * 0.5,
+            dimensions["width_mm"] * 0.5,
+            dimensions["height_mm"] * 0.5,
+        ),
+    )
+    obstacles, obstacle_datasets = _obstacles(config)
+
+    scene = core.Scene()
+    scene.workpiece = workpiece
+    scene.obstacles = obstacles
+    scene.ball_cage_markers = markers
+    scene.active_fidelity = resolved_profile
+
+    targets, target_dataset = build_targets(config)
+
+    dataset: Dict[str, Any] = {
+        "workpiece": workpiece_dataset,
+        "obstacles": obstacle_datasets,
+        "markers": marker_dataset,
+        "cameras": cameras,
+        "targets": [target_dataset],
+        "link_radii_mm": config.link_radii_mm(),
+        "link_frames": [],
+        "plate_top_z_mm": PLATE_TOP_Z_MM,
+    }
+
+    scenario = Scenario(
+        config=config,
+        sensor_type=resolved_sensor,
+        sensor_source=sensor_source,
+        profile=resolved_profile,
+        profile_payload=resolved_payload,
+        chain=chain,
+        scene=scene,
+        targets=targets,
+        candidate_joint_angles=lattice,
+        candidate_poses=candidate_poses,
+        dataset=dataset,
+        value_sources={
+            "ball_cage": marker_source,
+            "tracker.cameras": camera_source,
+        },
+    )
+    return scenario
+
+
+def probe_kernel_params(config: LoadedConfig) -> core.KernelParams:
+    """Builds a tiny :class:`KernelParams` sample for ``--verify-cuda``.
+
+    The CPU/CUDA parity probe only needs a consistent kernel parameter set, so a
+    two-point sample is enough; nothing is executed on the GPU unless the build
+    actually contains a CUDA kernel.
+
+    Args:
+        config: The loaded configuration.
+
+    Returns:
+        A ``KernelParams`` whose ``seed`` is the configured determinism seed.
+    """
+    params = core.KernelParams()
+    params.points = [[0.0, 0.0, 0.0], [10.0, 0.0, 0.0]]
+    params.normals = [[0.0, 0.0, 1.0], [0.0, 0.0, 1.0]]
+    params.primary = [0.0, 0.0, 1.0]
+    params.seed = config.seed()
+    return params

@@ -1,0 +1,975 @@
+# Copyright (c) 2026 InspectStudio Team. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""Offline command line interface.
+
+Implements the declarative contract in ``docs/design/02`` §2.3 and the T05
+acceptance items in ``docs/design/01`` §7:
+
+    python -m inspect_studio.cli run \\
+      --config configs/cell.json --robot configs/robot.json \\
+      --sensors configs/sensors.json --fidelity mid --backend cpu \\
+      --verify-cuda --out results/
+
+One command completes the whole chain
+``config -> scene -> visibility pruning -> coverage -> planning -> collision ->
+export/visualize``.
+
+Output discipline
+-----------------
+* **stdout carries exactly one JSON document** (the report on success, the
+  structured error on failure), so the CLI is pipeable into ``jq``.
+* **stderr carries human logs**, including the single planning summary line that
+  ``docs/design/01`` §9.6 asks for. Logs never enter the report.
+* Artefacts are written only under ``--out``; nothing else is touched.
+
+Exit codes (distinct on purpose, see :func:`exit_code_for`)
+-----------------------------------------------------------
+===  ============================================================
+  0  success
+  2  parameter / configuration error (``CONFIG_INVALID``)
+  3  the scenario is infeasible (coverage shortfall, collision,
+     unreachable IK, or nothing visible)
+  4  backend mismatch (``--backend cuda`` without a CUDA build)
+  5  internal error (``INTERNAL``)
+===  ============================================================
+
+"参数错误" and "不可行" are deliberately different codes: a typo in a config
+file must never look like an unsatisfiable coverage requirement.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+from pathlib import Path
+from typing import Any, Dict, Mapping, Optional, Sequence, Tuple
+
+import inspect_core as core
+
+from . import __version__
+from . import agent as agent_contract
+from .config import (
+    FIDELITY_LEVELS,
+    SENSOR_TYPES,
+    ConfigError,
+    LoadedConfig,
+    default_config_dir,
+    load_config,
+)
+from .report import (
+    PlanningOutcome,
+    build_report,
+    dumps,
+    write_artifacts,
+)
+from .scenario import (
+    Scenario,
+    build_fidelity_profile,
+    build_scenario,
+    probe_kernel_params,
+)
+
+__all__ = [
+    "EXIT_BACKEND",
+    "EXIT_CONFIG",
+    "EXIT_INFEASIBLE",
+    "EXIT_INTERNAL",
+    "EXIT_OK",
+    "CliError",
+    "build_parser",
+    "exit_code_for",
+    "main",
+]
+
+EXIT_OK = 0
+EXIT_CONFIG = 2
+EXIT_INFEASIBLE = 3
+EXIT_BACKEND = 4
+EXIT_INTERNAL = 5
+
+#: Codes that mean "the request was well formed but the scenario cannot be
+#: satisfied". Kept in one place so the exit-code mapping cannot drift.
+INFEASIBLE_CODES = frozenset(
+    {
+        "COVERAGE_SHORTFALL",
+        "COLLISION_DETECTED",
+        "VISIBILITY_FAIL",
+        "IK_UNREACHABLE",
+        "INFEASIBLE",
+    }
+)
+
+_LOG_PREFIX = "[inspect_studio.cli]"
+
+#: Mapping from fidelity tier to the collision mode used for segment validation
+#: (contract §3: low→fast, mid→balanced, high→precise).
+_FIDELITY_COLLISION_MODE = {"low": "FAST", "mid": "BALANCED", "high": "PRECISE"}
+
+
+class CliError(RuntimeError):
+    """A CLI-level failure carrying an ``ErrorCode``-compatible name."""
+
+    def __init__(self, code: str, message: str, details: Optional[Mapping[str, Any]] = None):
+        super().__init__(message)
+        self.code = code
+        self.message = str(message)
+        self.details: Dict[str, Any] = dict(details or {})
+
+
+# ---------------------------------------------------------------------------
+# Exit codes and emitters
+# ---------------------------------------------------------------------------
+def exit_code_for(code: str) -> int:
+    """Maps an ``ErrorCode`` name to the CLI exit code.
+
+    Args:
+        code: One of the C++ ``ErrorCode`` names (or the CLI-level
+            ``INFEASIBLE``).
+
+    Returns:
+        The process exit code; see the module docstring for the table.
+    """
+    if code == "CONFIG_INVALID":
+        return EXIT_CONFIG
+    if code in INFEASIBLE_CODES:
+        return EXIT_INFEASIBLE
+    if code == "BACKEND_MISMATCH":
+        return EXIT_BACKEND
+    return EXIT_INTERNAL
+
+
+def _emit(payload: Mapping[str, Any]) -> None:
+    """Writes one canonical JSON document to stdout.
+
+    Once a visualization has been rendered, Open3D's Filament engine owns file
+    descriptor 1 and prints a multi-line banner there at process exit (it cannot
+    be silenced through ``set_verbosity_level`` and destroying the renderer does
+    not destroy the engine). :func:`_protect_stdout` therefore diverts fd 1 to
+    stderr and keeps a duplicate of the original stdout, which this function
+    writes to directly. stdout stays exactly one parseable JSON document in every
+    code path.
+    """
+    text = dumps(payload)
+    if _STDOUT_FD is not None:
+        os.write(_STDOUT_FD, text.encode("utf-8"))
+        return
+    sys.stdout.write(text)
+    sys.stdout.flush()
+
+
+#: Duplicate of the original stdout, set by :func:`_protect_stdout`.
+_STDOUT_FD: Optional[int] = None
+
+
+def _protect_stdout() -> None:
+    """Diverts file descriptor 1 to stderr, keeping JSON on the saved duplicate.
+
+    Called immediately before the first Open3D render in a process. The diversion
+    is intentionally process-wide and never undone: undoing it would hand fd 1
+    back to Filament's exit-time banner, which is the whole problem. In-process
+    callers that trigger a render should therefore capture the CLI through a
+    subprocess (the test suite does exactly that).
+    """
+    global _STDOUT_FD
+    if _STDOUT_FD is not None:
+        return
+    try:
+        saved = os.dup(1)
+    except OSError:  # pragma: no cover - exotic platform
+        _STDOUT_FD = None
+        return
+    try:
+        os.dup2(2, 1)
+    except OSError:  # pragma: no cover - exotic platform
+        os.close(saved)
+        _STDOUT_FD = None
+        return
+    _STDOUT_FD = saved
+
+
+def _log(message: str) -> None:
+    """Writes a human log line to stderr."""
+    sys.stderr.write(f"{_LOG_PREFIX} {message}\n")
+    sys.stderr.flush()
+
+
+def _emit_error(code: str, message: str, details: Optional[Mapping[str, Any]] = None) -> int:
+    """Emits the structured error document and returns the matching exit code."""
+    _emit(
+        {
+            "status": "error",
+            "code": code,
+            "message": str(message),
+            "details": dict(details or {}),
+        }
+    )
+    return exit_code_for(code)
+
+
+def _core_error_payload(exc: BaseException) -> Tuple[str, str, Dict[str, Any]]:
+    """Unwraps a ``inspect_core.InspectRuntimeError`` into ``(code, message, details)``.
+
+    The C++ side raises with ``args[0] == {code, message, details}`` where
+    ``details`` is a JSON *string*; this normalises that into a dictionary so the
+    CLI emits a single error shape for both layers.
+    """
+    payload: Mapping[str, Any] = {}
+    if exc.args and isinstance(exc.args[0], Mapping):
+        payload = exc.args[0]
+    code = str(payload.get("code", "INTERNAL"))
+    message = str(payload.get("message", str(exc)))
+    raw_details = payload.get("details", {})
+    details: Dict[str, Any] = {}
+    if isinstance(raw_details, Mapping):
+        details = dict(raw_details)
+    elif isinstance(raw_details, str) and raw_details:
+        try:
+            parsed = json.loads(raw_details)
+        except json.JSONDecodeError:
+            details = {"raw": raw_details}
+        else:
+            details = parsed if isinstance(parsed, Mapping) else {"raw": parsed}
+    return code, message, details
+
+
+# ---------------------------------------------------------------------------
+# Argument parsing
+# ---------------------------------------------------------------------------
+def _add_config_arguments(parser: argparse.ArgumentParser) -> None:
+    """Adds the configuration flags shared by every subcommand."""
+    parser.add_argument(
+        "--config",
+        default=None,
+        metavar="PATH",
+        help="cell configuration path (default: <configs>/cell.json)",
+    )
+    parser.add_argument(
+        "--robot",
+        default=None,
+        metavar="PATH",
+        help="robot configuration path (default: robot.json next to --config)",
+    )
+    parser.add_argument(
+        "--sensors",
+        default=None,
+        metavar="PATH",
+        help="sensor configuration path (default: sensors.json next to --config)",
+    )
+    parser.add_argument(
+        "--fidelity-file",
+        dest="fidelity_file",
+        default=None,
+        metavar="PATH",
+        help="fidelity configuration path (default: fidelity.json next to --config)",
+    )
+    parser.add_argument(
+        "--fidelity",
+        choices=list(FIDELITY_LEVELS),
+        default=None,
+        help="fidelity tier (default: fidelity.default_level)",
+    )
+    parser.add_argument(
+        "--set",
+        dest="overrides",
+        action="append",
+        default=[],
+        metavar="ROOT.PATH=VALUE",
+        help="override one parameter, e.g. --set cell.scene.candidate_pose_count=8 "
+        "(repeatable; ROOT is one of cell|robot|sensors|fidelity)",
+    )
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """Builds the argument parser for all subcommands."""
+    parser = argparse.ArgumentParser(
+        prog="inspect-studio",
+        description="InspectStudio offline planner: config -> scene -> visibility "
+        "-> coverage -> planning -> collision -> export.",
+    )
+    parser.add_argument("--version", action="version", version=f"inspect-studio {__version__}")
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    run = subparsers.add_parser(
+        "run",
+        help="run the complete planning loop and emit a structured report",
+        description="Runs the full T05 loop and prints the report as JSON.",
+    )
+    _add_config_arguments(run)
+    run.add_argument(
+        "--backend",
+        choices=["cpu", "cuda"],
+        default="cpu",
+        help="compute backend (default: cpu)",
+    )
+    run.add_argument(
+        "--verify-cuda",
+        dest="verify_cuda",
+        action="store_true",
+        help="run the CPU/CUDA parity probe; skipped gracefully without a GPU",
+    )
+    run.add_argument(
+        "--sensor",
+        choices=list(SENSOR_TYPES),
+        default=None,
+        help="structured-light type (default: sensors.active_sensor)",
+    )
+    run.add_argument(
+        "--target-coverage",
+        dest="target_coverage",
+        type=float,
+        default=1.0,
+        metavar="X",
+        help="global coverage acceptance threshold in (0, 1] (default: 1.0)",
+    )
+    run.add_argument(
+        "--tracker-n-min",
+        dest="tracker_n_min",
+        type=int,
+        default=None,
+        metavar="N",
+        help="override the visible-marker lower bound of the active fidelity "
+        "tier (useful for sensitivity studies and for exercising the "
+        "VISIBILITY_FAIL path); default: fidelity.json value",
+    )
+    run.add_argument(
+        "--out",
+        default=None,
+        metavar="DIR",
+        help="write report.json / trajectory.json / coverage.json / "
+        "uncovered_points.json / timing.json / summary.md into DIR",
+    )
+    run.add_argument(
+        "--headless",
+        action="store_true",
+        help="never open a window: export PNG/PLY only",
+    )
+    run.add_argument(
+        "--visualize",
+        action="store_true",
+        help="open an interactive window after planning (ignored with --headless)",
+    )
+    run.add_argument(
+        "--screenshot",
+        default=None,
+        metavar="PATH",
+        help="offscreen PNG output path (implies offscreen rendering)",
+    )
+    run.add_argument("--width", type=int, default=1280, help="image width in pixels")
+    run.add_argument("--height", type=int, default=800, help="image height in pixels")
+
+    validate = subparsers.add_parser(
+        "validate",
+        help="validate the configuration and print its provenance",
+        description="Loads and structurally validates the four configuration "
+        "documents without planning.",
+    )
+    _add_config_arguments(validate)
+
+    subparsers.add_parser(
+        "schema",
+        help="print the Agent tool contract (JSON Schema, contract only)",
+        description="Prints the function-calling tool schemas reserved by "
+        "decision D12. No executor is provided in this build.",
+    )
+    return parser
+
+
+# ---------------------------------------------------------------------------
+# Configuration resolution
+# ---------------------------------------------------------------------------
+def _resolve_paths(args: argparse.Namespace) -> Tuple[Path, Dict[str, Path]]:
+    """Resolves the four config file paths from the CLI flags.
+
+    ``--config`` anchors the directory; ``--robot``/``--sensors``/
+    ``--fidelity-file`` may point anywhere. Defaults are siblings of
+    ``--config`` so the documented single-flag invocation works.
+
+    Args:
+        args: Parsed arguments.
+
+    Returns:
+        ``(directory, {root: path})``.
+    """
+    default_dir = default_config_dir()
+    cell_path = Path(args.config) if args.config else default_dir / "cell.json"
+    directory = cell_path.parent if cell_path.parent != Path("") else Path(".")
+    paths: Dict[str, Path] = {"cell": cell_path}
+    overrides = {
+        "robot": args.robot,
+        "sensors": args.sensors,
+        "fidelity": args.fidelity_file,
+    }
+    for root, value in overrides.items():
+        paths[root] = Path(value) if value else directory / f"{root}.json"
+    return directory, paths
+
+
+def _load(args: argparse.Namespace) -> LoadedConfig:
+    """Loads and validates the configuration described by ``args``."""
+    directory, paths = _resolve_paths(args)
+    return load_config(
+        directory,
+        paths=paths,
+        overrides=tuple(args.overrides),
+        fidelity_level=args.fidelity,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Pipeline stages
+# ---------------------------------------------------------------------------
+def _resolve_backend(name: str) -> str:
+    """Validates that the requested backend exists in this build.
+
+    Args:
+        name: ``cpu`` or ``cuda``.
+
+    Returns:
+        The backend name.
+
+    Raises:
+        CliError: ``BACKEND_MISMATCH`` when a CUDA backend is requested from a
+            CPU-only build. Continuing anyway would silently change the numbers
+            the report claims, so this is a hard failure.
+    """
+    if name == "cpu":
+        return "cpu"
+    build_info = core.build_info()
+    if "cuda=OFF" in build_info:
+        raise CliError(
+            "BACKEND_MISMATCH",
+            "the installed inspect_core was built with USE_CUDA=OFF; "
+            "--backend cuda cannot be honoured",
+            {"requested": name, "build_info": build_info},
+        )
+    backend = core.make_backend("cuda")
+    return str(backend.name())
+
+
+def _evaluator_for(scenario: Scenario) -> Any:
+    """Builds the matching coverage evaluator for the scenario's sensor type."""
+    if scenario.sensor_type == "area_structured_light":
+        evaluator: Any = core.AreaCoverageEvaluator()
+    elif scenario.sensor_type == "multi_line_structured_light":
+        evaluator = core.MultiLineCoverageEvaluator()
+    else:  # pragma: no cover - resolve_active_sensor already validated this
+        raise CliError(
+            "CONFIG_INVALID",
+            f"no coverage evaluator for sensor type {scenario.sensor_type!r}",
+            {"field": "sensors.active_sensor", "value": scenario.sensor_type},
+        )
+    evaluator.use_backend("cpu")
+    return evaluator
+
+
+def _infeasibility(
+    trajectory: Any,
+    visible_count: int,
+) -> Tuple[str, str]:
+    """Chooses the ``ErrorCode`` that explains why a trajectory is invalid.
+
+    The mapping follows the warning codes the planner itself emits, so the CLI
+    never invents a diagnosis:
+    ``collision_detected`` → ``COLLISION_DETECTED``,
+    ``coverage_shortfall`` → ``COVERAGE_SHORTFALL``,
+    ``ik_*`` → ``IK_UNREACHABLE``. An empty visible set is
+    ``VISIBILITY_FAIL``; anything unexplained is ``INFEASIBLE``.
+
+    Args:
+        trajectory: The planner output (``valid == False``).
+        visible_count: Number of candidates that survived visibility pruning.
+
+    Returns:
+        ``(code, message)``.
+    """
+    warnings = [str(item) for item in trajectory.warnings]
+    if visible_count == 0:
+        return (
+            "VISIBILITY_FAIL",
+            "no candidate pose passed the Tracker visibility gate; check "
+            "tracker_n_min, occlusion and marker layout",
+        )
+    if any(item.startswith("collision_detected") for item in warnings):
+        return (
+            "COLLISION_DETECTED",
+            "the trajectory contains at least one collision segment",
+        )
+    if any(item.startswith("ik_") for item in warnings):
+        return ("IK_UNREACHABLE", "at least one measurement station is unreachable")
+    if any(item.startswith("coverage_shortfall") for item in warnings):
+        return (
+            "COVERAGE_SHORTFALL",
+            "the achieved coverage is below the configured threshold",
+        )
+    return (
+        "INFEASIBLE",
+        "the planner produced an invalid trajectory",
+    )
+
+
+def _marker_visibility(
+    checker: Any,
+    scenario: Scenario,
+    waypoints: Sequence[Any],
+) -> Dict[str, Any]:
+    """Splits the ball-cage markers into visible / invisible for the drawing.
+
+    The split is the union over the *measurement stations actually used*, which
+    is what an operator wants to see: "would the Tracker have seen this marker at
+    any of my chosen stations?".
+
+    Args:
+        checker: The configured ``TrackerVisibilityChecker``.
+        scenario: The scenario (for the marker ids).
+        waypoints: Trajectory waypoints; only measurement stations are used.
+
+    Returns:
+        ``{"visible_ids": [...], "invisible_ids": [...], "station_count": n}``
+        with both id lists sorted, so the block is deterministic.
+    """
+    marker_ids = [str(item) for item in scenario.dataset["markers"]["ids"]]
+    visible: set = set()
+    stations = 0
+    for waypoint in waypoints:
+        if not getattr(waypoint, "is_measurement", True):
+            continue
+        stations += 1
+        panel = checker.is_pose_visible(waypoint.sensor_pose, scenario.scene, scenario.profile)
+        visible.update(str(item) for item in panel.visible_marker_ids)
+    return {
+        "visible_ids": sorted(visible),
+        "invisible_ids": [item for item in marker_ids if item not in visible],
+        "station_count": stations,
+    }
+
+
+def _load_visualizer() -> Any:
+    """Imports ``sim.visualizer`` from the repository root.
+
+    ``sim/`` is not an installed package (it is simulation tooling, not kernel
+    code), so an installed wheel cannot ``import sim``. Three escalating
+    strategies keep ``python -m inspect_studio.cli`` working from any directory:
+    a plain import (repository root on ``sys.path``), a temporary ``sys.path``
+    entry for the repository root, and finally a load by file path.
+
+    Returns:
+        The imported module.
+
+    Raises:
+        CliError: ``INTERNAL`` with the concrete reason when the module cannot be
+            loaded at all.
+    """
+    import importlib
+    import importlib.util
+
+    try:
+        return importlib.import_module("sim.visualizer")
+    except Exception:
+        pass
+
+    module_path = Path(__file__).resolve().parents[2] / "sim" / "visualizer.py"
+    if not module_path.is_file():
+        raise CliError(
+            "INTERNAL",
+            "sim/visualizer.py is not available; visualization cannot be produced",
+            {"expected_path_suffix": "sim/visualizer.py"},
+        )
+
+    root = str(module_path.parent.parent)
+    if root not in sys.path:
+        sys.path.insert(0, root)
+        try:
+            return importlib.import_module("sim.visualizer")
+        except Exception:
+            pass
+        finally:
+            try:
+                sys.path.remove(root)
+            except ValueError:  # pragma: no cover - defensive
+                pass
+        if "sim" in sys.modules and "sim.visualizer" in sys.modules:
+            return sys.modules["sim.visualizer"]
+
+    # Last resort: load the file directly. The module must be registered in
+    # ``sys.modules`` *before* execution, because ``@dataclass`` resolves
+    # ``sys.modules[cls.__module__].__dict__`` while the class body runs.
+    spec = importlib.util.spec_from_file_location("inspect_studio_sim_visualizer", module_path)
+    if spec is None or spec.loader is None:  # pragma: no cover - defensive
+        raise CliError(
+            "INTERNAL", f"cannot load the visualizer module from {module_path.name}"
+        )
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    try:
+        spec.loader.exec_module(module)
+    except Exception as exc:  # pragma: no cover - depends on open3d
+        sys.modules.pop(spec.name, None)
+        raise CliError(
+            "INTERNAL",
+            f"visualizer import failed ({type(exc).__name__}: {exc})",
+            {"reason": str(exc)},
+        ) from exc
+    return module
+
+
+def _render_visualization(
+    args: argparse.Namespace,
+    scenario: Scenario,
+    trajectory: Any,
+    coverage: Any,
+    marker_visibility: Mapping[str, Any],
+    png_path: Optional[Path],
+) -> Dict[str, Any]:
+    """Produces the visualization block for the report.
+
+    Never raises for a rendering problem: a machine without a GPU driver must
+    still get its planning result, with the degradation recorded verbatim.
+
+    Args:
+        args: Parsed arguments.
+        scenario: The scenario.
+        trajectory: Trajectory result.
+        coverage: Coverage result.
+        marker_visibility: Marker split for the drawing.
+        png_path: Destination PNG, or ``None`` for no image.
+
+    Returns:
+        The ``visualization`` report block.
+    """
+    try:
+        visualizer = _load_visualizer()
+    except CliError as exc:
+        _log(f"visualization skipped: {exc.message}")
+        return {"status": "unavailable", "reason": exc.message}
+
+    ok, reason = visualizer.available()
+    if not ok:
+        _log(f"visualization skipped: {reason}")
+        return {"status": "unavailable", "reason": reason}
+
+    # From here on Open3D may create its Filament engine, which owns fd 1 for the
+    # rest of the process. Divert it before that happens so stdout stays JSON.
+    _protect_stdout()
+
+    first_station = trajectory.waypoints[0].q if trajectory.waypoints else None
+    link_frames = scenario.link_frames(first_station)
+    trajectory_payload = json.loads(trajectory.to_json())
+    coverage_payload = json.loads(coverage.to_json())
+    # `per_point_best_quality` is a CoverageReport member that to_json() does not
+    # serialise; the heat-map needs it, so it is passed explicitly rather than
+    # re-derived in the renderer.
+    coverage_payload["per_point_best_quality"] = [
+        float(value) for value in coverage.per_point_best_quality
+    ]
+
+    if args.visualize and not args.headless:
+        result = visualizer.render_interactive(
+            scene_dataset=scenario.dataset,
+            coverage_payload=coverage_payload,
+            trajectory_payload=trajectory_payload,
+            marker_visibility=marker_visibility,
+            link_frames=link_frames,
+        )
+        if result.status == "rendered":
+            return result.to_dict()
+        _log(f"interactive view unavailable: {result.reason}")
+
+    if png_path is None:
+        return {
+            "status": "not_requested",
+            "reason": "no --screenshot/--out given and --visualize refused",
+        }
+
+    result = visualizer.render(
+        png_path,
+        scene_dataset=scenario.dataset,
+        coverage_payload=coverage_payload,
+        trajectory_payload=trajectory_payload,
+        marker_visibility=marker_visibility,
+        link_frames=link_frames,
+        width=args.width,
+        height=args.height,
+        geometry_dir=str(Path(png_path).parent),
+    )
+    if result.status != "rendered":
+        _log(f"visualization degraded: {result.reason}")
+    return result.to_dict()
+
+
+def _verify_cuda(config: LoadedConfig) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    """Runs the CPU/CUDA parity probe, tolerating a GPU-less build.
+
+    Args:
+        config: The loaded configuration (for the determinism seed).
+
+    Returns:
+        ``(payload, skipped_reason)``. ``payload`` is the probe result when it
+        actually ran; ``skipped_reason`` explains a graceful skip.
+    """
+    try:
+        payload = json.loads(core.verify_cuda_framework(probe_kernel_params(config)))
+    except core.InspectRuntimeError as exc:  # pragma: no cover - defensive
+        code, message, _details = _core_error_payload(exc)
+        return None, f"{code}: {message}"
+    if isinstance(payload, Mapping) and payload.get("ran"):
+        return dict(payload), None
+    message = "CUDA parity probe did not run in this build"
+    if isinstance(payload, Mapping) and payload.get("message"):
+        message = str(payload["message"])
+    return None, message
+
+
+# ---------------------------------------------------------------------------
+# Subcommands
+# ---------------------------------------------------------------------------
+def _command_validate(args: argparse.Namespace) -> int:
+    """``validate``: load + structurally validate, then print the provenance."""
+    config = _load(args)
+    sensor_type, sensor_source = config.resolve_active_sensor(None)
+    payload = {
+        "status": "ok",
+        "schema_version": "0.1",
+        "config": config.to_dict(),
+        "sensor": {"resolved": sensor_type, "source": sensor_source},
+        "collision": {
+            "mode": config.collision_mode(),
+            "link_radii_count": len(config.link_radii_mm()),
+            "safety_margin_mm": config.safety_margin_mm(),
+        },
+    }
+    _emit(payload)
+    _log(
+        "configuration ok: "
+        f"digest={config.digest[:12]} unresolved={len(config.unresolved_fields())} "
+        f"fidelity={config.fidelity_level}"
+    )
+    return EXIT_OK
+
+
+def _command_schema(_args: argparse.Namespace) -> int:
+    """``schema``: print the Agent tool contract."""
+    payload = json.loads(agent_contract.dumps_schemas())
+    payload["status"] = "ok"
+    payload["implementation"] = "contract_only_decision_D12"
+    _emit(payload)
+    return EXIT_OK
+
+
+def _command_run(args: argparse.Namespace) -> int:
+    """``run``: the complete closed loop."""
+    config = _load(args)
+    backend = _resolve_backend(args.backend)
+
+    if not 0.0 < float(args.target_coverage) <= 1.0:
+        raise CliError(
+            "CONFIG_INVALID",
+            f"--target-coverage must be in (0, 1], got {args.target_coverage}",
+            {"field": "planner.target_coverage", "value": args.target_coverage},
+        )
+
+    profile, profile_payload = build_fidelity_profile(config, config.fidelity_level)
+    if args.tracker_n_min is not None:
+        if args.tracker_n_min < 0:
+            raise CliError(
+                "CONFIG_INVALID",
+                f"--tracker-n-min must be >= 0, got {args.tracker_n_min}",
+                {"field": "fidelity.tracker_n_min", "value": args.tracker_n_min},
+            )
+        profile.tracker_n_min = int(args.tracker_n_min)
+        profile_payload["tracker_n_min"] = int(args.tracker_n_min)
+        profile_payload["tracker_n_min_source"] = "cli_override"
+        _log(f"tracker_n_min overridden on the command line: {args.tracker_n_min}")
+    scenario = build_scenario(
+        config, args.sensor, profile=profile, profile_payload=profile_payload
+    )
+
+    # 1. Tracker visibility hard pruning, before any coverage work.
+    checker = core.make_tracker_visibility_checker(
+        config.cell_json(), config.fidelity_json(), config.fidelity_level, "cpu"
+    )
+    filter_report = checker.filter_candidates_detailed(
+        scenario.candidate_poses, scenario.scene, scenario.profile
+    )
+    rejected = set(int(index) for index in filter_report.rejected_indices)
+    visible_indices = [
+        index for index in range(len(scenario.candidate_poses)) if index not in rejected
+    ]
+    visible_poses = [scenario.candidate_poses[index] for index in visible_indices]
+
+    # 2. Coverage over the survivors only (numerator rule, contract §2.2).
+    evaluator = _evaluator_for(scenario)
+    coverage = evaluator.evaluate(
+        scenario.targets,
+        visible_poses,
+        _sensor_for(scenario),
+        scenario.scene,
+        scenario.profile,
+    )
+
+    # 3. Planning with the single collision configuration (contract §2.3).
+    radius_mm = config.link_radii_mm()
+    if not radius_mm:
+        raise CliError(
+            "CONFIG_INVALID",
+            "robot.collision.link_radii_mm is empty; collision checking cannot be "
+            "configured and 'valid' would be meaningless",
+            {"field": "robot.collision.link_radii_mm"},
+        )
+    checker_collision = core.CollisionChecker.from_config(scenario.scene, config.robot_json())
+    checker_collision.build()
+    checker_collision.set_default_mode(
+        getattr(core.CollisionMode, _FIDELITY_COLLISION_MODE[config.fidelity_level])
+    )
+    checker_collision.set_safety_margin_mm(config.safety_margin_mm())
+
+    planner = core.Planner(scenario.scene)
+    planner.set_kinematics(scenario.chain)
+    planner.set_coverage_report(coverage)
+    planner.set_collision_checker(checker_collision)
+    planner.set_safety_margin_mm(config.safety_margin_mm())
+    settings = core.PlannerSettings()
+    settings.target_coverage = float(args.target_coverage)
+    settings.seed = config.seed()
+    settings.sample_mode = core.CollisionMode.FAST
+    settings.validate_mode = getattr(
+        core.CollisionMode, _FIDELITY_COLLISION_MODE[config.fidelity_level]
+    )
+    planner.set_settings(settings)
+
+    trajectory = planner.plan(
+        scenario.targets, visible_poses, scenario.scene, core.RuleBasedPolicy()
+    )
+    timing = dict(planner.last_timing())
+
+    verification, probe_skipped = (None, None)
+    if args.verify_cuda:
+        verification, probe_skipped = _verify_cuda(config)
+        if probe_skipped is not None:
+            _log(f"--verify-cuda skipped gracefully: {probe_skipped}")
+
+    marker_visibility = _marker_visibility(checker, scenario, trajectory.waypoints)
+
+    out_dir = Path(args.out) if args.out else None
+    png_path: Optional[Path] = Path(args.screenshot) if args.screenshot else None
+    if png_path is None and out_dir is not None and (args.headless or not args.visualize):
+        png_path = out_dir / "scene.png"
+
+    visualization = _render_visualization(
+        args, scenario, trajectory, coverage, marker_visibility, png_path
+    )
+
+    outcome = PlanningOutcome(
+        config=config,
+        scenario=scenario,
+        backend=backend,
+        visibility=filter_report,
+        visible_indices=visible_indices,
+        trajectory=trajectory,
+        coverage=coverage,
+        timing=timing,
+        cuda_verification=verification,
+        visualization=visualization,
+        backend_probe_skipped=probe_skipped,
+    )
+    report = build_report(outcome)
+
+    written: Dict[str, Path] = {}
+    if out_dir is not None:
+        written = write_artifacts(outcome, out_dir, report=report)
+
+    coverage_value = float(coverage.global_coverage)
+    blocked = sum(1 for segment in trajectory.segments if not segment.collision_free)
+    _log(
+        "plan summary: "
+        f"seed={config.seed()} backend={backend} fidelity={config.fidelity_level} "
+        f"candidates={len(scenario.candidate_poses)} "
+        f"visible={len(visible_indices)} coverage={coverage_value:.6f} "
+        f"stations={trajectory.measurement_station_count} collisions={blocked} "
+        f"valid={bool(trajectory.valid)} "
+        f"fk_capsule_ms={float(timing.get('fk_capsule_ms', 0.0)):.3f} "
+        f"collision_ms={float(timing.get('collision_query_ms', 0.0)):.3f}"
+    )
+
+    if bool(trajectory.valid):
+        if written:
+            _log(f"artefacts written to {out_dir}")
+        _emit(report)
+        return EXIT_OK
+
+    # Infeasible: the run is well formed, the requirement is not satisfiable.
+    code, message = _infeasibility(trajectory, len(visible_indices))
+    details: Dict[str, Any] = {
+        "trajectory_warnings": list(trajectory.warnings),
+        "global_coverage": coverage_value,
+        "target_coverage": float(args.target_coverage),
+        "uncovered_point_ids": list(coverage.uncovered_point_ids),
+        "blocked_segment_indices": report["collision"]["blocked_segment_indices"],
+        "visible_candidate_count": len(visible_indices),
+        "candidate_count": len(scenario.candidate_poses),
+        "infeasible": True,
+    }
+    if written:
+        details["artifacts"] = {
+            name: f"{out_dir.name}/{path.name}" for name, path in sorted(written.items())
+        }
+    return _emit_error(code, message, details)
+
+
+def _sensor_for(scenario: Scenario) -> Any:
+    """Returns the scenario's sensor model (created once, cached on the scenario).
+
+    ``Scenario`` caches the model rather than rebuilding it because the sensor
+    carries sweep-phase state and the coverage evaluator expects a single
+    instance per run.
+    """
+    return scenario.sensor_model()
+
+
+# ---------------------------------------------------------------------------
+# Entry point
+# ---------------------------------------------------------------------------
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    """Runs the CLI.
+
+    Args:
+        argv: Argument list; defaults to ``sys.argv[1:]``.
+
+    Returns:
+        The process exit code (see the module docstring).
+    """
+    parser = build_parser()
+    args = parser.parse_args(list(argv) if argv is not None else None)
+
+    try:
+        if args.command == "run":
+            return _command_run(args)
+        if args.command == "validate":
+            return _command_validate(args)
+        if args.command == "schema":
+            return _command_schema(args)
+        return _emit_error("INTERNAL", f"unknown subcommand {args.command!r}")
+    except ConfigError as exc:
+        _log(f"configuration error: {exc.message}")
+        return _emit_error(exc.code, exc.message, exc.to_payload()["details"])
+    except CliError as exc:
+        _log(f"{exc.code}: {exc.message}")
+        return _emit_error(exc.code, exc.message, exc.details)
+    except core.InspectRuntimeError as exc:
+        code, message, details = _core_error_payload(exc)
+        _log(f"{code}: {message}")
+        return _emit_error(code, message, details)
+    except KeyboardInterrupt:  # pragma: no cover - interactive
+        return _emit_error("INTERNAL", "interrupted")
+    except Exception as exc:  # pragma: no cover - defensive
+        _log(f"INTERNAL: {type(exc).__name__}: {exc}")
+        return _emit_error(
+            "INTERNAL",
+            f"{type(exc).__name__}: {exc}",
+            {"stage": "cli.main"},
+        )
+
+
+if __name__ == "__main__":  # pragma: no cover - module entry point
+    sys.exit(main())

@@ -1,0 +1,464 @@
+# Copyright (c) 2026 InspectStudio Team. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""T05 CLI acceptance tests.
+
+Run from the repository root:
+    python -m pytest tests/test_t05_cli.py -v
+
+Every assertion goes through a real subprocess (``python -m inspect_studio ...``)
+because the properties under test are process-level: the exit code, the purity of
+stdout as a JSON channel, and byte-identical files on disk. That is also why the
+suite can verify stdout hygiene at all: Open3D's Filament engine writes a banner
+to file descriptor 1, which the CLI diverts to stderr.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+
+#: Artefacts that must be byte-identical for identical inputs.
+DETERMINISTIC_ARTIFACTS = (
+    "report.json",
+    "trajectory.json",
+    "coverage.json",
+    "uncovered_points.json",
+    "summary.md",
+)
+
+EXIT_OK = 0
+EXIT_CONFIG = 2
+EXIT_INFEASIBLE = 3
+EXIT_BACKEND = 4
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+def run_cli(*args: str, timeout: float = 300.0, cwd: Path | None = None) -> subprocess.CompletedProcess:
+    """Runs ``python -m inspect_studio`` and captures both streams as text."""
+    environment = dict(os.environ)
+    environment.pop("PYTHONPATH", None)
+    environment["PYTHONIOENCODING"] = "utf-8"
+    return subprocess.run(
+        [sys.executable, "-m", "inspect_studio", *args],
+        cwd=str(cwd or ROOT),
+        env=environment,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=timeout,
+    )
+
+
+def parse(result: subprocess.CompletedProcess) -> dict:
+    """Parses the single JSON document the CLI is required to write."""
+    return json.loads(result.stdout)
+
+
+def sha256(path: Path) -> str:
+    """SHA-256 of a file's bytes."""
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+@pytest.fixture(scope="module")
+def closed_loop(tmp_path_factory):
+    """First full run: closed loop, headless export, CUDA probe."""
+    out = tmp_path_factory.mktemp("t05_run_a")
+    result = run_cli(
+        "run",
+        "--config", str(ROOT / "configs" / "cell.json"),
+        "--fidelity", "mid",
+        "--backend", "cpu",
+        "--verify-cuda",
+        "--out", str(out),
+        "--headless",
+    )
+    return result, out
+
+
+@pytest.fixture(scope="module")
+def closed_loop_repeat(tmp_path_factory):
+    """Second full run of the identical command in a different directory."""
+    out = tmp_path_factory.mktemp("t05_run_b")
+    result = run_cli(
+        "run",
+        "--config", str(ROOT / "configs" / "cell.json"),
+        "--fidelity", "mid",
+        "--backend", "cpu",
+        "--verify-cuda",
+        "--out", str(out),
+        "--headless",
+    )
+    return result, out
+
+
+# ---------------------------------------------------------------------------
+# 1. One command completes the whole chain
+# ---------------------------------------------------------------------------
+def test_closed_loop_exits_zero_and_prints_parseable_json(closed_loop):
+    result, _out = closed_loop
+    assert result.returncode == EXIT_OK, result.stderr
+    payload = parse(result)
+
+    assert payload["status"] == "ok"
+    assert payload["backend"] == "cpu"
+    assert payload["fidelity"]["level"] == "mid"
+    assert payload["seed"] == 42
+
+    # Every stage of the chain left a trace in the report.
+    for key in (
+        "config",
+        "scene",
+        "candidates",
+        "visibility",
+        "coverage",
+        "uncovered_points",
+        "trajectory",
+        "collision",
+        "sensor",
+        "reproducibility",
+    ):
+        assert key in payload, key
+
+    trajectory = payload["trajectory"]
+    assert trajectory["valid"] is True
+    assert trajectory["measurement_station_count"] >= 1
+    assert len(trajectory["segments"]) == len(trajectory["waypoints"]) - 1
+    assert trajectory["rng_seed"] == 42
+    assert trajectory["planner_name"] == "sequential_station"
+
+    coverage = payload["coverage"]
+    assert coverage["global_coverage"] == pytest.approx(1.0)
+    assert coverage["uncovered_point_ids"] == []
+    assert coverage["backend"] == "cpu"
+
+    # Visibility pruning really happened before coverage: some candidates died.
+    visibility = payload["visibility"]
+    assert visibility["candidate_count"] == payload["candidates"]["count"]
+    assert visibility["visible_count"] == len(payload["visibility"]["visible_indices"])
+    assert visibility["visible_count"] + visibility["rejected_count"] == \
+        visibility["candidate_count"]
+    assert visibility["rejected_count"] > 0
+    assert sum(visibility["reason_counts"].values()) == visibility["rejected_count"]
+
+    assert payload["collision"]["collision_free"] is True
+    assert payload["collision"]["blocked_segment_indices"] == []
+    assert payload["warnings"] == []
+
+
+def test_report_sections_reuse_the_kernel_field_names(closed_loop):
+    """The exported sections must be verbatim kernel payloads, not a new schema."""
+    result, out = closed_loop
+    payload = parse(result)
+
+    # stdout and report.json are the same document, byte for byte -- including
+    # LF-only line endings on every platform.
+    assert (out / "report.json").read_bytes() == result.stdout.encode("utf-8")
+    assert b"\r\n" not in (out / "report.json").read_bytes()
+
+    on_disk_trajectory = json.loads((out / "trajectory.json").read_text(encoding="utf-8"))
+    on_disk_coverage = json.loads((out / "coverage.json").read_text(encoding="utf-8"))
+
+    assert payload["trajectory"] == on_disk_trajectory
+    assert payload["coverage"] == on_disk_coverage
+
+    for key in ("valid", "waypoints", "segments", "global_coverage",
+                "total_travel_mm", "rng_seed", "planner_name",
+                "ordering_method", "ik_solve_count", "collision_query_count"):
+        assert key in payload["trajectory"], key
+    for key in ("global_coverage", "uncovered_point_ids", "per_target_coverage",
+                "selected_pose_indices", "per_pose_gain", "per_point_covered",
+                "backend", "dispatch"):
+        assert key in payload["coverage"], key
+
+    # The uncovered-point export keeps the same field name as the kernel.
+    uncovered = json.loads((out / "uncovered_points.json").read_text(encoding="utf-8"))
+    assert uncovered["uncovered_point_ids"] == payload["coverage"]["uncovered_point_ids"]
+    assert uncovered["uncovered_count"] == len(payload["coverage"]["uncovered_point_ids"])
+
+    # The heat-map quality vector is exported because to_json() omits it.
+    quality = payload["coverage_quality"]["per_point_best_quality"]
+    assert len(quality) == payload["scene"]["targets"]["point_count"]
+    assert all(0.0 <= value <= 1.0 for value in quality)
+
+
+def test_headless_run_writes_every_artefact(closed_loop):
+    _result, out = closed_loop
+    for name in (*DETERMINISTIC_ARTIFACTS, "timing.json", "scene.png"):
+        path = out / name
+        assert path.is_file(), name
+        assert path.stat().st_size > 0, name
+    assert (out / "scene.png").stat().st_size > 1000
+    assert (out / "summary.md").read_text(encoding="utf-8").startswith(
+        "# InspectStudio"
+    )
+
+
+def test_timing_is_exported_but_flagged_non_deterministic(closed_loop):
+    _result, out = closed_loop
+    timing = json.loads((out / "timing.json").read_text(encoding="utf-8"))
+
+    assert timing["deterministic"] is False
+    assert timing["diagnostic_only"] is True
+    planning = timing["planning"]
+    for key in ("fk_capsule_ms", "collision_query_ms", "fk_capsule_calls",
+                "collision_query_calls", "queries_by_mode", "sample_pass_queries",
+                "validate_pass_queries", "rrt_segments", "rrt_iterations"):
+        assert key in planning, key
+    assert planning["collision_query_calls"] > 0
+
+
+def test_visualization_reports_its_status_honestly(closed_loop):
+    result, _out = closed_loop
+    visualization = parse(result)["visualization"]
+
+    assert visualization["status"] in {"rendered", "degraded", "unavailable"}
+    if visualization["status"] == "rendered":
+        assert visualization["png"] == "scene.png"
+        assert visualization["layers"]["workpiece_triangles"] == 12
+        assert visualization["layers"]["markers_visible"] >= 1
+        assert visualization["layers"]["heatmap_points"] >= 1
+        assert visualization["layers"]["measurement_stations"] >= 1
+    else:
+        # A degraded run must say why; silence is not an acceptable outcome.
+        assert visualization.get("reason")
+
+
+# ---------------------------------------------------------------------------
+# 2. Same command twice -> byte-identical exports
+# ---------------------------------------------------------------------------
+def test_exports_are_byte_identical_across_two_runs(closed_loop, closed_loop_repeat):
+    first_result, first_dir = closed_loop
+    second_result, second_dir = closed_loop_repeat
+
+    assert first_result.returncode == EXIT_OK, first_result.stderr
+    assert second_result.returncode == EXIT_OK, second_result.stderr
+
+    # stdout is one of the artefacts too: it must be stable as well.
+    assert sha256_bytes(first_result.stdout) == sha256_bytes(second_result.stdout)
+
+    for name in DETERMINISTIC_ARTIFACTS:
+        assert sha256(first_dir / name) == sha256(second_dir / name), (
+            f"{name} differs between two identical runs"
+        )
+
+    # No wall-clock, host name or absolute path may have leaked in.
+    report_text = (first_dir / "report.json").read_text(encoding="utf-8")
+    assert str(ROOT) not in report_text
+    assert "\\" not in json.loads(report_text)["config"]["combined_digest"]
+    for forbidden in ("timestamp", "generated_at", "hostname", "host_name", "git_sha"):
+        assert forbidden not in report_text
+
+
+def sha256_bytes(text: str) -> str:
+    """SHA-256 of a decoded text stream, normalised to UTF-8 bytes."""
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def test_report_records_the_configuration_digest(closed_loop):
+    result, _out = closed_loop
+    config = parse(result)["config"]
+
+    assert len(config["combined_digest"]) == 64
+    assert set(config["files"]) == {"cell", "robot", "sensors", "fidelity"}
+    assert all(len(digest) == 64 for digest in config["file_digests"].values())
+    assert config["fidelity_level"] == "mid"
+    # The shipped configuration still has placeholders; they are reported, not
+    # silently defaulted.
+    assert config["unresolved_field_count"] > 0
+    assert config["unresolved_field_count"] == len(config["unresolved_fields"])
+
+
+# ---------------------------------------------------------------------------
+# 3. Infeasible scenarios: non-zero exit + structured code
+# ---------------------------------------------------------------------------
+def test_collision_infeasible_is_structured_and_writes_artefacts(tmp_path):
+    result = run_cli(
+        "run",
+        "--set", "robot.collision.safety_margin_mm=100000",
+        "--out", str(tmp_path),
+        "--headless",
+    )
+    assert result.returncode == EXIT_INFEASIBLE, result.stderr
+    payload = parse(result)
+
+    assert payload["status"] == "error"
+    assert payload["code"] == "COLLISION_DETECTED"
+    assert payload["message"]
+    details = payload["details"]
+    assert details["infeasible"] is True
+    assert details["blocked_segment_indices"]
+    assert details["global_coverage"] == pytest.approx(1.0)
+    assert any("collision_detected" in item for item in details["trajectory_warnings"])
+
+    # The artefacts are still written so the failure can be inspected.
+    assert (tmp_path / "report.json").is_file()
+    report = json.loads((tmp_path / "report.json").read_text(encoding="utf-8"))
+    assert report["status"] == "infeasible"
+    assert report["trajectory"]["valid"] is False
+    assert report["collision"]["collision_free"] is False
+    assert report["collision"]["blocked_segment_indices"] == details[
+        "blocked_segment_indices"
+    ]
+
+
+def test_coverage_shortfall_is_structured():
+    result = run_cli(
+        "run",
+        "--set", "sensors.simulation_assumptions.area_structured_light.dof_max_mm=400",
+    )
+    assert result.returncode == EXIT_INFEASIBLE, result.stderr
+    payload = parse(result)
+
+    assert payload["code"] == "COVERAGE_SHORTFALL"
+    assert payload["details"]["global_coverage"] < payload["details"]["target_coverage"]
+    assert payload["details"]["uncovered_point_ids"]
+    assert payload["details"]["infeasible"] is True
+
+
+def test_visibility_failure_is_structured():
+    result = run_cli("run", "--tracker-n-min", "99")
+    assert result.returncode == EXIT_INFEASIBLE, result.stderr
+    payload = parse(result)
+
+    assert payload["code"] == "VISIBILITY_FAIL"
+    assert payload["details"]["visible_candidate_count"] == 0
+    assert payload["details"]["candidate_count"] > 0
+
+
+def test_parameter_error_is_distinguishable_from_infeasibility():
+    # A malformed configuration value is a *parameter* error, not an
+    # unsatisfiable requirement: different code, different exit status.
+    result = run_cli("run", "--set", "cell.scene.brep_triangulation_tolerance_mm=9")
+    assert result.returncode == EXIT_CONFIG, result.stderr
+    payload = parse(result)
+
+    assert payload["code"] == "CONFIG_INVALID"
+    assert payload["details"]["field"] == "cell.scene.brep_triangulation_tolerance_mm"
+    assert payload["details"]["violation_count"] >= 1
+    assert "infeasible" not in payload["details"]
+    assert result.returncode != EXIT_INFEASIBLE
+
+
+def test_unknown_override_root_is_a_parameter_error():
+    result = run_cli("run", "--set", "nope.a.b=1")
+    assert result.returncode == EXIT_CONFIG
+    assert parse(result)["code"] == "CONFIG_INVALID"
+
+
+def test_missing_configuration_directory_fails_loudly(tmp_path):
+    result = run_cli("run", "--config", str(tmp_path / "cell.json"))
+    assert result.returncode == EXIT_CONFIG
+    payload = parse(result)
+    assert payload["code"] == "CONFIG_INVALID"
+    assert payload["details"]["field"] == "cell"
+
+
+# ---------------------------------------------------------------------------
+# 4. --verify-cuda degrades gracefully; --backend cuda refuses explicitly
+# ---------------------------------------------------------------------------
+def test_verify_cuda_exits_zero_on_a_cpu_only_build(closed_loop):
+    result, _out = closed_loop
+    assert result.returncode == EXIT_OK, result.stderr
+
+    payload = parse(result)
+    # Either the probe ran, or the skip is recorded with a reason. Either way the
+    # command succeeds and the reason is visible.
+    ran = "cuda_verification" in payload
+    skipped = "cuda_verification_skipped" in payload
+    assert ran or skipped
+    if skipped:
+        assert payload["cuda_verification_skipped"]
+        assert "skip" in payload["cuda_verification_skipped"].lower()
+    if ran:
+        assert payload["cuda_verification"]["ran"] is True
+    assert "skipped gracefully" in result.stderr.lower() or ran
+
+
+def test_cuda_backend_without_a_cuda_build_is_a_backend_mismatch():
+    result = run_cli("run", "--backend", "cuda")
+    assert result.returncode == EXIT_BACKEND, result.stderr
+    payload = parse(result)
+
+    assert payload["code"] == "BACKEND_MISMATCH"
+    assert payload["details"]["requested"] == "cuda"
+    assert "cuda=OFF" in payload["details"]["build_info"]
+
+
+# ---------------------------------------------------------------------------
+# 5. Fidelity tier switching
+# ---------------------------------------------------------------------------
+def test_fidelity_tier_is_switchable_from_the_command_line():
+    result = run_cli("run", "--fidelity", "high")
+    assert result.returncode == EXIT_OK, result.stderr
+    payload = parse(result)
+
+    assert payload["fidelity"]["level"] == "high"
+    assert payload["config"]["fidelity_level"] == "high"
+    assert payload["fidelity"]["profile"]["level"] == "high"
+    assert payload["fidelity"]["profile"]["occlusion_enabled"] is True
+    assert payload["trajectory"]["valid"] is True
+
+
+def test_unknown_fidelity_tier_is_rejected_by_the_parser():
+    result = run_cli("run", "--fidelity", "ultra")
+    assert result.returncode != EXIT_OK
+    assert "invalid choice" in result.stderr.lower() or result.returncode == EXIT_CONFIG
+
+
+# ---------------------------------------------------------------------------
+# 6. validate / schema subcommands
+# ---------------------------------------------------------------------------
+def test_runs_from_an_unrelated_working_directory(tmp_path):
+    """The CLI must resolve configs/ and sim/ from its own location, not from cwd."""
+    screenshot = tmp_path / "from_elsewhere.png"
+    result = run_cli(
+        "run", "--headless", "--screenshot", str(screenshot), cwd=tmp_path
+    )
+    assert result.returncode == EXIT_OK, result.stderr
+    payload = parse(result)
+
+    assert payload["status"] == "ok"
+    # Visualization must not silently degrade just because cwd changed.
+    assert payload["visualization"]["status"] in {"rendered", "degraded"}
+    assert screenshot.is_file()
+
+
+def test_validate_subcommand_reports_provenance():
+    result = run_cli("validate")
+    assert result.returncode == EXIT_OK, result.stderr
+    payload = parse(result)
+
+    assert payload["status"] == "ok"
+    assert len(payload["config"]["combined_digest"]) == 64
+    assert payload["config"]["unresolved_field_count"] > 0
+    assert payload["collision"]["link_radii_count"] == 7
+    assert payload["sensor"]["resolved"] in {
+        "area_structured_light",
+        "multi_line_structured_light",
+    }
+
+
+def test_schema_subcommand_prints_the_agent_contract():
+    result = run_cli("schema")
+    assert result.returncode == EXIT_OK, result.stderr
+    payload = parse(result)
+
+    assert payload["status"] == "ok"
+    assert payload["implementation"] == "contract_only_decision_D12"
+    names = {tool["name"] for tool in payload["tools"]}
+    assert names == {
+        "set_detection_targets",
+        "set_coverage_threshold",
+        "run_plan",
+        "export_report",
+    }
