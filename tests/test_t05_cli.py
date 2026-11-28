@@ -462,3 +462,77 @@ def test_schema_subcommand_prints_the_agent_contract():
         "run_plan",
         "export_report",
     }
+
+
+# ---------------------------------------------------------------------------
+# 7. Visualization must degrade loudly, never silently
+# ---------------------------------------------------------------------------
+def test_render_degrades_to_ply_when_the_offscreen_renderer_is_unavailable(
+    tmp_path, monkeypatch
+):
+    """A machine without a usable GPU driver must still get geometry files."""
+    visualizer = pytest.importorskip("sim.visualizer")
+    open3d = pytest.importorskip("open3d")
+
+    def _unavailable(*args, **kwargs):
+        raise RuntimeError("simulated: no Vulkan/OpenGL driver")
+
+    monkeypatch.setattr(
+        open3d.visualization.rendering, "OffscreenRenderer", _unavailable
+    )
+
+    dataset = {
+        "workpiece": {
+            "id": "unit_box",
+            "vertices": [
+                [0.0, 0.0, 0.0],
+                [100.0, 0.0, 0.0],
+                [0.0, 100.0, 0.0],
+            ],
+            "triangles": [[0, 1, 2]],
+        },
+        "obstacles": [],
+        "markers": {"positions": [], "ids": [], "diameter_mm": 8.0},
+        "cameras": [],
+        "targets": [
+            {
+                "id": "t",
+                "point_ids": ["p00"],
+                "positions": [[10.0, 10.0, 0.0]],
+                "normals": [[0.0, 0.0, 1.0]],
+            }
+        ],
+    }
+    screenshot = tmp_path / "scene.png"
+    result = visualizer.render(
+        screenshot,
+        scene_dataset=dataset,
+        coverage_payload={"per_point_best_quality": [0.5]},
+        trajectory_payload={"waypoints": [], "segments": []},
+        geometry_dir=tmp_path,
+    )
+
+    assert result.status == "degraded"
+    assert "OffscreenRenderer unavailable" in result.reason
+    assert "simulated: no Vulkan/OpenGL driver" in result.reason
+    assert not screenshot.exists(), "no PNG may be claimed when rendering failed"
+    assert result.geometry_paths, "PLY fallback wrote nothing"
+    assert (tmp_path / "workpiece.ply").is_file()
+
+    # The report block records the degradation verbatim.
+    block = result.to_dict()
+    assert block["status"] == "degraded"
+    assert block["reason"]
+
+
+def test_render_refuses_to_claim_success_on_an_empty_scene(tmp_path):
+    visualizer = pytest.importorskip("sim.visualizer")
+    result = visualizer.render(
+        tmp_path / "empty.png",
+        scene_dataset={},
+        coverage_payload={},
+        trajectory_payload={},
+    )
+    assert result.status == "degraded"
+    assert "nothing to draw" in result.reason
+    assert not (tmp_path / "empty.png").exists()
