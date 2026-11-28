@@ -2106,65 +2106,6 @@ Trajectory Planner::plan(const std::vector<DetectionTarget>& targets,
     trajectory.warnings.push_back(
         "policy_stopped_early: decide() returned -1 while candidates remained");
   }
-  // --- Coverage: proven lower bound vs. diagnostic estimate ---------------
-  // Design 03 §2 constraint 7. `trajectory.coverage` / `report_.globalCoverage`
-  // describe the report's station set, so they only describe THIS trajectory
-  // when the visited set contains every report station.
-  bool coverageProven = false;
-  if (selection.reportSetIsSubset) {
-    // Proven floor: coverage is monotone non-decreasing in the visited pose set
-    // (union only grows), and visited ⊇ report, so true coverage >= report
-    // value. Use it directly as a lower bound.
-    trajectory.globalCoverage = report_.globalCoverage;
-    coverageProven = true;
-    if (!selection.sameSetAsReport) {
-      // CONTRACT-UNREACHABLE (2026-11-29, proven while auditing this label):
-      // `BuildStationCandidates` builds the candidate list FROM
-      // `report_.selectedPoseIndices`, so every station the policy can pick has
-      // a report index and `chosen ⊆ report` holds by construction. With both
-      // vectors de-duplicated and sorted, `std::includes(chosen, report)` is
-      // therefore equivalent to `chosen == report`, i.e. to `sameSetAsReport`.
-      // This branch is the only place that could contradict it, so it can only
-      // fire if the candidate set ever gains a pose the report never scored.
-      // That is a contract change, not a scenario: keep the label as a sentinel
-      // (same family as `precise_recheck_collision` / `shortcut_rejected`),
-      // never as a state a user can reach.
-      //
-      // The two counts stay because they ARE the evidence: `visited > reported`
-      // is the arithmetic shape of the broken contract, and it is the first
-      // thing a reader would otherwise have to reconstruct from the station
-      // lists. They are computed from the same de-duplicated vectors that
-      // decide the subset test, so the numbers cannot drift from the verdict.
-      std::ostringstream lowerBound;
-      lowerBound << "coverage_lower_bound: visited="
-                 << selection.visitedPoseCount
-                 << " reported=" << selection.reportPoseCount
-                 << " (the visited station set is a strict superset of the "
-                    "coverage report's; global_coverage is a proven lower "
-                    "bound, and this should be impossible -- treat as a defect)";
-      trajectory.warnings.push_back(lowerBound.str());
-    }
-  } else {
-    // The report no longer describes this trajectory. `gainSum / totalWeight`
-    // re-sums marginal gains over a different subset, double-counting points
-    // already covered, so it can OVER-estimate; min(report, estimate) cannot
-    // stop an inflated estimate from crossing the threshold. Keep it for
-    // diagnosis only and never let it certify validity.
-    const double estimate =
-        totalWeight > 0.0
-            ? std::min(report_.globalCoverage, selection.gainSum / totalWeight)
-            : 0.0;
-    trajectory.globalCoverage = std::max(0.0, estimate);
-    coverageProven = false;
-    std::ostringstream out;
-    out << std::fixed << std::setprecision(6)
-        << "coverage_unverified: policy selection is not a superset of the "
-           "coverage report station set; global_coverage="
-        << trajectory.globalCoverage
-        << " is an estimate and cannot be used to claim valid";
-    trajectory.warnings.push_back(out.str());
-  }
-
   // --- L2 ordering --------------------------------------------------------
   std::vector<Station> ordered = selection.stations;
   if (!ordered.empty()) {
@@ -2187,26 +2128,23 @@ Trajectory Planner::plan(const std::vector<DetectionTarget>& targets,
     trajectory.totalTravelMm = ordering.travelMm;
   }
 
-  // --- IK + waypoints -----------------------------------------------------
+  // --- IK pre-pass: which report stations can actually be EXECUTED --------
+  // The coverage claim below must describe the stations that run, not the ones
+  // the policy picked, so survivorship has to be known before the claim is made.
+  // Solving here is bit-identical to solving inside the waypoint loop: same
+  // traversal order, same `seed` chaining (`seed = q` after each success, never
+  // touched on a failure), same three-seed fallback -- so `ik_solve_count` and
+  // every emitted configuration are unchanged. Golden trajectories therefore
+  // keep byte-identical JSON.
+  std::vector<char> stationAlive(ordered.size(), 1);
+  std::vector<VecXd> stationQ(ordered.size());
   bool stationDropped = false;
-  bool stationConfigurationFree = true;
-
+  double allGainSum = 0.0;
+  double aliveGainSum = 0.0;
   VecXd seed = VecXd::Zero(static_cast<Eigen::Index>(chain_.dof()));
-  Pose previousPose;
-  bool havePrevious = false;
-  double cumulativeGain = 0.0;
-  double cumulativeCoverage = 0.0;
-  double travelSum = 0.0;
-
-  // The report stores per-pose gains as weighted counts ("gain at the moment of
-  // selection"). Re-normalising by the total gain keeps the cumulative curve
-  // proportional to the real marginal gains AND exact at both endpoints (the
-  // last station lands on globalCoverage), which a raw gain/totalWeight ratio
-  // does not: a gain is weight*quality, so it under-reports whenever quality<1.
-  double totalGainSum = 0.0;
-  for (const Station& station : ordered) totalGainSum += station.gain;
-
-  for (const Station& station : ordered) {
+  for (std::size_t index = 0; index < ordered.size(); ++index) {
+    const Station& station = ordered[index];
+    allGainSum += station.gain;
     VecXd q;
     if (station.jointsSolved) {
       // T04-2c: the configuration validated during station selection IS the
@@ -2221,8 +2159,130 @@ Trajectory Planner::plan(const std::vector<DetectionTarget>& targets,
           << " (station dropped from the trajectory)";
       trajectory.warnings.push_back(out.str());
       stationDropped = true;
+      stationAlive[index] = 0;
       continue;
     }
+    stationQ[index] = q;
+    aliveGainSum += station.gain;
+    seed = q;
+  }
+  int executedStations = 0;
+  for (char alive : stationAlive) executedStations += alive != 0 ? 1 : 0;
+  const int droppedStations =
+      static_cast<int>(ordered.size()) - executedStations;
+
+  // --- Coverage: proven lower bound vs. diagnostic estimate ---------------
+  // Design 03 §2 constraint 7. `report_.globalCoverage` describes the report's
+  // station set, so it describes THIS trajectory only when every report station
+  // was both SELECTED and EXECUTED. Two independent ways to lose that, and they
+  // are not the same event:
+  //   * selection_not_superset -- the policy visited fewer stations than the
+  //     report scored (a station was filtered out before the policy saw it);
+  //   * station_dropped        -- the policy selected it, but no IK branch
+  //     reached it, so it never ran.
+  // Both retract the claim; only the second also shrinks the gain base that the
+  // cumulative curve is normalised by. Collapsing them into one message would
+  // put a cause in the text that is false for the other path.
+  bool coverageProven = false;
+  double coverageValue = 0.0;
+  std::string unverifiedCauses;
+  if (selection.reportSetIsSubset) {
+    // Proven floor: coverage is monotone non-decreasing in the visited pose set
+    // (union only grows), and visited ⊇ report, so true coverage >= report
+    // value. Use it directly as a lower bound.
+    coverageValue = report_.globalCoverage;
+    coverageProven = true;
+  } else {
+    // The report no longer describes this trajectory. `gainSum / totalWeight`
+    // re-sums marginal gains over a different subset, double-counting points
+    // already covered, so it can OVER-estimate; min(report, estimate) cannot
+    // stop an inflated estimate from crossing the threshold. Keep it for
+    // diagnosis only and never let it certify validity.
+    const double estimate =
+        totalWeight > 0.0
+            ? std::min(report_.globalCoverage, selection.gainSum / totalWeight)
+            : 0.0;
+    coverageValue = std::max(0.0, estimate);
+    unverifiedCauses = "selection_not_superset";
+  }
+  if (droppedStations > 0) {
+    // A dropped station is still part of the figure that was just adopted, so
+    // the claim is retracted proportionally to the gain that actually ran. This
+    // is an ESTIMATE and is labelled as one: assuming removed gain maps linearly
+    // to removed coverage is the simplest defensible reading, and the true value
+    // is unknowable without re-evaluating the coverage of the executed set.
+    // Behaviour change, and the reason for the pre-pass: without it the number
+    // stayed at the report's value while the emitted cumulative curve ended
+    // lower, i.e. the trajectory contradicted itself and said nothing.
+    coverageValue *= allGainSum > 0.0 ? aliveGainSum / allGainSum : 0.0;
+    coverageProven = false;
+    unverifiedCauses = unverifiedCauses.empty()
+                           ? "station_dropped"
+                           : unverifiedCauses + ",station_dropped";
+  }
+  trajectory.globalCoverage = coverageValue;
+  if (!coverageProven) {
+    // The labels below are only emitted for the reachable causes. Somewhere in
+    // here sits `coverage_lower_bound`, which needs the visited set to be a
+    // STRICT SUPERSET of the report set -- CONTRACT-UNREACHABLE (2026-11-29,
+    // proven while auditing this label): `BuildStationCandidates` builds the
+    // candidate list FROM `report_.selectedPoseIndices`, so every station the
+    // policy can pick has a report index and `chosen ⊆ report` holds by
+    // construction. With both vectors de-duplicated and sorted,
+    // `std::includes(chosen, report)` is therefore equivalent to
+    // `chosen == report`, i.e. to `sameSetAsReport`. That branch can only fire
+    // if the candidate set ever gains a pose the report never scored: a
+    // contract change, not a scenario. Keep it as a sentinel (same family as
+    // `precise_recheck_collision` / `shortcut_rejected`), never as a state a
+    // user can reach. Its two counts stay because they ARE the evidence:
+    // `visited > reported` is the arithmetic shape of the broken contract, and
+    // they come from the same de-duplicated vectors that decide the subset
+    // test, so the numbers cannot drift from the verdict.
+    if (selection.reportSetIsSubset && !selection.sameSetAsReport) {
+      std::ostringstream lowerBound;
+      lowerBound << "coverage_lower_bound: visited="
+                 << selection.visitedPoseCount
+                 << " reported=" << selection.reportPoseCount
+                 << " (the visited station set is a strict superset of the "
+                    "coverage report's; global_coverage is a proven lower "
+                    "bound, and this should be impossible -- treat as a defect)";
+      trajectory.warnings.push_back(lowerBound.str());
+    }
+    std::ostringstream out;
+    out << std::fixed << std::setprecision(6)
+        << "coverage_unverified: cause=" << unverifiedCauses
+        << " global_coverage=" << trajectory.globalCoverage
+        << " dropped=" << droppedStations
+        << " executed=" << executedStations
+        << " (an estimate over the stations that actually ran; it cannot be "
+           "used to claim valid)";
+    trajectory.warnings.push_back(out.str());
+  }
+
+  // --- Waypoints ----------------------------------------------------------
+  bool stationConfigurationFree = true;
+
+  Pose previousPose;
+  bool havePrevious = false;
+  double cumulativeGain = 0.0;
+  double cumulativeCoverage = 0.0;
+  double travelSum = 0.0;
+
+  // The report stores per-pose gains as weighted counts ("gain at the moment of
+  // selection"). Re-normalising by the gain that EXECUTED keeps the cumulative
+  // curve proportional to the real marginal gains AND exact at both endpoints:
+  // the last surviving station must land on `globalCoverage`, and it can only do
+  // so if the denominator excludes the stations that never ran. Using the total
+  // selected gain instead caps the curve at `aliveGainSum / allGainSum` and the
+  // trajectory then contradicts its own `global_coverage` -- which is exactly
+  // the defect this denominator exists to prevent. A gain is weight*quality, so
+  // a raw gain/totalWeight ratio would under-report whenever quality < 1.
+  double totalGainSum = aliveGainSum;
+
+  for (std::size_t index = 0; index < ordered.size(); ++index) {
+    if (stationAlive[index] == 0) continue;  // dropped in the IK pre-pass
+    const Station& station = ordered[index];
+    const VecXd& q = stationQ[index];
     Waypoint waypoint;
     waypoint.q = q;
     // Contract §2 constraint 3: sensorPose is exactly FK(q) (tool included);
@@ -2247,7 +2307,6 @@ Trajectory Planner::plan(const std::vector<DetectionTarget>& targets,
     travelSum += waypoint.travelFromPrevMm;
     previousPose = waypoint.sensorPose;
     havePrevious = true;
-    seed = q;
     trajectory.waypoints.push_back(waypoint);
   }
 

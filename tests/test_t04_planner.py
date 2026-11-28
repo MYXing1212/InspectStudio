@@ -621,13 +621,11 @@ def test_an_unreachable_station_is_reported_and_dropped():
     kinematics of a joint lattice, `scenario.py`), which is exactly why it needs
     a test: nothing on the CLI path would ever exercise it.
 
-    What this test deliberately does NOT assert: `trajectory.global_coverage`.
-    After a station is dropped that figure is still the report's value (1.0) while
-    the emitted trajectory's cumulative curve ends at 0.5, i.e. it now contradicts
-    itself and no warning says the coverage claim lost its support. That is a
-    separate defect, registered for its own batch; asserting the current number
-    here would freeze it, and asserting the correct number would smuggle a
-    planner change into a test commit.
+    It also extends the `cumulative[-1] == global_coverage` invariant (asserted on
+    the golden path only, because that path never drops a station) to a DROPPED
+    fixture. That invariant used to be declared global and verified on exactly one
+    scenario where it could not fail -- the same "claimed as global, checked in
+    one fixture" shape this project has been cleaning out.
     """
     kinematics = chain()
     reachable = kinematics.forward_kinematics(
@@ -656,6 +654,29 @@ def test_an_unreachable_station_is_reported_and_dropped():
     # here can only come from the drop.
     assert trajectory.valid is False
     assert trajectory.segments == []
+
+    # The coverage claim must be RETRACTED, not merely invalidated. Before this
+    # was fixed the trajectory said `global_coverage = 1.0` (the report's value,
+    # adopted before the drop was known) while its own cumulative curve ended at
+    # 0.5 -- a self-contradiction with no warning pointing at it. See the
+    # coverage-retraction commit (`cause=station_dropped`).
+    assert trajectory.global_coverage < 1.0
+    retracted = [warning for warning in trajectory.warnings
+                 if warning.startswith("coverage_unverified")]
+    assert len(retracted) == 1, list(trajectory.warnings)
+    # The cause must be the DROP, not "the policy selected too few stations":
+    # the policy did select both. Getting this wrong would send the reader to
+    # the selection logic for a failure that happened during execution.
+    assert "cause=station_dropped" in retracted[0], retracted[0]
+    # How far the claim had to be withdrawn has to be readable off the line:
+    # `dropped` vs `executed` is the arithmetic, not a sentence to reconstruct.
+    assert "dropped=1" in retracted[0], retracted[0]
+    assert "executed=1" in retracted[0], retracted[0]
+    # The invariant that holds everywhere else must hold HERE too. It only can
+    # if the cumulative curve is normalised by the gain that actually executed:
+    # dividing by the selected total caps the curve at 0.5 * global_coverage.
+    assert [waypoint.cumulative_coverage for waypoint in trajectory.waypoints][-1] == (
+        pytest.approx(trajectory.global_coverage, abs=1e-12))
 
 
 # ---------------------------------------------------------------------------
