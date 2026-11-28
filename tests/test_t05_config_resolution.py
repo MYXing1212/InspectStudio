@@ -892,3 +892,130 @@ def test_kinematics_fallbacks_are_currently_invisible(tmp_path):
 
 
 # ---------------------------------------------------------------------------
+# 9. The hand-written key table in design 02 §10.5 is a contract, not prose
+# ---------------------------------------------------------------------------
+DOC = ROOT / "docs" / "design" / "02-接口契约与配置规范.md"
+DOC_EXTRA_CAPTION = "**完整配置在稀疏配置之外多出的键**"
+LEVEL_TOKEN = "<level>"
+_TABLE_ROW_RE = re.compile(
+    r"^\|\s*`(?P<scope>[^`]+)`（(?P<count>\d+)）\s*\|\s*(?P<keys>.+?)\s*\|\s*$")
+
+
+def _doc_section(title: str, end: str) -> str:
+    """One section of design 02, or a failure that names the section."""
+    text = DOC.read_text("utf-8")
+    start = text.find(title)
+    assert start >= 0, f"{DOC.name} 里找不到 {title}"
+    stop = text.find(end, start + len(title))
+    assert stop > start, f"{DOC.name} 的 {title} 之后找不到 {end}"
+    return text[start:stop]
+
+
+def _expand_braces(span: str) -> list:
+    """``a.{x,y,z}`` -> three keys. Cartesian, so nesting works by construction."""
+    out, pending = set(), [span]
+    while pending:
+        item = pending.pop()
+        brace = re.search(r"\{([^{}]*)\}", item)
+        if brace is None:
+            out.add(item)
+            continue
+        for piece in brace.group(1).split(","):
+            pending.append(item[:brace.start()] + piece.strip() + item[brace.end():])
+    return sorted(out)
+
+
+def _documented_rows(body: str) -> dict:
+    """``{scope: [keys]}`` from one markdown table, with the declared counts checked.
+
+    The ``（11）`` in the row label is not decoration: a row that grows without its
+    number being updated is the same "count written into a template" failure that
+    §10.7 exists to forbid, so it is compared here rather than trusted.
+    """
+    rows: dict = {}
+    for line in body.splitlines():
+        match = _TABLE_ROW_RE.match(line)
+        if match is None:
+            continue
+        scope = match["scope"]
+        keys: list = []
+        for span in re.findall(r"`([^`]+)`", match["keys"]):
+            assert not span.startswith(scope + "."), (scope, span)
+            keys.extend(f"{scope}.{expanded}" for expanded in _expand_braces(span))
+        assert len(keys) == int(match["count"]), (
+            f"§10.5 的 `{scope}` 行标了 {match['count']} 个键，实际列了 {len(keys)} 个"
+        )
+        rows[scope] = keys
+    return rows
+
+
+def _resolve_documented(keys: list, measured: set) -> set:
+    """Turns ``<level>`` into "whatever the kernel calls the live tier".
+
+    Hard-coding `mid` would rot the day a tier is added -- silently, because the
+    string would still be a valid key. A wildcard plus "must hit at least one
+    measured key" fails loudly instead.
+    """
+    resolved: set = set()
+    for key in keys:
+        if LEVEL_TOKEN not in key:
+            resolved.add(key)
+            continue
+        pattern = re.compile(
+            re.escape(key).replace(re.escape(LEVEL_TOKEN), r"[^.]+") + r"\Z")
+        matched = {candidate for candidate in measured if pattern.match(candidate)}
+        assert matched, f"§10.5 的通配键 {key} 一个实测键都没命中"
+        resolved |= matched
+    return resolved
+
+
+def test_the_documented_key_table_matches_the_kernel():
+    """§10.5 is the one place §10.7's rule is waived, so it is guarded instead.
+
+    A key the table omits and a key it invents are reported as different failures
+    on purpose: one means a device lost its provenance, the other means the
+    document describes a field that does not exist. They are not the same bug and
+    a single "!=" would hide which one happened.
+    """
+    body = _doc_section("### 10.5", "### 10.6")
+    parts = body.split(DOC_EXTRA_CAPTION)
+    assert len(parts) == 2, f"§10.5 里找不到补充表标题 {DOC_EXTRA_CAPTION}"
+
+    sparse = _resolve_configs(_sparse_configs())
+    full = _resolve_configs(_real_configs())
+    measured_sparse = set(sparse["value_sources"])
+    measured_full = set(full["value_sources"])
+
+    documented: set = set()
+    for scope, keys in _documented_rows(parts[0]).items():
+        resolved = _resolve_documented(keys, measured_sparse)
+        documented |= resolved
+        # Counts, prefixes and identities all at once: the row must describe
+        # exactly the measured keys that live under its own namespace.
+        assert resolved == {key for key in measured_sparse
+                            if key.startswith(scope + ".")}, scope
+
+    assert documented == measured_sparse
+    assert documented <= measured_full
+
+
+def test_the_documented_extra_table_covers_the_rest_of_a_full_config():
+    """The second table is the difference between "block missing" and "defaulted".
+
+    That difference is the only observable distinction between the two phenomena,
+    so the table cannot be allowed to drift from the one set difference that shows
+    it: 52 keys minus 38 keys.
+    """
+    body = _doc_section("### 10.5", "### 10.6")
+    parts = body.split(DOC_EXTRA_CAPTION)
+    assert len(parts) == 2, f"§10.5 里找不到补充表标题 {DOC_EXTRA_CAPTION}"
+
+    measured_sparse = set(_resolve_configs(_sparse_configs())["value_sources"])
+    measured_full = set(_resolve_configs(_real_configs())["value_sources"])
+
+    documented: set = set()
+    for keys in _documented_rows(parts[1]).values():
+        documented |= _resolve_documented(keys, measured_full)
+
+    assert documented == measured_full - measured_sparse
+    assert measured_sparse <= measured_full
