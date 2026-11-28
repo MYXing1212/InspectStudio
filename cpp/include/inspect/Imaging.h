@@ -311,6 +311,9 @@ struct CaptureResult {
   double coverageDelta = 0.0;
 
   Vec3Vec measuredPoints;
+  /// V6d: p̂ + bias + deterministic noise sample, index-aligned with
+  /// measuredPoints. Empty at low fidelity (only the analytic Σ is emitted).
+  Vec3Vec sampledPoints;
   Mat3Vec covarianceMm2;
   Vec3Vec biasMm;
   DoubleVec phaseAbsoluteRad;
@@ -447,6 +450,16 @@ double UnwrapResidualRad(double sigmaPhiRad, double noiseGain,
 /// U6: two neighbouring rays separated by more than one finest fringe period
 /// in projector-column space cannot be distinguished from a surface step.
 bool DiscontinuityBeyondRange(double deltaColumnsPx, int finestPeriodPx);
+
+/// V6d deterministic 3D Gaussian offset N(0, covarianceMm2).
+///
+/// The stream is counter-based and derived from (seed, tag): calling with the
+/// same tag always returns the same offset regardless of traversal order or
+/// thread count (design §9.3). `tag` must contain a stable point/pixel ID and
+/// component name; callers compose it from the pose digest, point ID and
+/// component. No std::normal_distribution is used -- Box-Muller is explicit.
+Vec3 SampleGaussianOffset(const Mat3& covarianceMm2, const std::string& tag,
+                          std::uint64_t seed = kDefaultSeed);
 
 using DepthVarianceTerms = std::vector<std::pair<std::string, double>>;
 

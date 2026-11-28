@@ -15,11 +15,34 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <iostream>
 #include <string>
 
 namespace inspect_studio {
 namespace {
+
+/// Stable pose digest for V6d noise tags. Hash the IEEE-754 bit pattern of the
+/// 4x4 pose matrix in row-major order so the tag does not depend on locale or
+/// floating text formatting.
+std::uint64_t PoseDigest(const Pose& pose) {
+  constexpr std::uint64_t kFnvBasis = 1469598103934665603ULL;
+  constexpr std::uint64_t kFnvPrime = 1099511628211ULL;
+  std::uint64_t hash = kFnvBasis;
+  const Eigen::Matrix4d matrix = pose.ToIsometry().matrix();
+  for (int row = 0; row < 4; ++row) {
+    for (int col = 0; col < 4; ++col) {
+      std::uint64_t bits = 0;
+      const double value = matrix(row, col);
+      std::memcpy(&bits, &value, sizeof(bits));
+      for (int byte = 0; byte < 8; ++byte) {
+        hash ^= (bits >> (8 * byte)) & 0xffULL;
+        hash *= kFnvPrime;
+      }
+    }
+  }
+  return hash;
+}
 
 double IncidenceDegrees(const Vec3& normalInSensor) {
   const double cosine = detail::Clamp(std::abs(normalInSensor.z()), -1.0, 1.0);
@@ -808,8 +831,13 @@ CaptureResult CaptureFromRays(const SensorModel& sensor, const Pose& pose,
   double varianceSum = 0.0;
   double dominantMax = 0.0;
   std::string dominantTerm = "none";
+  const std::uint64_t poseDigest = PoseDigest(pose);
+  const bool emitSamples = fp.level != Level::kLow;
+  const std::string sensorTag = SensorTypeToString(sensor.type());
+  std::size_t rayIndex = 0;
 
   for (const Vec3& localRay : raysSensor) {
+    const std::size_t thisRay = rayIndex++;
     if (!(localRay.norm() > 1e-9)) {
       ++result.invalidCount;
       failureCounts["behind_sensor"] =
@@ -842,9 +870,19 @@ CaptureResult CaptureFromRays(const SensorModel& sensor, const Pose& pose,
     }
     ++result.validCount;
     result.measuredPoints.push_back(pWorld);
-    result.covarianceMm2.push_back(rotation * prediction.covarianceMm2 *
-                                   rotation.transpose());
-    result.biasMm.push_back(rotation * prediction.biasMm);
+    const Mat3 worldCovariance = rotation * prediction.covarianceMm2 *
+                                 rotation.transpose();
+    const Vec3 worldBias = rotation * prediction.biasMm;
+    result.covarianceMm2.push_back(worldCovariance);
+    result.biasMm.push_back(worldBias);
+    if (emitSamples) {
+      const std::string tag = sensorTag + ":" + std::to_string(poseDigest) +
+                              ":ray:" + std::to_string(thisRay) +
+                              ":position";
+      result.sampledPoints.push_back(
+          pWorld + worldBias +
+          imaging::SampleGaussianOffset(worldCovariance, tag, kDefaultSeed));
+    }
     result.phaseAbsoluteRad.push_back(prediction.phaseNoiseRad);
     sigmas.push_back(prediction.sigmaNormalMm);
     varianceSum += prediction.sigmaNormalMm * prediction.sigmaNormalMm;
@@ -866,6 +904,10 @@ CaptureResult CaptureFromRays(const SensorModel& sensor, const Pose& pose,
                 static_cast<double>(raysSensor.size());
   result.summary["dominant_variance_term"] = dominantTerm;
   result.summary["variance_total_mm2"] = varianceSum;
+  result.summary["noise_sampler"] =
+      emitSamples ? "id_derived_box_muller_cholesky" : "disabled_low";
+  result.summary["noise_seed"] = kDefaultSeed;
+  result.summary["sampled_point_count"] = result.sampledPoints.size();
   std::sort(sigmas.begin(), sigmas.end());
   auto percentile = [&sigmas](double fraction) {
     if (sigmas.empty()) return 0.0;

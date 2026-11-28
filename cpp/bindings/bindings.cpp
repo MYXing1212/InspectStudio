@@ -780,6 +780,9 @@ PYBIND11_MODULE(inspect_core, m) {
         py::arg("range_projector_mm"));
   m.def("phase_noise_rad", &imaging::PhaseNoiseRad, py::arg("steps"),
         py::arg("intensity_sigma_grey"), py::arg("modulation_grey"));
+  m.def("sample_gaussian_offset", &imaging::SampleGaussianOffset,
+        py::arg("covariance_mm2"), py::arg("tag"),
+        py::arg("seed") = kDefaultSeed);
   m.def("analyze_heterodyne", &imaging::AnalyzeHeterodyne, py::arg("pattern"),
         py::arg("sigma_phi_rad"));
   m.def("codeword_margin_ratio", &imaging::CodewordMarginRatio,
@@ -990,6 +993,7 @@ PYBIND11_MODULE(inspect_core, m) {
       .def_readwrite("invalid_count", &CaptureResult::invalidCount)
       .def_readwrite("footprint", &CaptureResult::footprint)
       .def_readwrite("measured_points", &CaptureResult::measuredPoints)
+      .def_readwrite("sampled_points", &CaptureResult::sampledPoints)
       .def_readwrite("covariance_mm2", &CaptureResult::covarianceMm2)
       .def_readwrite("bias_mm", &CaptureResult::biasMm)
       .def_readwrite("phase_absolute_rad", &CaptureResult::phaseAbsoluteRad)

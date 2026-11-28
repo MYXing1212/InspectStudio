@@ -6,6 +6,8 @@
 #include "inspect/SensorModel.h"
 #include "inspect/Scene.h"
 
+#include <algorithm>
+#include <array>
 #include <cmath>
 #include <iostream>
 #include <limits>
@@ -645,6 +647,86 @@ ImagingParams ResolveImagingParams(const nlohmann::json& sensorBlock,
   ip.defaultMaterial.specularFraction = num("default_specular_fraction", 0.0);
   ip.defaultMaterial.roughnessRad = num("default_roughness_rad", 0.0);
   return ip;
+}
+
+// ---------------------------------------------------------------------------
+// V6d deterministic noise sampler (design §9.3). Everything is explicit so a
+// platform's <random> distribution cannot silently change the stream.
+// ---------------------------------------------------------------------------
+Vec3 SampleGaussianOffset(const Mat3& covarianceMm2, const std::string& tag,
+                          std::uint64_t seed) {
+  static constexpr std::uint64_t kGamma = 0x9e3779b97f4a7c15ULL;
+  static constexpr double kTwoPi = 6.283185307179586476925286766559;
+  static constexpr double kTwoPow32 = 4294967296.0;
+
+  std::uint64_t state = RngFactory(seed).DeriveSalt(tag);
+  auto nextUint = [&state]() {
+    state += kGamma;
+    std::uint64_t mixed = state;
+    mixed = (mixed ^ (mixed >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    mixed = (mixed ^ (mixed >> 27)) * 0x94d049bb133111ebULL;
+    return mixed ^ (mixed >> 31);
+  };
+  auto unit = [&nextUint]() {
+    return (static_cast<double>(nextUint() >> 32) + 0.5) / kTwoPow32;
+  };
+  std::array<double, 3> z{};
+  for (double& value : z) {
+    const double radius = std::sqrt(-2.0 * std::log(unit()));
+    value = radius * std::cos(kTwoPi * unit());
+  }
+
+  // Closed-form lower Cholesky with a fixed row order; no pivoting and no
+  // Eigen decomposition (design §9.3 rule 4). Degenerate/non-PSD inputs emit
+  // zero rather than a plausible-looking sample.
+  const double c00 = covarianceMm2(0, 0);
+  const double c01 = covarianceMm2(0, 1);
+  const double c02 = covarianceMm2(0, 2);
+  const double c11 = covarianceMm2(1, 1);
+  const double c12 = covarianceMm2(1, 2);
+  const double c22 = covarianceMm2(2, 2);
+  const double scale = std::max({1.0, std::abs(c00), std::abs(c11),
+                                 std::abs(c22)});
+  const double tolerance = 1e-15 * scale;
+  if (!std::isfinite(c00) || !std::isfinite(c11) || !std::isfinite(c22) ||
+      c00 < -tolerance || c11 < -tolerance || c22 < -tolerance) {
+    return Vec3::Zero();
+  }
+
+  double l00 = 0.0;
+  double l10 = 0.0;
+  double l20 = 0.0;
+  double l11 = 0.0;
+  double l21 = 0.0;
+  double l22 = 0.0;
+  if (c00 > tolerance) {
+    l00 = std::sqrt(c00);
+    l10 = c01 / l00;
+    l20 = c02 / l00;
+    const double residual11 = c11 - l10 * l10;
+    if (residual11 < -tolerance) return Vec3::Zero();
+    l11 = std::sqrt(std::max(0.0, residual11));
+    if (l11 > tolerance) {
+      l21 = (c12 - l20 * l10) / l11;
+    } else if (std::abs(c12 - l20 * l10) > tolerance) {
+      return Vec3::Zero();
+    }
+    const double residual22 = c22 - l20 * l20 - l21 * l21;
+    if (residual22 < -tolerance) return Vec3::Zero();
+    l22 = std::sqrt(std::max(0.0, residual22));
+  } else {
+    // Diagonal-only covariance: still sample the surviving variances.
+    if (std::abs(c01) > tolerance || std::abs(c02) > tolerance ||
+        std::abs(c12) > tolerance) {
+      return Vec3::Zero();
+    }
+    l11 = std::sqrt(std::max(0.0, c11));
+    l22 = std::sqrt(std::max(0.0, c22));
+  }
+
+  return Vec3(l00 * z[0],
+              l10 * z[0] + l11 * z[1],
+              l20 * z[0] + l21 * z[1] + l22 * z[2]);
 }
 
 }  // namespace imaging

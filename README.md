@@ -117,6 +117,7 @@ InspectStudio/
 ├── tests/test_t06_p0c_config_backfill.py         # T06-P0-c：imaging.* 溯源 / 正式字段优先 / radiometric 默认
 ├── tests/test_t06_p1_unwrap.py                   # T06-P1：多频外差 / Gray 码字 / U4–U6 展开判据
 ├── tests/test_t06_p2_scene_surface.py            # T06-P2-a：真实表面求交 / kSceneSurface / no_surface_hit / standoff 中位数
+├── tests/test_t06_v6d_noise.py                   # T06-P2-b：tag 派生噪声流 / Box-Muller / Cholesky / 协方差分布门
 ├── third_party/                                 # 离线构建所需绿灯头文件（Eigen / nlohmann-json）
 ├── CMakeLists.txt                               # C++17 + pybind11 + USE_CUDA + EIGEN_MPL2_ONLY
 ├── pyproject.toml                               # PEP 517, scikit-build-core
