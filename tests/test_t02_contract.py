@@ -107,11 +107,9 @@ def test_build_info_reports_t02_and_cpu_default():
     info = core.build_info()
     assert "inspect_core 0.1.0" in info
     assert "cxxstd=17" in info
-    # The stage marker advances with the delivered kernel (T02 -> T03 -> T04-1
-    # -> ...), so this test only pins the *format*, never the literal value.
-    # A hardcoded value has to be edited by every task -- it already rotted
-    # once between T02 and T03 -- while a format check keeps working.
-    assert re.search(r"stage=T0[1-9](?:-[A-Za-z0-9]+)?\b", info), info
+    # stage 标记随任务推进而变，不属于 T02 的契约内容；
+    # 这里只校验"标记存在且格式合法"，具体取值由各自任务的测试负责。
+    assert re.search(r"stage=T\d\d-[A-Za-z0-9-]+", info), f"build_info 缺少合法 stage 标记: {info}"
     assert core.version() == "0.1.0"
 
 
