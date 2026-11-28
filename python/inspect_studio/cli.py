@@ -341,6 +341,29 @@ def build_parser() -> argparse.ArgumentParser:
         help="open an interactive window after planning (ignored with --headless)",
     )
     run.add_argument(
+        "--studio",
+        action="store_true",
+        help="open the ribbon Studio workspace (takes precedence over --visualize)",
+    )
+    run.add_argument(
+        "--urdf",
+        default=None,
+        metavar="PATH",
+        help="URDF model to load into the Studio 3D scene (requires --studio)",
+    )
+    run.add_argument(
+        "--views",
+        nargs="*",
+        default=[],
+        choices=[
+            "tracker_left",
+            "tracker_right",
+            "scanner_camera",
+            "scanner_pointcloud",
+        ],
+        help="preview windows to open at startup (requires --studio)",
+    )
+    run.add_argument(
         "--screenshot",
         default=None,
         metavar="PATH",
@@ -653,6 +676,25 @@ def _render_visualization(
     # `per_point_best_quality` straight out of `CoverageReport.to_json()`.
     coverage_payload = json.loads(coverage.to_json())
 
+    if getattr(args, "studio", False) and not args.headless:
+        try:
+            studio_gui = _load_studio()
+        except Exception as exc:
+            _log(f"studio workspace unavailable: {type(exc).__name__}: {exc}")
+            return {"status": "unavailable", "reason": str(exc)}
+        payload = _studio_payload(
+            args, scenario, trajectory, coverage, marker_visibility, fidelity_level
+        )
+        result = studio_gui.run_studio(
+            payload,
+            on_replan=lambda params: _studio_replan(args, params),
+            urdf_path=str(getattr(args, "urdf", None) or ""),
+            initial_views=tuple(getattr(args, "views", []) or []),
+        )
+        if result.get("status") != "degraded":
+            return result
+        _log(f"studio workspace degraded: {result.get('reason')}")
+
     if args.visualize and not args.headless:
         result = visualizer.render_interactive(
             scene_dataset=scenario.dataset,
@@ -875,6 +917,64 @@ def _replan_payload(args: argparse.Namespace, level: str) -> Optional[Dict[str, 
         # the viewer never falls back to a hard-coded default after a switch.
         "fidelity_level": config.fidelity_level,
     }
+
+
+def _load_studio() -> Any:
+    """Imports the ribbon workspace from the repository root."""
+    import importlib
+
+    root = str(Path(__file__).resolve().parents[2])
+    if root not in sys.path:
+        sys.path.insert(0, root)
+    return importlib.import_module("sim.studio_gui")
+
+
+def _studio_payload(
+    args: argparse.Namespace,
+    scenario: Any,
+    trajectory: Any,
+    coverage: Any,
+    marker_visibility: Mapping[str, Any],
+    fidelity_level: str,
+) -> Dict[str, Any]:
+    first = trajectory.waypoints[0].q if trajectory.waypoints else None
+    return {
+        "scene_dataset": scenario.dataset,
+        "coverage_payload": json.loads(coverage.to_json()),
+        "trajectory_payload": json.loads(trajectory.to_json()),
+        "marker_visibility": dict(marker_visibility),
+        "link_frames": scenario.link_frames(first),
+        "station_link_frames": _station_link_frames(scenario, trajectory),
+        "fidelity_level": fidelity_level,
+        "sensor": getattr(args, "sensor", None) or "area_structured_light",
+    }
+
+
+def _studio_replan(
+    args: argparse.Namespace,
+    params: Mapping[str, Any],
+) -> Optional[Dict[str, Any]]:
+    """Replans from ribbon parameters, rejecting the request on any error."""
+    level = str(params.get("fidelity") or getattr(args, "fidelity", None) or "mid")
+    studio_args = argparse.Namespace(**vars(args))
+    studio_args.target_coverage = float(params.get("target_coverage", args.target_coverage))
+    sensor = params.get("sensor")
+    if sensor in SENSOR_TYPES:
+        studio_args.sensor = str(sensor)
+    safety = float(params.get("safety_margin_mm", 5.0))
+    n_min = int(params.get("tracker_n_min", 4))
+    base_overrides = [str(value) for value in getattr(args, "overrides", [])]
+    safety_override = f"robot.collision.safety_margin_mm={safety}"
+    tracker_override = f"fidelity.levels.{level}.tracker_n_min={n_min}"
+    studio_args.overrides = base_overrides + [safety_override, tracker_override]
+    try:
+        planned = _replan_payload(studio_args, level)
+    except (CliError, ValueError, KeyError):
+        # The tracker threshold may be absent from a custom fidelity file;
+        # retry with only the universally valid collision override.
+        studio_args.overrides = base_overrides + [safety_override]
+        planned = _replan_payload(studio_args, level)
+    return planned
 
 
 def _command_run(args: argparse.Namespace) -> int:

@@ -1,0 +1,85 @@
+"""T07: ribbon state transitions (no GUI, no planner)."""
+
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from sim.studio_state import (  # noqa: E402
+    FIDELITY_LEVELS,
+    RIBBON_TABS,
+    SENSOR_TYPES,
+    VIEW_NAMES,
+    StudioState,
+    apply_action,
+)
+
+
+def test_initial_state_is_consistent():
+    state = StudioState(station_count=3)
+    assert state.fidelity == "mid"
+    assert state.sensor == SENSOR_TYPES[0]
+    assert state.station_count == 3
+    assert state.station_index == -1
+    assert set(state.layers.values()) == {True}
+    assert set(state.views.values()) == {False}
+    assert not state.dirty_parameters
+
+
+def test_station_wraps_and_handles_empty_scene():
+    state = StudioState(station_count=3, station_index=0)
+    assert apply_action(state, {"kind": "station", "value": 1}) == "station:1"
+    assert apply_action(state, {"kind": "station", "value": 1}) == "station:2"
+    assert apply_action(state, {"kind": "station", "value": 1}) == "station:0"
+    assert apply_action(state, {"kind": "station", "value": -1}) == "station:2"
+    assert apply_action(StudioState(), {"kind": "station", "value": 1}) == "station:none"
+
+
+def test_layer_and_view_toggles():
+    state = StudioState()
+    assert apply_action(state, {"kind": "layer", "name": "heatmap", "value": False}) == "layer:heatmap:off"
+    assert state.layers["heatmap"] is False
+    assert apply_action(state, {"kind": "view", "name": VIEW_NAMES[0]}) == f"view:{VIEW_NAMES[0]}:open"
+    assert state.views[VIEW_NAMES[0]] is True
+    assert apply_action(state, {"kind": "view", "name": VIEW_NAMES[0], "value": False}) == f"view:{VIEW_NAMES[0]}:closed"
+
+
+def test_tab_switch_is_recorded():
+    state = StudioState()
+    for tab in RIBBON_TABS:
+        assert apply_action(state, {"kind": "tab", "value": tab}) == f"tab:{tab}"
+        assert state.active_tab == tab
+    assert apply_action(state, {"kind": "tab", "value": "不存在"}) == "ignored:tab"
+
+
+def test_planning_parameters_are_pending_until_confirmed():
+    state = StudioState()
+    assert apply_action(state, {"kind": "fidelity", "value": "high"}) == "fidelity:pending:high"
+    assert state.fidelity == "high" and state.dirty_parameters
+    assert apply_action(state, {"kind": "target_coverage", "value": 0.75}) == "target_coverage:0.750"
+    assert apply_action(state, {"kind": "safety_margin", "value": 12.5}) == "safety_margin:12.5"
+    assert apply_action(state, {"kind": "confirm"}) == "confirm"
+    assert state.dirty_parameters is False
+
+
+def test_parameter_clamping_and_invalid_actions():
+    state = StudioState()
+    apply_action(state, {"kind": "playback_speed", "value": 99.0})
+    assert state.playback_speed == 4.0
+    apply_action(state, {"kind": "tracker_n_min", "value": -5})
+    assert state.tracker_n_min == 3
+    assert apply_action(state, {"kind": "fidelity", "value": "ultra"}) == "ignored:fidelity"
+    assert apply_action(state, {"kind": "sensor", "value": "unknown"}) == "ignored:sensor"
+    assert apply_action(state, {"kind": "bogus"}) == "ignored:bogus"
+    assert apply_action(state, {"kind": "fidelity", "value": FIDELITY_LEVELS[0]}) == "fidelity:pending:low"
+
+
+def test_snapshot_is_json_serialisable():
+    import json
+
+    state = StudioState(station_count=2, station_index=1, urdf_link_count=7)
+    blob = json.dumps(state.to_dict(), sort_keys=True)
+    restored = json.loads(blob)
+    assert restored["station_index"] == 1
+    assert restored["urdf_link_count"] == 7
+    assert set(restored["views"]) == set(VIEW_NAMES)

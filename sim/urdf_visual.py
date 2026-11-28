@@ -1,0 +1,307 @@
+"""URDF visual geometry for the Studio 3D scene.
+
+The kernel already parses URDF kinematics (:meth:`SceneBuilder.load_urdf`),
+but its dict drops ``<visual>`` nodes because the planner only needs joint
+axes and limits.  This module is the *rendering* counterpart: it keeps visual
+primitives, resolves mesh files, and places them with the link frames that the
+kinematic chain produces.  It deliberately does not re-implement IK/FK.
+"""
+
+from __future__ import annotations
+
+import math
+import os
+import xml.etree.ElementTree as ET
+from dataclasses import dataclass, field
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+
+import numpy as np
+
+__all__ = [
+    "UrdfVisual",
+    "UrdfLink",
+    "UrdfJoint",
+    "parse_urdf_visual",
+    "build_link_meshes",
+    "demo_urdf_text",
+]
+
+_MM_PER_M = 1000.0
+
+
+@dataclass
+class UrdfVisual:
+    kind: str
+    params: Dict[str, Any]
+    origin_xyz_mm: List[float] = field(default_factory=lambda: [0.0, 0.0, 0.0])
+    origin_rpy_rad: List[float] = field(default_factory=lambda: [0.0, 0.0, 0.0])
+
+
+@dataclass
+class UrdfLink:
+    name: str
+    visuals: List[UrdfVisual] = field(default_factory=list)
+
+
+@dataclass
+class UrdfJoint:
+    name: str
+    joint_type: str
+    parent: str
+    child: str
+    origin_xyz_mm: List[float]
+    origin_rpy_rad: List[float]
+    axis: List[float]
+    lower: Optional[float]
+    upper: Optional[float]
+
+
+@dataclass
+class UrdfRobotVisual:
+    name: str
+    source: str
+    links: List[UrdfLink]
+    joints: List[UrdfJoint]
+
+
+def _xyz(value: Optional[str], default: Sequence[float] = (0.0, 0.0, 0.0)) -> List[float]:
+    if not value:
+        return [float(v) for v in default]
+    parts = [float(v) for v in value.replace(",", " ").split()]
+    if len(parts) != 3:
+        raise ValueError(f"expected 3 numbers, got {value!r}")
+    return [part * _MM_PER_M for part in parts]
+
+
+def _rpy(value: Optional[str]) -> List[float]:
+    if not value:
+        return [0.0, 0.0, 0.0]
+    parts = [float(v) for v in value.replace(",", " ").split()]
+    if len(parts) != 3:
+        raise ValueError(f"expected 3 angles, got {value!r}")
+    return parts
+
+
+def _origin(node: Optional[ET.Element]) -> Tuple[List[float], List[float]]:
+    if node is None:
+        return [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]
+    return _xyz(node.get("xyz")), _rpy(node.get("rpy"))
+
+
+def parse_urdf_visual(source: str) -> UrdfRobotVisual:
+    """Parses a URDF file path or inline XML, keeping ``<visual>`` geometry."""
+    try:
+        if os.path.isfile(source):
+            root = ET.parse(source).getroot()
+            resolved_source = os.path.abspath(source)
+        else:
+            root = ET.fromstring(source)
+            resolved_source = "<inline>"
+    except (OSError, ET.ParseError) as exc:
+        raise ValueError(f"URDF parse failed: {exc}") from exc
+    if root.tag != "robot":
+        raise ValueError(f"URDF root must be <robot>, got <{root.tag}>")
+
+    links: List[UrdfLink] = []
+    for node in root.findall("link"):
+        link = UrdfLink(name=node.get("name", ""))
+        for visual_node in node.findall("visual"):
+            xyz, rpy = _origin(visual_node.find("origin"))
+            geometry = visual_node.find("geometry")
+            if geometry is None or len(geometry) == 0:
+                continue
+            child = list(geometry)[0]
+            kind = child.tag
+            params: Dict[str, Any] = {}
+            if kind == "box":
+                params["size_mm"] = _xyz(child.get("size"), (0.1, 0.1, 0.1))
+            elif kind == "cylinder":
+                params["radius_mm"] = float(child.get("radius", "0.01")) * _MM_PER_M
+                params["height_mm"] = float(child.get("length", "0.1")) * _MM_PER_M
+            elif kind == "sphere":
+                params["radius_mm"] = float(child.get("radius", "0.01")) * _MM_PER_M
+            elif kind == "mesh":
+                params["filename"] = str(child.get("filename", ""))
+                scale = _xyz(child.get("scale"), (1.0, 1.0, 1.0))
+                # URDF scale is dimensionless; _xyz already multiplied by 1000.
+                params["scale"] = [value / _MM_PER_M for value in scale]
+            else:
+                continue
+            link.visuals.append(
+                UrdfVisual(kind, params, origin_xyz_mm=xyz, origin_rpy_rad=rpy)
+            )
+        links.append(link)
+
+    joints: List[UrdfJoint] = []
+    for node in root.findall("joint"):
+        xyz, rpy = _origin(node.find("origin"))
+        axis_node = node.find("axis")
+        axis = _xyz(axis_node.get("xyz"), (0.0, 0.0, 1.0)) if axis_node is not None else [0.0, 0.0, 1.0]
+        axis = [value / _MM_PER_M for value in axis]  # direction, not position
+        limit_node = node.find("limit")
+        lower = float(limit_node.get("lower")) if limit_node is not None and limit_node.get("lower") else None
+        upper = float(limit_node.get("upper")) if limit_node is not None and limit_node.get("upper") else None
+        joints.append(
+            UrdfJoint(
+                name=node.get("name", ""),
+                joint_type=node.get("type", "fixed"),
+                parent=(node.find("parent").get("link", "") if node.find("parent") is not None else ""),
+                child=(node.find("child").get("link", "") if node.find("child") is not None else ""),
+                origin_xyz_mm=xyz,
+                origin_rpy_rad=rpy,
+                axis=axis,
+                lower=lower,
+                upper=upper,
+            )
+        )
+    return UrdfRobotVisual(
+        name=root.get("name", "robot"),
+        source=resolved_source,
+        links=links,
+        joints=joints,
+    )
+
+
+def _rpy_matrix(rpy: Sequence[float]) -> np.ndarray:
+    roll, pitch, yaw = [float(value) for value in rpy]
+    cr, sr = math.cos(roll), math.sin(roll)
+    cp, sp = math.cos(pitch), math.sin(pitch)
+    cy, sy = math.cos(yaw), math.sin(yaw)
+    return np.array(
+        [
+            [cy * cp, cy * sp * sr - sy * cr, cy * sp * cr + sy * sr],
+            [sy * cp, sy * sp * sr + cy * cr, sy * sp * cr - cy * sr],
+            [-sp, cp * sr, cp * cr],
+        ],
+        dtype=float,
+    )
+
+
+def _visual_origin_matrix(visual: UrdfVisual) -> np.ndarray:
+    matrix = np.eye(4)
+    matrix[:3, :3] = _rpy_matrix(visual.origin_rpy_rad)
+    matrix[:3, 3] = visual.origin_xyz_mm
+    return matrix
+
+
+def _resolve_mesh_path(filename: str, urdf_source: str) -> Optional[str]:
+    if not filename:
+        return None
+    candidate = filename
+    if candidate.startswith("package://"):
+        candidate = candidate[len("package://") :]
+        candidate = candidate.split("/", 1)[-1]
+    if not os.path.isabs(candidate) and urdf_source != "<inline>":
+        candidate = os.path.join(os.path.dirname(urdf_source), candidate)
+    return candidate if os.path.isfile(candidate) else None
+
+
+_PALETTE: Tuple[Tuple[float, float, float], ...] = (
+    (0.22, 0.55, 0.92),
+    (0.31, 0.72, 0.68),
+    (0.92, 0.66, 0.24),
+    (0.72, 0.45, 0.86),
+    (0.40, 0.78, 0.42),
+    (0.88, 0.42, 0.46),
+    (0.55, 0.62, 0.72),
+)
+
+
+def build_link_meshes(
+    o3d: Any,
+    robot: UrdfRobotVisual,
+    link_frames: Sequence[Sequence[Sequence[float]]],
+) -> List[Tuple[str, Any, List[float]]]:
+    """Builds one coloured triangle mesh per URDF visual primitive.
+
+    Each link frame is a 4x4 world transform from the existing kinematic
+    chain.  URDF visual origins are applied *inside* that frame, which keeps
+    the rendering consistent with the planner's FK and avoids a second,
+    divergent kinematics implementation.
+    """
+    meshes: List[Tuple[str, Any, List[float]]] = []
+    for index, link in enumerate(robot.links):
+        if index >= len(link_frames) or not link.visuals:
+            continue
+        frame = np.asarray(link_frames[index], dtype=float)
+        if frame.shape != (4, 4):
+            continue
+        colour = list(_PALETTE[index % len(_PALETTE)])
+        for part, visual in enumerate(link.visuals):
+            geometry: Any = None
+            if visual.kind == "box":
+                size = [max(0.1, float(v)) for v in visual.params["size_mm"]]
+                geometry = o3d.geometry.TriangleMesh.create_box(*size)
+            elif visual.kind == "cylinder":
+                radius = max(0.1, float(visual.params["radius_mm"]))
+                height = max(0.1, float(visual.params["height_mm"]))
+                geometry = o3d.geometry.TriangleMesh.create_cylinder(radius, height, 20, 2)
+            elif visual.kind == "sphere":
+                geometry = o3d.geometry.TriangleMesh.create_sphere(
+                    max(0.1, float(visual.params["radius_mm"])), 16
+                )
+            elif visual.kind == "mesh":
+                path = _resolve_mesh_path(visual.params["filename"], robot.source)
+                if path is None:
+                    continue
+                geometry = o3d.io.read_triangle_mesh(path)
+                scale = [max(1e-6, float(v)) for v in visual.params["scale"]]
+                geometry.scale(scale, [0.0, 0.0, 0.0])
+            if geometry is None or len(geometry.vertices) == 0:
+                continue
+            geometry.compute_vertex_normals()
+            geometry.paint_uniform_color(colour)
+            geometry.transform(frame @ _visual_origin_matrix(visual))
+            meshes.append((f"urdf:{link.name}:{part}", geometry, colour))
+    return meshes
+
+
+def demo_urdf_text() -> str:
+    """Returns a self-contained 6-axis URDF for the reference cell.
+
+    Its link count (7, including base and tool) matches ``Scenario.link_frames``
+    so the demo can render real URDF geometry without any external mesh file.
+    Dimensions are explicitly *illustrative simulation assumptions*, not a
+    manufacturer model; the UI labels them as such.
+    """
+    segments = (
+        ("base_link", 150.0, 90.0),
+        ("link_1", 320.0, 70.0),
+        ("link_2", 300.0, 62.0),
+        ("link_3", 240.0, 54.0),
+        ("link_4", 180.0, 44.0),
+        ("link_5", 130.0, 36.0),
+        ("tool0", 60.0, 26.0),
+    )
+    lines = ['<?xml version="1.0"?>', '<robot name="inspectstudio_demo_arm">']
+    for name, length, radius in segments:
+        height_m = length / _MM_PER_M
+        radius_m = radius / _MM_PER_M
+        lines.append(f'  <link name="{name}">')
+        lines.append("    <visual>")
+        lines.append(f'      <origin xyz="0 0 {height_m / 2:.6f}" rpy="0 0 0"/>')
+        lines.append("      <geometry>")
+        lines.append(
+            f'        <cylinder radius="{radius_m:.6f}" length="{height_m:.6f}"/>'
+        )
+        lines.append("      </geometry>")
+        lines.append("    </visual>")
+        lines.append("  </link>")
+    joint_names = (
+        "joint_1", "joint_2", "joint_3", "joint_4", "joint_5", "joint_6"
+    )
+    for index, joint_name in enumerate(joint_names):
+        parent = segments[index][0]
+        child = segments[index + 1][0]
+        length_m = segments[index][1] / _MM_PER_M
+        lines.append(
+            f'  <joint name="{joint_name}" type="revolute">'
+        )
+        lines.append(f'    <parent link="{parent}"/>')
+        lines.append(f'    <child link="{child}"/>')
+        lines.append(f'    <origin xyz="0 0 {length_m:.6f}" rpy="0 0 0"/>')
+        lines.append('    <axis xyz="0 0 1"/>')
+        lines.append("    <limit lower=\"-3.14159\" upper=\"3.14159\" effort=\"100\" velocity=\"2\"/>")
+        lines.append("  </joint>")
+    lines.append("</robot>")
+    return "\n".join(lines) + "\n"

@@ -95,10 +95,15 @@ InspectStudio/
 │   ├── robot.json
 │   ├── sensors.json
 │   ├── cell.json
-│   └── fidelity.json
+│   ├── fidelity.json
+│   └── demo_arm.urdf                             # T07：6 轴演示 URDF（仿真示意几何，非型号参数）
 ├── sim/scene_builder.py                         # T02：URDF / OCP B-rep / Open3D 场景构建
 ├── sim/visualizer.py                            # T05：Open3D 离屏可视化 + T06-UI：交互式窗口（图层/回放/档位）
 ├── sim/interactive.py                           # T06-UI：纯交互状态层（无 Open3D 依赖，可单测）
+├── sim/studio_gui.py                            # T07：Ribbon 工作台（页签/控件/预览子窗口 + Open3D 离屏 3D）
+├── sim/studio_state.py                          # T07：Ribbon 纯状态层（可单测）
+├── sim/urdf_visual.py                           # T07：URDF <visual> 几何解析与按 link frame 渲染
+├── sim/sensor_views.py                          # T07：Tracker/Scanner 合成图像与视场点云预览
 ├── tests/test_t02_contract.py                   # T02：契约与确定性测试
 ├── tests/test_t03_core.py                       # T03：传感器 / 覆盖 / 可见性 / FK-IK
 ├── tests/test_t04_collision.py                  # T04-1：几何原语 / BVH 对拍 / 三档精度 / CCD
@@ -119,6 +124,10 @@ InspectStudio/
 ├── tests/test_t06_p2_scene_surface.py            # T06-P2-a：真实表面求交 / kSceneSurface / no_surface_hit / standoff 中位数
 ├── tests/test_t06_v6d_noise.py                   # T06-P2-b：tag 派生噪声流 / Box-Muller / Cholesky / 协方差分布门
 ├── tests/test_t06_p2c_specular.py                # T06-P2-c：Phong 半角叶瓣高光拒点 / 档位门 / 失败码映射
+├── tests/test_t07_studio_state.py                # T07：Ribbon 状态转移 / 参数待应用语义（7 条）
+├── tests/test_t07_urdf_visual.py                 # T07：URDF visual 解析 / mm 换算 / link 网格（7 条）
+├── tests/test_t07_sensor_views.py                # T07：Tracker/Scanner 合成图像与点云确定性（8 条）
+├── tests/test_t07_studio_cli.py                  # T07：--studio / --urdf / --views 与重规划接线（4 条）
 ├── third_party/                                 # 离线构建所需绿灯头文件（Eigen / nlohmann-json）
 ├── CMakeLists.txt                               # C++17 + pybind11 + USE_CUDA + EIGEN_MPL2_ONLY
 ├── pyproject.toml                               # PEP 517, scikit-build-core
@@ -163,6 +172,20 @@ python -m inspect_studio run \
 | `H` | 打印按键说明到 stderr |
 
 无显示器或窗口创建失败时，CLI 记录 `visualization.status = "degraded"` 及原因，并继续走 `--screenshot` / `--out` 的离屏导出，不假装交互成功。交互结束时报告的 `visualization.interaction` 记录最终状态快照（图层开关、站点索引、档位及是否生效），便于回放问题定位。
+
+### 5.2 Ribbon 工作台（`--studio`，T07）
+
+```bash
+python -m inspect_studio run --config configs/cell.json \
+  --studio --urdf configs/demo_arm.urdf \
+  --views tracker_left tracker_right scanner_camera scanner_pointcloud \
+  --out results/studio
+```
+
+- 顶部为菜单/Ribbon，右侧是四个页签：**规划 / 参数**、**视图 / 回放**、**URDF 机械臂**、**诊断**。参数控件（档位、传感器、目标覆盖率、碰撞安全余量、Tracker N_min、遮挡）改动后标记为“参数待应用”，只有点“重新规划并应用”且规划成功才刷新场景；失败保留当前场景。
+- 3D 画布由 Open3D 离屏渲染，包含工件、标志点、Tracker、轨迹与 **URDF `<visual>` 几何**。默认可加载 `configs/demo_arm.urdf`（示意几何，非型号参数），也可从“导入 URDF 文件…”选择外部模型；渲染严格使用规划器的 link frame，不会另起一套运动学。
+- 四个可单独关闭/重开的预览子窗口：Tracker 左目、Tracker 右目、Scanner 相机、Scanner 视场点云。图像由确定性合成器生成（`sim/sensor_views.py`），每次同一站点逐像素一致；子窗口可关闭，右侧页签复选框可重新打开。
+- `--views` 可指定启动时打开的预览窗口；`--urdf` 可指定启动时加载的模型。依赖 `dearpygui==2.3.1`（MIT，绿灯），仅用于 UI 容器；算法内核不依赖它。
 
 **退出码（"参数错误"与"不可行"严格区分）**
 
@@ -241,7 +264,7 @@ python -c "import inspect_studio; print(inspect_studio.__version__)"
 
 **未引入项（合规规避）**：未引入 `cadquery` 本体，因此未传递引入 casadi（LGPL）、VTK 等依赖；使用 `-novtk` 分发以保持依赖面最小。PyPI 上同名但无关的 `OCP==0.1.x` 是 Node.js IoT 平台，**不是** OCCT 绑定，禁止混用。
 
-**绿灯组件**：Eigen 3.4.0（MPL-2.0，构建时定义 `EIGEN_MPL2_ONLY`，源码随 `third_party/` 提供）、nlohmann/json 3.11.3（MIT）、Open3D 0.20.0（MIT）、pybind11（BSD-3）、urdf_parser_py（BSD-3）、PyYAML（MIT）、lxml（BSD-3）。
+**绿灯组件**：Eigen 3.4.0（MPL-2.0，构建时定义 `EIGEN_MPL2_ONLY`，源码随 `third_party/` 提供）、nlohmann/json 3.11.3（MIT）、Open3D 0.20.0（MIT）、pybind11（BSD-3）、urdf_parser_py（BSD-3）、PyYAML（MIT）、lxml（BSD-3）、DearPyGui 2.3.1（MIT，仅 T07 Ribbon UI 容器，算法内核不依赖）。
 
 **自有资产（见 `docs/内部资产复用授权记录.md`）** — 依决策 D13，下列内容为本单位（项目所有者）自有知识产权，已授权本项目以 Apache-2.0 复用，**不属于第三方组件**，在此登记以满足授权记录的合规要求：
 

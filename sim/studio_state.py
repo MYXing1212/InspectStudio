@@ -1,0 +1,182 @@
+"""Pure state model for the InspectStudio ribbon workspace.
+
+The GUI in :mod:`sim.studio_gui` only mirrors this state; all transitions live
+here so they are testable without a display.  No planning decision is ever
+made in this module: changing a parameter only records an intent until the
+owner re-plans and confirms it.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any, Dict, List, Mapping, Optional, Tuple
+
+__all__ = [
+    "FIDELITY_LEVELS",
+    "SENSOR_TYPES",
+    "RIBBON_TABS",
+    "VIEW_NAMES",
+    "StudioState",
+    "apply_action",
+]
+
+FIDELITY_LEVELS: Tuple[str, ...] = ("low", "mid", "high")
+SENSOR_TYPES: Tuple[str, ...] = (
+    "area_structured_light",
+    "multi_line_structured_light",
+)
+RIBBON_TABS: Tuple[str, ...] = ("规划", "视图", "URDF", "诊断")
+VIEW_NAMES: Tuple[str, ...] = (
+    "tracker_left",
+    "tracker_right",
+    "scanner_camera",
+    "scanner_pointcloud",
+)
+
+_LAYER_NAMES: Tuple[str, ...] = (
+    "workpiece",
+    "obstacles",
+    "arm",
+    "tracker",
+    "markers",
+    "heatmap",
+    "path",
+    "stations",
+)
+
+
+@dataclass
+class StudioState:
+    """Everything the ribbon can change during one viewing session."""
+
+    fidelity: str = "mid"
+    sensor: str = SENSOR_TYPES[0]
+    target_coverage: float = 1.0
+    safety_margin_mm: float = 5.0
+    tracker_n_min: int = 4
+    occlusion: bool = True
+    playback_speed: float = 1.0
+    station_index: int = -1
+    station_count: int = 0
+    urdf_path: str = ""
+    urdf_link_count: int = 0
+    active_tab: str = RIBBON_TABS[0]
+    layers: Dict[str, bool] = field(
+        default_factory=lambda: {name: True for name in _LAYER_NAMES}
+    )
+    views: Dict[str, bool] = field(
+        default_factory=lambda: {name: False for name in VIEW_NAMES}
+    )
+    last_action: str = ""
+    dirty_parameters: bool = False
+
+    def to_dict(self) -> Dict[str, Any]:
+        """JSON-friendly snapshot used by CLI reports and tests."""
+        return {
+            "fidelity": self.fidelity,
+            "sensor": self.sensor,
+            "target_coverage": self.target_coverage,
+            "safety_margin_mm": self.safety_margin_mm,
+            "tracker_n_min": self.tracker_n_min,
+            "occlusion": self.occlusion,
+            "playback_speed": self.playback_speed,
+            "station_index": self.station_index,
+            "station_count": self.station_count,
+            "urdf_path": self.urdf_path,
+            "urdf_link_count": self.urdf_link_count,
+            "active_tab": self.active_tab,
+            "layers": dict(self.layers),
+            "views": dict(self.views),
+            "last_action": self.last_action,
+            "dirty_parameters": self.dirty_parameters,
+        }
+
+
+def _clamp(value: float, low: float, high: float) -> float:
+    return max(low, min(high, float(value)))
+
+
+def apply_action(state: StudioState, action: Mapping[str, Any]) -> str:
+    """Applies one ribbon action and returns a stable description of it.
+
+    Supported actions (``kind`` key): ``tab``, ``layer``, ``view``,
+    ``station``, ``playback_speed``, ``fidelity``, ``sensor``,
+    ``target_coverage``, ``safety_margin``, ``tracker_n_min``,
+    ``occlusion``, ``urdf``, ``confirm``.  Unknown actions are reported as
+    ``ignored:<kind>`` rather than mutating state silently.
+    """
+    kind = str(action.get("kind", ""))
+    if kind == "tab":
+        tab = str(action.get("value", ""))
+        if tab not in RIBBON_TABS:
+            return "ignored:tab"
+        state.active_tab = tab
+        description = f"tab:{tab}"
+    elif kind == "layer":
+        name = str(action.get("name", ""))
+        if name not in state.layers:
+            return "ignored:layer"
+        enabled = bool(action.get("value", not state.layers[name]))
+        state.layers[name] = enabled
+        description = f"layer:{name}:{'on' if enabled else 'off'}"
+    elif kind == "view":
+        name = str(action.get("name", ""))
+        if name not in state.views:
+            return "ignored:view"
+        enabled = bool(action.get("value", not state.views[name]))
+        state.views[name] = enabled
+        description = f"view:{name}:{'open' if enabled else 'closed'}"
+    elif kind == "station":
+        count = state.station_count
+        if count <= 0:
+            state.station_index = -1
+            return "station:none"
+        step = int(action.get("value", 1))
+        current = state.station_index if state.station_index >= 0 else -1
+        index = (current + step) % count
+        state.station_index = index
+        description = f"station:{index}"
+    elif kind == "playback_speed":
+        state.playback_speed = _clamp(action.get("value", 1.0), 0.25, 4.0)
+        description = f"playback_speed:{state.playback_speed:g}"
+    elif kind == "fidelity":
+        level = str(action.get("value", ""))
+        if level not in FIDELITY_LEVELS:
+            return "ignored:fidelity"
+        state.fidelity = level
+        state.dirty_parameters = True
+        description = f"fidelity:pending:{level}"
+    elif kind == "sensor":
+        sensor = str(action.get("value", ""))
+        if sensor not in SENSOR_TYPES:
+            return "ignored:sensor"
+        state.sensor = sensor
+        state.dirty_parameters = True
+        description = f"sensor:pending:{sensor}"
+    elif kind == "target_coverage":
+        state.target_coverage = _clamp(action.get("value", 1.0), 0.5, 1.0)
+        state.dirty_parameters = True
+        description = f"target_coverage:{state.target_coverage:.3f}"
+    elif kind == "safety_margin":
+        state.safety_margin_mm = _clamp(action.get("value", 5.0), 0.0, 50.0)
+        state.dirty_parameters = True
+        description = f"safety_margin:{state.safety_margin_mm:.1f}"
+    elif kind == "tracker_n_min":
+        state.tracker_n_min = int(_clamp(action.get("value", 4), 3, 12))
+        state.dirty_parameters = True
+        description = f"tracker_n_min:{state.tracker_n_min}"
+    elif kind == "occlusion":
+        state.occlusion = bool(action.get("value", not state.occlusion))
+        state.dirty_parameters = True
+        description = f"occlusion:{'on' if state.occlusion else 'off'}"
+    elif kind == "urdf":
+        state.urdf_path = str(action.get("value", ""))
+        state.urdf_link_count = int(action.get("link_count", 0))
+        description = f"urdf:{state.urdf_path}"
+    elif kind == "confirm":
+        state.dirty_parameters = False
+        description = "confirm"
+    else:
+        return f"ignored:{kind}"
+    state.last_action = description
+    return description

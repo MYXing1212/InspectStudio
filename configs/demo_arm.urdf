@@ -1,0 +1,101 @@
+<?xml version="1.0"?>
+<robot name="inspectstudio_demo_arm">
+  <link name="base_link">
+    <visual>
+      <origin xyz="0 0 0.075000" rpy="0 0 0"/>
+      <geometry>
+        <cylinder radius="0.090000" length="0.150000"/>
+      </geometry>
+    </visual>
+  </link>
+  <link name="link_1">
+    <visual>
+      <origin xyz="0 0 0.160000" rpy="0 0 0"/>
+      <geometry>
+        <cylinder radius="0.070000" length="0.320000"/>
+      </geometry>
+    </visual>
+  </link>
+  <link name="link_2">
+    <visual>
+      <origin xyz="0 0 0.150000" rpy="0 0 0"/>
+      <geometry>
+        <cylinder radius="0.062000" length="0.300000"/>
+      </geometry>
+    </visual>
+  </link>
+  <link name="link_3">
+    <visual>
+      <origin xyz="0 0 0.120000" rpy="0 0 0"/>
+      <geometry>
+        <cylinder radius="0.054000" length="0.240000"/>
+      </geometry>
+    </visual>
+  </link>
+  <link name="link_4">
+    <visual>
+      <origin xyz="0 0 0.090000" rpy="0 0 0"/>
+      <geometry>
+        <cylinder radius="0.044000" length="0.180000"/>
+      </geometry>
+    </visual>
+  </link>
+  <link name="link_5">
+    <visual>
+      <origin xyz="0 0 0.065000" rpy="0 0 0"/>
+      <geometry>
+        <cylinder radius="0.036000" length="0.130000"/>
+      </geometry>
+    </visual>
+  </link>
+  <link name="tool0">
+    <visual>
+      <origin xyz="0 0 0.030000" rpy="0 0 0"/>
+      <geometry>
+        <cylinder radius="0.026000" length="0.060000"/>
+      </geometry>
+    </visual>
+  </link>
+  <joint name="joint_1" type="revolute">
+    <parent link="base_link"/>
+    <child link="link_1"/>
+    <origin xyz="0 0 0.150000" rpy="0 0 0"/>
+    <axis xyz="0 0 1"/>
+    <limit lower="-3.14159" upper="3.14159" effort="100" velocity="2"/>
+  </joint>
+  <joint name="joint_2" type="revolute">
+    <parent link="link_1"/>
+    <child link="link_2"/>
+    <origin xyz="0 0 0.320000" rpy="0 0 0"/>
+    <axis xyz="0 0 1"/>
+    <limit lower="-3.14159" upper="3.14159" effort="100" velocity="2"/>
+  </joint>
+  <joint name="joint_3" type="revolute">
+    <parent link="link_2"/>
+    <child link="link_3"/>
+    <origin xyz="0 0 0.300000" rpy="0 0 0"/>
+    <axis xyz="0 0 1"/>
+    <limit lower="-3.14159" upper="3.14159" effort="100" velocity="2"/>
+  </joint>
+  <joint name="joint_4" type="revolute">
+    <parent link="link_3"/>
+    <child link="link_4"/>
+    <origin xyz="0 0 0.240000" rpy="0 0 0"/>
+    <axis xyz="0 0 1"/>
+    <limit lower="-3.14159" upper="3.14159" effort="100" velocity="2"/>
+  </joint>
+  <joint name="joint_5" type="revolute">
+    <parent link="link_4"/>
+    <child link="link_5"/>
+    <origin xyz="0 0 0.180000" rpy="0 0 0"/>
+    <axis xyz="0 0 1"/>
+    <limit lower="-3.14159" upper="3.14159" effort="100" velocity="2"/>
+  </joint>
+  <joint name="joint_6" type="revolute">
+    <parent link="link_5"/>
+    <child link="tool0"/>
+    <origin xyz="0 0 0.130000" rpy="0 0 0"/>
+    <axis xyz="0 0 1"/>
+    <limit lower="-3.14159" upper="3.14159" effort="100" velocity="2"/>
+  </joint>
+</robot>
