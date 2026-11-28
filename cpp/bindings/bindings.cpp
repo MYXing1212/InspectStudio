@@ -12,6 +12,7 @@
 #include "inspect/ComputeBackend.h"
 #include "inspect/CollisionChecker.h"
 #include "inspect/ConfigLoader.h"
+#include "inspect/ConfigResolution.h"
 #include "inspect/CoverageEvaluator.h"
 #include "inspect/DetectionTarget.h"
 #include "inspect/GeometryPrimitives.h"
@@ -116,6 +117,23 @@ std::string MakeFidelityProfileJson(const std::string& fidelityText,
                                     const std::string& level) {
   return FidelityProfileJsonOf(
       MakeFidelityFromConfig(fidelityText, level, nullptr));
+}
+
+/// The namespace closed set, as the kernel has it.
+///
+/// Without this the only published copy of `kConfigScopes` is the code block in
+/// design 02 §10.4, which makes the document the authority and the code the
+/// thing nobody checks. A test could then assert "the doc lists `kinematics`"
+/// and stay green after someone deleted the entry from the array -- source and
+/// document silently forked. With the set exported, a test can require all three
+/// (kernel, document, actual keys) to agree, and no single source is allowed to
+/// certify itself.
+///
+/// Read-only: it copies the array out and cannot change it.
+std::vector<std::string> ConfigScopes() {
+  std::vector<std::string> scopes;
+  for (const char* scope : kConfigScopes) scopes.emplace_back(scope);
+  return scopes;
 }
 
 /// Aggregate config-resolution entry point: one pass, two outlets.
@@ -900,6 +918,13 @@ PYBIND11_MODULE(inspect_core, m) {
   m.def("resolve_config_warnings", &ResolveConfigWarningsDict,
         py::arg("cell_json"), py::arg("sensors_json"), py::arg("fidelity_json"),
         py::arg("level"));
+  // Read-only view of `kConfigScopes`, so the closed set has a source other than
+  // the document that describes it. Adding a namespace without registering it
+  // here (or registering one without documenting it) now fails a test instead of
+  // forking silently.
+  m.def("config_scopes", &ConfigScopes,
+        "The configuration namespaces the resolver recognises, in priority "
+        "order (longest prefix first).");
 
   py::class_<JointSpec>(m, "JointSpec")
       .def(py::init<>())

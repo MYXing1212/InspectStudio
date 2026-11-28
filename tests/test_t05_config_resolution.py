@@ -834,16 +834,50 @@ def _kinematics_fixtures(tmp_path: Path) -> Path:
 
 
 def _documented_scopes() -> set:
-    """The closed set, read out of design 02 §10.4 rather than copied here.
+    """The closed set as design 02 §10.4 publishes it.
 
-    There is no binding for `kConfigScopes`, so the only other source is the
-    document; reading it keeps the two from drifting silently.
+    Deliberately the *weaker* of the two sources: the kernel's own set is
+    available as ``core.config_scopes()``. Reading the document here is what
+    turns it from an authority into a party that can be wrong.
     """
     text = (ROOT / "docs" / "design" / "02-接口契约与配置规范.md").read_text("utf-8")
     start = text.find("kConfigScopes")
     assert start >= 0, "§10.4 的 kConfigScopes 代码块不见了"
     block = text[start:text.find("};", start)]
     return set(re.findall(r'"([a-z.]+)"', block))
+
+
+def test_the_scope_set_in_the_kernel_document_and_data_agree():
+    """Three sources, no self-certification.
+
+    The kernel exports the array (`core.config_scopes()`), design 02 §10.4
+    republishes it, and the resolver renders namespaces in its warnings. Any two
+    of them can agree while the third forks -- a deleted array entry with a stale
+    document, a new namespace with no producer, a producer under an unregistered
+    prefix. So all three are compared here, and each pair is its own assertion so
+    a failure says which source moved.
+
+    The third source is the *rendered* bracket, not a prefix of the key: the
+    whole point of the closed set is that `ScopeOfKey()` decides the bracket, so
+    re-deriving it here by splitting the key would test the test instead.
+
+    Before the binding existed this test could only compare the document with
+    itself: deleting `"kinematics"` from the array would have left it green.
+    """
+    kernel = set(core.config_scopes())
+    documented = _documented_scopes()
+    produced = {line.split("]")[0].lstrip("[")
+                for line in _resolve_configs(_sparse_configs())["config_warnings"]}
+
+    assert kernel == documented
+    assert kernel >= produced, (sorted(kernel), sorted(produced))
+    # Every scope with a producer must be one the kernel knows, and the kernel
+    # knows at least the three that the reference configuration exercises.
+    assert produced == {"sensor.area", "sensor.multiline", "tracker"}
+    # Order is part of the contract: the resolver matches longest prefix first,
+    # so `sensor.area` has to be tried before a hypothetical `sensor`.
+    order = core.config_scopes()
+    assert order.index("sensor.area") < order.index("tracker")
 
 
 def test_kinematics_fallbacks_are_currently_invisible(tmp_path):
@@ -870,7 +904,8 @@ def test_kinematics_fallbacks_are_currently_invisible(tmp_path):
                                   (str(workspace),))
     matrices = json.loads(stdout)
 
-    # (1) The namespace is declared ...
+    # (1) The namespace is declared -- in the kernel, not just in the document.
+    assert "kinematics" in core.config_scopes()
     assert "kinematics" in _documented_scopes()
 
     # (2) ... the fallbacks really happened, and really produced the defaults:
