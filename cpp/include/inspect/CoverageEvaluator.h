@@ -35,7 +35,11 @@ struct CoverageReport {
   // --- T03 diagnostic extensions -----------------------------------------
   IntVec selectedPoseIndices;              // greedy set-cover order
   PoseVec selectedPoses;                   // same order, world coordinates
-  DoubleVec perPointBestQuality;           // flattened target/sample order
+  // Best achieved measurement quality per flattened target/sample point,
+  // index-aligned with perPointCovered (both have the same length and order).
+  // perPointCovered only says whether a point was acquired; this array carries
+  // the quality that makes a coverage heat-map / post-hoc audit meaningful.
+  DoubleVec perPointBestQuality;
   std::vector<std::uint8_t> perPointCovered;
   DoubleVec perPoseGain;                   // IG at the moment of selection
   std::vector<int> sweepPhasesUsed;        // >1 only for the multi-line sensor
@@ -48,6 +52,8 @@ struct CoverageReport {
     for (double value : perTargetCoverage) targets.push_back(value);
     nlohmann::json covered = nlohmann::json::array();
     for (std::uint8_t flag : perPointCovered) covered.push_back(flag != 0U);
+    nlohmann::json quality = nlohmann::json::array();
+    for (double value : perPointBestQuality) quality.push_back(value);
     nlohmann::json gains = nlohmann::json::array();
     for (double value : perPoseGain) gains.push_back(value);
     nlohmann::json phases = nlohmann::json::array();
@@ -57,6 +63,7 @@ struct CoverageReport {
             {"uncovered_point_ids", uncoveredPointIds},
             {"selected_pose_indices", selectedPoseIndices},
             {"per_point_covered", covered},
+            {"per_point_best_quality", quality},
             {"per_pose_gain", gains},
             {"sweep_phases_used", phases},
             {"backend", backendName},

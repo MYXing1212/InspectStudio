@@ -480,15 +480,37 @@ FidelityProfile MakeFidelityFromConfig(const std::string& fidelityJsonText,
       detail::FindJsonPath(fidelity, "simulation_assumptions");
   const nlohmann::json sim = assumptions != nullptr ? *assumptions
                                                     : nlohmann::json::object();
-  profile.trackerNMin = detail::IntWithFallback(
-      sim, nlohmann::json::object(), "tracker_n_min", profile.trackerNMin,
-      &warnings, "[TrackerVisibilityChecker]");
-  profile.noncoplanarityThreshold = detail::NumberWithFallback(
-      sim, nlohmann::json::object(), "noncoplanarity_threshold_mm",
-      profile.noncoplanarityThreshold, &warnings, "[TrackerVisibilityChecker]");
-  profile.coverageTolerance = detail::NumberWithFallback(
-      sim, nlohmann::json::object(), "coverage_tolerance",
-      profile.coverageTolerance, &warnings, "[TrackerVisibilityChecker]");
+
+  // Priority is tier > simulation_assumptions > built-in default (contract
+  // §7.5: fidelity.levels.* overrides cell.json; simulation_assumptions are
+  // only a fallback for tiers that are still null). Detect "tier explicitly
+  // provided" by inspecting the key instead of relying on a numeric default,
+  // otherwise a filled tier value is silently overwritten by the fallback.
+  const nlohmann::json* tierNode = detail::FindJsonPath(*levels, level);
+  INSPECT_CHECK(tierNode != nullptr && tierNode->is_object(),
+                ErrorCode::kConfigInvalid,
+                "fidelity.json has no tier named '" + level + "'");
+  const auto tierProvides = [&](const char* key) {
+    const nlohmann::json* value = detail::FindJsonPath(*tierNode, key);
+    return value != nullptr && value->is_number();
+  };
+
+  if (!tierProvides("tracker_n_min")) {
+    profile.trackerNMin = detail::IntWithFallback(
+        sim, nlohmann::json::object(), "tracker_n_min", profile.trackerNMin,
+        &warnings, "[TrackerVisibilityChecker]");
+  }
+  if (!tierProvides("noncoplanarity_threshold")) {
+    profile.noncoplanarityThreshold = detail::NumberWithFallback(
+        sim, nlohmann::json::object(), "noncoplanarity_threshold_mm",
+        profile.noncoplanarityThreshold, &warnings,
+        "[TrackerVisibilityChecker]");
+  }
+  if (!tierProvides("coverage_tolerance")) {
+    profile.coverageTolerance = detail::NumberWithFallback(
+        sim, nlohmann::json::object(), "coverage_tolerance",
+        profile.coverageTolerance, &warnings, "[TrackerVisibilityChecker]");
+  }
   EmitWarnings(warnings);
   return profile;
 }

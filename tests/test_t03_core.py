@@ -439,3 +439,91 @@ def test_joint_limit_violation_is_rejected():
     chain = core.KinematicChain.from_simulation_config(ROBOT)
     assert chain.within_limits(np.array([0.0, 0.0, 0.0, 0.0, 0.0, 0.0])) is True
     assert chain.within_limits(np.array([10.0, 0.0, 0.0, 0.0, 0.0, 0.0])) is False
+
+
+# ---------------------------------------------------------------------------
+# 7. Fidelity tier values must override the simulation fallback
+# ---------------------------------------------------------------------------
+def fidelity_variant(tier_level: str | None = None,
+                     tier_key: str | None = None,
+                     tier_value=None,
+                     sim_key: str | None = None,
+                     sim_value=None) -> str:
+    """Returns fidelity.json text with one tier and/or one sim field mutated."""
+    config = json.loads(FIDELITY)
+    if tier_level is not None and tier_key is not None:
+        config["levels"][tier_level][tier_key] = tier_value
+    if sim_key is not None:
+        config["simulation_assumptions"][sim_key] = sim_value
+    return json.dumps(config, ensure_ascii=False)
+
+
+def resolved(text: str, level: str) -> dict:
+    return json.loads(core.make_fidelity_profile_json(text, level))
+
+
+def test_tier_tracker_n_min_overrides_simulation_fallback():
+    # Explicit tier value wins over a different simulation fallback.
+    assert resolved(fidelity_variant("mid", "tracker_n_min", 6,
+                                     "tracker_n_min", 4), "mid")[
+        "tracker_n_min"] == 6
+    # And it wins even when the simulation fallback is larger.
+    assert resolved(fidelity_variant("mid", "tracker_n_min", 6,
+                                     "tracker_n_min", 99), "mid")[
+        "tracker_n_min"] == 6
+
+
+def test_null_tier_tracker_n_min_is_backfilled_from_simulation():
+    assert resolved(fidelity_variant("mid", "tracker_n_min", None,
+                                     "tracker_n_min", 4), "mid")[
+        "tracker_n_min"] == 4
+
+
+def test_tiers_do_not_leak_into_each_other():
+    text = fidelity_variant("high", "tracker_n_min", 7, "tracker_n_min", 4)
+    assert resolved(text, "high")["tracker_n_min"] == 7
+    # mid is still null in the same document -> simulation fallback applies.
+    assert resolved(text, "mid")["tracker_n_min"] == 4
+    assert resolved(text, "low")["tracker_n_min"] == 4
+
+
+def test_all_tiers_noncoplanarity_threshold_override_fallback():
+    for tier in ("low", "mid", "high"):
+        text = fidelity_variant(tier, "noncoplanarity_threshold", 5.0,
+                                "noncoplanarity_threshold_mm", 1.0)
+        assert resolved(text, tier)["noncoplanarity_threshold"] == pytest.approx(5.0)
+    # null tier still backfilled from simulation_assumptions.
+    text = fidelity_variant("mid", "noncoplanarity_threshold", None,
+                            "noncoplanarity_threshold_mm", 2.5)
+    assert resolved(text, "mid")["noncoplanarity_threshold"] == pytest.approx(2.5)
+
+
+def test_empty_tier_field_is_really_null_and_uses_simulation_value():
+    payload = resolved(FIDELITY, "mid")
+    assert payload["tracker_n_min"] == 4      # simulation_assumptions value
+    assert payload["noncoplanarity_threshold"] == pytest.approx(1.0)
+
+
+# ---------------------------------------------------------------------------
+# 8. Serialised coverage must carry per-point quality (not just booleans)
+# ---------------------------------------------------------------------------
+def test_coverage_report_json_includes_per_point_best_quality():
+    report = core.AreaCoverageEvaluator().evaluate(
+        [plane_target(z_mm=0.0)], [looking_down(490.0)],
+        core.make_area_sensor(SENSORS), core.Scene(), fidelity_profile())
+    payload = json.loads(report.to_json())
+
+    assert "per_point_best_quality" in payload
+    assert len(payload["per_point_best_quality"]) == len(payload["per_point_covered"])
+    assert len(payload["per_point_best_quality"]) == len(
+        list(report.per_point_best_quality))
+    assert payload["per_point_best_quality"] == pytest.approx(
+        list(report.per_point_best_quality))
+    assert any(value > 0.0 for value in payload["per_point_best_quality"])
+
+
+def test_empty_coverage_report_json_has_aligned_quality_array():
+    payload = json.loads(core.CoverageReport().to_json())
+    assert "per_point_best_quality" in payload
+    assert payload["per_point_best_quality"] == []
+    assert len(payload["per_point_best_quality"]) == len(payload["per_point_covered"])
