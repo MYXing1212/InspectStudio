@@ -747,10 +747,26 @@ def build_scenario(
 
     # Provenance is two ledgers in one dictionary, never one sum. The kernel
     # resolves every configuration field and tags its rows "cpp"; the two scene
-    # assumptions above are this module's own and are tagged "python". The
-    # config warnings describe exactly the "cpp" rows, so a caller comparing the
-    # two must filter by origin rather than by count -- adding them together
-    # would compare two different things.
+    # assumptions above are this module's own and are tagged "python".
+    #
+    # Only `value_sources` is taken; `config_warnings` -- the other outlet of the
+    # same parse -- is deliberately dropped. The warning list is the subset of
+    # rows whose `source` is `builtin_default`, rendered as sentences, and §7 of
+    # the report already prints every row with its `source`. Keeping both would
+    # give "which fields fell back" two sources that can only drift apart.
+    #
+    # "Deliberately dropped" is a checkable claim, not an opinion: the criterion
+    # is the set equality
+    #     extract_paths(config_warnings) == {k for k, v in value_sources.items()
+    #                                        if v["source"] == "builtin_default"}
+    # asserted in tests/test_t05_config_resolution.py on a fully-sparse config
+    # (38 == 38) and on the shipped one (empty == empty). As long as that holds,
+    # the half that is dropped carries no independent information.
+    #
+    # Filter by `source`, not by `origin`. The two columns are orthogonal -- the
+    # shipped configuration has 52 `origin == "cpp"` rows and zero warnings -- so
+    # an `origin` comparison would only be accidentally right on a config where
+    # nothing was filled in.
     value_sources: Dict[str, Dict[str, Any]] = dict(
         [
             _python_source("ball_cage", marker_source),

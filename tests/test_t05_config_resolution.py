@@ -100,6 +100,13 @@ def _real_configs() -> dict:
     }
 
 
+def _resolve_configs(configs: dict, level: str = "mid") -> dict:
+    """One config-resolution pass over a ``{"cell"/"sensors"/"fidelity"}`` dict."""
+    return core.resolve_config_warnings(
+        configs["cell"], configs["sensors"], configs["fidelity"], level
+    )
+
+
 def extract_paths(warnings) -> set:
     """Recovers the namespaced field key from each rendered warning.
 
@@ -117,36 +124,45 @@ def extract_paths(warnings) -> set:
     return paths
 
 
+def fallback_keys(sources: dict) -> set:
+    """The keys a warning line can come from: the value came from nowhere.
+
+    ``source`` is the right column, not ``origin``. The two are orthogonal: the
+    complete configuration has 52 rows with ``origin == "cpp"`` and *zero*
+    warnings, so an ``origin``-based criterion is only accidentally true on a
+    fixture where every field fell back -- it would go red on any other config.
+    """
+    return {key for key, row in sources.items()
+            if row["source"] == "builtin_default"}
+
+
 #: Probe run in a subprocess so ``std::cerr`` reaches a real file descriptor.
 #:
-#: ``mode == "before"`` reproduces the old CLI shape: the profile is built and
-#: the checker is then handed the level text, which makes it resolve the same
+#: ``mode == "before"`` reproduces the old CLI *call graph*: the profile is built
+#: and the checker is then handed the level text, which makes it resolve the same
 #: fidelity fields again. ``mode == "after"`` is the new shape: the profile is
-#: built once and handed over.
+#: built once and handed over. The two are not "old code vs new code" -- there is
+#: one binary here -- they differ only in which entry point is called.
+#:
+#: The configuration texts arrive as files so this probe does not need a third
+#: copy of the sparse fixture.
 _PROBE = r"""
 import json
 import sys
 
 import inspect_core as core
 
-root, mode = sys.argv[1], sys.argv[2]
+workspace, mode = sys.argv[1], sys.argv[2]
 
-sensors = json.loads(open(root + "/configs/sensors.json", encoding="utf-8").read())
-sensors["sensors"] = {"area_structured_light": {}, "multi_line_structured_light": {}}
-sensors.pop("simulation_assumptions", None)
 
-fidelity = json.loads(open(root + "/configs/fidelity.json", encoding="utf-8").read())
-for tier in ("low", "mid", "high"):
-    for key in ("tracker_n_min", "noncoplanarity_threshold", "coverage_tolerance"):
-        fidelity["levels"][tier][key] = None
-fidelity.pop("simulation_assumptions", None)
+def read(name):
+    with open(workspace + "/" + name + ".json", encoding="utf-8") as handle:
+        return handle.read()
 
-cell = json.loads(open(root + "/configs/cell.json", encoding="utf-8").read())
-cell["simulation_assumptions"] = {}
 
-sensors_text = json.dumps(sensors)
-fidelity_text = json.dumps(fidelity)
-cell_text = json.dumps(cell)
+sensors_text = read("sensors")
+fidelity_text = read("fidelity")
+cell_text = read("cell")
 
 print("@@fidelity", file=sys.stderr, flush=True)
 payload = json.loads(core.make_fidelity_profile_json(fidelity_text, "mid"))
@@ -178,22 +194,43 @@ print("@@end", file=sys.stderr, flush=True)
 """
 
 
-def probe(tmp_path: Path, mode: str) -> tuple:
-    """Runs the probe, returns ``(total, {scope: count}, raw_lines)``."""
-    log = tmp_path / f"stderr_{mode}.txt"
+def run_fd2_probe(tmp_path: Path, name: str, source: str,
+                  args: tuple = ()) -> tuple:
+    """Runs ``source`` in a subprocess with file descriptor 2 on a real file.
+
+    Returns ``(stderr_lines, stdout_text)``. Two processes are needed for some
+    checks, so the redirection lives here rather than inside ``probe()``.
+    """
+    log = tmp_path / f"stderr_{name}.txt"
     with open(log, "wb") as handle:
         completed = subprocess.run(
-            [sys.executable, "-", str(ROOT), mode],
-            input=_PROBE,
+            [sys.executable, "-", *args],
+            input=source,
             text=True,
-            stdout=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
             stderr=handle,
             cwd=str(ROOT),
             timeout=300.0,
         )
     assert completed.returncode == 0, log.read_text("utf-8", errors="replace")
+    return log.read_text("utf-8", errors="replace").splitlines(), completed.stdout
 
-    lines = log.read_text("utf-8", errors="replace").splitlines()
+
+def write_sparse_configs(tmp_path: Path) -> Path:
+    """Drops the sparse fixture next to the probe so it can read the texts."""
+    workspace = tmp_path / "probe_configs"
+    workspace.mkdir(exist_ok=True)
+    for name, text in _sparse_configs().items():
+        (workspace / f"{name}.json").write_text(text, encoding="utf-8")
+    return workspace
+
+
+def probe(tmp_path: Path, mode: str) -> tuple:
+    """Runs the probe, returns ``(total, {scope: count}, raw_lines)``."""
+    workspace = write_sparse_configs(tmp_path)
+    lines, _stdout = run_fd2_probe(tmp_path, mode, _PROBE,
+                                   (str(workspace), mode))
+
     counts: dict = {}
     scope = None
     for line in lines:
@@ -212,13 +249,12 @@ def probe(tmp_path: Path, mode: str) -> tuple:
 # 1. One pass, two outlets, the same field identities
 # ---------------------------------------------------------------------------
 def test_the_two_outlets_describe_the_same_fields():
-    """``config_warnings`` and the ``cpp`` rows of ``value_sources`` agree.
+    """``config_warnings`` and the ``builtin_default`` rows of ``value_sources``.
 
-    On the sparse fixture every field falls back, so the two outlets must
-    describe exactly the same set of keys. Set equality rather than equal counts
-    on purpose: equal counts is blind to a swap -- dropping one field and adding
-    another keeps the total at 38 while silently deleting a device's provenance,
-    which is the failure this whole change exists to prevent.
+    Set equality rather than equal counts on purpose: equal counts is blind to a
+    swap -- dropping one field and adding another keeps the total at 38 while
+    silently deleting a device's provenance, which is the failure this whole
+    change exists to prevent.
     """
     configs = _sparse_configs()
     resolved = core.resolve_config_warnings(
@@ -228,16 +264,10 @@ def test_the_two_outlets_describe_the_same_fields():
     sources = resolved["value_sources"]
 
     assert len(warnings) == 38
-    # Every row here was defaulted, so "the cpp rows" and "the fallbacks" are the
-    # same set; on a complete config only the latter form is non-empty.
-    assert extract_paths(warnings) == {
-        key for key, row in sources.items() if row["origin"] == "cpp"
-    }
-    assert extract_paths(warnings) == {
-        key
-        for key, row in sources.items()
-        if row["origin"] == "cpp" and row["source"] == "builtin_default"
-    }
+    assert extract_paths(warnings) == fallback_keys(sources)
+    # On this fixture every field fell back, so the criterion collapses to "all
+    # of them". Stated so a reader can see the whole row set is involved.
+    assert fallback_keys(sources) == set(sources)
     assert {row["source"] for row in sources.values()} == {"builtin_default"}
 
 
@@ -258,21 +288,24 @@ def test_every_row_says_which_side_produced_it():
 def test_a_complete_configuration_keeps_the_outlets_consistent():
     """The same invariant on a config where nothing fell back.
 
-    Zero warnings must still match "no cpp row is a builtin_default". Stating it
-    on both fixtures is what makes the invariant a property of the code rather
-    than of one fixture's accident.
+    Zero warnings must equal "no row is a builtin_default". Stating it on both
+    fixtures is what makes the invariant a property of the code rather than of
+    one fixture's accident: an ``origin``-based criterion passes here only if it
+    is also written as "and source == builtin_default", and then it is no longer
+    an ``origin`` criterion at all.
     """
     configs = _real_configs()
     resolved = core.resolve_config_warnings(
         configs["cell"], configs["sensors"], configs["fidelity"], "mid"
     )
     assert resolved["config_warnings"] == []
-    assert extract_paths(resolved["config_warnings"]) == set()
-    assert [
-        key
-        for key, row in resolved["value_sources"].items()
-        if row["origin"] == "cpp" and row["source"] == "builtin_default"
-    ] == []
+    assert extract_paths(resolved["config_warnings"]) == fallback_keys(
+        resolved["value_sources"]
+    ) == set()
+    # The 52 rows are all cpp and all accounted for by the config -- which is
+    # exactly why `origin` cannot be the criterion.
+    assert {row["origin"] for row in resolved["value_sources"].values()} == {"cpp"}
+    assert len(resolved["value_sources"]) == 52
 
 
 def test_every_warning_names_its_device_with_exactly_one_bracket():
@@ -386,11 +419,20 @@ def test_a_rejected_quaternion_is_still_reported_as_a_default():
 # 3. The CLI path resolves the fidelity fields once
 # ---------------------------------------------------------------------------
 def test_the_cli_path_resolves_fidelity_once_instead_of_twice(tmp_path):
-    """41 -> 38: the three re-resolved fidelity fields are the whole delta.
+    """41 vs 38: one process, and the three re-resolved fields are the delta.
+
+    **Read the two numbers as a single-process account.** Both runs here are one
+    process; the legacy entry points each keep their own log and still print one
+    line per resolved field, so a four-subprocess probe sees 41 either way -- the
+    cross-outlet dedup is simply not observable from outside. Quoting "41 -> 38"
+    without that qualifier reads as "three warnings disappeared", which is not
+    what happened: before the fix the report had **zero** configuration warnings
+    because all 41 lines died on fd 2.
 
     Measured through file descriptor 2 of a real process, because that is where
-    ``std::cerr`` goes. The "before" shape is the old CLI: build the profile, then
-    hand the checker the level text. The "after" shape hands over the profile.
+    ``std::cerr`` goes. The "before" shape is "if ``cli.py`` still handed the
+    checker the level text" -- there is one binary here, so this is a call-graph
+    counterfactual, not an old commit.
     """
     before_total, before_counts, before_lines = probe(tmp_path, "before")
     after_total, after_counts, after_lines = probe(tmp_path, "after")
@@ -667,3 +709,58 @@ def test_a_row_carries_a_value_exactly_when_it_describes_a_scalar():
     from inspect_studio.scenario import build_scenario
 
     _assert_row_shape(build_scenario(load_config()).value_sources)
+
+
+# ---------------------------------------------------------------------------
+# 7. The two outlets of ONE parse cannot disagree -- checked on the stderr side
+# ---------------------------------------------------------------------------
+#: Only the tracker channel, in one process: the level-taking checker entry point
+#: resolves the fidelity fields and the checker fields through a single log and
+#: renders all of them to fd 2. That is the only legacy entry whose field set is a
+#: subset of what `resolve_config_warnings` records, which is what makes the
+#: comparison below an equality and not an inequality.
+_TRACKER_PROBE = r"""
+import sys
+
+import inspect_core as core
+
+workspace = sys.argv[1]
+
+
+def read(name):
+    with open(workspace + "/" + name + ".json", encoding="utf-8") as handle:
+        return handle.read()
+
+
+core.make_tracker_visibility_checker(read("cell"), read("fidelity"), "mid", "cpu")
+"""
+
+
+def test_the_stderr_outlet_and_the_structured_outlet_cannot_diverge(tmp_path):
+    """One parse, two renderings: the lines and the rows must be the same fields.
+
+    `Warnings()` filters the log's records down to the built-in defaults and
+    `ValueSourcesJson()` exports all of them, so "they cannot drift" is only true
+    while both read the same vector. Asserted as a set equality plus a count
+    equality, because either alone is blind to the interesting failures: equal
+    counts survive a swap, and a set that is built by parsing the text cannot
+    notice a field that was rendered twice as one line.
+    """
+    workspace = write_sparse_configs(tmp_path)
+    lines, _stdout = run_fd2_probe(tmp_path, "tracker_only", _TRACKER_PROBE,
+                                   (str(workspace),))
+    rendered = [line for line in lines if WARNING_LINE_RE.match(line)]
+    on_stderr = extract_paths(rendered)
+
+    configs = _sparse_configs()
+    sources = core.resolve_config_warnings(
+        configs["cell"], configs["sensors"], configs["fidelity"], "mid"
+    )["value_sources"]
+    tracker_rows = {key for key in fallback_keys(sources)
+                    if key.startswith("tracker.")}
+
+    assert on_stderr == tracker_rows
+    assert len(rendered) == len(tracker_rows)
+
+
+# ---------------------------------------------------------------------------
