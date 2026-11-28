@@ -13,6 +13,7 @@ import math
 import re
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 import inspect_core as core
@@ -348,3 +349,137 @@ def test_build_scene_assembles_workpiece_dimensions_and_cameras():
     assert scene["robot"]["dof"] == 6
     assert len(scene["cameras"]) == 2
     assert len(scene["axes"]) == 0
+
+
+# ---------------------------------------------------------------------------
+# N. Pose numpy bridge (T02 binding gap, closed with T04-2a)
+#
+# `Pose::to_isometry()` used to return Eigen::Isometry3d and `Pose::orientation`
+# an Eigen::Quaterniond. Neither has a pybind11 type caster, so both raised
+# `TypeError: Unregistered type` from Python; T03 only ever read `pose.position`
+# and never hit it. The bridge now returns plain numpy arrays, which also makes
+# the quaternion ORDER explicit: w-first [w, x, y, z], not Eigen's [x, y, z, w].
+# ---------------------------------------------------------------------------
+def _rotation_z_deg(degrees: float) -> np.ndarray:
+    radians = math.radians(degrees)
+    cosine, sine = math.cos(radians), math.sin(radians)
+    return np.array([[cosine, -sine, 0.0], [sine, cosine, 0.0], [0.0, 0.0, 1.0]])
+
+
+def _rotation_x_deg(degrees: float) -> np.ndarray:
+    radians = math.radians(degrees)
+    cosine, sine = math.cos(radians), math.sin(radians)
+    return np.array([[1.0, 0.0, 0.0], [0.0, cosine, -sine], [0.0, sine, cosine]])
+
+
+def _transform(rotation: np.ndarray, translation) -> np.ndarray:
+    matrix = np.eye(4)
+    matrix[:3, :3] = rotation
+    matrix[:3, 3] = np.asarray(translation, dtype=float)
+    return matrix
+
+
+def _quaternion_to_matrix(quaternion) -> np.ndarray:
+    """w-first [w, x, y, z] -> 3x3 rotation matrix (independent formula)."""
+    w, x, y, z = (float(value) for value in quaternion)
+    return np.array([
+        [1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y - z * w), 2.0 * (x * z + y * w)],
+        [2.0 * (x * y + z * w), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z - x * w)],
+        [2.0 * (x * z - y * w), 2.0 * (y * z + x * w), 1.0 - 2.0 * (x * x + y * y)],
+    ])
+
+
+def test_pose_to_isometry_matches_pose_matrix_exactly():
+    pose = core.pose_from_matrix(_transform(_rotation_z_deg(90.0), [10.0, -20.0, 30.0]))
+
+    frame = np.array(pose.to_isometry(), dtype=float)
+    helper = np.array(core.pose_matrix(pose), dtype=float)
+
+    assert frame.shape == (4, 4)
+    # Both go through Pose::ToIsometry().matrix(), so this is exact, not approx.
+    assert np.array_equal(frame, helper)
+
+
+def test_pose_orientation_is_a_wfirst_four_vector():
+    # 90 deg about Z: w = cos(45 deg) = 0.7071, z = sin(45 deg) = 0.7071,
+    # x = y = 0. In Eigen's internal xyzw order the array would start with 0.
+    pose = core.Pose()
+    pose.orientation = [math.sqrt(0.5), 0.0, 0.0, math.sqrt(0.5)]
+
+    quaternion = np.array(pose.orientation, dtype=float)
+    assert quaternion.shape == (4,)
+    assert quaternion[0] == pytest.approx(math.sqrt(0.5), abs=1e-15)  # w
+    assert quaternion[1] == pytest.approx(0.0, abs=1e-15)             # x
+    assert quaternion[2] == pytest.approx(0.0, abs=1e-15)             # y
+    assert quaternion[3] == pytest.approx(math.sqrt(0.5), abs=1e-15)  # z
+
+    # The four scalars must reproduce rotation_matrix through an independent formula.
+    rebuilt = _quaternion_to_matrix(quaternion)
+    stored = np.array(pose.rotation_matrix, dtype=float)
+    assert stored.shape == (3, 3)
+    assert np.allclose(rebuilt, stored, atol=1e-12)
+
+
+def test_pose_orientation_order_cannot_be_confused_with_xyzw():
+    # 90 deg about X: w-first = [0.7071, 0.7071, 0, 0];
+    # the (wrong) xyzw buffer would be [0.7071, 0, 0, 0.7071].
+    # Only one of the two can satisfy both assertions below.
+    pose = core.Pose()
+    pose.orientation = [math.sqrt(0.5), math.sqrt(0.5), 0.0, 0.0]
+
+    quaternion = np.array(pose.orientation, dtype=float)
+    assert quaternion[1] == pytest.approx(math.sqrt(0.5), abs=1e-15)  # x == 0.7071
+    assert quaternion[3] == pytest.approx(0.0, abs=1e-15)             # z == 0
+
+    # Rx(90 deg) == [[1,0,0],[0,0,-1],[0,1,0]]
+    expected = np.array([[1.0, 0.0, 0.0], [0.0, 0.0, -1.0], [0.0, 1.0, 0.0]])
+    assert np.allclose(np.array(pose.rotation_matrix, dtype=float), expected,
+                       atol=1e-12)
+
+
+def test_pose_rotation_matrix_is_orthonormal():
+    for degrees in (0.0, 30.0, 90.0, 135.0, -75.0):
+        pose = core.pose_from_matrix(_transform(_rotation_x_deg(degrees), [0.0, 0.0, 0.0]))
+        matrix = np.array(pose.rotation_matrix, dtype=float)
+        assert matrix.shape == (3, 3)
+        assert np.allclose(matrix @ matrix.T, np.eye(3), atol=1e-12)
+        assert np.linalg.det(matrix) == pytest.approx(1.0, abs=1e-12)
+
+
+def test_pose_round_trip_through_matrix_preserves_position_and_orientation():
+    original = core.pose_from_matrix(
+        _transform(_rotation_z_deg(35.0) @ _rotation_x_deg(-20.0),
+                   [123.4, -56.7, 890.1]))
+
+    restored = core.pose_from_matrix(original.to_isometry())
+    assert np.array_equal(np.array(restored.position, dtype=float),
+                          np.array(original.position, dtype=float))
+    assert np.allclose(np.array(restored.rotation_matrix, dtype=float),
+                       np.array(original.rotation_matrix, dtype=float), atol=1e-12)
+
+    # The static bridge does the same job as the module-level helper.
+    via_static = core.Pose.from_isometry(original.to_isometry())
+    assert np.array_equal(np.array(via_static.position, dtype=float),
+                          np.array(original.position, dtype=float))
+    assert np.allclose(np.array(via_static.rotation_matrix, dtype=float),
+                       np.array(original.rotation_matrix, dtype=float), atol=1e-12)
+
+    # 180 deg about Z: w == 0 is a legitimate rotation and must survive.
+    half_turn = core.pose_from_matrix(_transform(_rotation_z_deg(180.0), [0.0, 0.0, 0.0]))
+    quaternion = np.array(half_turn.orientation, dtype=float)
+    assert quaternion[0] == pytest.approx(0.0, abs=1e-12)
+    assert abs(quaternion[3]) == pytest.approx(1.0, abs=1e-12)
+
+
+def test_pose_orientation_normalises_and_rejects_degenerate_input():
+    pose = core.Pose()
+    pose.orientation = [2.0, 0.0, 0.0, 0.0]  # already a valid rotation, not unit
+    assert np.array(pose.orientation, dtype=float)[0] == pytest.approx(1.0, abs=1e-15)
+
+    with pytest.raises(core.InspectRuntimeError) as exc_info:
+        pose.orientation = [0.0, 0.0, 0.0, 0.0]
+    assert _error_code(exc_info) == "CONFIG_INVALID"
+
+    with pytest.raises(core.InspectRuntimeError) as exc_info:
+        pose.orientation = [float("nan"), 0.0, 0.0, 1.0]
+    assert _error_code(exc_info) == "CONFIG_INVALID"

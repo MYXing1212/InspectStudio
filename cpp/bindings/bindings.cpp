@@ -103,6 +103,50 @@ Eigen::Matrix4d PoseMatrix4(const Pose& pose) {
   return pose.ToIsometry().matrix();
 }
 
+/// Quaternion bridge in **w-first** order [w, x, y, z].
+///
+/// Eigen stores the coefficients as [x, y, z, w] (Quaterniond::coeffs()), so
+/// returning that buffer directly would silently give Python an xyzw tuple that
+/// looks plausible but has the scalar in the wrong slot. The reordering is the
+/// whole point of this helper; `tests/test_t02_contract.py` pins it with a
+/// 90-degree-about-Z case (w == z == 0.7071, x == y == 0) and a
+/// 90-degree-about-X case (w == x == 0.7071, z == 0) which cannot both pass if
+/// the order is wrong.
+Eigen::Vector4d PoseOrientationWxyz(const Pose& pose) {
+  const Quat& orientation = pose.orientation;
+  return Eigen::Vector4d(orientation.w(), orientation.x(), orientation.y(),
+                         orientation.z());
+}
+
+/// Accepts [w, x, y, z] and normalises it. A degenerate or non-finite
+/// quaternion is rejected instead of producing a non-rotation matrix later.
+void SetPoseOrientationWxyz(Pose& pose, const Eigen::Vector4d& value) {
+  if (!value.allFinite()) {
+    throw InspectError(ErrorCode::kConfigInvalid,
+                       "Pose.orientation must be finite",
+                       nlohmann::json{{"field", "pose.orientation"},
+                                      {"value", {value[0], value[1], value[2],
+                                                 value[3]}}});
+  }
+  const double norm = value.norm();
+  if (!(norm > 0.0)) {
+    throw InspectError(ErrorCode::kConfigInvalid,
+                       "Pose.orientation must have a non-zero norm",
+                       nlohmann::json{{"field", "pose.orientation"},
+                                      {"value", {value[0], value[1], value[2],
+                                                 value[3]}}});
+  }
+  Quat orientation(value[0] / norm, value[1] / norm, value[2] / norm,
+                   value[3] / norm);
+  pose.orientation = orientation;
+}
+
+Eigen::Matrix3d PoseRotationMatrix(const Pose& pose) {
+  Quat orientation = pose.orientation;
+  orientation.normalize();
+  return orientation.toRotationMatrix();
+}
+
 /// Reject values such as ComputeKernel(999) at the language boundary.
 /// pybind11 casts numeric values into enum classes without checking whether
 /// they correspond to a declared enumerator; passing one through would
@@ -229,9 +273,21 @@ PYBIND11_MODULE(inspect_core, m) {
   py::class_<Pose>(m, "Pose")
       .def(py::init<>())
       .def_readwrite("position", &Pose::position)
-      .def_readwrite("orientation", &Pose::orientation)
-      .def("to_isometry", &Pose::ToIsometry)
-      .def_static("from_isometry", &Pose::FromIsometry)
+      // Quaternion as a 4-element array, **w-first** [w, x, y, z]. Eigen's
+      // internal order is [x, y, z, w]; the binding reorders deliberately so the
+      // scalar can never land in the wrong slot (contract §1.3: qw last in JSON,
+      // w-first in the numpy bridge).
+      .def_property("orientation", &PoseOrientationWxyz, &SetPoseOrientationWxyz,
+                    "Rotation quaternion as a 4-element float64 array in w-first "
+                    "order [w, x, y, z] (NOT Eigen's [x, y, z, w]). Assigning "
+                    "normalises the value; a zero or non-finite quaternion is "
+                    "rejected with CONFIG_INVALID.")
+      .def_property_readonly("rotation_matrix", &PoseRotationMatrix,
+                             "3x3 float64 rotation matrix.")
+      .def("to_isometry", &PoseMatrix4,
+           "4x4 float64 homogeneous transform (same values as pose_matrix()).")
+      .def_static("from_isometry", &PoseFromMatrix4, py::arg("matrix4x4"),
+                  "Builds a Pose from a 4x4 homogeneous transform.")
       .def("is_finite", &Pose::IsFinite);
 
   py::enum_<Level>(m, "FidelityLevel")
