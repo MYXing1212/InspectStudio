@@ -135,6 +135,13 @@ def test_the_empty_scene_paid_the_full_price_for_nothing():
     tell them apart (they are equal), so the ONLY place E8 could be caught is the
     verdict text. A cheap empty-scene run would have been a hint, but a hint is
     not a guarantee -- and here there is not even a hint.
+
+    DO NOT treat 35 as a universal constant. The query count grows with the number
+    of stations, not with the number of triangles: the same E8 defect measured on
+    a single-station fixture gives `cqc=1`, on this three-station/two-segment one
+    35, and on a two-station detour fixture 71. What is constant is the RELATION
+    (empty scene == golden scene, per-scenario), which is why it is asserted that
+    way here.
     """
     empty = core.Scene()
     report = golden_scene()[3]

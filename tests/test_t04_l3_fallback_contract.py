@@ -33,11 +33,17 @@ So the verdict has three shapes, and the tests cover all three:
                                  the goal is free, the search simply ran out
                                  (half 63 with a 15x smaller step)
 
-`rrt_path_rejected` is the fourth label and belongs to "a path was produced but
-terminal validation refused it"; with the shipped predicate contract all three
-collision tiers agree on `collided`, so no scenario reaches it today. The label
-and the counter invariant that guards it are pinned anyway, so a future
-divergence is reported as a rejection instead of as an exhaustion.
+The ladder is now THREE-way (`rrt_path_rejected` no longer has a diagnostics
+form -- the same string used to mean "this segment failed" in `diagnostics` and
+"this segment was rescued, but the contract was violated on the way" in
+`warnings`, so the diagnostics side folded into `rrt_search_returned_early` and
+`rrt_path_rejected` exists only in `warnings`):
+
+    endpoint infeasible            rrt_goal_in_collision / rrt_start_in_collision
+    budget consumed                rrt_exhausted
+    returned without consuming     rrt_search_returned_early  (unreachable: a
+                                   fail-closed rung, see the proof at the
+                                   `iterations <= 0` break in Planner.cpp)
 """
 
 from __future__ import annotations
@@ -80,13 +86,18 @@ MIN_DISTANCE_RE = re.compile(r"min_distance_mm=(-?\d+\.\d+|-?inf)")
 BRANCHES_TRIED_RE = re.compile(r"branches_tried=(\d+)")
 
 #: The mutual-exclusion vocabulary of failed-segment main causes (E2/rule 12).
+#:
+#: Three members, not four: `rrt_path_rejected` was folded into
+#: `rrt_search_returned_early` because the same string used to mean "this segment
+#: failed" (in `diagnostics`) and "this segment was rescued, but the contract was
+#: violated on the way" (in `warnings`). It now exists only in `warnings`.
 MAIN_CAUSE_RE = re.compile(
-    r"^(rrt_(?:goal_in_collision|start_in_collision|exhausted|path_rejected|"
-    r"search_stalled))@seg=")
+    r"^(rrt_(?:goal_in_collision|start_in_collision|exhausted|"
+    r"search_returned_early))@seg=")
 EXHAUSTED_RE = re.compile(
     r"rrt_exhausted@seg=(\d+) iterations=(\d+) budget=(\d+)")
-STALLED_RE = re.compile(
-    r"rrt_search_stalled@seg=(\d+) iterations=(\d+) budget=(\d+)")
+RETURNED_EARLY_RE = re.compile(
+    r"rrt_search_returned_early@seg=(\d+) iterations=(\d+) budget=(\d+)")
 
 #: A step size small enough that the enclosure detour at `half = 63` no longer
 #: fits into the iteration budget: the honest "budget really ran out" case.
@@ -489,59 +500,89 @@ def test_rrt_exhausted_implies_the_budget_was_really_consumed():
                 f"{iterations} of {labelled_budget} iterations -- the label is "
                 f"lying about what exhausted means")
             checked += 1
-        # The converse: a segment may not report exhaustion-shaped numbers
-        # without the label. `rrt_search_stalled` carries the same two fields and
-        # must NOT satisfy them.
-        for match in STALLED_RE.finditer(text):
-            _, iterations, stalled_budget = (int(g) for g in match.groups())
-            assert iterations < stalled_budget, (
-                f"{name}: a stalled segment reports iterations == budget; that "
-                f"is exhaustion, not a stall")
+        # The converse: exhaustion-shaped numbers may not appear without the
+        # label. `rrt_search_returned_early` publishes the same two fields, and its
+        # only entry point is `iterations <= 0`, so the value there must be 0 --
+        # strictly stronger than "less than the budget", and it catches a wrong
+        # label at the point it is written instead of at the verdict.
+        for match in RETURNED_EARLY_RE.finditer(text):
+            segment_index, iterations, labelled = (int(g)
+                                                   for g in match.groups())
+            assert labelled == budget, (
+                f"{name}: seg {segment_index} labels budget={labelled} but the "
+                f"setting is {budget}")
+            assert iterations == 0, (
+                f"{name}: seg {segment_index} says rrt_search_returned_early with "
+                f"iterations={iterations}; a return that consumed nothing is the "
+                f"only state that can reach this label")
     assert checked >= 1, "no scenario exercised exhaustion; the invariant is vacuous"
 
 
 def test_rrt_segments_counts_only_successful_replacements():
-    """Design 03 §3 rule 10: `rrtSegments` is the evidence the fallback ran."""
-    # E1's "produced > replaced must be labelled" assertion is conditional, and on
-    # the shipped predicate contract the two counters are equal in every scenario
-    # -- so without this counter the whole branch would be dead code that reads
-    # like coverage (same self-declaration as the exhaustion test).
-    checked = 0
-    for name, planner, scene, poses, target in _scenarios():
+    """Design 03 §3 rule 10: `rrtSegments` is the evidence the fallback ran.
+
+    The E1 identity is asserted here as an IDENTITY, not as a conditional guard.
+    For an axis-free segment `produced == replaced` is a theorem, not an
+    observation:
+
+      * every edge that ends up in the path is checked when it is built --
+        `edgeFree(zNear, zNew)` for an extension, `edgeFree(initial, zTarget)`
+        before the connect-tolerance early return, and the final bridge
+        `edgeFree(treeB[indexB], treeA[indexA])`;
+      * `ValidateJointPath` re-checks the same edges through the SAME
+        `StraightLineCollisionFree`, whose step count `ceil(span / step)` does not
+        depend on the mode, and the mode only reaches
+        `QueryConfiguration(...).collided` -- so the three tiers agree and a
+        second look cannot disagree with the first;
+      * the joint-only path has no numerical round trip at all: the nodes are bare
+        `VecXd`, `toJoint(rrtPath)` only strips `.q`.
+
+    With an external axis enabled the last point stops holding:
+    `PlanRrtConnectExtended` stores normalised `z = x / step` and restores with
+    `fromZ`, where `x / step * step` is not bit-exact for a non-power-of-two step.
+    The endpoints are overwritten with the caller's own configs, so the two edges
+    touching them can differ by 1 ulp between "checked" and "re-validated" -- which
+    is the one theoretical channel for a rejection, and it exists only here. So the
+    axis case asserts the weaker `produced >= replaced`.
+
+    A red here does NOT mean "an E1 label is missing". It means rule 9 is broken or
+    the 1 ulp endpoint rewrite has surfaced -- the second is a real finding, not a
+    flake. Neither is fixed by relaxing this assertion.
+    """
+    axis_free_scenarios = 0
+    axis_scenarios = 0
+    scenarios = _scenarios()
+    for name, planner, scene, poses, target in scenarios:
         trajectory = planner.plan([target], poses, scene,
                                   core.RuleBasedPolicy())
         timing = planner.last_timing()
         inserted = transitions(trajectory)
-        labelled = diagnostics_text(trajectory) + " " + " ".join(
-            trajectory.warnings)
         if inserted:
             assert timing["rrt_segments"] >= 1, name
         else:
             assert timing["rrt_segments"] == 0, (
                 f"{name}: rrt_segments={timing['rrt_segments']} but the "
                 f"trajectory contains no transition waypoint")
-        # E1: produced paths are never fewer than replacements, and every path
-        # that was produced without replacing a segment must be labelled --
-        # `diagnostics` when the segment failed, `warnings` when a later attempt
-        # rescued it. Silently dropping the fact is what this forbids.
-        assert timing["rrt_paths_produced"] >= timing["rrt_segments"], name
-        if timing["rrt_paths_produced"] > timing["rrt_segments"]:
-            checked += 1
-            assert "rrt_path_rejected" in labelled, (
-                f"{name}: {timing['rrt_paths_produced']} paths produced but "
-                f"only {timing['rrt_segments']} replaced and nothing was "
-                f"labelled rrt_path_rejected (neither in diagnostics nor in "
-                f"warnings)")
-    # The counter is the record: no scenario reaches "produced > replaced" today,
-    # because all three collision tiers agree on `collided`. The branch above is
-    # therefore a GUARD, not a covered behaviour -- and this line says so out
-    # loud, so nobody mistakes it for coverage. If it ever fires, the invariant
-    # stopped being vacuous for a real reason (a tier disagreement); the correct
-    # response is to relax THIS line to `checked >= 1` and keep the branch, not to
-    # delete the branch as dead code.
-    assert checked == 0, (
-        f"{checked} scenario(s) reached produced > replaced: E1's branch is now "
-        f"live. Relax this line to `checked >= 1` and keep the branch above.")
+        if any(waypoint.external_axis_values for waypoint in trajectory.waypoints):
+            assert timing["rrt_paths_produced"] >= timing["rrt_segments"], name
+            axis_scenarios += 1
+        else:
+            assert timing["rrt_paths_produced"] == timing["rrt_segments"], (
+                f"{name}: {timing['rrt_paths_produced']} produced, "
+                f"{timing['rrt_segments']} replaced, on an axis-free segment. "
+                f"Inspect rule 9 (checked edges vs re-validated edges) and the "
+                f"1 ulp endpoint rewrite, not the smoother.")
+            axis_free_scenarios += 1
+    # Both arms must have run, or the theorem quietly turns into a no-op when the
+    # scenario list changes. Deliberately not a hardcoded total.
+    assert axis_free_scenarios + axis_scenarios == len(scenarios)
+    assert axis_free_scenarios >= 1, (
+        "every scenario now carries an external axis, so the identity arm is "
+        "vacuous -- add an axis-free fallback scenario")
+    # `axis_scenarios` is 0 on this scenario list (none of them enables an axis),
+    # so the weaker arm is a placeholder for the day one does. That is stated
+    # rather than asserted: demanding an axis scenario here would be demanding a
+    # fixture this test file does not own (see test_t04_external_axis.py).
 
 
 def test_every_failed_segment_carries_exactly_one_main_cause():
@@ -578,25 +619,29 @@ def test_every_failed_segment_carries_exactly_one_main_cause():
                     f"{name}: segment {index} carries {len(causes)} main-cause "
                     f"labels: {causes}")
                 seen.add(MAIN_CAUSE_RE.match(causes[0]).group(1))
-    assert "rrt_exhausted" in seen, seen
-    assert "rrt_goal_in_collision" in seen, seen
+    # Exactly these two, not "at least these two". A third member would mean a
+    # label that answers a question the segment never asked reached
+    # `diagnostics`: `rrt_search_returned_early` is structurally unreachable, and
+    # `rrt_path_rejected` now lives only in `warnings`. If this fires, the ladder
+    # wrote something it should not have.
+    assert seen == {"rrt_exhausted", "rrt_goal_in_collision"}, seen
 
 
-def test_a_search_that_consumed_no_budget_never_reports_a_stall():
-    """E2/(v) case 4's guard: a stall is never an exhaustion, and vice versa.
+def test_one_iteration_of_one_is_exhaustion_not_a_stall():
+    """A budget of one IS consumed, so the label must be exhaustion.
 
-    `max_iterations = 1` is the closest thing to "zero progress" a scenario can
-    ask for: one attempt, one iteration, nothing found. The correct label is
-    `rrt_exhausted` (the budget really was consumed) and `rrt_search_stalled` must
-    NOT appear -- the two rungs point at opposite next steps ("raise the budget"
-    vs "the search is looping"), so confusing them is a real cost.
+    `max_iterations = 1` looks like "the search could not move", but it is the
+    opposite: the single attempt runs its one iteration and then reports
+    `iterations=1 budget=1`. That is exhaustion -- the money really was spent --
+    and the fail-closed rung (`rrt_search_returned_early`) must NOT appear.
 
-    Honesty about coverage: `rrt_search_stalled` has no reachable producer in
-    `plan()` today. Its trigger is `iterations <= 0`, and every input that could
-    starve `PlanRrtConnect*` that way (dof/size mismatch, `axisCount == 0`, axis
-    value count mismatch) is excluded by an invariant upstream of the call. This
-    test therefore guards the *other* direction; it does not exercise the stall
-    label, and it must not be read as if it did.
+    Why the name matters: a search that ran out of budget and a search that
+    returned without touching its budget point at opposite next steps ("raise
+    `rrt_max_iterations`" vs "a caller invariant is broken, report it"). The
+    second is structurally unreachable in `plan()` -- see the proof at the
+    `iterations <= 0` break in `Planner.cpp` -- so this test guards the reverse
+    direction: it proves the fail-closed rung does not swallow an exhaustion. It
+    does not exercise that rung, and must not be read as if it did.
     """
     planner, scene, poses = enclosure_planner(63.0, step_rad=TINY_STEP_RAD,
                                               max_iterations=1)
@@ -607,7 +652,7 @@ def test_a_search_that_consumed_no_budget_never_reports_a_stall():
     # `iterations == budget`, so exhaustion is the correct label here.
     assert "rrt_exhausted@seg=0" in text, text
     assert f"iterations=1 budget=1" in text, text
-    assert "rrt_search_stalled" not in text, text
+    assert "rrt_search_returned_early" not in text, text
 
 
 def test_an_exhausted_budget_really_reaches_the_last_iteration():
@@ -697,6 +742,10 @@ def test_aggregate_warning_names_the_real_cause(case, expected):
     is wrong: the caller disabled it, it already spent its budget, or it was
     proved useless. The warning is what the CLI prints, so it is the first thing
     the user reads.
+
+    A fourth suffix exists for `rrt_search_returned_early` ("search returned
+    early - see segment diagnostics") and has no case here: that rung cannot be
+    reached from any legal input, so there is no scene that could produce it.
     """
     if case == "disabled":
         planner, scene, poses = enclosure_planner(65.0)
@@ -950,6 +999,10 @@ def test_a_repaired_waypoint_reports_the_travel_of_the_pose_it_emits():
     assert repaired.segments[0].cartesian_length_mm == emitted_travel
 
     # 2. It is NOT the station table's figure: the recompute really happened.
+    #    This one depends on a property of the FIXTURE and the solver: the two IK
+    #    branches of one pose agree only to ~2e-11 mm here. If it ever goes red,
+    #    change the fixture, not the code -- a smaller gap would mean the "stale"
+    #    number is also right, i.e. the test stopped discriminating.
     assert abs(emitted_travel - stale_travel) > T1_RECOMPUTE_TOLERANCE_MM
 
     # 3. But the stale figure is consistent with the same geometry at the usual

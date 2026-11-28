@@ -2173,7 +2173,7 @@ Trajectory Planner::plan(const std::vector<DetectionTarget>& targets,
   // useless.
   bool anyEndpointInfeasible = false;
   bool anyExhausted = false;
-  bool anyStalled = false;
+  bool anyReturnedEarly = false;
 
   // Rebuild the waypoint/segment chain so an RRT-replaced segment can splice in
   // transition waypoints while keeping segments.size() == waypoints.size() - 1.
@@ -2339,7 +2339,37 @@ Trajectory Planner::plan(const std::vector<DetectionTarget>& targets,
                                            &iterations, remaining);
           spent += iterations;
           ++attempts;
-          if (iterations <= 0) break;   // no progress possible; do not spin
+          if (iterations <= 0) break;   // fail-closed; see the proof below
+          // Why this break is not dead code, and why it cannot fire in `plan()`
+          // (design 03 §3.2 -- read this before deleting it):
+          //
+          //   MAIN LINE. The `while` condition is `spent < budget`, so on entry
+          //   `remaining = budget - spent >= 1`. Both `PlanRrtConnect` and
+          //   `PlanRrtConnectExtended` have the same loop head,
+          //   `for (iteration = 0; iteration < budget; ++iteration)` with
+          //   `if (iterations) ++(*iterations);` as its first statement, so ANY
+          //   entry into the body consumes at least one iteration. A return with
+          //   `iterations == 0` therefore requires never entering the loop, i.e.
+          //   one of the early returns placed before it. There are three:
+          //     1. `dof == 0 || qStart.size() != qGoal.size() || size != dof`
+          //        -- `dof == 0` fails `plan()` earlier, and a size mismatch is
+          //        already rejected by `CheckExtendedSegment` (called above,
+          //        unconditionally) which throws `kInternal`;
+          //     2. `axisCount == 0` -- the caller only reaches the extended
+          //        routine under `!sameAxisValues`, which requires a non-empty
+          //        axis vector on at least one side; with no enabled axis both
+          //        sides are empty and the joint-only routine is used instead;
+          //     3. `start/goal.axisValues.size() != axisCount` -- the station
+          //        grid is generated FROM `EnabledExternalAxes()` (one value per
+          //        enabled axis, or a single `limitMin` when the search is off),
+          //        the repair block never changes the width, and RRT nodes are
+          //        written with exactly `axisCount` values by `fromZ`.
+          //   Those three are the only channels, so the guard cannot fire. It
+          //   stays because a `while` around a routine that may return having
+          //   done nothing must be fail-closed: without it, a broken invariant
+          //   becomes an infinite loop instead of a reported defect. If it ever
+          //   fires, one of the three above has been broken, and
+          //   `rrt_search_returned_early` is what says so.
           if (rrtPath.empty()) continue;  // this attempt used up its share
           ++produced;
 
@@ -2425,6 +2455,13 @@ Trajectory Planner::plan(const std::vector<DetectionTarget>& targets,
             // between the two checks, different modes point at the tier
             // agreement contract. They are CONTEXT, not a causal claim; the
             // label does not say the modes caused anything.
+            //
+            // It was NOT always unreachable: before `1e02112` (rule 9) the input
+            // path could carry unchecked edges, and the smoothing label was the
+            // first one such a path ran into -- that is what the 65/70 readings
+            // were attributing to smoothing. Rule 9 closing those edges is what
+            // made this line a pure sentinel, so do not delete it as a dead
+            // string: it is the witness for the three invariants above.
             std::ostringstream shortcutRejected;
             shortcutRejected
                 << "shortcut_rejected@seg=" << segIndex
@@ -2502,6 +2539,22 @@ Trajectory Planner::plan(const std::vector<DetectionTarget>& targets,
             // `shortcut_rejected`). Without this line the counters would report
             // `paths_produced=2, segments=1` with zero labels, i.e. one produced
             // path would vanish from the record.
+            //
+            // This is now the ONLY place the string `rrt_path_rejected` exists:
+            // the diagnostics side folded into `rrt_search_returned_early`, so
+            // one label no longer means two different things depending on the
+            // bucket it was written to.
+            //
+            // Coverage note: no test can reach this line on the shipped
+            // predicate contract, and that is a theorem rather than an
+            // observation for axis-free segments -- every edge is checked with
+            // `StraightLineCollisionFree(..., sampleMode, kSample)` and
+            // re-validated by `ValidateJointPath` through the SAME function whose
+            // step count does not depend on the mode, so a rejection would mean
+            // rule 9 is broken. See
+            // `test_rrt_segments_counts_only_successful_replacements`, which
+            // asserts `produced == replaced` as an identity instead of pretending
+            // to exercise this branch.
             std::ostringstream rejected;
             rejected << "rrt_path_rejected@seg=" << segIndex
                      << " attempts=" << attempts
@@ -2532,11 +2585,10 @@ Trajectory Planner::plan(const std::vector<DetectionTarget>& targets,
         //
         // Priority: (1) endpoint infeasible -- the search never started, so no
         // amount of budget helps; (2) budget consumed -- money ran out;
-        // (3) produced-but-rejected with budget left -- not a money problem, the
-        // path was wrong; (4) stalled -- no path, no rejection, budget left
-        // (e.g. the first attempt made zero progress). Case (4) exists so the
-        // ladder can never fall through silently: a failed segment always carries
-        // exactly one `rrt_` label.
+        // (3) the search returned without consuming anything -- structurally
+        // impossible, see the proof at the `iterations <= 0` break above.
+        // Case (3) exists so the ladder can never fall through silently: a
+        // failed segment always carries exactly one `rrt_` label.
         if (!endpointDiagnostic.empty()) {
           // Provable infeasibility: the search was never started.
           segment.diagnostics.push_back(endpointDiagnostic);
@@ -2557,25 +2609,29 @@ Trajectory Planner::plan(const std::vector<DetectionTarget>& targets,
                     << " rejected_paths=" << (anyRejected ? 1 : 0);
           segment.diagnostics.push_back(exhausted.str());
           anyExhausted = true;
-        } else if (anyRejected) {
-          std::ostringstream rejected;
-          rejected << "rrt_path_rejected@seg=" << segIndex
-                   << " attempts=" << attempts
-                   << " paths_produced=" << produced
-                   << " iterations=" << spent;
-          segment.diagnostics.push_back(rejected.str());
         } else {
-          // No path, no rejection, budget left: the search made no usable
-          // progress. Named `stalled`, never `exhausted` -- the budget is NOT the
-          // problem, so pointing at `rrt_max_iterations` would be a lie.
-          std::ostringstream stalled;
-          stalled << "rrt_search_stalled@seg=" << segIndex
-                  << " iterations=" << spent << " budget=" << budget
-                  << " attempts=" << attempts
-                  << " paths_produced=" << produced
-                  << " reason=no_progress";
-          segment.diagnostics.push_back(stalled.str());
-          anyStalled = true;
+          // The only remaining state: the loop left through `iterations <= 0`
+          // while the budget still had room. Cannot happen (see the proof at that
+          // break); if it does, it is a broken caller invariant, not a verdict.
+          //
+          // The name describes the EVENT -- `PlanRrtConnect*` returned without
+          // consuming its budget -- and says nothing about progress, because the
+          // event itself contradicts that: `produced=1` is a legal state here
+          // (the search did produce a path; it was a LATER attempt that starved).
+          // Naming it "no progress" would put the label and its own field at odds.
+          // `rejected_paths=` carries the `anyRejected` fact so nothing is lost by
+          // folding the old `rrt_path_rejected` diagnostics line into this one.
+          std::ostringstream returnedEarly;
+          returnedEarly << "rrt_search_returned_early@seg=" << segIndex
+                        << " iterations=" << spent << " budget=" << budget
+                        << " attempts=" << attempts
+                        << " produced=" << produced
+                        << " rejected_paths=" << (anyRejected ? 1 : 0)
+                        << " (PlanRrtConnect* returned without consuming its "
+                           "budget; a caller invariant is broken - please "
+                           "report)";
+          segment.diagnostics.push_back(returnedEarly.str());
+          anyReturnedEarly = true;
         }
         finalSegments.push_back(segment);
         allSegmentsFree = false;
@@ -2663,8 +2719,10 @@ Trajectory Planner::plan(const std::vector<DetectionTarget>& targets,
       cause = "proved infeasible - see segment diagnostics";
     } else if (anyExhausted) {
       cause = "exhausted budget";
-    } else if (anyStalled) {
-      cause = "no progress - see segment diagnostics";
+    } else if (anyReturnedEarly) {
+      // A search that returned without consuming its budget is not a user
+      // problem: the suffix must not suggest one. It points at the defect.
+      cause = "search returned early - see segment diagnostics";
     } else {
       cause = "see segment diagnostics";
     }
