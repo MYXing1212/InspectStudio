@@ -730,6 +730,32 @@ PYBIND11_MODULE(inspect_core, m) {
         py::arg("area_station"), py::arg("multiline_station"),
         "V9-c1: report a violation for each device whose frame width has no "
         "station-semantics declaration.");
+  m.def("validate_imaging_params",
+        [](const ImagingParams& ip, const AreaSensorParams& legacy) {
+          return imaging::ValidateImagingParams(ip, legacy);
+        },
+        py::arg("imaging"), py::arg("sensor_params"));
+  m.def("validate_imaging_params",
+        [](const ImagingParams& ip, const MultiLineSensorParams& legacy) {
+          return imaging::ValidateImagingParams(ip, legacy);
+        },
+        py::arg("imaging"), py::arg("sensor_params"));
+
+  // P0-b pure radiometric kernels (design §1.4.2) -- exposed so V1/V5/V10
+  // can be verified independently of a full scene.
+  m.def("intensity_sigma_grey", &imaging::IntensitySigmaGrey,
+        py::arg("camera"), py::arg("background_grey"));
+  m.def("blur_sigma_px", &imaging::BlurSigmaPx, py::arg("aperture_na"),
+        py::arg("focus_distance_mm"), py::arg("depth_mm"), py::arg("focal_px"),
+        py::arg("blur_coefficient"));
+  m.def("modulation_grey", &imaging::ModulationGrey, py::arg("imaging"),
+        py::arg("material"), py::arg("cos_theta_camera"),
+        py::arg("cos_theta_projector"), py::arg("range_camera_mm"),
+        py::arg("range_projector_mm"));
+  m.def("phase_noise_rad", &imaging::PhaseNoiseRad, py::arg("steps"),
+        py::arg("intensity_sigma_grey"), py::arg("modulation_grey"));
+  m.def("area_depth_sensitivity", &imaging::AreaDepthSensitivity,
+        py::arg("depth_mm"), py::arg("baseline_mm"));
 
   // ---- T06 imaging forward-model vocabulary (P0-a1 skeleton) -------------
   py::enum_<CaptureFidelity>(m, "CaptureFidelity")
@@ -847,6 +873,14 @@ PYBIND11_MODULE(inspect_core, m) {
       .def_readwrite("ambient_offset_grey", &ImagingParams::ambientOffsetGrey)
       .def_readwrite("interreflection_k", &ImagingParams::interreflectionK)
       .def_readwrite("unwrap_margin_div", &ImagingParams::unwrapMarginDiv)
+      .def_readwrite("modulation_reference_grey",
+                     &ImagingParams::modulationReferenceGrey)
+      .def_readwrite("quality_reference_mm", &ImagingParams::qualityReferenceMm)
+      .def_readwrite("blur_coefficient", &ImagingParams::blurCoefficient)
+      .def_readwrite("reference_distance_mm",
+                     &ImagingParams::referenceDistanceMm)
+      .def_readwrite("interreflection_phase_rad",
+                     &ImagingParams::interreflectionPhaseRad)
       .def_readwrite("calib_baseline_sigma_mm",
                      &ImagingParams::calibBaselineSigmaMm)
       .def_readwrite("calib_rotation_sigma_rad",
@@ -870,8 +904,26 @@ PYBIND11_MODULE(inspect_core, m) {
       .def_readwrite("reason", &MeasurementPrediction::reason)
       .def_readwrite("quality", &MeasurementPrediction::quality)
       .def_readwrite("depth_mm", &MeasurementPrediction::depthMm)
+      .def_readwrite("background_grey", &MeasurementPrediction::backgroundGrey)
       .def_readwrite("modulation_grey", &MeasurementPrediction::modulationGrey)
+      .def_readwrite("phase_noise_rad", &MeasurementPrediction::phaseNoiseRad)
+      .def_readwrite("unwrap_margin_periods",
+                     &MeasurementPrediction::unwrapMarginPeriods)
+      .def_readwrite("incidence_rad", &MeasurementPrediction::incidenceRad)
+      .def_readwrite("projector_incidence_rad",
+                     &MeasurementPrediction::projectorIncidenceRad)
+      .def_readwrite("ray_norm", &MeasurementPrediction::rayNorm)
+      .def_readwrite("covariance_mm2", &MeasurementPrediction::covarianceMm2)
+      .def_readwrite("bias_mm", &MeasurementPrediction::biasMm)
+      .def_readwrite("bias_normal_mm", &MeasurementPrediction::biasNormalMm)
       .def_readwrite("sigma_normal_mm", &MeasurementPrediction::sigmaNormalMm)
+      .def_readwrite("lateral_limit_mm", &MeasurementPrediction::lateralLimitMm)
+      .def("variance_terms_json", [](const MeasurementPrediction& p) {
+        return p.varianceTerms.dump();
+      })
+      .def("bias_terms_json", [](const MeasurementPrediction& p) {
+        return p.biasTerms.dump();
+      })
       .def("serialize_json", [](const MeasurementPrediction& p) {
         return p.Serialize().dump();
       });
@@ -881,8 +933,13 @@ PYBIND11_MODULE(inspect_core, m) {
       .def_readwrite("availability", &CaptureResult::availability)
       .def_readwrite("valid_count", &CaptureResult::validCount)
       .def_readwrite("invalid_count", &CaptureResult::invalidCount)
+      .def_readwrite("footprint", &CaptureResult::footprint)
       .def_readwrite("measured_points", &CaptureResult::measuredPoints)
+      .def_readwrite("covariance_mm2", &CaptureResult::covarianceMm2)
+      .def_readwrite("bias_mm", &CaptureResult::biasMm)
+      .def_readwrite("phase_absolute_rad", &CaptureResult::phaseAbsoluteRad)
       .def_readwrite("failure_code", &CaptureResult::failureCode)
+      .def_readwrite("failure_reason", &CaptureResult::failureReason)
       .def("summary_json", [](const CaptureResult& c) { return c.summary.dump(); })
       .def_readwrite("model_diagnostic", &CaptureResult::modelDiagnostic)
       .def_readwrite("model_status", &CaptureResult::modelStatus)
@@ -921,6 +978,8 @@ PYBIND11_MODULE(inspect_core, m) {
       .def_readwrite("frame_width_station", &AreaSensorParams::frameWidthStation)
       .def_readwrite("projector_baseline_mm",
                      &AreaSensorParams::projectorBaselineMm)
+      .def_readwrite("dof_from_config", &AreaSensorParams::dofFromConfig)
+      .def_readwrite("swath_from_config", &AreaSensorParams::swathFromConfig)
       .def_static("from_config", [](const std::string& text) {
         return MakeAreaSensorFromConfig(text)->params();
       });
@@ -945,6 +1004,9 @@ PYBIND11_MODULE(inspect_core, m) {
       .def_readwrite("footprint_rows", &MultiLineSensorParams::footprintRows)
       .def_readwrite("frame_width_station",
                      &MultiLineSensorParams::frameWidthStation)
+      .def_readwrite("dof_from_config", &MultiLineSensorParams::dofFromConfig)
+      .def_readwrite("line_gauge_from_config",
+                     &MultiLineSensorParams::lineGaugeFromConfig)
       .def_static("from_config", [](const std::string& text) {
         return MakeMultiLineSensorFromConfig(text)->params();
       });

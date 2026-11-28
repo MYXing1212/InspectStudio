@@ -112,7 +112,8 @@ InspectStudio/
 ├── tests/test_t06_interactive_cli.py             # T06-UI：CLI 档位重规划接线单测
 ├── tests/test_t06_imaging_geometry.py            # T06-P0-a1：扇面标签修正的集合相等（V3a）
 ├── tests/test_t06_imaging_config.py              # T06-P0-a1：frame_width_station 站位语义（V9-c1）
-├── tests/test_t06_imaging_failclosed.py          # T06-P0-a1：成像类型骨架与 fail-closed 入口
+├── tests/test_t06_imaging_failclosed.py          # T06-P0-a1/b：fail-closed 入口与几何代理等价性
+├── tests/test_t06_p0b_radiometric.py             # T06-P0-b：辐射链幂律 / 点帧一致 / 退化单调
 ├── third_party/                                 # 离线构建所需绿灯头文件（Eigen / nlohmann-json）
 ├── CMakeLists.txt                               # C++17 + pybind11 + USE_CUDA + EIGEN_MPL2_ONLY
 ├── pyproject.toml                               # PEP 517, scikit-build-core

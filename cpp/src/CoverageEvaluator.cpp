@@ -139,21 +139,24 @@ CoverageReport EvaluateImpl(const std::vector<DetectionTarget>& targets,
       for (std::size_t j = 0; j < sampleCount; ++j) {
         const FlatSample& sample = samples[j];
         covParams.normals.push_back(sample.normal);
-        const Measurability verdict =
-            sensor.isMeasurable(sample.position, sample.normal, pose, fp);
+        // P0-b: the unified measurement entry point replaces the raw
+        // predicate. In kGeometricProxy it is bit-for-bit equivalent to
+        // isMeasurable(), so this switch alone does not move a report byte.
+        const MeasurementPrediction prediction = sensor.predictMeasurement(
+            sample.position, sample.normal, pose, fp);
         // P0-a2 (rejection source A): the camera-side ray is cast above via
         // the backend; the projector-side SHADOW needs the Scene and is cast
-        // here. The out-of-FOV half of the same source lives in isMeasurable.
+        // here. The out-of-FOV half of the same source lives in the sensor.
         // Both halves are disabled at low fidelity (design §7.1).
         const bool measurable =
-            verdict.measurable &&
+            prediction.measurable &&
             !sensor.projectorShadowed(sample.position, pose, scene, fp);
-        qualities[j] = measurable ? verdict.quality : 0.0;
+        qualities[j] = measurable ? prediction.quality : 0.0;
         // kCoverageSample passes when primary <= threshold; encode every
         // predicate violation as a positive penalty, zero when measurable.
         covParams.primary.push_back(measurable
                                         ? 0.0
-                                        : 1.0 + std::max(0.0, -verdict.quality));
+                                        : 1.0 + std::max(0.0, -prediction.quality));
       }
       covParams.seed = kDefaultSeed;
       const Result covResult = dispatch(ComputeKernel::kCoverageSample, covParams);

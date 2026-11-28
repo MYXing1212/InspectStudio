@@ -218,6 +218,12 @@ struct AreaSensorParams {
   /// hidden constant. The projector FOV reuses fovWidthDeg/fovHeightDeg.
   double projectorBaselineMm = 333.0;
 
+  // Evidence-level flags for V9: only `source == config` values may judge a
+  // formal field (design §1.6). They are derived from the formal sensorNode,
+  // never from simulation_assumptions.
+  bool dofFromConfig = false;
+  bool swathFromConfig = false;
+
   /// Reads home config first, then simulation_assumptions, then uses a
   /// documented fallback. Every field is recorded in `log` (nullptr = resolve
   /// silently); the fields that fell back become warnings.
@@ -243,6 +249,10 @@ struct MultiLineSensorParams {
   int footprintRows = 0;
   /// P0-a1 ⑥: station semantics of frame_width_mm (max for multi-line).
   FrameWidthStation frameWidthStation = FrameWidthStation::kUnspecified;
+
+  /// V9 evidence level; see AreaSensorParams for the rationale.
+  bool dofFromConfig = false;
+  bool lineGaugeFromConfig = false;  // line_spacing_deg + stripe_width_mm
 
   static MultiLineSensorParams FromConfig(const nlohmann::json& sensorNode,
                                           const nlohmann::json& assumptionNode,
@@ -333,6 +343,11 @@ class AreaStructuredLightSensor final : public SensorModel {
   bool projectorShadowed(const Vec3& p_world, const Pose& sensor_pose,
                          const Scene& scene,
                          const FidelityProfile& fp) const override;
+  MeasurementPrediction predictMeasurement(
+      const Vec3& p_world, const Vec3& n_world, const Pose& sensor_pose,
+      const FidelityProfile& fp) const override;
+  CaptureResult simulateCapture(const Pose& sensor_pose, const Scene& scene,
+                                const FidelityProfile& fp) const override;
 
   const AreaSensorParams& params() const noexcept { return params_; }
 
@@ -350,6 +365,11 @@ class MultiLineStructuredLightSensor final : public SensorModel {
                              const FidelityProfile& fp) const override;
   Footprint sampleFootprint(const Pose& sensor_pose,
                             const FidelityProfile& fp) const override;
+  MeasurementPrediction predictMeasurement(
+      const Vec3& p_world, const Vec3& n_world, const Pose& sensor_pose,
+      const FidelityProfile& fp) const override;
+  CaptureResult simulateCapture(const Pose& sensor_pose, const Scene& scene,
+                                const FidelityProfile& fp) const override;
 
   const MultiLineSensorParams& params() const noexcept { return params_; }
 

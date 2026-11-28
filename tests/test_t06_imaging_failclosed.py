@@ -1,15 +1,10 @@
-"""T06 P0-a1 ⑤ — fail-closed measurement entry points (design §1.4.1).
+"""T06 P0-b — proxy equivalence and fail-closed radiometric config.
 
-The base SensorModel default implementations of predictMeasurement /
-simulateCapture must NEVER return a plausible-looking "measured" value. A
-future derived class that forgets to override gets a loud, honest failure:
-  * predictMeasurement -> availability NOT_PROVIDED, measurable=false,
-    quality=0, reason="imaging_not_implemented";
-  * simulateCapture -> no points, validCount=0, modelStatus="not_implemented",
-    summary.failure_counts={"imaging_not_implemented": 0}.
-
-P0-a1 deliberately does NOT wire these into CoverageEvaluator (that is P0-b),
-so this module also checks that the existing isMeasurable path is unaffected.
+The base SensorModel default implementations remain fail-closed for future
+subclasses that forget to override (design §1.4.1). The two shipped sensors now
+override both entry points: in kGeometricProxy they must reproduce the frozen
+isMeasurable predicate bit-for-bit; in kRadiometric an incomplete optical
+config refuses to judge (reason="config_incomplete", measurable=false).
 """
 
 import json
@@ -27,50 +22,68 @@ def _pose():
     return core.pose_from_matrix(np.eye(4))
 
 
-def test_default_predict_measurement_is_fail_closed():
+def test_proxy_prediction_matches_is_measurable():
+    sensor = core.make_area_sensor(SENSORS)
+    point = [0.0, 0.0, 490.0]
+    normal = [0.0, 0.0, 1.0]
+    pred = sensor.predict_measurement(point, normal, _pose(),
+                                      core.FidelityProfile())
+    verdict = sensor.is_measurable(point, normal, _pose(),
+                                   core.FidelityProfile())
+    assert pred.availability == core.MeasurementAvailability.GEOMETRIC_APPROXIMATION
+    assert pred.measurable == verdict.measurable
+    assert pred.quality == verdict.quality
+    assert pred.reason == verdict.reason
+
+
+def test_proxy_prediction_serializes_with_unit_suffixes():
     sensor = core.make_area_sensor(SENSORS)
     pred = sensor.predict_measurement([0.0, 0.0, 490.0], [0.0, 0.0, 1.0],
-                                      _pose(), core.FidelityProfile())
-    assert pred.availability == core.MeasurementAvailability.NOT_PROVIDED
-    assert pred.measurable is False
-    assert pred.quality == 0.0
-    assert pred.reason == "imaging_not_implemented"
-
-
-def test_default_predict_measurement_serializes_with_unit_suffixes():
-    sensor = core.make_multiline_sensor(SENSORS)
-    pred = sensor.predict_measurement([0.0, 0.0, 610.0], [0.0, 0.0, 1.0],
                                       _pose(), core.FidelityProfile())
     payload = json.loads(pred.serialize_json())
     for key in ("depth_mm", "incidence_rad", "projector_incidence_rad",
                 "sigma_normal_mm", "bias_normal_mm", "lateral_limit_mm",
                 "phase_noise_rad"):
         assert key in payload, key
-    assert payload["reason"] == "imaging_not_implemented"
+    assert payload["availability"] == "geometric_approximation"
+    assert payload["reason"] == "ok"
 
 
-def test_default_simulate_capture_is_fail_closed():
+def test_radiometric_mode_without_optical_config_refuses_to_judge():
     sensor = core.make_area_sensor(SENSORS)
-    scene = core.Scene()
-    capture = sensor.simulate_capture(_pose(), scene, core.FidelityProfile())
+    params = core.ImagingParams()
+    params.mode = core.ImagingMode.RADIOMETRIC
+    sensor.set_imaging(params)
+    pred = sensor.predict_measurement([0.0, 0.0, 490.0], [0.0, 0.0, 1.0],
+                                      _pose(), core.FidelityProfile())
+    assert pred.availability == core.MeasurementAvailability.NOT_PROVIDED
+    assert pred.measurable is False
+    assert pred.quality == 0.0
+    assert pred.reason == "config_incomplete"
+
+
+def test_empty_scene_capture_reports_no_surface_hit():
+    sensor = core.make_area_sensor(SENSORS)
+    capture = sensor.simulate_capture(_pose(), core.Scene(),
+                                      core.FidelityProfile())
     assert capture.availability == core.CaptureFidelity.GEOMETRIC_APPROXIMATION
     assert capture.valid_count == 0
-    assert capture.invalid_count == 0
+    assert capture.invalid_count > 0
     assert capture.measured_points == []
-    assert capture.model_status == "not_implemented"
-    assert capture.model_diagnostic == "imaging_not_implemented"
+    assert capture.model_status == "evaluated"
+    assert capture.model_diagnostic == "geometric_proxy"
     summary = json.loads(capture.summary_json())
-    counts = summary["failure_counts"]
-    assert counts["imaging_not_implemented"] == 0
+    assert summary["failure_counts"]["no_surface_hit"] == capture.invalid_count
+    assert summary["valid_fraction"] == 0.0
 
 
-def test_default_capture_serializes_stable_shape():
+def test_capture_serializes_stable_shape():
     sensor = core.make_multiline_sensor(SENSORS)
     capture = sensor.simulate_capture(_pose(), core.Scene(), core.FidelityProfile())
     payload = json.loads(capture.serialize_json())
     assert payload["availability"] == "geometric_approximation"
     assert payload["valid_count"] == 0
-    assert payload["model_status"] == "not_implemented"
+    assert payload["model_status"] == "evaluated"
     assert set(payload) == {"availability", "valid_count", "invalid_count",
                             "coverage_delta", "summary", "model_diagnostic",
                             "model_status"}

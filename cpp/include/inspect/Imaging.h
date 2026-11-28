@@ -15,6 +15,7 @@
 #include "inspect/Types.h"
 
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace inspect_studio {
@@ -102,6 +103,17 @@ struct ImagingParams {
   double ambientOffsetGrey = 0.0;
   double interreflectionK = 0.0;
   int unwrapMarginDiv = 6;
+
+  // P0-b radiometric reference points. Zero means "not calibrated" -> the
+  // radiometric mode refuses to judge (fail-closed, design §1.6).
+  double modulationReferenceGrey = 0.0;  // B_ref at Z_ref, normal incidence
+  double qualityReferenceMm = 0.0;       // q_ref in quality = q_ref/(|bias|+3σ)
+  double blurCoefficient = 0.0;          // c_blur in §2.6
+  double referenceDistanceMm = 0.0;      // Z_ref
+  // Phase of the secondary interreflection path [rad]. Zero means "no
+  // secondary path measured" -> the systematic bias is not evaluated rather
+  // than silently assigned a magic constant (design §1.6).
+  double interreflectionPhaseRad = 0.0;
 
   // Calibration error (random, first order into covariance).
   double calibBaselineSigmaMm = 0.0;
@@ -350,6 +362,9 @@ struct ImagingViolation {
   }
 };
 
+struct AreaSensorParams;
+struct MultiLineSensorParams;
+
 namespace imaging {
 
 /// V9-c1: each device's frame width/height must carry a station-semantics
@@ -359,6 +374,53 @@ namespace imaging {
 /// judge").
 std::vector<ImagingViolation> ValidateFrameWidthStation(
     FrameWidthStation areaStation, FrameWidthStation multiLineStation);
+
+// ---------------------------------------------------------------------------
+// P0-b pure kernels (design §1.4.2). No hidden optical constants: every input
+// comes from ImagingParams / MaterialOptics / FidelityProfile.
+// ---------------------------------------------------------------------------
+
+/// σ_I from read noise, shot noise and quantisation, all in grey levels.
+double IntensitySigmaGrey(const CameraBlock& cam, double backgroundGrey);
+
+/// Gaussian defocus sigma, in pixels (§2.6).
+double BlurSigmaPx(double apertureNa, double focusDistanceMm, double depthMm,
+                   double focalPx, double blurCoefficient);
+
+/// Modulation B at a point (§2.6, first-order Lambert chain).
+double ModulationGrey(const ImagingParams& ip, const MaterialOptics& mat,
+                      double cosThetaCamera, double cosThetaProjector,
+                      double rangeCameraMm, double rangeProjectorMm);
+
+/// σ_Φ = sqrt(2/N) σ_I / B  [rad].
+double PhaseNoiseRad(int steps, double intensitySigmaGrey, double modulationGrey);
+
+using DepthVarianceTerms = std::vector<std::pair<std::string, double>>;
+
+/// Assemble the depth-direction variances (mm², stable §3.3 keys) plus an
+/// isotropic fidelity term and an optional lateral intrinsic term.
+/// `terms` receives TRACE contributions in mm² (design §3.3): an isotropic
+/// σ² I contributes 3σ², not σ².
+Mat3 AssembleCovariance(const DepthVarianceTerms& depthTermsMm2,
+                        const Vec3& rayDirection, double fidelitySigmaMm,
+                        double lateralVarianceMm2, const Vec3& lateralAxis,
+                        nlohmann::json* terms);
+
+/// Backward-compatible convenience overload: a single phase term with no
+/// lateral contribution.
+Mat3 AssembleCovariance(double sigmaDepthMm, const Vec3& rayDirection,
+                        double fidelitySigmaMm, nlohmann::json* terms);
+
+/// First-order depth sensitivity dZ/dkappa for a stereo projector (§2.3).
+double AreaDepthSensitivity(double depthMm, double baselineMm);
+
+/// Full V9 self-consistency check (a/b/c1/c2/d/h/i/j/k). Columns that need
+/// un-backfilled inputs are reported as `problem="missing_input"` rather than
+/// as violations -- assumptions may compute but never judge (design §1.6).
+std::vector<ImagingViolation> ValidateImagingParams(
+    const ImagingParams& ip, const AreaSensorParams& legacy);
+std::vector<ImagingViolation> ValidateImagingParams(
+    const ImagingParams& ip, const MultiLineSensorParams& legacy);
 
 }  // namespace imaging
 

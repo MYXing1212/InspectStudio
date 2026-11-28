@@ -10,6 +10,8 @@
 
 #include "inspect/ConfigLoader.h"
 #include "inspect/CoverageEvaluator.h"  // SegmentBlocked (shared ray primitive)
+#include "inspect/Imaging.h"            // P0-b radiometric kernels
+#include "inspect/Scene.h"
 
 #include <algorithm>
 #include <cmath>
@@ -43,6 +45,241 @@ double ApplyFidelity(double quality, const FidelityProfile& fp,
   return detail::Clamp(result, 0.0, 1.0);
 }
 
+// ---------------------------------------------------------------------------
+// P0-b: prediction adapters. In geometric-proxy mode predictMeasurement must
+// reproduce isMeasurable BIT-FOR-BIT (design §1.1 invariant), which is what
+// makes the evaluator switch in this commit behaviour-preserving.
+// ---------------------------------------------------------------------------
+MeasurementPrediction ProxyPrediction(const Measurability& verdict,
+                                       const Vec3& p_sensor,
+                                       const Vec3& n_sensor) {
+  MeasurementPrediction prediction;
+  prediction.availability =
+      MeasurementPrediction::Availability::kGeometricApproximation;
+  prediction.measurable = verdict.measurable;
+  prediction.quality = verdict.quality;
+  prediction.reason = verdict.reason;
+  prediction.depthMm = p_sensor.z();
+  prediction.incidenceRad =
+      std::acos(detail::Clamp(std::abs(n_sensor.z()), -1.0, 1.0));
+  prediction.rayNorm = p_sensor.norm();
+  return prediction;
+}
+
+MeasurementPrediction FailClosedPrediction(const char* reason,
+                                            const Vec3& p_sensor,
+                                            const Vec3& n_sensor) {
+  MeasurementPrediction prediction;
+  prediction.availability = MeasurementPrediction::Availability::kNotProvided;
+  prediction.measurable = false;
+  prediction.reason = reason;
+  prediction.depthMm = p_sensor.z();
+  prediction.incidenceRad =
+      std::acos(detail::Clamp(std::abs(n_sensor.z()), -1.0, 1.0));
+  prediction.rayNorm = p_sensor.norm();
+  return prediction;
+}
+
+Isometry3d EffectiveProjector(const ImagingParams& ip, double baselineMm,
+                              double nominalMm) {
+  Isometry3d transform = ip.projector.tSensorProjector;
+  double baseline = transform.translation().norm();
+  if (!(baseline > 0.0)) baseline = baselineMm;
+  if (transform.translation().norm() <= 0.0 && baseline > 0.0) {
+    const double length = std::hypot(baseline, nominalMm);
+    const double theta = -std::atan2(baseline, nominalMm);
+    transform = Isometry3d(Eigen::AngleAxisd(theta, Vec3::UnitY()));
+    transform.translation() = Vec3(baseline, 0.0, 0.0);
+  }
+  return transform;
+}
+
+MeasurementPrediction RadiometricPrediction(
+    const ImagingParams& ip, const Isometry3d& sensorInverse,
+    const Isometry3d& projectorInSensor, const Vec3& p_world,
+    const Vec3& n_world, const FidelityProfile& fp,
+    double baselineMm) {
+  const Vec3 p = sensorInverse * p_world;
+  const Vec3 n = sensorInverse.linear() * n_world;
+  const double depth = p.z();
+  if (!(depth > 0.0)) return FailClosedPrediction("behind_sensor", p, n);
+
+  const double fx = ip.camera.intrinsics.fxPx;
+  const double fpProj = ip.projector.intrinsics.fxPx;
+  if (!(fx > 0.0) || !(fpProj > 0.0) || !(ip.qualityReferenceMm > 0.0) ||
+      !(ip.modulationReferenceGrey > 0.0) || ip.pattern.periodsPx.empty() ||
+      !(ip.pattern.steps >= 2)) {
+    return FailClosedPrediction("config_incomplete", p, n);
+  }
+
+  const Vec3 toProjector = projectorInSensor.translation() - p;
+  const double rangeProjector = toProjector.norm();
+  const double rangeCamera = p.norm();
+  const double cosCamera = detail::Clamp(std::abs(n.z()), -1.0, 1.0);
+  const double cosProjector =
+      rangeProjector > 1e-9
+          ? detail::Clamp(std::abs(n.dot(toProjector) / rangeProjector),
+                          -1.0, 1.0)
+          : 0.0;
+
+  MeasurementPrediction prediction =
+      FailClosedPrediction("imaging_not_evaluated", p, n);
+  prediction.availability =
+      MeasurementPrediction::Availability::kRadiometric;
+  prediction.incidenceRad = std::acos(cosCamera);
+  prediction.projectorIncidenceRad = std::acos(cosProjector);
+  prediction.rayNorm = rangeCamera;
+
+  const MaterialOptics& material = ip.defaultMaterial;
+  const double B = imaging::ModulationGrey(
+      ip, material, cosCamera, cosProjector, rangeCamera, rangeProjector);
+  // §2.6: ambient is additive and attenuated by the camera-side Lambert and
+  // inverse-square factors; black level scales with exposure, B already does.
+  const double cameraFalloff =
+      ip.referenceDistanceMm > 0.0
+          ? std::pow(ip.referenceDistanceMm / rangeCamera, 2.0)
+          : 0.0;
+  const double ambient = std::max(0.0, ip.ambientOffsetGrey) *
+                         std::max(0.0, material.albedo) * cosCamera *
+                         cameraFalloff;
+  const double exposure =
+      ip.camera.exposureGain > 0.0 ? ip.camera.exposureGain : 1.0;
+  const double blackLevel =
+      std::max(0.0, ip.projector.blackLevelGrey) * exposure;
+  const double A = B + ambient + blackLevel;
+  prediction.modulationGrey = B;
+  prediction.backgroundGrey = A;
+
+  if (B < ip.modulationMinGrey) {
+    prediction.reason = "low_modulation";
+    return prediction;
+  }
+  if (A > 0.0 && B / A < ip.contrastMinRatio) {
+    prediction.reason = "low_contrast";
+    return prediction;
+  }
+  if (A + B >= ip.saturationGrey) {
+    prediction.reason = "saturated";
+    return prediction;
+  }
+
+  const double sigmaI = imaging::IntensitySigmaGrey(ip.camera, A);
+  const double sigmaPhi = imaging::PhaseNoiseRad(ip.pattern.steps, sigmaI, B);
+  prediction.phaseNoiseRad = sigmaPhi;
+  const double period = ip.pattern.periodsPx.front();
+  const double sigmaKappa =
+      period > 0 ? static_cast<double>(period) * sigmaPhi /
+                       (2.0 * detail::kPi * fpProj)
+                 : 0.0;
+  const double effectiveBaseline =
+      projectorInSensor.translation().norm() > 0.0
+          ? projectorInSensor.translation().norm()
+          : baselineMm;
+  const double dZDkappa =
+      imaging::AreaDepthSensitivity(depth, effectiveBaseline);
+  if (!(effectiveBaseline > 0.0)) {
+    prediction.reason = "triangulation_degenerate";
+    return prediction;
+  }
+
+  // §3.3: every random term is a rank-1 variance along the viewing ray;
+  // intrinsic calibration also has a lateral component. No hidden constant:
+  // all sigmas come from ImagingParams or FidelityProfile.
+  imaging::DepthVarianceTerms depthTerms;
+  const double phaseVariance =
+      std::pow(dZDkappa * sigmaKappa, 2.0);
+  depthTerms.emplace_back("phase_noise", phaseVariance);
+  double baselineSigma = ip.calibBaselineSigmaMm;
+  if (fp.calibrationErrorEnabled) baselineSigma += fp.calibrationError;
+  if (baselineSigma > 0.0) {
+    const double variance =
+        std::pow(depth * baselineSigma / effectiveBaseline, 2.0);
+    depthTerms.emplace_back("calib_baseline", variance);
+  }
+  if (ip.calibRotationSigmaRad > 0.0) {
+    const double variance = std::pow(
+        depth * depth * ip.calibRotationSigmaRad / effectiveBaseline, 2.0);
+    depthTerms.emplace_back("calib_rotation", variance);
+  }
+  const double focalSigma =
+      ip.calibFocalSigmaPx > 0.0 ? ip.calibFocalSigmaPx : 0.0;
+  const double intrinsicDepthVariance = std::pow(
+      depth * depth * focalSigma / (effectiveBaseline * fx), 2.0);
+  const double lateralVariance = std::pow(depth * focalSigma / fx, 2.0);
+  depthTerms.emplace_back("calib_intrinsic", intrinsicDepthVariance);
+  prediction.covarianceMm2 = imaging::AssembleCovariance(
+      depthTerms, p, fp.noiseSigma, lateralVariance, Vec3::UnitX(),
+      &prediction.varianceTerms);
+
+  // S8: a single secondary path with measured phase; ΔΦ is the first-order
+  // interreflection bias. No phase means "no bias measured", not zero-phase
+  // with a made-up amplitude.
+  double biasDepth = 0.0;
+  if (ip.interreflectionPhaseRad != 0.0 && ip.interreflectionK > 0.0) {
+    const double k = ip.interreflectionK;
+    const double delta = ip.interreflectionPhaseRad;
+    const double deltaPhi = std::atan2(
+        k * std::sin(delta), 1.0 + k * std::cos(delta));
+    biasDepth = dZDkappa * period / (2.0 * detail::kPi) * deltaPhi;
+  }
+  Vec3 biasVector = Vec3::Zero();
+  if (p.norm() > 1e-9) biasVector = p.normalized() * biasDepth;
+  prediction.biasMm = biasVector;
+  const double biasNormal = static_cast<double>(n.dot(prediction.biasMm));
+  prediction.biasNormalMm = biasNormal;
+  prediction.biasTerms["interreflection"] = biasNormal;
+  const double normalVariance =
+      static_cast<double>(n.transpose() * prediction.covarianceMm2 * n);
+  prediction.sigmaNormalMm = std::sqrt(std::max(0.0, normalVariance));
+  prediction.lateralLimitMm = depth / fx;
+  prediction.quality = detail::Clamp(
+      ip.qualityReferenceMm /
+          (std::abs(biasNormal) + 3.0 * prediction.sigmaNormalMm),
+      0.0, 1.0);
+  if (!(prediction.quality > 0.0)) {
+    prediction.reason = "low_quality";
+    return prediction;
+  }
+  prediction.measurable = true;
+  prediction.reason = "ok";
+  prediction.unwrapMarginPeriods =
+      ip.unwrapMarginDiv > 0
+          ? static_cast<double>(ip.unwrapMarginDiv)
+          : 0.0;
+  return prediction;
+}
+
+/// P0-b V7 helper: nearest ray/triangle hit in a mesh (Möller-Trumbore).
+bool RayHitDistance(const Vec3& origin, const Vec3& direction, double maxT,
+                    const Mesh& mesh, double* hitT) {
+  bool found = false;
+  double best = maxT;
+  for (const std::array<int, 3>& triangle : mesh.triangles) {
+    const Vec3& a = mesh.vertices[triangle[0]];
+    const Vec3& b = mesh.vertices[triangle[1]];
+    const Vec3& c = mesh.vertices[triangle[2]];
+    const Vec3 edge1 = b - a;
+    const Vec3 edge2 = c - a;
+    const Vec3 pvec = direction.cross(edge2);
+    const double determinant = edge1.dot(pvec);
+    if (std::abs(determinant) < 1e-12) continue;
+    const double inverse = 1.0 / determinant;
+    const Vec3 tvec = origin - a;
+    const double u = tvec.dot(pvec) * inverse;
+    if (u < -1e-9 || u > 1.0 + 1e-9) continue;
+    const Vec3 qvec = tvec.cross(edge1);
+    const double v = direction.dot(qvec) * inverse;
+    if (v < -1e-9 || u + v > 1.0 + 1e-9) continue;
+    const double t = edge2.dot(qvec) * inverse;
+    if (t > 1e-6 && t < best) {
+      best = t;
+      found = true;
+    }
+  }
+  if (found) *hitT = best;
+  return found;
+}
+
 /// P0-a1 ⑥: read the frame-width station declaration from the device's own
 /// config block. It is a static semantic declaration, NOT a simulation
 /// assumption, so it is read only from `sensorNode` -- never from the
@@ -68,6 +305,13 @@ inline FrameWidthStation ParseFrameWidthStation(const nlohmann::json& sensorNode
     log->RecordInt(key, source, static_cast<int>(station));
   }
   return station;
+}
+
+/// True only when a finite value exists in the FORMAL sensor block. V9 may
+/// judge with this value; a simulation_assumption may compute but never judge.
+inline bool HasFormalNumber(const nlohmann::json& sensorNode,
+                            const char* path) {
+  return detail::IsFiniteNumber(detail::FindJsonPath(sensorNode, path));
 }
 
 }  // namespace
@@ -101,6 +345,12 @@ AreaSensorParams AreaSensorParams::FromConfig(
   params.gridRows = integer("footprint_grid_rows", 12);
   params.frameWidthStation = ParseFrameWidthStation(
       sensorNode, log, "sensor.area.frame_width_station");
+  params.dofFromConfig = HasFormalNumber(sensorNode, "dof_min_mm") &&
+                         HasFormalNumber(sensorNode, "dof_max_mm");
+  params.swathFromConfig =
+      HasFormalNumber(sensorNode, "frame_width_mm") &&
+      HasFormalNumber(sensorNode, "fov_width_deg") &&
+      HasFormalNumber(sensorNode, "working_distance_mm");
   // P0-a2: the projector baseline is a simulation assumption today. It is
   // resolved through the SAME provenance chain as every other key, so a
   // missing value appears in value_sources/config_warnings instead of being
@@ -147,6 +397,11 @@ MultiLineSensorParams MultiLineSensorParams::FromConfig(
   params.footprintRows = integer("footprint_grid_rows", 25);
   params.frameWidthStation = ParseFrameWidthStation(
       sensorNode, log, "sensor.multiline.frame_width_station");
+  params.dofFromConfig = HasFormalNumber(sensorNode, "dof_min_mm") &&
+                         HasFormalNumber(sensorNode, "dof_max_mm");
+  params.lineGaugeFromConfig =
+      HasFormalNumber(sensorNode, "line_spacing_deg") &&
+      HasFormalNumber(sensorNode, "stripe_width_mm");
 
   INSPECT_CHECK(params.lineCount >= 2, ErrorCode::kConfigInvalid,
                 "multi-line sensor line_count must be at least 2");
@@ -435,6 +690,189 @@ Footprint MultiLineStructuredLightSensor::sampleFootprint(
     }
   }
   return result;
+}
+
+// ---------------------------------------------------------------------------
+// P0-b: derived overrides. Geometric proxy delegates to the frozen predicate
+// (byte-equivalent); radiometric uses the physical chain above.
+// ---------------------------------------------------------------------------
+MeasurementPrediction AreaStructuredLightSensor::predictMeasurement(
+    const Vec3& p_world, const Vec3& n_world, const Pose& sensor_pose,
+    const FidelityProfile& fp) const {
+  const Isometry3d inverse = sensor_pose.ToIsometry().inverse();
+  const Vec3 p = inverse * p_world;
+  const Vec3 n = inverse.linear() * n_world;
+  if (imaging().mode != ImagingParams::Mode::kRadiometric) {
+    return ProxyPrediction(isMeasurable(p_world, n_world, sensor_pose, fp),
+                           p, n);
+  }
+  return RadiometricPrediction(
+      imaging(), inverse,
+      EffectiveProjector(imaging(), params_.projectorBaselineMm,
+                         params_.workingDistanceMm),
+      p_world, n_world, fp, params_.projectorBaselineMm);
+}
+
+MeasurementPrediction MultiLineStructuredLightSensor::predictMeasurement(
+    const Vec3& p_world, const Vec3& n_world, const Pose& sensor_pose,
+    const FidelityProfile& fp) const {
+  const Isometry3d inverse = sensor_pose.ToIsometry().inverse();
+  const Vec3 p = inverse * p_world;
+  const Vec3 n = inverse.linear() * n_world;
+  if (imaging().mode != ImagingParams::Mode::kRadiometric) {
+    return ProxyPrediction(isMeasurable(p_world, n_world, sensor_pose, fp),
+                           p, n);
+  }
+  // Multi-line has no second projector: its angular fan supplies the baseline
+  // for a first-order triangulation sensitivity.
+  const double angularBaseline =
+      std::max(1e-6, params_.lineSpacingDeg * detail::kDegToRad * p.z());
+  return RadiometricPrediction(
+      imaging(), inverse,
+      EffectiveProjector(imaging(), angularBaseline,
+                         params_.workingDistanceMm),
+      p_world, n_world, fp, angularBaseline);
+}
+
+CaptureResult CaptureFromRays(const SensorModel& sensor, const Pose& pose,
+                              const Scene& scene, const FidelityProfile& fp,
+                              const std::vector<Vec3>& raysSensor) {
+  CaptureResult result;
+  result.availability = sensor.imaging().mode == ImagingParams::Mode::kRadiometric
+                            ? CaptureFidelity::kRadiometric
+                            : CaptureFidelity::kGeometricApproximation;
+  result.modelStatus = "evaluated";
+  result.modelDiagnostic =
+      result.availability == CaptureFidelity::kRadiometric
+          ? "radiometric_first_order"
+          : "geometric_proxy";
+  result.summary = nlohmann::json::object();
+  nlohmann::json failureCounts = nlohmann::json::object();
+  std::vector<double> sigmas;
+  const Isometry3d transform = pose.ToIsometry();
+  const Vec3 origin = transform.translation();
+  const Mat3 rotation = transform.linear();
+  double varianceSum = 0.0;
+  double dominantMax = 0.0;
+  std::string dominantTerm = "none";
+
+  for (const Vec3& localRay : raysSensor) {
+    if (!(localRay.norm() > 1e-9)) {
+      ++result.invalidCount;
+      failureCounts["behind_sensor"] =
+          failureCounts.value("behind_sensor", 0) + 1;
+      continue;
+    }
+    const Vec3 direction = (rotation * localRay).normalized();
+    double hit = 2000.0;
+    bool found = RayHitDistance(origin, direction, hit, scene.workpiece, &hit);
+    for (const Mesh& obstacle : scene.obstacles) {
+      if (RayHitDistance(origin, direction, hit, obstacle, &hit)) found = true;
+    }
+    if (!found) {
+      ++result.invalidCount;
+      failureCounts["no_surface_hit"] =
+          failureCounts.value("no_surface_hit", 0) + 1;
+      continue;
+    }
+    const Vec3 pWorld = origin + direction * hit;
+    const Vec3 nWorld = -(rotation * localRay).normalized();
+    const MeasurementPrediction prediction =
+        sensor.predictMeasurement(pWorld, nWorld, pose, fp);
+    result.failureReason.push_back(prediction.reason);
+    result.failureCode.push_back(0);
+    if (!prediction.measurable) {
+      ++result.invalidCount;
+      failureCounts[prediction.reason] =
+          failureCounts.value(prediction.reason, 0) + 1;
+      continue;
+    }
+    ++result.validCount;
+    result.measuredPoints.push_back(pWorld);
+    result.covarianceMm2.push_back(rotation * prediction.covarianceMm2 *
+                                   rotation.transpose());
+    result.biasMm.push_back(rotation * prediction.biasMm);
+    result.phaseAbsoluteRad.push_back(prediction.phaseNoiseRad);
+    sigmas.push_back(prediction.sigmaNormalMm);
+    varianceSum += prediction.sigmaNormalMm * prediction.sigmaNormalMm;
+    for (auto item = prediction.varianceTerms.begin();
+         item != prediction.varianceTerms.end(); ++item) {
+      const double value = item.value().get<double>();
+      if (value > dominantMax) {
+        dominantMax = value;
+        dominantTerm = item.key();
+      }
+    }
+  }
+
+  result.summary["failure_counts"] = failureCounts;
+  result.summary["valid_fraction"] =
+      raysSensor.empty()
+          ? 0.0
+          : static_cast<double>(result.validCount) /
+                static_cast<double>(raysSensor.size());
+  result.summary["dominant_variance_term"] = dominantTerm;
+  result.summary["variance_total_mm2"] = varianceSum;
+  std::sort(sigmas.begin(), sigmas.end());
+  auto percentile = [&sigmas](double fraction) {
+    if (sigmas.empty()) return 0.0;
+    const std::size_t index = std::min<std::size_t>(
+        sigmas.size() - 1,
+        static_cast<std::size_t>(fraction * (sigmas.size() - 1)));
+    return sigmas[index];
+  };
+  result.summary["sigma_normal_mm"] = {{"p50", percentile(0.5)},
+                                       {"p95", percentile(0.95)},
+                                       {"max", percentile(1.0)}};
+  return result;
+}
+
+CaptureResult AreaStructuredLightSensor::simulateCapture(
+    const Pose& sensor_pose, const Scene& scene,
+    const FidelityProfile& fp) const {
+  std::vector<Vec3> rays;
+  const int cols = std::max(2, params_.gridCols);
+  const int rows = std::max(2, params_.gridRows);
+  const bool useIntrinsics =
+      imaging().mode == ImagingParams::Mode::kRadiometric &&
+      imaging().camera.intrinsics.fxPx > 0.0;
+  for (int row = 0; row < rows; ++row) {
+    for (int col = 0; col < cols; ++col) {
+      const double u = static_cast<double>(col) / (cols - 1);
+      const double v = static_cast<double>(row) / (rows - 1);
+      if (useIntrinsics) {
+        const PinholeBlock& cam = imaging().camera.intrinsics;
+        const double fy = cam.fyPx > 0.0 ? cam.fyPx : cam.fxPx;
+        rays.push_back(Vec3(u * cam.widthPx - cam.cxPx,
+                            v * cam.heightPx - cam.cyPx, fy));
+      } else {
+        rays.push_back(Vec3((u - 0.5) * params_.frameWidthMm,
+                            (v - 0.5) * params_.frameHeightMm,
+                            params_.workingDistanceMm));
+      }
+    }
+  }
+  return CaptureFromRays(*this, sensor_pose, scene, fp, rays);
+}
+
+CaptureResult MultiLineStructuredLightSensor::simulateCapture(
+    const Pose& sensor_pose, const Scene& scene,
+    const FidelityProfile& fp) const {
+  std::vector<Vec3> rays;
+  const int rows = std::max(2, params_.footprintRows);
+  for (int line = 0; line < params_.lineCount; ++line) {
+    const double azimuth =
+        (static_cast<double>(line) -
+         0.5 * static_cast<double>(params_.lineCount - 1)) *
+        params_.lineSpacingDeg * detail::kDegToRad;
+    for (int row = 0; row < rows; ++row) {
+      const double v = static_cast<double>(row) / (rows - 1);
+      const double lateral = (v - 0.5) * params_.frameHeightMm;
+      rays.push_back(Vec3(params_.workingDistanceMm * std::tan(azimuth),
+                          lateral, params_.workingDistanceMm));
+    }
+  }
+  return CaptureFromRays(*this, sensor_pose, scene, fp, rays);
 }
 
 // ---------------------------------------------------------------------------
