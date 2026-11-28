@@ -257,6 +257,12 @@ class SensorModel {
   virtual Measurability isMeasurable(const Vec3& p_world, const Vec3& n_world,
                                      const Pose& sensor_pose,
                                      const FidelityProfile& fp) const = 0;
+  /// Nominal-plane footprint (T06 §2.5.5, P0-a3 contract): every returned
+  /// point satisfies `p_sensor.z() == working_distance_mm`. The frozen
+  /// signature has no Scene, so this is NOT a surface sample and must not be
+  /// used for coverage counting or point-cloud export. The report declares
+  /// this assumption via CoverageReport.footprintBasis = kNominalPlane;
+  /// real surface intersection arrives with simulateCapture() in P0-b.
   virtual Footprint sampleFootprint(const Pose& sensor_pose,
                                     const FidelityProfile& fp) const = 0;
 

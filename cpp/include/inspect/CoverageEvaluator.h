@@ -11,6 +11,7 @@
 
 #include "inspect/ComputeBackend.h"
 #include "inspect/DetectionTarget.h"
+#include "inspect/Imaging.h"
 #include "inspect/SensorModel.h"
 #include "inspect/Scene.h"
 #include "inspect/Types.h"
@@ -47,6 +48,17 @@ struct CoverageReport {
   std::string dispatchLogJson = "{}";
   std::string diagnostic = "";
 
+  // --- T06 P0-a3: declare the geometric assumption behind the numbers ----
+  // `sampleFootprint()` can only lay points on the nominal plane
+  // z = working_distance_mm (its frozen signature has no Scene). These two
+  // fields make that limitation machine-readable in the report; they do NOT
+  // change any coverage number. P0-b replaces the basis with kSceneSurface
+  // when simulateCapture() performs real surface intersection.
+  FootprintBasis footprintBasis = FootprintBasis::kNominalPlane;
+  // Median (actual standoff - working_distance_mm) of the sampled points,
+  // signed, in mm. Zero until a real surface is intersected (P0-b).
+  double standoffDeviationMm = 0.0;
+
   nlohmann::json ToJson() const {
     nlohmann::json targets = nlohmann::json::array();
     for (double value : perTargetCoverage) targets.push_back(value);
@@ -68,7 +80,11 @@ struct CoverageReport {
             {"sweep_phases_used", phases},
             {"backend", backendName},
             {"dispatch", nlohmann::json::parse(dispatchLogJson)},
-            {"diagnostic", diagnostic}};
+            {"diagnostic", diagnostic},
+            {"footprintBasis", footprintBasis == FootprintBasis::kSceneSurface
+                                   ? "kSceneSurface"
+                                   : "kNominalPlane"},
+            {"standoffDeviationMm", standoffDeviationMm}};
   }
 };
 

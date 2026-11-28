@@ -993,6 +993,8 @@ PYBIND11_MODULE(inspect_core, m) {
       .def_readwrite("backend_name", &CoverageReport::backendName)
       .def_readwrite("dispatch_log_json", &CoverageReport::dispatchLogJson)
       .def_readwrite("diagnostic", &CoverageReport::diagnostic)
+      .def_readwrite("footprint_basis", &CoverageReport::footprintBasis)
+      .def_readwrite("standoff_deviation_mm", &CoverageReport::standoffDeviationMm)
       .def("to_json", [](const CoverageReport& report) {
         return report.ToJson().dump();
       });

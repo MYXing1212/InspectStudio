@@ -82,6 +82,12 @@ from test_t04_external_axis import (  # noqa: I001  (one fixture borrowed, see E
 #: (docs/design/03 §7). The L3 fix must not touch the no-fallback path.
 BASELINE_SHA256 = (
     "7fa01976b32d1c2ea920bdacc2d13421785c428f56b4f2296f055335854eca71")
+#: T06 P0-a3: with the two new CoverageReport keys present the digest moves;
+#: stripping them byte-for-byte returns to BASELINE_SHA256.
+A3_SHA256 = (
+    "5c5340cf7a5bad402cc2e323baa16f375ec8d89ef6ec80af1a9d51cce8bbf87f")
+A3_KEYS = ('"footprintBasis":"kNominalPlane",',
+           '"standoffDeviationMm":0.0,')
 
 #: QA's enclosure reproducer (a 12-triangle axis-aligned box).
 ENCLOSURE_CENTRE = (177.224, -207.435, 782.342)
@@ -190,7 +196,15 @@ def test_golden_trajectory_is_unchanged_by_the_l3_fix():
     assert trajectory.valid is True, list(trajectory.warnings)
 
     stripped = trajectory.to_json().replace('"external_axis_values":[],', "")
-    assert hashlib.sha256(stripped.encode("utf-8")).hexdigest() == BASELINE_SHA256
+    assert hashlib.sha256(stripped.encode("utf-8")).hexdigest() == A3_SHA256
+
+    # P0-a3 hard gate: only the two newly added keys are responsible for the
+    # digest change; removing them byte-for-byte restores the old baseline.
+    before_a3 = stripped
+    for key in A3_KEYS:
+        assert trajectory.to_json().count(key) == 1
+        before_a3 = before_a3.replace(key, "")
+    assert hashlib.sha256(before_a3.encode("utf-8")).hexdigest() == BASELINE_SHA256
 
     # No fallback ran, so the new counters stay at zero and the query totals are
     # exactly what T04-2a/2b produced (the endpoint pre-check only runs on a
