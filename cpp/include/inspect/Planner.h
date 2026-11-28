@@ -73,7 +73,11 @@ namespace inspect_studio {
 
 struct PlannerSettings {
   double targetCoverage = 1.0;        // 覆盖门限，来自配置
-  double jointSampleStepRad = 0.05;   // L3 直线插值的最大关节步长
+  // L3 直线插值的**目标**关节步长。注意是"目标"不是"最大"：SegmentCheck 的采样
+  // 数被 kMaxSamplesPerSegment 硬顶住（Planner.cpp），步长细到一定程度就顶到上限，
+  // 实际步长会大于本值并被记成 `joint_sampling_truncated`。把它读成"最大步长"会
+  // 得出"采样一定不比这个粗"的相反结论（2026-11-29 修正）。
+  double jointSampleStepRad = 0.05;
   bool useExactOrdering = true;       // n <= 10 时启用 Held-Karp
   CollisionMode sampleMode = CollisionMode::kFast;      // 采样期
   CollisionMode validateMode = CollisionMode::kPrecise;  // 终验期
@@ -396,6 +400,16 @@ class Planner {
     /// constraint 7).
     bool reportSetIsSubset = false;
     bool policyStoppedEarly = false;    ///< the policy returned -1 early
+    /// DISTINCT pose indices the policy selected. Distinct, not
+    /// `stations.size()`: with an enabled external axis one pose index expands
+    /// into several (pose, axis) candidates, and counting those twice would make
+    /// this figure incomparable with `reportPoseCount`.
+    std::size_t visitedPoseCount = 0;
+    /// DISTINCT pose indices the CoverageReport scored. Both counts are computed
+    /// where the two sets are already de-duplicated for the subset test, so the
+    /// "how much bigger" question is answered by the same vectors that answer
+    /// "is it a superset" -- never by a second pass.
+    std::size_t reportPoseCount = 0;
   };
 
   /// L1 replay: drives the frozen policy interface and returns the selected
@@ -448,8 +462,12 @@ class Planner {
   /// Unified with the extended space (T04-2c): when both endpoints carry the
   /// same axis values -- always true when no axis is enabled -- the axis terms
   /// contribute nothing and the result is bit-identical to T04-2a/2b.
+  /// @param segmentIndex index of the segment in `Trajectory::segments`, used
+  ///        only to prefix the sampling-cap diagnostic; it is not a verdict
+  ///        input and must not influence any count.
   SegmentCheck CheckExtendedSegment(const ExtendedConfig& from,
-                                    const ExtendedConfig& to) const;
+                                    const ExtendedConfig& to,
+                                    int segmentIndex) const;
 
   /// Which pass issued a collision query. Drives the correctness counters in
   /// PlanTiming (`samplePassQueries` vs `validatePassQueries`), so the split is
@@ -505,6 +523,31 @@ class Planner {
   /// §6.3 item 3).
   int ExtendedSampleSteps(const ExtendedConfig& a,
                           const ExtendedConfig& b) const;
+
+  /// The full sampling budget behind `ExtendedSampleSteps`: what the CONFIGURED
+  /// steps ask for, what the hard cap allows, and which dimension asked for it.
+  /// Kept as one struct (and `ExtendedSampleSteps` returns its `steps`) so the
+  /// capped count and the diagnostic that reports the cap can never disagree --
+  /// a second `ceil(span / step)` anywhere would be a second truth.
+  struct SamplePlan {
+    /// ceil(span / configured step), taken over joints and axes alike, BEFORE
+    /// the cap. This is what the caller asked for in `PlannerSettings`.
+    int requestedSteps = 0;
+    /// `requestedSteps` clamped to `kMaxSamplesPerSegment`.
+    int steps = 0;
+    /// Max |dq| over the joints: the quantity `effectiveStepRad` is derived from.
+    double jointSpanRad = 0.0;
+    /// -1 when the joints ask for the most samples; otherwise the index of the
+    /// enabled external axis that does.
+    int axisIndex = -1;
+    /// |d axis| of `axisIndex` (0 when the joints drive the count).
+    double axisSpan = 0.0;
+    /// Configured step of `axisIndex`, in that axis's own unit (0 when joints
+    /// drive the count).
+    double axisStep = 0.0;
+  };
+  SamplePlan PlanSamples(const ExtendedConfig& a,
+                         const ExtendedConfig& b) const;
 
   /// Extended configuration at parameter t in [0, 1]; joints and axis values are
   /// interpolated synchronously, each normalised by its own span.

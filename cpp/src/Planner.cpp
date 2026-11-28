@@ -40,6 +40,16 @@ constexpr double kBisectionTolerance = 1e-4;
 /// Upper bound on interpolation samples per segment. A 6-axis move of pi rad at
 /// the default 0.05 rad step needs 63 samples, so this only protects against a
 /// pathological jointSampleStepRad.
+///
+/// "Pathological" is a CONFIGURATION property, not a geometric one
+/// (`setSettings` only requires jointSampleStepRad to be finite and positive),
+/// so this cap is reachable with legal input: 0.05 rad over a 1.8 rad segment
+/// asks for 36000 samples and silently gets 20000, i.e. a 2.5x coarser grid than
+/// configured. `CheckExtendedSegment` therefore reports
+/// `joint_sampling_truncated` whenever the cap bites. This constant is shared
+/// with `StraightLineCollisionFree` (RRT edges and `ValidateJointPath`), which
+/// has no diagnostics channel -- see the comment there for why that is
+/// acceptable and what it costs.
 constexpr int kMaxSamplesPerSegment = 20000;
 
 /// Residual acceptance for a station IK solution. The solver tolerance
@@ -454,6 +464,15 @@ void Planner::setSettings(const PlannerSettings& settings) {
   }
   if (!std::isfinite(settings.jointSampleStepRad) ||
       settings.jointSampleStepRad <= 0.0) {
+    // Deliberately NO lower bound (2026-11-29). The useful floor depends on the
+    // arm's real travel and on how long a segment may take, and inventing one
+    // would reject configurations that are legal today. The honest cost of not
+    // having it is that a very fine step asks for more samples than
+    // `kMaxSamplesPerSegment` allows and is silently coarsened -- so instead of
+    // guessing a floor, the coarsening is reported as
+    // `joint_sampling_truncated` (see `CheckExtendedSegment`). Add the bound here
+    // only when it has a measured basis, and keep the warning: they answer
+    // different questions ("is this a typo?" vs "what did I actually get?").
     throw InspectError(
         ErrorCode::kConfigInvalid,
         "PlannerSettings::jointSampleStepRad must be finite and positive",
@@ -823,15 +842,18 @@ std::vector<Planner::Station> Planner::BuildStationCandidates(
   return expanded;
 }
 
-int Planner::ExtendedSampleSteps(const ExtendedConfig& a,
-                                 const ExtendedConfig& b) const {
+Planner::SamplePlan Planner::PlanSamples(const ExtendedConfig& a,
+                                         const ExtendedConfig& b) const {
   const std::size_t dof = chain_.dof();
+  SamplePlan plan;
   double span = 0.0;
   for (std::size_t i = 0; i < dof; ++i) {
     const Eigen::Index index = static_cast<Eigen::Index>(i);
     span = std::max(span, std::abs(b.q[index] - a.q[index]));
   }
+  plan.jointSpanRad = span;
   int steps = static_cast<int>(std::ceil(span / settings_.jointSampleStepRad));
+  int requested = steps;
   // Axis coordinates are normalised by their OWN step: a 90 deg table move at a
   // 15 deg step needs 6 extra samples, it is not squeezed into the joint count
   // (design 03 §6.3 item 3).
@@ -841,11 +863,25 @@ int Planner::ExtendedSampleSteps(const ExtendedConfig& a,
   for (std::size_t i = 0; i < count; ++i) {
     const double step = ExternalAxisStep(enabled[i]);
     const double delta = std::abs(b.axisValues[i] - a.axisValues[i]);
-    steps = std::max(steps, static_cast<int>(std::ceil(delta / step)));
+    const int axisSteps = static_cast<int>(std::ceil(delta / step));
+    if (axisSteps > requested) {
+      requested = axisSteps;
+      plan.axisIndex = static_cast<int>(i);
+      plan.axisSpan = delta;
+      plan.axisStep = step;
+    }
   }
-  steps = std::max(1, steps);
-  steps = std::min(steps, kMaxSamplesPerSegment);
-  return steps;
+  // The driver is the joints unless an axis overtook them; `axisIndex` starts at
+  // -1 and is only set when it strictly beats the joint count, so a tie reports
+  // the joints (the dimension that is always present, hence always meaningful).
+  plan.requestedSteps = std::max(1, requested);
+  plan.steps = std::min(plan.requestedSteps, kMaxSamplesPerSegment);
+  return plan;
+}
+
+int Planner::ExtendedSampleSteps(const ExtendedConfig& a,
+                                 const ExtendedConfig& b) const {
+  return PlanSamples(a, b).steps;
 }
 
 Planner::ExtendedConfig Planner::InterpolateExtended(
@@ -1029,7 +1065,8 @@ CollisionHit Planner::QueryConfiguration(const VecXd& q,
 }
 
 Planner::SegmentCheck Planner::CheckExtendedSegment(const ExtendedConfig& from,
-                                                   const ExtendedConfig& to) const {
+                                                   const ExtendedConfig& to,
+                                                   int segmentIndex) const {
   SegmentCheck result;
   const std::size_t dof = chain_.dof();
   if (from.q.size() != to.q.size() ||
@@ -1051,7 +1088,63 @@ Planner::SegmentCheck Planner::CheckExtendedSegment(const ExtendedConfig& from,
   // Sample count over the EXTENDED space: the joint span and every axis span
   // are normalised by their own step (T04-2c, design 03 §6.3 item 3). With no
   // enabled axis this is exactly the T04-2a/2b joint-only count.
-  const int steps = ExtendedSampleSteps(from, to);
+  const SamplePlan plan = PlanSamples(from, to);
+  const int steps = plan.steps;
+
+  // --- The configured step may not be honoured ---------------------------
+  // `steps` is capped at `kMaxSamplesPerSegment`, so a fine `jointSampleStepRad`
+  // (or a fine axis step) silently yields a COARSER grid than the caller asked
+  // for: `requested_steps > cap` means the real step is span/cap, not the
+  // configured one. This is fail-OPEN -- the operator who configures a finer
+  // step to be safer gets the opposite -- so it must be recorded, and recorded
+  // BEFORE any verdict: the degradation applies whether the segment turns out
+  // free or blocked, and a free segment (which otherwise carries no diagnostics
+  // at all) is exactly the case where nobody would ever notice.
+  //
+  // Both numbers appear in one string on purpose: `configured_step_rad` alone
+  // cannot tell the reader how far off it is, and `effective_step_rad` alone
+  // looks like a value somebody chose. The pair makes the truncation a
+  // subtraction. `driver` names the dimension that asked for the samples -- if
+  // an external axis drives the count, the joint step may be finer than the
+  // configured value while the axis step is coarser, so the reader needs to know
+  // which pair to compare.
+  //
+  // Reachability of the two drivers, measured rather than assumed:
+  //   * joints: legal input reaches it. `setSettings` puts no lower bound on
+  //     `jointSampleStepRad`, so 1e-5 over a 2.4 rad segment asks for ~241k
+  //     samples and gets 20000 (12x coarser than the 0.05 default). Covered by
+  //     `test_a_finer_configured_step_than_the_cap_allows_is_announced`.
+  //   * axis: reachable only once `externalAxisGridMaxPerAxis > 20001`, because
+  //     two grid values differ by at most `(gridMax - 1) * step` and the
+  //     requested axis steps are therefore `<= gridMax - 1`. At the default 24
+  //     it is arithmetically impossible, and the config that would allow it also
+  //     enumerates ~20k (pose, axis) candidates per station, so no test
+  //     exercises the `axis_*` fields. They exist so that raising the grid cap
+  //     cannot silently produce a mis-attributed diagnosis, not because a user
+  //     is expected to hit them today.
+  if (plan.requestedSteps > plan.steps) {
+    std::ostringstream truncation;
+    truncation << std::defaultfloat << std::setprecision(10)
+               << "joint_sampling_truncated: seg=" << segmentIndex
+               << " requested_steps=" << plan.requestedSteps
+               << " cap=" << kMaxSamplesPerSegment
+               << " driver="
+               << (plan.axisIndex < 0 ? std::string("joint")
+                                      : "axis" + std::to_string(plan.axisIndex))
+               << " span_rad=" << plan.jointSpanRad
+               << " configured_step_rad=" << settings_.jointSampleStepRad
+               << " effective_step_rad="
+               << (plan.jointSpanRad / static_cast<double>(plan.steps));
+    if (plan.axisIndex >= 0) {
+      truncation << " axis_span=" << plan.axisSpan
+                 << " axis_configured_step=" << plan.axisStep
+                 << " axis_effective_step="
+                 << (plan.axisSpan / static_cast<double>(plan.steps));
+    }
+    truncation << " (the configured step cannot be honoured; collision "
+                  "resolution along this segment is coarser than requested)";
+    result.diagnostics.push_back(truncation.str());
+  }
 
   const auto configurationAt = [&](double t) {
     return InterpolateExtended(from, to, t);
@@ -1218,6 +1311,15 @@ bool Planner::StraightLineCollisionFree(const VecXd& qA, const VecXd& qB,
   }
   int steps = static_cast<int>(std::ceil(span / settings_.jointSampleStepRad));
   steps = std::max(1, steps);
+  // Same cap as the segment-level sampler, applied to the same formula. This
+  // function is the RRT edge check and, through `ValidateJointPath`, the
+  // terminal re-check of a produced path; it returns a bare bool and has no
+  // diagnostics channel. Emitting one `joint_sampling_truncated` per edge would
+  // flood the segment record (hundreds of edges) and the segment-level label
+  // already states the fact once, so the truncation is reported at the segment,
+  // not here. Consequence to keep in mind: with a step fine enough to hit the
+  // cap, edge checks are ALSO coarser than configured -- the label describes the
+  // segment's resolution, and the edges inherit it.
   steps = std::min(steps, kMaxSamplesPerSegment);
   for (int step = 1; step <= steps; ++step) {
     const double t =
@@ -1892,6 +1994,11 @@ Planner::Selection Planner::SelectStations(
   selection.reportSetIsSubset =
       std::includes(chosenIndices.begin(), chosenIndices.end(),
                     reportIndices.begin(), reportIndices.end());
+  // The same two de-duplicated vectors answer "how much bigger" -- the counts
+  // exist so the `coverage_lower_bound` warning can turn the gap into a
+  // subtraction instead of leaving the reader to compare station lists.
+  selection.visitedPoseCount = chosenIndices.size();
+  selection.reportPoseCount = reportIndices.size();
   return selection;
 }
 
@@ -2011,11 +2118,31 @@ Trajectory Planner::plan(const std::vector<DetectionTarget>& targets,
     trajectory.globalCoverage = report_.globalCoverage;
     coverageProven = true;
     if (!selection.sameSetAsReport) {
-      // Visited a strict superset: still a proven lower bound, but not the
-      // exact value of this trajectory.
-      trajectory.warnings.push_back(
-          "coverage_lower_bound: policy visited a superset of the report "
-          "stations; global_coverage is a proven lower bound");
+      // CONTRACT-UNREACHABLE (2026-11-29, proven while auditing this label):
+      // `BuildStationCandidates` builds the candidate list FROM
+      // `report_.selectedPoseIndices`, so every station the policy can pick has
+      // a report index and `chosen ⊆ report` holds by construction. With both
+      // vectors de-duplicated and sorted, `std::includes(chosen, report)` is
+      // therefore equivalent to `chosen == report`, i.e. to `sameSetAsReport`.
+      // This branch is the only place that could contradict it, so it can only
+      // fire if the candidate set ever gains a pose the report never scored.
+      // That is a contract change, not a scenario: keep the label as a sentinel
+      // (same family as `precise_recheck_collision` / `shortcut_rejected`),
+      // never as a state a user can reach.
+      //
+      // The two counts stay because they ARE the evidence: `visited > reported`
+      // is the arithmetic shape of the broken contract, and it is the first
+      // thing a reader would otherwise have to reconstruct from the station
+      // lists. They are computed from the same de-duplicated vectors that
+      // decide the subset test, so the numbers cannot drift from the verdict.
+      std::ostringstream lowerBound;
+      lowerBound << "coverage_lower_bound: visited="
+                 << selection.visitedPoseCount
+                 << " reported=" << selection.reportPoseCount
+                 << " (the visited station set is a strict superset of the "
+                    "coverage report's; global_coverage is a proven lower "
+                    "bound, and this should be impossible -- treat as a defect)";
+      trajectory.warnings.push_back(lowerBound.str());
     }
   } else {
     // The report no longer describes this trajectory. `gainSum / totalWeight`
@@ -2212,8 +2339,12 @@ Trajectory Planner::plan(const std::vector<DetectionTarget>& targets,
       // string stay identical to T04-2a/2b.
       const bool sameAxisValues =
           from.externalAxisValues == target.externalAxisValues;
-      SegmentCheck check = CheckExtendedSegment(fromConfig, toConfig);
+      // The index is needed by the check itself (the sampling-cap diagnostic is
+      // per segment), and it is just `finalSegments.size()` -- a pure read, so
+      // hoisting it above the call changes nothing.
       const std::size_t segIndex = finalSegments.size();
+      SegmentCheck check = CheckExtendedSegment(
+          fromConfig, toConfig, static_cast<int>(segIndex));
 
       // --- T04-2d: lazy endpoint branch repair (design 03 §3 rule 11) -------
       // A colliding endpoint is not a verdict on the station: the same sensor
@@ -2249,7 +2380,8 @@ Trajectory Planner::plan(const std::vector<DetectionTarget>& targets,
             // in the trajectory, and `maxJointSpanRad` measuring a span that is
             // no longer travelled. The dependency is one-way and total: config
             // changes -> check changes, in the same statement block.
-            check = CheckExtendedSegment(fromConfig, toConfig);
+            check = CheckExtendedSegment(fromConfig, toConfig,
+                                         static_cast<int>(segIndex));
             // T1: the travel figure belongs to the waypoint that is actually
             // emitted, so it is recomputed ONCE, here, where the pose changes.
             // The station table computed it between the ORIGINAL branch poses;

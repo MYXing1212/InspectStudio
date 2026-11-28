@@ -464,6 +464,88 @@ def test_blocked_straight_line_fails_explicitly():
                for warning in trajectory.warnings), list(trajectory.warnings)
 
 
+def test_a_finer_configured_step_than_the_cap_allows_is_announced():
+    """The sampling cap is reachable from a legal CONFIGURATION, not from geometry.
+
+    `setSettings` only requires `jointSampleStepRad` to be finite and positive --
+    there is deliberately no lower bound -- so `1e-5` is legal input. The sample
+    count is then capped at 20000, which means a caller who configures a *finer*
+    step to be safer silently receives a *coarser* grid than the default 0.05:
+    that is the failure direction that punishes exactly the careful user. It has
+    to be recorded, and it has to be recorded BEFORE any verdict, because the
+    coarsening applies whether the segment turns out free or blocked.
+
+    The numbers are checked against independent sources rather than against each
+    other only:
+      * `span_rad` is recomputed here from the two emitted waypoints, so it can
+        disagree with the planner's own arithmetic;
+      * `requested_steps` must equal `ceil(span_rad / configured_step_rad)`,
+        which ties the three fields to one another;
+      * `effective_step_rad` must equal `span_rad / cap`, which is what
+        "truncated" means.
+    A test that only parsed the string would pass with any numbers in it.
+    """
+    scene, target, poses, report, kinematics = blocked_setup()
+    checker = collision_checker(scene)
+    planner = make_planner(scene, report, kinematics=kinematics, checker=checker)
+    settings = planner.settings()
+    settings.enable_rrt_fallback = False
+    CONFIGURED_STEP = 1e-5
+    settings.joint_sample_step_rad = CONFIGURED_STEP
+    planner.set_settings(settings)
+
+    # Negative control on the SAME fixture: with the default step the label must
+    # be absent, otherwise "always emitted" would also pass the assertions below.
+    default_planner = make_planner(scene, report, kinematics=kinematics,
+                                  checker=checker)
+    default_settings = default_planner.settings()
+    default_settings.enable_rrt_fallback = False
+    default_planner.set_settings(default_settings)
+    default_trajectory = default_planner.plan([target], poses, scene,
+                                              core.RuleBasedPolicy())
+    default_text = " ".join(" ".join(segment.diagnostics)
+                            for segment in default_trajectory.segments)
+    assert "joint_sampling_truncated" not in default_text, default_text
+
+    trajectory = planner.plan([target], poses, scene, core.RuleBasedPolicy())
+    segments = [segment for segment in trajectory.segments
+                if any(entry.startswith("joint_sampling_truncated")
+                       for entry in segment.diagnostics)]
+    assert segments, [list(s.diagnostics) for s in trajectory.segments]
+    segment = segments[0]
+    # Recorded first: it describes the resolution of the check that follows, and
+    # a blocked segment must not hide it behind the verdict.
+    assert segment.diagnostics[0].startswith("joint_sampling_truncated"), (
+        segment.diagnostics)
+    fields = dict(item.split("=", 1)
+                  for item in segment.diagnostics[0].split()
+                  if "=" in item)
+
+    # span_rad from an independent source: the emitted waypoints.
+    from_q = np.array(trajectory.waypoints[segment.start_waypoint].q,
+                      dtype=float)
+    to_q = np.array(trajectory.waypoints[segment.end_waypoint].q, dtype=float)
+    measured_span = float(np.max(np.abs(to_q - from_q)))
+    assert float(fields["span_rad"]) == pytest.approx(measured_span, abs=1e-9)
+
+    configured = float(fields["configured_step_rad"])
+    cap = int(fields["cap"])
+    requested = int(fields["requested_steps"])
+    effective = float(fields["effective_step_rad"])
+    assert configured == pytest.approx(CONFIGURED_STEP)
+    assert cap == 20000
+    assert requested == int(np.ceil(measured_span / CONFIGURED_STEP))
+    assert requested > cap, "the fixture must actually exceed the cap"
+    assert effective == pytest.approx(measured_span / cap, rel=1e-12)
+    # The fail-open direction, stated as an assertion: the grid the caller got is
+    # coarser than the one they asked for.
+    assert effective > configured
+    assert fields["driver"] == "joint", fields
+    # No axis is enabled here, so the axis addendum must be absent rather than
+    # printed as zeros (a zero span would read like a measured value).
+    assert "axis_span=" not in segment.diagnostics[0], segment.diagnostics[0]
+
+
 # ---------------------------------------------------------------------------
 # 5. Ordering quality: 2-opt <= nearest-neighbour start, Held-Karp <= 2-opt
 # ---------------------------------------------------------------------------
