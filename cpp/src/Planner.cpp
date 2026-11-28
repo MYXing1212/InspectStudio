@@ -2173,6 +2173,7 @@ Trajectory Planner::plan(const std::vector<DetectionTarget>& targets,
   // useless.
   bool anyEndpointInfeasible = false;
   bool anyExhausted = false;
+  bool anyAllRejected = false;
   bool anyReturnedEarly = false;
 
   // Rebuild the waypoint/segment chain so an RRT-replaced segment can splice in
@@ -2316,6 +2317,7 @@ Trajectory Planner::plan(const std::vector<DetectionTarget>& targets,
 
         bool replaced = false;
         int spent = 0;         // iterations actually consumed, across attempts
+        int lastIterations = 0;  // what the LAST attempt reported (level 4)
         int attempts = 0;
         int produced = 0;      // paths the search produced (before validation)
         bool anyRejected = false;  // terminal validation refused a produced path
@@ -2338,6 +2340,7 @@ Trajectory Planner::plan(const std::vector<DetectionTarget>& targets,
                   : PlanRrtConnectExtended(fromConfig, toConfig, attemptSeed,
                                            &iterations, remaining);
           spent += iterations;
+          lastIterations = iterations;
           ++attempts;
           if (iterations <= 0) break;   // fail-closed; see the proof below
           // Why this break is not dead code, and why it cannot fire in `plan()`
@@ -2368,8 +2371,11 @@ Trajectory Planner::plan(const std::vector<DetectionTarget>& targets,
           //   stays because a `while` around a routine that may return having
           //   done nothing must be fail-closed: without it, a broken invariant
           //   becomes an infinite loop instead of a reported defect. If it ever
-          //   fires, one of the three above has been broken, and
-          //   `rrt_search_returned_early` is what says so.
+          //   fires, one of the three above has been broken, and the ladder
+          //   reports it -- `rrt_paths_all_rejected` if an earlier attempt had
+          //   produced a path that terminal validation refused, otherwise
+          //   `rrt_search_returned_early`. Both name the invariant, from whatever
+          //   state the segment happens to be in.
           if (rrtPath.empty()) continue;  // this attempt used up its share
           ++produced;
 
@@ -2585,10 +2591,17 @@ Trajectory Planner::plan(const std::vector<DetectionTarget>& targets,
         //
         // Priority: (1) endpoint infeasible -- the search never started, so no
         // amount of budget helps; (2) budget consumed -- money ran out;
-        // (3) the search returned without consuming anything -- structurally
-        // impossible, see the proof at the `iterations <= 0` break above.
-        // Case (3) exists so the ladder can never fall through silently: a
-        // failed segment always carries exactly one `rrt_` label.
+        // (3) paths produced but every one rejected, budget left; (4) the search
+        // returned without consuming anything -- structurally impossible, see the
+        // proof at the `iterations <= 0` break above. Level (4) exists so the
+        // ladder can never fall through silently: a failed segment always carries
+        // exactly one `rrt_` label.
+        //
+        // Levels (3) and (4) look mergeable but are NOT, because the `else` would
+        // then cover two states that point at two different broken invariants:
+        // `!anyRejected` (one of the three starvation channels opened) and
+        // `anyRejected` (rule 9 or the extended-space 1 ulp broke). A label tells
+        // one story; merging lets the first story hide the second.
         if (!endpointDiagnostic.empty()) {
           // Provable infeasibility: the search was never started.
           segment.diagnostics.push_back(endpointDiagnostic);
@@ -2609,24 +2622,40 @@ Trajectory Planner::plan(const std::vector<DetectionTarget>& targets,
                     << " rejected_paths=" << (anyRejected ? 1 : 0);
           segment.diagnostics.push_back(exhausted.str());
           anyExhausted = true;
+        } else if (anyRejected) {
+          // Paths were produced and every one was refused by terminal validation,
+          // and the budget still had room. The `seg`-suffixed name differs from
+          // the warnings-only `rrt_path_rejected` on purpose: same event family,
+          // two fates ("this segment failed" vs "a later attempt rescued it"), and
+          // one string must not mean both. This is the extended-space branch's
+          // business -- see the 1 ulp hole documented at rule 9.
+          std::ostringstream allRejected;
+          allRejected << "rrt_paths_all_rejected@seg=" << segIndex
+                      << " attempts=" << attempts
+                      << " produced=" << produced
+                      << " iterations=" << spent
+                      << " budget=" << budget;
+          segment.diagnostics.push_back(allRejected.str());
+          anyAllRejected = true;
         } else {
           // The only remaining state: the loop left through `iterations <= 0`
-          // while the budget still had room. Cannot happen (see the proof at that
-          // break); if it does, it is a broken caller invariant, not a verdict.
+          // while the budget still had room, having produced nothing. Cannot
+          // happen (see the proof at that break); if it does, it is a broken
+          // caller invariant, not a verdict.
           //
-          // The name describes the EVENT -- `PlanRrtConnect*` returned without
-          // consuming its budget -- and says nothing about progress, because the
-          // event itself contradicts that: `produced=1` is a legal state here
-          // (the search did produce a path; it was a LATER attempt that starved).
-          // Naming it "no progress" would put the label and its own field at odds.
-          // `rejected_paths=` carries the `anyRejected` fact so nothing is lost by
-          // folding the old `rrt_path_rejected` diagnostics line into this one.
+          // The fields are chosen to be evidence, not decoration:
+          // `last_iterations=0` is the direct observation "this call consumed no
+          // budget", and `spent` is the segment total (which may be > 0 because an
+          // EARLIER attempt did consume) -- without `spent` a reader would conclude
+          // the segment never ran at all. `produced`/`rejected_paths` are NOT
+          // printed here: under `!anyRejected` they are constant 0, and printing a
+          // constant reads as "it tried and found nothing", which is precisely the
+          // opposite of what happened (it never entered the loop).
           std::ostringstream returnedEarly;
           returnedEarly << "rrt_search_returned_early@seg=" << segIndex
-                        << " iterations=" << spent << " budget=" << budget
                         << " attempts=" << attempts
-                        << " produced=" << produced
-                        << " rejected_paths=" << (anyRejected ? 1 : 0)
+                        << " last_iterations=" << lastIterations
+                        << " spent=" << spent << " budget=" << budget
                         << " (PlanRrtConnect* returned without consuming its "
                            "budget; a caller invariant is broken - please "
                            "report)";
@@ -2719,6 +2748,11 @@ Trajectory Planner::plan(const std::vector<DetectionTarget>& targets,
       cause = "proved infeasible - see segment diagnostics";
     } else if (anyExhausted) {
       cause = "exhausted budget";
+    } else if (anyAllRejected) {
+      // Reachable only through the extended-space 1 ulp hole, so it reads like a
+      // defect too -- but it is not "the search never ran", so it gets its own
+      // suffix instead of borrowing the one below.
+      cause = "all produced paths rejected - see segment diagnostics";
     } else if (anyReturnedEarly) {
       // A search that returned without consuming its budget is not a user
       // problem: the suffix must not suggest one. It points at the defect.

@@ -33,17 +33,19 @@ So the verdict has three shapes, and the tests cover all three:
                                  the goal is free, the search simply ran out
                                  (half 63 with a 15x smaller step)
 
-The ladder is now THREE-way (`rrt_path_rejected` no longer has a diagnostics
-form -- the same string used to mean "this segment failed" in `diagnostics` and
-"this segment was rescued, but the contract was violated on the way" in
-`warnings`, so the diagnostics side folded into `rrt_search_returned_early` and
-`rrt_path_rejected` exists only in `warnings`):
+The ladder is FOUR-way, and the rung names are load-bearing:
 
     endpoint infeasible            rrt_goal_in_collision / rrt_start_in_collision
-    budget consumed                rrt_exhausted
-    returned without consuming     rrt_search_returned_early  (unreachable: a
-                                   fail-closed rung, see the proof at the
+    budget consumed                rrt_exhausted (rejected_paths= as a field)
+    produced but all rejected      rrt_paths_all_rejected
+    returned without consuming     rrt_search_returned_early  (unreachable: the
+                                   fail-closed rung; see the proof at the
                                    `iterations <= 0` break in Planner.cpp)
+
+`rrt_paths_all_rejected` (diagnostics) and `rrt_path_rejected` (warnings only)
+are deliberately spelled differently: the first means "this segment died", the
+second "a later attempt rescued it". Using one token for both would make the
+report unable to distinguish a failure from a recovery.
 """
 
 from __future__ import annotations
@@ -87,17 +89,24 @@ BRANCHES_TRIED_RE = re.compile(r"branches_tried=(\d+)")
 
 #: The mutual-exclusion vocabulary of failed-segment main causes (E2/rule 12).
 #:
-#: Three members, not four: `rrt_path_rejected` was folded into
-#: `rrt_search_returned_early` because the same string used to mean "this segment
-#: failed" (in `diagnostics`) and "this segment was rescued, but the contract was
-#: violated on the way" (in `warnings`). It now exists only in `warnings`.
+#: Five members. Note the spelling difference between `rrt_paths_all_rejected`
+#: (diagnostics: every produced path was refused and the budget had room) and
+#: `rrt_path_rejected` (warnings only: a later attempt rescued the segment). The
+#: two used to be one string with two meanings, which is worse than an awkward
+#: plural -- a reader cannot tell "this segment failed" from "this segment was
+#: saved" if both print the same token.
+#:
+#: `rrt_search_returned_early` IS in the vocabulary even though it can never be
+#: written: leaving it out would make E2 fail with "zero labels" when the real
+#: message is "a caller invariant broke", i.e. a false accusation.
 MAIN_CAUSE_RE = re.compile(
     r"^(rrt_(?:goal_in_collision|start_in_collision|exhausted|"
-    r"search_returned_early))@seg=")
+    r"paths_all_rejected|search_returned_early))@seg=")
 EXHAUSTED_RE = re.compile(
     r"rrt_exhausted@seg=(\d+) iterations=(\d+) budget=(\d+)")
-RETURNED_EARLY_RE = re.compile(
-    r"rrt_search_returned_early@seg=(\d+) iterations=(\d+) budget=(\d+)")
+#: Zero-hit sentinel ONLY. This label is unreachable by contract, so a test that
+#: expected it to match would be green forever and prove nothing.
+RETURNED_EARLY_RE = re.compile(r"rrt_search_returned_early@seg=\d+")
 
 #: A step size small enough that the enclosure detour at `half = 63` no longer
 #: fits into the iteration budget: the honest "budget really ran out" case.
@@ -500,21 +509,14 @@ def test_rrt_exhausted_implies_the_budget_was_really_consumed():
                 f"{iterations} of {labelled_budget} iterations -- the label is "
                 f"lying about what exhausted means")
             checked += 1
-        # The converse: exhaustion-shaped numbers may not appear without the
-        # label. `rrt_search_returned_early` publishes the same two fields, and its
-        # only entry point is `iterations <= 0`, so the value there must be 0 --
-        # strictly stronger than "less than the budget", and it catches a wrong
-        # label at the point it is written instead of at the verdict.
-        for match in RETURNED_EARLY_RE.finditer(text):
-            segment_index, iterations, labelled = (int(g)
-                                                   for g in match.groups())
-            assert labelled == budget, (
-                f"{name}: seg {segment_index} labels budget={labelled} but the "
-                f"setting is {budget}")
-            assert iterations == 0, (
-                f"{name}: seg {segment_index} says rrt_search_returned_early with "
-                f"iterations={iterations}; a return that consumed nothing is the "
-                f"only state that can reach this label")
+        # Zero-hit sentinel for the fail-closed rung. Not a "must appear" check --
+        # that would be green forever -- but it belongs here, next to the
+        # exhaustion invariant, because both ask "did the ladder report the right
+        # reason this segment died?".
+        assert not RETURNED_EARLY_RE.search(text), (
+            f"{name}: rrt_search_returned_early appeared. That label is "
+            f"unreachable by contract: one of the three starvation channels was "
+            f"opened (see the proof at the `iterations <= 0` break).")
     assert checked >= 1, "no scenario exercised exhaustion; the invariant is vacuous"
 
 
@@ -619,12 +621,14 @@ def test_every_failed_segment_carries_exactly_one_main_cause():
                     f"{name}: segment {index} carries {len(causes)} main-cause "
                     f"labels: {causes}")
                 seen.add(MAIN_CAUSE_RE.match(causes[0]).group(1))
-    # Exactly these two, not "at least these two". A third member would mean a
-    # label that answers a question the segment never asked reached
-    # `diagnostics`: `rrt_search_returned_early` is structurally unreachable, and
-    # `rrt_path_rejected` now lives only in `warnings`. If this fires, the ladder
-    # wrote something it should not have.
-    assert seen == {"rrt_exhausted", "rrt_goal_in_collision"}, seen
+    # Two directional assertions rather than a frozen observation set. Freezing
+    # the set (e.g. `len(seen) == 2`) would red the day a scenario legitimately
+    # covers `rrt_start_in_collision` or `rrt_paths_all_rejected` (both reachable,
+    # neither covered by the current scenario list) -- and it would blame the
+    # ladder for a gap in the fixtures.
+    assert seen <= {"rrt_goal_in_collision", "rrt_start_in_collision",
+                    "rrt_exhausted", "rrt_paths_all_rejected"}, seen
+    assert "rrt_search_returned_early" not in seen, seen
 
 
 def test_one_iteration_of_one_is_exhaustion_not_a_stall():
