@@ -13,10 +13,19 @@
 //   L2 站点排序  —— 组合优化（TSP 开链变体）。n <= 10 用 Held-Karp 精确解，
 //                   否则最近邻构造 + 2-opt 改进。两条路径都是确定性的：
 //                   相同的站点坐标给出相同的顺序（无哈希表迭代、无随机数）。
-//   L3 段内路径  —— T04-2a 只做关节空间直线插值 + 自适应碰撞二分。
-//                   直线被挡时置 requiresRrtFallback = true 且 valid = false，
-//                   RRT-Connect 是 T04-2b 的事。**不得静默返回貌似成功的轨迹**：
-//                   这是验证工具与演示脚本的分界线。
+//   L3 段内路径  —— 关节空间直线插值 + 碰撞二分（二分只定位 t_blocked 供诊断）。
+//                   直线被挡时走 T04-2b 的双向 RRT-Connect + 捷径平滑；耗尽即
+//                   显式失败。**不得静默返回貌似成功的轨迹**：这是验证工具与
+//                   演示脚本的分界线。
+//
+// T04-2c（外部轴离散化，docs/design/03 §6）：
+//   轴值不进 `q`，单独放 `Waypoint::externalAxisValues`，并满足
+//   `sensorPose == applyExternalAxes(forwardKinematics(q), externalAxisValues)`。
+//   站点侧做"候选位姿 × 启用轴网格"的联合筛选（IK 可达 + 站点配置无碰），
+//   同一 `poseIndex` 的不同轴值互斥；段内起终点轴值不同时才在扩展配置空间
+//   （关节与轴值按各自跨度同步归一化到 t∈[0,1]）插值并走扩展空间 RRT。
+//   **没有任何启用轴时，整条代码路径与 T04-2a/2b 逐字节相同**，只是每个
+//   Waypoint 的 JSON 多一个空数组 `external_axis_values: []`。
 //
 // 精度分层（design 03 §4，2026-11-28 修订版）：
 //   L3 采样期用 PlannerSettings::sampleMode（默认 kFast）；只有通过采样的段才用
@@ -78,6 +87,15 @@ struct PlannerSettings {
   double rrtGoalBias = 0.05;       // probability of sampling toward the far root
   double rrtConnectTolRad = 0.05;  // dual-tree connection threshold, inf-norm
   int shortcutIterations = 200;    // shortcut smoothing attempts, 0 = disabled
+
+  // --- T04-2c: external axis discretisation (design 03 §6.2, frozen) -------
+  // A rotary step and a linear step are two separate fields on purpose: folding
+  // "mm" and "rad" into one scalar would make a single edit change the
+  // resolution of both axis kinds (design 03 §6.2).
+  bool enableExternalAxisSearch = true;      // false -> every enabled axis at limitMin
+  double externalAxisRotaryStepRad = 0.2618; // ~15 deg grid for kRotational axes
+  double externalAxisLinearStepMm = 100.0;   // grid step for kLinear axes
+  int externalAxisGridMaxPerAxis = 24;       // per-axis grid cap; exceeding it is fatal
 };
 
 // ---------------------------------------------------------------------------
@@ -324,7 +342,28 @@ class Planner {
   struct Station {
     int poseIndex = -1;
     double gain = 0.0;
+    /// The candidate (sensor) pose from the T03 report. The external axes are
+    /// layered on top of it, so the pose itself never depends on the axis
+    /// values and coverage/tracker evaluation stays valid (design 03 §6.1).
     Pose pose;
+    /// T04-2c: values of the ENABLED external axes in declaration order. Empty
+    /// when no external axis is enabled -- then nothing below changes behaviour.
+    DoubleVec axisValues;
+    /// Joint solution already validated at station-selection time (T04-2c).
+    /// Cached so the configuration that was checked for reachability and
+    /// collision is exactly the configuration that ends up in the trajectory:
+    /// re-solving with a different warm start could land in a different IK
+    /// branch and silently invalidate that verdict.
+    VecXd q;
+    bool jointsSolved = false;
+  };
+
+  /// One configuration in the *extended* configuration space: joints plus the
+  /// enabled external axes. T04-2c only; with no enabled axis `axisValues` is
+  /// empty and the extended space degenerates to the joint space.
+  struct ExtendedConfig {
+    VecXd q;
+    DoubleVec axisValues;
   };
 
   /// Verdict of one L3 segment (or of one station configuration).
@@ -353,10 +392,22 @@ class Planner {
   };
 
   /// L1 replay: drives the frozen policy interface and returns the selected
-  /// stations in decision order.
+  /// stations in decision order. `candidates` is the (already axis-expanded)
+  /// station list; the ordering/dedup is applied here so the policy always sees
+  /// a reproducible remaining set.
   Selection SelectStations(const std::vector<DetectionTarget>& targets,
                            const PoseVec& poses, PlannerPolicy& policy,
-                           double totalWeight) const;
+                           double totalWeight,
+                           const std::vector<Station>& candidates) const;
+
+  /// Builds the candidate station list from the T03 report. With no enabled
+  /// external axis this returns the report stations verbatim (no IK filtering:
+  /// the axis-free code path must stay bit-identical to T04-2a/2b). With axes
+  /// enabled every report station is expanded over the axis grid and filtered
+  /// on reachability + station configuration collision (design 03 §6.3 item 1).
+  std::vector<Station> BuildStationCandidates(
+      const PoseVec& poses, int* ikSolveCount, int* queryCount,
+      StringVec* warnings) const;
 
   /// IK for one station; returns false (and the caller records a warning) when
   /// no seed converges or the solution violates the joint limits.
@@ -364,12 +415,12 @@ class Planner {
                           VecXd* qOut) const;
 
   /// L3 straight-line joint interpolation + adaptive collision bisection.
-  SegmentCheck CheckJointLineSegment(const VecXd& qFrom, const VecXd& qTo,
-                                     int* queryCount) const;
-
-  /// One configuration check at the given mode.
-  bool ConfigurationCollides(const VecXd& q, CollisionMode mode,
-                             CollisionHit* hit, int* queryCount) const;
+  /// Unified with the extended space (T04-2c): when both endpoints carry the
+  /// same axis values -- always true when no axis is enabled -- the axis terms
+  /// contribute nothing and the result is bit-identical to T04-2a/2b.
+  SegmentCheck CheckExtendedSegment(const ExtendedConfig& from,
+                                    const ExtendedConfig& to,
+                                    int* queryCount) const;
 
   /// Which pass issued a collision query. Drives the correctness counters in
   /// PlanTiming (`samplePassQueries` vs `validatePassQueries`), so the split is
@@ -379,6 +430,75 @@ class Planner {
 
   CollisionHit QueryConfiguration(const VecXd& q, CollisionMode mode,
                                   PassKind pass) const;
+
+  /// T04-2c: same query, with the enabled external axes applied to the tool
+  /// frame. `axisValues` empty must behave exactly like the overload above.
+  CollisionHit QueryConfiguration(const VecXd& q, const DoubleVec& axisValues,
+                                  CollisionMode mode, PassKind pass) const;
+
+  // --- T04-2c external axis support (design 03 §6) ------------------------
+  /// Enabled axes in declaration order. The value order of every
+  /// `external_axis_values` array follows this order (design 03 §6.1 item 1).
+  /// Returned by value: a filtered copy is small (a handful of specs) and it
+  /// keeps every caller from re-implementing the `enabled` filter.
+  std::vector<ExternalAxisSpec> EnabledExternalAxes() const;
+
+  /// Grid step of one axis, in the axis' own unit (rad / mm).
+  double ExternalAxisStep(const ExternalAxisSpec& axis) const;
+
+  /// Per-axis grid values, in declaration order. Every value lies inside
+  /// [limitMin, limitMax] by construction, so `applyExternalAxes`'s internal
+  /// Clamp is never relied on (design 03 §6.1 item 3). Throws CONFIG_INVALID
+  /// when a grid would exceed `externalAxisGridMaxPerAxis` -- the step is never
+  /// widened silently (design 03 §6.2).
+  std::vector<DoubleVec> ExternalAxisGrid() const;
+
+  /// Rejects the configurations T04-2c cannot represent: an enabled axis that
+  /// carries the WORKPIECE (design 03 §6.1 item 2) changes the semantics of
+  /// applyExternalAxes completely, so it is a hard error, never a silent
+  /// `carriedObject = false`.
+  void ValidateExternalAxes() const;
+
+  /// A(values) = applyExternalAxes(identity, values). Reuses the kinematic
+  /// implementation rather than re-deriving the motion composition.
+  Isometry3d ExternalAxisTransform(const DoubleVec& values) const;
+
+  /// IK target for a station: the candidate pose with the axis motion removed,
+  /// i.e. sensorPose * A(values)^-1, so that FK(q) * A(values) == sensorPose.
+  Pose StationIkTarget(const Pose& sensorPose, const DoubleVec& values) const;
+
+  /// Contract §2 constraint 3 (T04-2c): applyExternalAxes(FK(q), values).
+  Pose SensorPoseFor(const VecXd& q, const DoubleVec& axisValues) const;
+
+  /// Interpolation steps for one extended edge. Both the joint span and the
+  /// axis spans are normalised by their own step, so a long axis move raises the
+  /// sample count instead of being compressed into a joint-sized one (design 03
+  /// §6.3 item 3).
+  int ExtendedSampleSteps(const ExtendedConfig& a,
+                          const ExtendedConfig& b) const;
+
+  /// Extended configuration at parameter t in [0, 1]; joints and axis values are
+  /// interpolated synchronously, each normalised by its own span.
+  ExtendedConfig InterpolateExtended(const ExtendedConfig& a,
+                                     const ExtendedConfig& b, double t) const;
+
+  bool ExtendedLineCollisionFree(const ExtendedConfig& a,
+                                 const ExtendedConfig& b, CollisionMode mode,
+                                 PassKind pass) const;
+
+  bool ValidateExtendedPath(const std::vector<ExtendedConfig>& path,
+                            CollisionMode mode, PassKind pass) const;
+
+  /// Deterministic bidirectional RRT-Connect in the extended configuration
+  /// space. Kept separate from PlanRrtConnect on purpose: the joint-only RRT
+  /// must consume exactly the same random stream as in T04-2b, which any extra
+  /// axis draw would perturb.
+  std::vector<ExtendedConfig> PlanRrtConnectExtended(
+      const ExtendedConfig& start, const ExtendedConfig& goal,
+      std::uint32_t seed, int* iterations) const;
+
+  std::vector<ExtendedConfig> ShortcutExtendedPath(
+      const std::vector<ExtendedConfig>& path, std::uint32_t seed) const;
 
   /// Max per-axis absolute difference (joint-space infinity norm). The L3
   /// fallback uses this rather than the Euclidean norm (design 03 §3 item 4):

@@ -64,7 +64,7 @@ std::string BuildInfo() {
   return "inspect_core " + Version() +
          " | cxxstd=" + std::to_string(INSPECT_CXX_STANDARD) +
          " | cuda=" + (INSPECT_USE_CUDA ? "ON" : "OFF") +
-         " | stage=T04-2b";
+         " | stage=T04-2c";
 }
 
 std::string ErrorCodeName(const InspectError& error) {
@@ -362,6 +362,10 @@ PYBIND11_MODULE(inspect_core, m) {
       .def_readwrite("limit_min", &ExternalAxisSpec::limitMin)
       .def_readwrite("limit_max", &ExternalAxisSpec::limitMax)
       .def_readwrite("enabled", &ExternalAxisSpec::enabled)
+      // T04-2c: an axis that carries the WORKPIECE is rejected by the planner
+      // with CONFIG_INVALID (design 03 §6.1 item 2), so the flag has to be
+      // settable from Python -- otherwise a test could not express the case.
+      .def_readwrite("carried_object", &ExternalAxisSpec::carriedObject)
       .def("validate", &ExternalAxisSpec::Validate);
 
   py::enum_<AxisKind>(m, "AxisKind")
@@ -933,17 +937,18 @@ PYBIND11_MODULE(inspect_core, m) {
       .def("triangle_count", &CollisionChecker::triangleCount);
 
   // =======================================================================
-  // T04-2a planning layer: trajectory type contract (docs/design/03 §2), the
-  // sequential station planner (L1 replay / L2 ordering / L3 joint-space
-  // straight line + adaptive bisection) and the rule-based policy.
-  // RRT-Connect (T04-2b) and external-axis discretisation (T04-2c) are absent.
+  // T04-2a/2b/2c planning layer: trajectory type contract (docs/design/03 §2),
+  // the sequential station planner (L1 replay / L2 ordering / L3 joint-space
+  // straight line + bisection + RRT-Connect + shortcut), and T04-2c external
+  // axis discretisation (docs/design/03 §6).
   // =======================================================================
   m.def("t04_planner_info", []() {
     return std::string("inspect_core T04-2b planner | name=sequential_station | "
                        "L1=policy_replay(coverage_report) | "
                        "L2=held_karp|nearest_neighbor+2opt | "
-                       "L3=joint_linear+bisection+rrt_connect+shortcut | "
-                       "rrt_fallback=T04-2b");
+                       "L3=joint_linear+bisection+rrt_connect+shortcut+"
+                       "external_axis | "
+                       "rrt_fallback=T04-2b | external_axis=T04-2c");
   });
 
   py::class_<Waypoint>(m, "Waypoint")
@@ -955,6 +960,10 @@ PYBIND11_MODULE(inspect_core, m) {
       .def_readwrite("cumulative_coverage", &Waypoint::cumulativeCoverage)
       .def_readwrite("coverage_gain", &Waypoint::coverageGain)
       .def_readwrite("travel_from_prev_mm", &Waypoint::travelFromPrevMm)
+      // T04-2c: values of the enabled external axes in declaration order
+      // (kLinear in mm, kRotational in rad). Empty when no axis is enabled; the
+      // JSON key is always present (an empty array), never omitted.
+      .def_readwrite("external_axis_values", &Waypoint::externalAxisValues)
       .def("to_json", [](const Waypoint& value) {
         return value.ToJson().dump();
       });
@@ -1016,7 +1025,16 @@ PYBIND11_MODULE(inspect_core, m) {
       .def_readwrite("rrt_connect_tol_rad",
                      &PlannerSettings::rrtConnectTolRad)
       .def_readwrite("shortcut_iterations",
-                     &PlannerSettings::shortcutIterations);
+                     &PlannerSettings::shortcutIterations)
+      // T04-2c external axis discretisation settings (design 03 §6.2).
+      .def_readwrite("enable_external_axis_search",
+                     &PlannerSettings::enableExternalAxisSearch)
+      .def_readwrite("external_axis_rotary_step_rad",
+                     &PlannerSettings::externalAxisRotaryStepRad)
+      .def_readwrite("external_axis_linear_step_mm",
+                     &PlannerSettings::externalAxisLinearStepMm)
+      .def_readwrite("external_axis_grid_max_per_axis",
+                     &PlannerSettings::externalAxisGridMaxPerAxis);
 
   py::class_<PlannerAction>(m, "PlannerAction")
       .def(py::init<>())

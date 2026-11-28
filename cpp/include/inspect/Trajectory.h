@@ -18,6 +18,11 @@
 //   3. `Waypoint::q.size() == dof()` and `Waypoint::sensorPose` ==
 //      `forwardKinematics(q)` (tool transform included). Any mismatch is a bug,
 //      not a tolerance question.
+//      T04-2c: when `externalAxisValues` is non-empty, `sensorPose` ==
+//      `applyExternalAxes(forwardKinematics(q), externalAxisValues)` -- the
+//      axis motion is layered on top of the 6-axis FK result, never folded into
+//      `q`. With no enabled external axis the vector is empty and `sensorPose`
+//      stays exactly `forwardKinematics(q)`.
 //   4. `segments.size() == waypoints.size() - 1` (0 for an empty trajectory).
 
 #ifndef INSPECT_TRAJECTORY_H_
@@ -60,17 +65,26 @@ struct Waypoint {
   double cumulativeCoverage = 0.0;  // 到达此点后的累计全局覆盖率 ∈ [0,1]
   double coverageGain = 0.0;        // 此点新增的加权采集点数（过渡点为 0）
   double travelFromPrevMm = 0.0;    // 从上一站到本站的笛卡尔行程
+  // T04-2c: values of the ENABLED external axes in declaration order (kLinear in
+  // mm, kRotational in rad). Empty when no external axis is enabled. The axis
+  // values never enter `q`; they are layered via applyExternalAxes (see above).
+  DoubleVec externalAxisValues;
 
   nlohmann::json ToJson() const {
     nlohmann::json qJson = nlohmann::json::array();
     for (Eigen::Index i = 0; i < q.size(); ++i) qJson.push_back(q[i]);
+    // Always present (empty array when no axis is enabled) so the JSON shape is
+    // stable and downstream never needs a "does this key exist" branch.
+    nlohmann::json axisJson = nlohmann::json::array();
+    for (double value : externalAxisValues) axisJson.push_back(value);
     return {{"q_rad", qJson},
             {"sensor_pose", detail::PoseToJson(sensorPose)},
             {"source_pose_index", sourcePoseIndex},
             {"is_measurement", isMeasurement},
             {"cumulative_coverage", cumulativeCoverage},
             {"coverage_gain", coverageGain},
-            {"travel_from_prev_mm", travelFromPrevMm}};
+            {"travel_from_prev_mm", travelFromPrevMm},
+            {"external_axis_values", axisJson}};
   }
 };
 

@@ -101,6 +101,7 @@ InspectStudio/
 ├── tests/test_t03_core.py                       # T03：传感器 / 覆盖 / 可见性 / FK-IK
 ├── tests/test_t04_collision.py                  # T04-1：几何原语 / BVH 对拍 / 三档精度 / CCD
 ├── tests/test_t04_planner.py                    # T04-2a：轨迹契约 / L2 排序 / L3 分段碰撞
+├── tests/test_t04_external_axis.py              # T04-2c：外部轴离散化 / 扩展空间插值
 ├── tests/test_t05_config.py                     # T05：配置校验 / 覆盖 / 场景确定性
 ├── tests/test_t05_cli.py                        # T05：CLI 闭环 / 退出码 / 字节可复现 / 截图
 ├── tests/test_t05_agent_contract.py             # T05：Agent 工具 schema 与"仅契约"闸门
@@ -110,7 +111,7 @@ InspectStudio/
 └── README.md
 ```
 
-后续任务将补齐 T04-2b 的 RRT-Connect 段内回退与 T04-2c 的外部轴离散化；`python/inspect_studio/` 的 CLI/报告/Agent 契约与 `sim/visualizer.py` 已随 T05 交付。
+T04-2a/2b/2c 已交付：三层轨迹规划（L1 站点选择重放 / L2 站点排序 / L3 段内路径），L3 含关节空间直线插值 + 碰撞二分定位、双向 RRT-Connect + 捷径平滑回退（`stage=T04-2b` 起），以及外部轴离散化（`stage=T04-2c`，`docs/design/03` §6）。`python/inspect_studio/` 的 CLI/报告/Agent 契约与 `sim/visualizer.py` 已随 T05 交付。
 
 ## 5. CLI 用法（T05 已交付）
 

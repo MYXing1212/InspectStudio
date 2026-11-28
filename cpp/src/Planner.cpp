@@ -12,6 +12,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <iomanip>
 #include <limits>
 #include <numeric>
@@ -437,6 +438,34 @@ void Planner::setSettings(const PlannerSettings& settings) {
         nlohmann::json{{"field", "planner.shortcut_iterations"},
                        {"value", settings.shortcutIterations}});
   }
+  // --- T04-2c external axis settings (design 03 §6.2) ----------------------
+  // Two separate steps on purpose: a single scalar mixing mm and rad would make
+  // one edit change the resolution of both axis kinds at once.
+  if (!std::isfinite(settings.externalAxisRotaryStepRad) ||
+      settings.externalAxisRotaryStepRad <= 0.0) {
+    throw InspectError(
+        ErrorCode::kConfigInvalid,
+        "PlannerSettings::externalAxisRotaryStepRad must be finite and positive",
+        nlohmann::json{{"field", "planner.external_axis_rotary_step_rad"},
+                       {"value", settings.externalAxisRotaryStepRad}});
+  }
+  if (!std::isfinite(settings.externalAxisLinearStepMm) ||
+      settings.externalAxisLinearStepMm <= 0.0) {
+    throw InspectError(
+        ErrorCode::kConfigInvalid,
+        "PlannerSettings::externalAxisLinearStepMm must be finite and positive",
+        nlohmann::json{{"field", "planner.external_axis_linear_step_mm"},
+                       {"value", settings.externalAxisLinearStepMm}});
+  }
+  if (settings.externalAxisGridMaxPerAxis < 2) {
+    throw InspectError(
+        ErrorCode::kConfigInvalid,
+        "PlannerSettings::externalAxisGridMaxPerAxis must be >= 2 "
+        "(a one-point grid cannot represent a search)",
+        nlohmann::json{{"field", "planner.external_axis_grid_max_per_axis"},
+                       {"value", settings.externalAxisGridMaxPerAxis},
+                       {"minimum", 2}});
+  }
   settings_ = settings;
 }
 
@@ -492,6 +521,292 @@ std::size_t Planner::collisionTriangleCount() const noexcept {
 
 PlanTiming Planner::lastTiming() const { return timing_; }
 
+// ---------------------------------------------------------------------------
+// T04-2c: external axis discretisation (design 03 §6)
+// ---------------------------------------------------------------------------
+
+std::vector<ExternalAxisSpec> Planner::EnabledExternalAxes() const {
+  // Declaration order is the value order of every axis array (design 03 §6.1
+  // item 1); disabled axes simply do not appear.
+  std::vector<ExternalAxisSpec> enabled;
+  for (const ExternalAxisSpec& axis : chain_.externalAxes()) {
+    if (axis.enabled) enabled.push_back(axis);
+  }
+  return enabled;
+}
+
+double Planner::ExternalAxisStep(const ExternalAxisSpec& axis) const {
+  return axis.kind == AxisKind::kRotational ? settings_.externalAxisRotaryStepRad
+                                           : settings_.externalAxisLinearStepMm;
+}
+
+void Planner::ValidateExternalAxes() const {
+  for (const ExternalAxisSpec& axis : chain_.externalAxes()) {
+    if (!axis.enabled) continue;
+    // An inverted or non-finite limit pair would make the grid generator emit a
+    // single point and silently disable the search, so it is a configuration
+    // error rather than "no feasible station".
+    if (!axis.Validate()) {
+      throw InspectError(
+          ErrorCode::kConfigInvalid,
+          "enabled external axis has non-finite or inverted limits",
+          nlohmann::json{{"field", "robot.external_axes.limit"},
+                         {"axis_id", axis.id},
+                         {"axis_kind", AxisKindToString(axis.kind)},
+                         {"limit_min", axis.limitMin},
+                         {"limit_max", axis.limitMax}});
+    }
+    // Design 03 §6.1 item 2: an axis that carries the WORKPIECE would require
+    // transforming the targets instead of the sensor pose -- the opposite of what
+    // applyExternalAxes does. Treating it as carriedObject == false silently
+    // produces a geometrically wrong pose that still looks "valid", so this is a
+    // hard configuration error, never a downgrade.
+    if (axis.carriedObject) {
+      throw InspectError(
+          ErrorCode::kConfigInvalid,
+          "external axis carries the workpiece (carriedObject = true); T04-2c "
+          "only supports axes that carry the manipulator",
+          nlohmann::json{{"field", "robot.external_axes.carried_object"},
+                         {"axis_id", axis.id},
+                         {"axis_kind", AxisKindToString(axis.kind)},
+                         {"supported", false}});
+    }
+  }
+}
+
+Isometry3d Planner::ExternalAxisTransform(const DoubleVec& values) const {
+  // Reuse the kinematic implementation instead of re-deriving Rz / Tx here, so
+  // the planner and applyExternalAxes can never disagree about the motion.
+  return chain_.applyExternalAxes(Pose(), values).ToIsometry();
+}
+
+Pose Planner::StationIkTarget(const Pose& sensorPose,
+                              const DoubleVec& values) const {
+  if (values.empty()) return sensorPose;
+  const Isometry3d target = sensorPose.ToIsometry() *
+                            ExternalAxisTransform(values).inverse();
+  return Pose::FromIsometry(target);
+}
+
+Pose Planner::SensorPoseFor(const VecXd& q,
+                            const DoubleVec& axisValues) const {
+  const Pose fk = chain_.forwardKinematics(q);
+  if (axisValues.empty()) return fk;
+  // Contract §2 constraint 3 (T04-2c): the axis motion is layered on top of the
+  // 6-axis FK result; the axis values never enter `q`.
+  return chain_.applyExternalAxes(fk, axisValues);
+}
+
+std::vector<DoubleVec> Planner::ExternalAxisGrid() const {
+  std::vector<DoubleVec> grid;
+  for (const ExternalAxisSpec& axis : EnabledExternalAxes()) {
+    const double step = ExternalAxisStep(axis);
+    const double span = axis.limitMax - axis.limitMin;
+    // Closed-form point count first, so a pathological range cannot make the
+    // planner allocate a huge vector before failing.
+    const double intervals = std::floor(span / step + 1e-9);
+    const double pointCount = intervals + 1.0;
+    // Design 03 §6.2: never widen the step silently ("I configured 15 deg but it
+    // searched at 30 deg"). Report the count and let the user fix the config.
+    if (pointCount > static_cast<double>(settings_.externalAxisGridMaxPerAxis)) {
+      throw InspectError(
+          ErrorCode::kConfigInvalid,
+          "external axis grid exceeds externalAxisGridMaxPerAxis; widen the "
+          "step in the configuration instead of letting the planner widen it",
+          nlohmann::json{{"field", "planner.external_axis_grid_max_per_axis"},
+                         {"axis_id", axis.id},
+                         {"axis_kind", AxisKindToString(axis.kind)},
+                         {"grid_points",
+                          static_cast<std::int64_t>(
+                              std::min(pointCount, 9.0e18))},
+                         {"limit", settings_.externalAxisGridMaxPerAxis},
+                         {"step", step},
+                         {"limit_min", axis.limitMin},
+                         {"limit_max", axis.limitMax}});
+    }
+    DoubleVec values;
+    const std::size_t reserveCount = pointCount > 0.0
+                                         ? static_cast<std::size_t>(pointCount)
+                                         : std::size_t{0};
+    values.reserve(reserveCount);
+    for (std::size_t k = 0; k <= reserveCount; ++k) {
+      const double value =
+          axis.limitMin + static_cast<double>(k) * step;
+      // Floating-point guard, not a limit clamp: stop before emitting a point
+      // that would sit outside [limitMin, limitMax]. No grid value is ever
+      // produced out of range, so applyExternalAxes' internal Clamp never fires
+      // (design 03 §6.1 item 3).
+      if (value > axis.limitMax) break;
+      values.push_back(value);
+    }
+    grid.push_back(values);
+  }
+  return grid;
+}
+
+std::vector<Planner::Station> Planner::BuildStationCandidates(
+    const PoseVec& poses, int* ikSolveCount, int* queryCount,
+    StringVec* warnings) const {
+  const std::vector<ExternalAxisSpec> enabled = EnabledExternalAxes();
+
+  // Base list: the T03 report stations in pose-index order (the ordering and the
+  // de-duplication happen in SelectStations, exactly as in T04-2a).
+  std::vector<Station> base;
+  base.reserve(report_.selectedPoseIndices.size());
+  for (std::size_t i = 0; i < report_.selectedPoseIndices.size(); ++i) {
+    Station station;
+    station.poseIndex = report_.selectedPoseIndices[i];
+    station.gain = i < report_.perPoseGain.size() ? report_.perPoseGain[i] : 0.0;
+    station.pose = poses[static_cast<std::size_t>(station.poseIndex)];
+    base.push_back(station);
+  }
+
+  if (enabled.empty()) {
+    // Axis-free path: verbatim T04-2a/2b behaviour. No extra IK filtering is
+    // introduced here, because that would change which stations reach the policy
+    // (and therefore the trajectory) for scenes that do not use external axes.
+    return base;
+  }
+
+  // The grid is built once: it is a pure function of the configuration.
+  std::vector<DoubleVec> grid;
+  if (settings_.enableExternalAxisSearch) {
+    grid = ExternalAxisGrid();
+  } else {
+    // Explicit opt-out: every enabled axis pinned at limitMin.
+    for (const ExternalAxisSpec& axis : enabled) {
+      grid.push_back(DoubleVec{axis.limitMin});
+    }
+  }
+
+  const VecXd seed = VecXd::Zero(static_cast<Eigen::Index>(chain_.dof()));
+  std::vector<Station> expanded;
+  for (const Station& station : base) {
+    // Cartesian product over the axis grids; axis 0 varies slowest so the
+    // enumeration order is reproducible (no hash iteration anywhere).
+    std::size_t combinations = 1;
+    for (const DoubleVec& values : grid) combinations *= values.size();
+    std::vector<std::size_t> index(grid.size(), 0);
+    int feasible = 0;
+    for (std::size_t c = 0; c < combinations; ++c) {
+      DoubleVec axisValues;
+      axisValues.reserve(grid.size());
+      for (std::size_t a = 0; a < grid.size(); ++a) {
+        axisValues.push_back(grid[a][index[a]]);
+      }
+      const Pose target = StationIkTarget(station.pose, axisValues);
+      VecXd q;
+      if (SolveStationJoints(target, seed, ikSolveCount, &q)) {
+        bool collides = false;
+        if (settings_.requireCollisionFree) {
+          collides = QueryConfiguration(q, axisValues, settings_.validateMode,
+                                       PassKind::kValidate)
+                         .collided;
+          if (queryCount != nullptr) ++(*queryCount);
+        }
+        if (!collides) {
+          Station feasibleStation = station;
+          feasibleStation.axisValues = axisValues;
+          feasibleStation.q = q;
+          feasibleStation.jointsSolved = true;
+          expanded.push_back(feasibleStation);
+          ++feasible;
+        }
+      }
+      // Odometer increment (deterministic, no recursion).
+      for (std::size_t a = grid.size(); a > 0; --a) {
+        const std::size_t position = a - 1;
+        index[position] += 1;
+        if (index[position] < grid[position].size()) break;
+        index[position] = 0;
+      }
+    }
+    if (feasible == 0 && warnings != nullptr) {
+      std::ostringstream out;
+      out << "external_axis_infeasible: candidate_pose_index="
+          << station.poseIndex
+          << " has no reachable, collision-free (pose, axis) combination";
+      warnings->push_back(out.str());
+    }
+  }
+  return expanded;
+}
+
+int Planner::ExtendedSampleSteps(const ExtendedConfig& a,
+                                 const ExtendedConfig& b) const {
+  const std::size_t dof = chain_.dof();
+  double span = 0.0;
+  for (std::size_t i = 0; i < dof; ++i) {
+    const Eigen::Index index = static_cast<Eigen::Index>(i);
+    span = std::max(span, std::abs(b.q[index] - a.q[index]));
+  }
+  int steps = static_cast<int>(std::ceil(span / settings_.jointSampleStepRad));
+  // Axis coordinates are normalised by their OWN step: a 90 deg table move at a
+  // 15 deg step needs 6 extra samples, it is not squeezed into the joint count
+  // (design 03 §6.3 item 3).
+  std::vector<ExternalAxisSpec> enabled = EnabledExternalAxes();
+  const std::size_t count =
+      std::min(enabled.size(), std::min(a.axisValues.size(), b.axisValues.size()));
+  for (std::size_t i = 0; i < count; ++i) {
+    const double step = ExternalAxisStep(enabled[i]);
+    const double delta = std::abs(b.axisValues[i] - a.axisValues[i]);
+    steps = std::max(steps, static_cast<int>(std::ceil(delta / step)));
+  }
+  steps = std::max(1, steps);
+  steps = std::min(steps, kMaxSamplesPerSegment);
+  return steps;
+}
+
+Planner::ExtendedConfig Planner::InterpolateExtended(
+    const ExtendedConfig& a, const ExtendedConfig& b, double t) const {
+  const std::size_t dof = chain_.dof();
+  ExtendedConfig result;
+  result.q = VecXd::Zero(static_cast<Eigen::Index>(dof));
+  for (std::size_t i = 0; i < dof; ++i) {
+    const Eigen::Index index = static_cast<Eigen::Index>(i);
+    result.q[index] = a.q[index] + t * (b.q[index] - a.q[index]);
+  }
+  // Joints and axis values are interpolated over the same t, i.e. each is
+  // normalised by its own span (design 03 §6.3 item 3). Interpolating the two
+  // with different normalisations would let the arm arrive while the table is
+  // still turning, which is exactly the penetration case the contract calls out.
+  const std::size_t count =
+      std::min(a.axisValues.size(), b.axisValues.size());
+  result.axisValues.reserve(count);
+  for (std::size_t i = 0; i < count; ++i) {
+    result.axisValues.push_back(a.axisValues[i] +
+                                t * (b.axisValues[i] - a.axisValues[i]));
+  }
+  return result;
+}
+
+bool Planner::ExtendedLineCollisionFree(const ExtendedConfig& a,
+                                        const ExtendedConfig& b,
+                                        CollisionMode mode,
+                                        PassKind pass) const {
+  if (!settings_.requireCollisionFree) return true;
+  const int steps = ExtendedSampleSteps(a, b);
+  for (int step = 1; step <= steps; ++step) {
+    const double t = static_cast<double>(step) / static_cast<double>(steps);
+    const ExtendedConfig sample = InterpolateExtended(a, b, t);
+    if (QueryConfiguration(sample.q, sample.axisValues, mode, pass).collided) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool Planner::ValidateExtendedPath(const std::vector<ExtendedConfig>& path,
+                                   CollisionMode mode, PassKind pass) const {
+  if (path.size() < 2) return true;
+  for (std::size_t i = 1; i < path.size(); ++i) {
+    if (!ExtendedLineCollisionFree(path[i - 1], path[i], mode, pass)) {
+      return false;
+    }
+  }
+  return true;
+}
+
 bool Planner::SolveStationJoints(const Pose& pose, const VecXd& seed,
                                  int* solveCount, VecXd* qOut) const {
   const std::size_t dof = chain_.dof();
@@ -527,13 +842,29 @@ bool Planner::SolveStationJoints(const Pose& pose, const VecXd& seed,
 
 CollisionHit Planner::QueryConfiguration(const VecXd& q, CollisionMode mode,
                                         PassKind pass) const {
+  // Axis-free overload: delegate so there is still exactly one place that
+  // issues (and therefore counts) a collision query.
+  return QueryConfiguration(q, DoubleVec{}, mode, pass);
+}
+
+CollisionHit Planner::QueryConfiguration(const VecXd& q,
+                                        const DoubleVec& axisValues,
+                                        CollisionMode mode,
+                                        PassKind pass) const {
   // Timing and pass attribution are recorded here, at the single point that
   // actually performs the work. This is the whole reason the counters are
   // trustworthy: there is exactly one place to update, so a query cannot be
   // issued without being counted, and the sample/validate split is bound to the
   // real call site rather than inferred from settings_.
   const auto fkStart = std::chrono::steady_clock::now();
-  const std::vector<Isometry3d> frames = chain_.linkFrames(q);
+  std::vector<Isometry3d> frames = chain_.linkFrames(q);
+  if (!axisValues.empty()) {
+    // The external axis is layered on the flange frame, exactly like
+    // applyExternalAxes layers it on the sensor pose: the LAST link frame is the
+    // tool frame, so the flange->sensor body capsule (and anything attached to
+    // the flange) travels with the axis. `q` is never touched (design 03 §6.1).
+    frames.back() = frames.back() * ExternalAxisTransform(axisValues);
+  }
   const std::vector<LinkCapsule> capsules =
       checker_->buildLinkCapsules(frames, sensorOffsetMm_);
   const auto fkEnd = std::chrono::steady_clock::now();
@@ -562,17 +893,19 @@ CollisionHit Planner::QueryConfiguration(const VecXd& q, CollisionMode mode,
   return hit;
 }
 
-Planner::SegmentCheck Planner::CheckJointLineSegment(const VecXd& qFrom,
-                                                     const VecXd& qTo,
-                                                     int* queryCount) const {
+Planner::SegmentCheck Planner::CheckExtendedSegment(const ExtendedConfig& from,
+                                                   const ExtendedConfig& to,
+                                                   int* queryCount) const {
   SegmentCheck result;
   const std::size_t dof = chain_.dof();
-  if (qFrom.size() != qTo.size() ||
-      static_cast<std::size_t>(qFrom.size()) != dof) {
+  if (from.q.size() != to.q.size() ||
+      static_cast<std::size_t>(from.q.size()) != dof) {
     throw InspectError(
         ErrorCode::kInternal,
         "joint vector size mismatch while checking a trajectory segment",
-        nlohmann::json{{"dof", dof}, {"from", qFrom.size()}, {"to", qTo.size()}});
+        nlohmann::json{{"dof", dof},
+                       {"from", from.q.size()},
+                       {"to", to.q.size()}});
   }
   if (!settings_.requireCollisionFree) {
     // Explicit opt-out: the caller asked for geometry-only planning.
@@ -581,22 +914,13 @@ Planner::SegmentCheck Planner::CheckJointLineSegment(const VecXd& qFrom,
     return result;
   }
 
-  double span = 0.0;
-  for (std::size_t i = 0; i < dof; ++i) {
-    const Eigen::Index index = static_cast<Eigen::Index>(i);
-    span = std::max(span, std::abs(qTo[index] - qFrom[index]));
-  }
-  int steps = static_cast<int>(std::ceil(span / settings_.jointSampleStepRad));
-  steps = std::max(1, steps);
-  steps = std::min(steps, kMaxSamplesPerSegment);
+  // Sample count over the EXTENDED space: the joint span and every axis span
+  // are normalised by their own step (T04-2c, design 03 §6.3 item 3). With no
+  // enabled axis this is exactly the T04-2a/2b joint-only count.
+  const int steps = ExtendedSampleSteps(from, to);
 
   const auto configurationAt = [&](double t) {
-    VecXd q = VecXd::Zero(static_cast<Eigen::Index>(dof));
-    for (std::size_t i = 0; i < dof; ++i) {
-      const Eigen::Index index = static_cast<Eigen::Index>(i);
-      q[index] = qFrom[index] + t * (qTo[index] - qFrom[index]);
-    }
-    return q;
+    return InterpolateExtended(from, to, t);
   };
   const auto parameterAt = [&](int step) {
     return static_cast<double>(step) / static_cast<double>(steps);
@@ -606,9 +930,10 @@ Planner::SegmentCheck Planner::CheckJointLineSegment(const VecXd& qFrom,
   int firstBlockedStep = -1;
   CollisionHit blockHit;
   for (int step = 1; step <= steps; ++step) {
+    const ExtendedConfig sample = configurationAt(parameterAt(step));
     const CollisionHit hit =
-        QueryConfiguration(configurationAt(parameterAt(step)),
-                           settings_.sampleMode, PassKind::kSample);
+        QueryConfiguration(sample.q, sample.axisValues, settings_.sampleMode,
+                           PassKind::kSample);
     if (queryCount != nullptr) ++(*queryCount);
     if (hit.collided) {
       firstBlockedStep = step;
@@ -628,8 +953,9 @@ Planner::SegmentCheck Planner::CheckJointLineSegment(const VecXd& qFrom,
            (highT - lowT) > kBisectionTolerance;
          ++iterations) {
       const double midT = 0.5 * (lowT + highT);
+      const ExtendedConfig sample = configurationAt(midT);
       const CollisionHit hit =
-          QueryConfiguration(configurationAt(midT), settings_.sampleMode,
+          QueryConfiguration(sample.q, sample.axisValues, settings_.sampleMode,
                              PassKind::kSample);
       if (queryCount != nullptr) ++(*queryCount);
       if (hit.collided) {
@@ -644,9 +970,10 @@ Planner::SegmentCheck Planner::CheckJointLineSegment(const VecXd& qFrom,
     // validateMode to fill link/mesh/triangle into the diagnostics. One extra
     // query per blocked segment is negligible and it is what makes the failure
     // actionable instead of just "something collided".
+    const ExtendedConfig blockedAt = configurationAt(highT);
     CollisionHit exact =
-        QueryConfiguration(configurationAt(highT), settings_.validateMode,
-                           PassKind::kValidate);
+        QueryConfiguration(blockedAt.q, blockedAt.axisValues,
+                           settings_.validateMode, PassKind::kValidate);
     if (queryCount != nullptr) ++(*queryCount);
     if (!exact.collided) exact = refined;
 
@@ -660,6 +987,21 @@ Planner::SegmentCheck Planner::CheckJointLineSegment(const VecXd& qFrom,
               << " iterations=" << iterations
               << " samples=" << steps
               << " sample_mode=" << CollisionModeToString(settings_.sampleMode);
+    if (!from.axisValues.empty() || !to.axisValues.empty()) {
+      // Only present when an external axis actually moved, so the axis-free
+      // diagnostics stay byte-identical to T04-2a/2b.
+      bisection << " axis_values_from=[";
+      for (std::size_t i = 0; i < from.axisValues.size(); ++i) {
+        if (i != 0) bisection << " ";
+        bisection << from.axisValues[i];
+      }
+      bisection << "] axis_values_to=[";
+      for (std::size_t i = 0; i < to.axisValues.size(); ++i) {
+        if (i != 0) bisection << " ";
+        bisection << to.axisValues[i];
+      }
+      bisection << "]";
+    }
     result.diagnostics.push_back(bisection.str());
     return result;
   }
@@ -673,8 +1015,9 @@ Planner::SegmentCheck Planner::CheckJointLineSegment(const VecXd& qFrom,
   if (settings_.validateMode != settings_.sampleMode) {
     for (int step = 1; step <= steps; ++step) {
       const double t = parameterAt(step);
+      const ExtendedConfig sample = configurationAt(t);
       const CollisionHit hit =
-          QueryConfiguration(configurationAt(t), settings_.validateMode,
+          QueryConfiguration(sample.q, sample.axisValues, settings_.validateMode,
                              PassKind::kValidate);
       if (queryCount != nullptr) ++(*queryCount);
       if (hit.collided) {
@@ -946,32 +1289,293 @@ std::vector<VecXd> Planner::ShortcutPath(const std::vector<VecXd>& path,
   return current;
 }
 
+// ---------------------------------------------------------------------------
+// T04-2c: RRT-Connect and shortcut smoothing in the EXTENDED configuration
+// space (joints + enabled external axes).
+//
+// Deliberately separate routines: PlanRrtConnect must keep consuming exactly the
+// random stream it consumed in T04-2b. Any extra axis draw would perturb that
+// stream, change the RRT path and break the deterministic acceptance gate, so
+// the axis-free path is never routed through here (and these are only reached
+// when the two segment endpoints carry DIFFERENT axis values).
+// ---------------------------------------------------------------------------
+
+std::vector<Planner::ExtendedConfig> Planner::PlanRrtConnectExtended(
+    const ExtendedConfig& start, const ExtendedConfig& goal,
+    std::uint32_t seed, int* iterations) const {
+  std::vector<ExtendedConfig> result;
+  const std::size_t dof = chain_.dof();
+  if (dof == 0 || start.q.size() != goal.q.size() ||
+      static_cast<std::size_t>(start.q.size()) != dof) {
+    return result;
+  }
+  const std::vector<ExternalAxisSpec> axes = EnabledExternalAxes();
+  const std::size_t axisCount = axes.size();
+  if (axisCount == 0 || start.axisValues.size() != axisCount ||
+      goal.axisValues.size() != axisCount) {
+    return result;
+  }
+
+  // Normalised coordinates: joints in rad, every axis in units of its OWN grid
+  // step. "One step" therefore means "one grid step" for every coordinate, and
+  // mm and rad are never added into the same scalar (design 03 §6.2).
+  std::vector<double> axisStep(axisCount, 1.0);
+  for (std::size_t a = 0; a < axisCount; ++a) {
+    axisStep[a] = ExternalAxisStep(axes[a]);
+  }
+  const std::size_t total = dof + axisCount;
+  const Eigen::Index totalIndex = static_cast<Eigen::Index>(total);
+
+  const auto toZ = [&](const ExtendedConfig& config) {
+    VecXd z = VecXd::Zero(totalIndex);
+    for (std::size_t i = 0; i < dof; ++i) {
+      z[static_cast<Eigen::Index>(i)] = config.q[static_cast<Eigen::Index>(i)];
+    }
+    for (std::size_t a = 0; a < axisCount; ++a) {
+      z[static_cast<Eigen::Index>(dof + a)] = config.axisValues[a] / axisStep[a];
+    }
+    return z;
+  };
+  const auto fromZ = [&](const VecXd& z) {
+    ExtendedConfig config;
+    config.q = VecXd::Zero(static_cast<Eigen::Index>(dof));
+    for (std::size_t i = 0; i < dof; ++i) {
+      config.q[static_cast<Eigen::Index>(i)] = z[static_cast<Eigen::Index>(i)];
+    }
+    config.axisValues.reserve(axisCount);
+    for (std::size_t a = 0; a < axisCount; ++a) {
+      config.axisValues.push_back(z[static_cast<Eigen::Index>(dof + a)] *
+                                  axisStep[a]);
+    }
+    return config;
+  };
+
+  // Per-coordinate step used by the infinity norm: rrtStepRad for joints, one
+  // grid step for each axis.
+  std::vector<double> coordStep(total, settings_.rrtStepRad);
+  VecXd lower = VecXd::Zero(totalIndex);
+  VecXd upper = VecXd::Zero(totalIndex);
+  {
+    constexpr double kPi = 3.14159265358979323846;
+    const std::vector<ChainJoint>& joints = chain_.joints();
+    for (std::size_t i = 0; i < dof; ++i) {
+      const Eigen::Index index = static_cast<Eigen::Index>(i);
+      double low = -kPi;
+      double high = kPi;
+      if (std::isfinite(joints[i].qMin) && std::isfinite(joints[i].qMax) &&
+          joints[i].qMax > joints[i].qMin) {
+        low = joints[i].qMin;
+        high = joints[i].qMax;
+      }
+      lower[index] = low;
+      upper[index] = high;
+      coordStep[i] = settings_.rrtStepRad;
+    }
+    for (std::size_t a = 0; a < axisCount; ++a) {
+      const Eigen::Index index = static_cast<Eigen::Index>(dof + a);
+      // Axis limits live in the axis' own unit; convert to grid-step units.
+      lower[index] = axes[a].limitMin / axisStep[a];
+      upper[index] = axes[a].limitMax / axisStep[a];
+      coordStep[dof + a] = 1.0;
+    }
+  }
+
+  const auto distance = [&](const VecXd& a, const VecXd& b) {
+    double worst = 0.0;
+    for (std::size_t i = 0; i < total; ++i) {
+      const Eigen::Index index = static_cast<Eigen::Index>(i);
+      worst = std::max(worst, std::abs(a[index] - b[index]) / coordStep[i]);
+    }
+    return worst;
+  };
+  const auto within = [&](const VecXd& z) {
+    for (std::size_t i = 0; i < total; ++i) {
+      const Eigen::Index index = static_cast<Eigen::Index>(i);
+      if (z[index] < lower[index] - 1e-12 || z[index] > upper[index] + 1e-12) {
+        return false;
+      }
+    }
+    return true;
+  };
+
+  std::mt19937 rng(seed);
+  std::uniform_real_distribution<double> unit(0.0, 1.0);
+  const auto sampleUniform = [&]() {
+    VecXd z = VecXd::Zero(totalIndex);
+    for (std::size_t i = 0; i < total; ++i) {
+      const Eigen::Index index = static_cast<Eigen::Index>(i);
+      z[index] = lower[index] + unit(rng) * (upper[index] - lower[index]);
+    }
+    return z;
+  };
+
+  struct Node {
+    VecXd z;
+    int parent = -1;
+  };
+  std::vector<Node> treeA;
+  std::vector<Node> treeB;
+  treeA.push_back(Node{toZ(start), -1});
+  treeB.push_back(Node{toZ(goal), -1});
+  bool aIsStart = true;
+
+  const auto nearest = [&](const std::vector<Node>& tree, const VecXd& z) -> int {
+    int best = 0;
+    double bestDistance = std::numeric_limits<double>::infinity();
+    for (std::size_t i = 0; i < tree.size(); ++i) {
+      const double d = distance(tree[i].z, z);
+      if (d < bestDistance) {
+        bestDistance = d;
+        best = static_cast<int>(i);
+      }
+    }
+    return best;
+  };
+
+  const auto edgeFree = [&](const VecXd& a, const VecXd& b) {
+    return ExtendedLineCollisionFree(fromZ(a), fromZ(b), settings_.sampleMode,
+                                     PassKind::kSample);
+  };
+
+  const auto extend = [&](std::vector<Node>& tree, const VecXd& zTarget) -> int {
+    const int nearIndex = nearest(tree, zTarget);
+    const VecXd& zNear = tree[static_cast<std::size_t>(nearIndex)].z;
+    const double d = distance(zNear, zTarget);
+    if (d < 1e-12) return -1;
+    VecXd zNew = VecXd::Zero(totalIndex);
+    if (d <= 1.0) {
+      zNew = zTarget;
+    } else {
+      zNew = zNear + (zTarget - zNear) / d;
+    }
+    if (!within(zNew)) return -1;
+    if (!edgeFree(zNear, zNew)) return -1;
+    tree.push_back(Node{zNew, nearIndex});
+    return static_cast<int>(tree.size()) - 1;
+  };
+
+  const auto connect = [&](std::vector<Node>& tree, const VecXd& zTarget) -> int {
+    const int initial = nearest(tree, zTarget);
+    if (distance(tree[static_cast<std::size_t>(initial)].z, zTarget) <=
+        settings_.rrtConnectTolRad) {
+      return initial;
+    }
+    while (true) {
+      const int index = extend(tree, zTarget);
+      if (index < 0) return -1;
+      if (distance(tree[static_cast<std::size_t>(index)].z, zTarget) <=
+          settings_.rrtConnectTolRad) {
+        return index;
+      }
+    }
+  };
+
+  const int budget = std::max(0, settings_.rrtMaxIterations);
+  for (int iteration = 0; iteration < budget; ++iteration) {
+    if (iterations != nullptr) ++(*iterations);
+
+    VecXd zRand;
+    if (unit(rng) < settings_.rrtGoalBias) {
+      zRand = aIsStart ? treeB.front().z : treeA.front().z;
+    } else {
+      zRand = sampleUniform();
+    }
+
+    const int indexA = extend(treeA, zRand);
+    if (indexA >= 0) {
+      const int indexB =
+          connect(treeB, treeA[static_cast<std::size_t>(indexA)].z);
+      if (indexB >= 0 &&
+          edgeFree(treeB[static_cast<std::size_t>(indexB)].z,
+                   treeA[static_cast<std::size_t>(indexA)].z)) {
+        const std::vector<Node>& startTree = aIsStart ? treeA : treeB;
+        const std::vector<Node>& goalTree = aIsStart ? treeB : treeA;
+        const int startIndex = aIsStart ? indexA : indexB;
+        const int goalIndex = aIsStart ? indexB : indexA;
+
+        std::vector<VecXd> head;
+        for (int i = startIndex; i >= 0;
+             i = startTree[static_cast<std::size_t>(i)].parent) {
+          head.push_back(startTree[static_cast<std::size_t>(i)].z);
+        }
+        std::reverse(head.begin(), head.end());
+        std::vector<VecXd> tail;
+        for (int i = goalIndex; i >= 0;
+             i = goalTree[static_cast<std::size_t>(i)].parent) {
+          tail.push_back(goalTree[static_cast<std::size_t>(i)].z);
+        }
+        result.reserve(head.size() + tail.size());
+        for (const VecXd& z : head) result.push_back(fromZ(z));
+        for (const VecXd& z : tail) result.push_back(fromZ(z));
+        return result;
+      }
+    }
+
+    std::swap(treeA, treeB);
+    aIsStart = !aIsStart;
+  }
+  return result;  // exhausted: caller records an explicit failure
+}
+
+std::vector<Planner::ExtendedConfig> Planner::ShortcutExtendedPath(
+    const std::vector<ExtendedConfig>& path, std::uint32_t seed) const {
+  if (path.size() < 3 || settings_.shortcutIterations <= 0) return path;
+
+  std::mt19937 rng(seed);
+  std::uniform_real_distribution<double> unit(0.0, 1.0);
+  std::vector<ExtendedConfig> current = path;
+
+  for (int iteration = 0; iteration < settings_.shortcutIterations; ++iteration) {
+    const int count = static_cast<int>(current.size());
+    if (count < 3) break;
+    const int i = std::min(count - 1, static_cast<int>(unit(rng) * count));
+    const int j = std::min(count - 1, static_cast<int>(unit(rng) * count));
+    if (i >= j) continue;
+    if (!ExtendedLineCollisionFree(current[static_cast<std::size_t>(i)],
+                                   current[static_cast<std::size_t>(j)],
+                                   settings_.sampleMode, PassKind::kSample)) {
+      continue;
+    }
+    std::vector<ExtendedConfig> candidate;
+    candidate.reserve(current.size() - static_cast<std::size_t>(j - i));
+    candidate.insert(candidate.end(), current.begin(),
+                     current.begin() + static_cast<std::ptrdiff_t>(i) + 1);
+    candidate.insert(candidate.end(),
+                     current.begin() + static_cast<std::ptrdiff_t>(j),
+                     current.end());
+    current.swap(candidate);
+  }
+  return current;
+}
+
 Planner::Selection Planner::SelectStations(
     const std::vector<DetectionTarget>& targets, const PoseVec& poses,
-    PlannerPolicy& policy, double totalWeight) const {
+    PlannerPolicy& policy, double totalWeight,
+    const std::vector<Station>& candidates) const {
   Selection selection;
 
-  // Candidate stations come from the T03 report (L1 is not recomputed). The
-  // report lists them in greedy selection order; sort by pose index so the
-  // remaining-set ordering (and therefore every tie-break) is reproducible.
-  std::vector<Station> all;
-  all.reserve(report_.selectedPoseIndices.size());
-  for (std::size_t i = 0; i < report_.selectedPoseIndices.size(); ++i) {
-    Station station;
-    station.poseIndex = report_.selectedPoseIndices[i];
-    station.gain = i < report_.perPoseGain.size() ? report_.perPoseGain[i] : 0.0;
-    station.pose = poses[static_cast<std::size_t>(station.poseIndex)];
-    all.push_back(station);
-  }
+  // Candidate stations come from the T03 report (L1 is not recomputed), already
+  // expanded over the external axis grid when axes are enabled. The report lists
+  // them in greedy selection order; sort by (pose index, axis values) so the
+  // remaining-set ordering (and therefore every tie-break) is reproducible. With
+  // no enabled axis the axis component is always empty and this reduces to the
+  // T04-2a sort by pose index alone.
+  std::vector<Station> all = candidates;
   std::stable_sort(all.begin(), all.end(),
                    [](const Station& lhs, const Station& rhs) {
-                     return lhs.poseIndex < rhs.poseIndex;
+                     if (lhs.poseIndex != rhs.poseIndex) {
+                       return lhs.poseIndex < rhs.poseIndex;
+                     }
+                     return std::lexicographical_compare(
+                         lhs.axisValues.begin(), lhs.axisValues.end(),
+                         rhs.axisValues.begin(), rhs.axisValues.end());
                    });
   // Defensive de-duplication (the greedy loop cannot emit duplicates, but a
-  // hand-built report could).
+  // hand-built report could, and the axis expansion never repeats a combination).
   all.erase(std::unique(all.begin(), all.end(),
                         [](const Station& lhs, const Station& rhs) {
-                          return lhs.poseIndex == rhs.poseIndex;
+                          return lhs.poseIndex == rhs.poseIndex &&
+                                 lhs.axisValues == rhs.axisValues;
                         }),
             all.end());
 
@@ -1048,7 +1652,20 @@ Planner::Selection Planner::SelectStations(
     visited.push_back(picked.poseIndex);
     selection.stations.push_back(picked);
     selection.gainSum += picked.gain;
-    remaining.erase(remaining.begin() + chosenPosition);
+    // Mutual exclusion (design 03 §6.3 item 2): visiting one (pose, axis values)
+    // pair excludes every OTHER axis value of the same candidate pose. The two
+    // describe the same field of view, so counting both would double-count the
+    // same coverage gain. With one entry per pose index -- always the case when
+    // no axis is enabled -- this drops exactly the chosen entry, as in T04-2a.
+    IntVec kept;
+    kept.reserve(remaining.size());
+    for (std::size_t i = 0; i < remaining.size(); ++i) {
+      if (i == static_cast<std::size_t>(chosenPosition)) continue;
+      const Station& other = all[static_cast<std::size_t>(remaining[i])];
+      if (other.poseIndex == picked.poseIndex) continue;
+      kept.push_back(remaining[i]);
+    }
+    remaining.swap(kept);
 
     // Reward is an audit hook (design 03 §3): it observes the transition but
     // never influences the decision.
@@ -1151,6 +1768,9 @@ Trajectory Planner::plan(const std::vector<DetectionTarget>& targets,
                          {"pose_count", poses.size()}});
     }
   }
+  // T04-2c: reject the axis configurations this planner cannot represent BEFORE
+  // any work is done (no trajectory is produced on the error path).
+  ValidateExternalAxes();
   if (settings_.requireCollisionFree) {
     if (!collisionConfigured()) {
       // Deliberately fatal: silently skipping the check would make `valid`
@@ -1178,9 +1798,21 @@ Trajectory Planner::plan(const std::vector<DetectionTarget>& targets,
     for (double weight : target.samples.weights) totalWeight += weight;
   }
 
+  // --- L1 candidate set (T04-2c: pose x external-axis grid expansion) -----
+  // With no enabled external axis this is the report station list verbatim and
+  // produces no warnings, so the axis-free trajectory stays bit-identical.
+  int ikSolveCount = 0;
+  int collisionQueryCount = 0;
+  StringVec candidateWarnings;
+  const std::vector<Station> candidates = BuildStationCandidates(
+      poses, &ikSolveCount, &collisionQueryCount, &candidateWarnings);
+  for (const std::string& warning : candidateWarnings) {
+    trajectory.warnings.push_back(warning);
+  }
+
   // --- L1 + policy replay -------------------------------------------------
   const Selection selection =
-      SelectStations(targets, poses, policy, totalWeight);
+      SelectStations(targets, poses, policy, totalWeight, candidates);
 
   if (selection.stations.empty()) {
     trajectory.orderingMethod = "none";
@@ -1253,8 +1885,6 @@ Trajectory Planner::plan(const std::vector<DetectionTarget>& targets,
   }
 
   // --- IK + waypoints -----------------------------------------------------
-  int ikSolveCount = 0;
-  int collisionQueryCount = 0;
   bool stationDropped = false;
   bool stationConfigurationFree = true;
 
@@ -1275,7 +1905,14 @@ Trajectory Planner::plan(const std::vector<DetectionTarget>& targets,
 
   for (const Station& station : ordered) {
     VecXd q;
-    if (!SolveStationJoints(station.pose, seed, &ikSolveCount, &q)) {
+    if (station.jointsSolved) {
+      // T04-2c: the configuration validated during station selection IS the
+      // configuration that is executed. Re-solving here with a different warm
+      // start could land in another IK branch whose collision verdict was never
+      // checked, which is exactly the kind of silent divergence a verification
+      // tool must not introduce.
+      q = station.q;
+    } else if (!SolveStationJoints(station.pose, seed, &ikSolveCount, &q)) {
       std::ostringstream out;
       out << "ik_unreachable: candidate_pose_index=" << station.poseIndex
           << " (station dropped from the trajectory)";
@@ -1285,8 +1922,11 @@ Trajectory Planner::plan(const std::vector<DetectionTarget>& targets,
     }
     Waypoint waypoint;
     waypoint.q = q;
-    // Contract §2 constraint 3: sensorPose is exactly FK(q) (tool included).
-    waypoint.sensorPose = chain_.forwardKinematics(q);
+    // Contract §2 constraint 3: sensorPose is exactly FK(q) (tool included);
+    // with enabled external axes it is applyExternalAxes(FK(q), axisValues),
+    // because the axis motion is layered on the flange and never folded into q.
+    waypoint.sensorPose = SensorPoseFor(q, station.axisValues);
+    waypoint.externalAxisValues = station.axisValues;
     waypoint.sourcePoseIndex = station.poseIndex;
     waypoint.isMeasurement = true;
     cumulativeGain += station.gain;
@@ -1314,8 +1954,9 @@ Trajectory Planner::plan(const std::vector<DetectionTarget>& targets,
 
   // --- L3: station configurations + inter-station segments ---------------
   if (settings_.requireCollisionFree && !trajectory.waypoints.empty()) {
+    const Waypoint& first = trajectory.waypoints.front();
     const bool collides =
-        QueryConfiguration(trajectory.waypoints.front().q,
+        QueryConfiguration(first.q, first.externalAxisValues,
                            settings_.validateMode, PassKind::kValidate)
             .collided;
     ++collisionQueryCount;
@@ -1340,9 +1981,34 @@ Trajectory Planner::plan(const std::vector<DetectionTarget>& targets,
       const Waypoint& to = trajectory.waypoints[i];
       const VecXd& qFrom = from.q;
       const VecXd& qTo = to.q;
+      const ExtendedConfig fromConfig{qFrom, from.externalAxisValues};
+      const ExtendedConfig toConfig{qTo, to.externalAxisValues};
+      // Equal axis values (always the case when no axis is enabled) degenerate
+      // the extended space to the joint space: the joint-only routines are then
+      // used verbatim so the RNG stream, the query counts and every diagnostic
+      // string stay identical to T04-2a/2b.
+      const bool sameAxisValues =
+          from.externalAxisValues == to.externalAxisValues;
       const SegmentCheck check =
-          CheckJointLineSegment(qFrom, qTo, &collisionQueryCount);
+          CheckExtendedSegment(fromConfig, toConfig, &collisionQueryCount);
       const std::size_t segIndex = finalSegments.size();
+
+      // Axis values are carried alongside the joint path in both cases, so the
+      // splicing code below has exactly one shape.
+      const auto toExtended = [&](const std::vector<VecXd>& jointPath) {
+        std::vector<ExtendedConfig> out;
+        out.reserve(jointPath.size());
+        for (const VecXd& q : jointPath) {
+          out.push_back(ExtendedConfig{q, from.externalAxisValues});
+        }
+        return out;
+      };
+      const auto toJoint = [](const std::vector<ExtendedConfig>& path) {
+        std::vector<VecXd> out;
+        out.reserve(path.size());
+        for (const ExtendedConfig& config : path) out.push_back(config.q);
+        return out;
+      };
 
       if (!check.collisionFree && settings_.enableRrtFallback &&
           settings_.rrtMaxIterations > 0) {
@@ -1352,21 +2018,34 @@ Trajectory Planner::plan(const std::vector<DetectionTarget>& targets,
         const std::uint32_t subSeed =
             settings_.seed ^
             (static_cast<std::uint32_t>(i - 1) * 2654435761u);
-        std::vector<VecXd> rrtPath =
-            PlanRrtConnect(qFrom, qTo, subSeed, &iterations);
+        std::vector<ExtendedConfig> rrtPath =
+            sameAxisValues
+                ? toExtended(PlanRrtConnect(qFrom, qTo, subSeed, &iterations))
+                : PlanRrtConnectExtended(fromConfig, toConfig, subSeed,
+                                         &iterations);
         timing_.rrtIterations += iterations;
 
         bool replaced = false;
         if (!rrtPath.empty()) {
           timing_.rrtSegments += 1;
-          std::vector<VecXd> chosenPath = rrtPath;
+          std::vector<ExtendedConfig> chosenPath = rrtPath;
           bool validated = false;
           if (settings_.shortcutIterations > 0) {
-            std::vector<VecXd> smoothed =
-                ShortcutPath(rrtPath, subSeed ^ 0x9e3779b9u);
+            const std::uint32_t shortcutSeed = subSeed ^ 0x9e3779b9u;
+            std::vector<ExtendedConfig> smoothed =
+                sameAxisValues
+                    ? toExtended(
+                          ShortcutPath(toJoint(rrtPath), shortcutSeed))
+                    : ShortcutExtendedPath(rrtPath, shortcutSeed);
             if (smoothed.size() < rrtPath.size()) {
-              if (ValidateJointPath(smoothed, settings_.validateMode,
-                                    PassKind::kValidate)) {
+              const bool smoothedValid =
+                  sameAxisValues
+                      ? ValidateJointPath(toJoint(smoothed),
+                                          settings_.validateMode,
+                                          PassKind::kValidate)
+                      : ValidateExtendedPath(smoothed, settings_.validateMode,
+                                             PassKind::kValidate);
+              if (smoothedValid) {
                 chosenPath = std::move(smoothed);
                 validated = true;
               } else {
@@ -1379,8 +2058,13 @@ Trajectory Planner::plan(const std::vector<DetectionTarget>& targets,
             }
           }
           if (!validated) {
-            validated = ValidateJointPath(chosenPath, settings_.validateMode,
-                                          PassKind::kValidate);
+            validated = sameAxisValues
+                            ? ValidateJointPath(toJoint(chosenPath),
+                                                settings_.validateMode,
+                                                PassKind::kValidate)
+                            : ValidateExtendedPath(chosenPath,
+                                                   settings_.validateMode,
+                                                   PassKind::kValidate);
           }
           if (validated) {
             Pose previous = finalWaypoints.back().sensorPose;
@@ -1388,8 +2072,10 @@ Trajectory Planner::plan(const std::vector<DetectionTarget>& targets,
                 finalWaypoints.back().cumulativeCoverage;
             for (std::size_t k = 1; k + 1 < chosenPath.size(); ++k) {
               Waypoint transition;
-              transition.q = chosenPath[k];
-              transition.sensorPose = chain_.forwardKinematics(chosenPath[k]);
+              transition.q = chosenPath[k].q;
+              transition.externalAxisValues = chosenPath[k].axisValues;
+              transition.sensorPose =
+                  SensorPoseFor(chosenPath[k].q, chosenPath[k].axisValues);
               transition.sourcePoseIndex = -1;
               transition.isMeasurement = false;
               transition.coverageGain = 0.0;
