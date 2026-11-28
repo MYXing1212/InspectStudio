@@ -2403,20 +2403,39 @@ Trajectory Planner::plan(const std::vector<DetectionTarget>& targets,
             // S1: reachable only when `smoothedValid == false && validated ==
             // true`, i.e. the smoothing output was refused while its own input
             // passed the same check. `ShortcutExtendedPath` only deletes nodes
-            // and collision-checks every new chord at `sampleMode`, and the
-            // surviving path is the input itself, so a child that fails where
-            // the parent passes cannot be explained by the geometry: the strong
+            // (the surviving sequence is a subsequence of the input) and checks
+            // every new chord at `sampleMode`, so a child that fails where the
+            // parent passes cannot be explained by the geometry: the strong
             // proposition is "平滑不通过 ⟺ 输入不通过" (design 03 §3 item 6), and
             // this line is its counter-example. Kept as a SENTINEL, not as an
             // instruction: there is no setting to raise and no user action that
             // makes sense, so the text says defect.
+            //
+            // The proposition rests on three invariants, each of which somebody
+            // could break while "optimising" the coarse tier:
+            //   1. `ExtendedSampleSteps` / `InterpolateExtended` take no mode at
+            //      all -- a chord's step count is mode independent;
+            //   2. a mode only ever reaches `QueryConfiguration(...).collided`,
+            //      i.e. the three tiers agree on the boolean (rule 9);
+            //   3. the shortcut's chord check and the terminal validation call
+            //      the SAME `ExtendedLineCollisionFree`.
+            // If one of those stops holding this sentinel starts firing for a
+            // tier disagreement instead of a defect -- which is why the two mode
+            // fields are written: equal modes point at a node being replaced
+            // between the two checks, different modes point at the tier
+            // agreement contract. They are CONTEXT, not a causal claim; the
+            // label does not say the modes caused anything.
             std::ostringstream shortcutRejected;
             shortcutRejected
                 << "shortcut_rejected@seg=" << segIndex
                 << " attempt=" << (attempts - 1)
+                << " sample_mode=" << CollisionModeToString(settings_.sampleMode)
+                << " validate_mode="
+                << CollisionModeToString(settings_.validateMode)
                 << " (smoothed path failed terminal validation while the "
                    "source path passed -- this should be impossible, treat as a "
-                   "defect)";
+                   "defect; equal modes point at node mutation between checks, "
+                   "different modes point at the tier-agreement contract)";
             trajectory.warnings.push_back(shortcutRejected.str());
           }
 

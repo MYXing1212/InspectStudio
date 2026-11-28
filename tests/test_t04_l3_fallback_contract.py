@@ -502,6 +502,11 @@ def test_rrt_exhausted_implies_the_budget_was_really_consumed():
 
 def test_rrt_segments_counts_only_successful_replacements():
     """Design 03 §3 rule 10: `rrtSegments` is the evidence the fallback ran."""
+    # E1's "produced > replaced must be labelled" assertion is conditional, and on
+    # the shipped predicate contract the two counters are equal in every scenario
+    # -- so without this counter the whole branch would be dead code that reads
+    # like coverage (same self-declaration as the exhaustion test).
+    checked = 0
     for name, planner, scene, poses, target in _scenarios():
         trajectory = planner.plan([target], poses, scene,
                                   core.RuleBasedPolicy())
@@ -521,20 +526,39 @@ def test_rrt_segments_counts_only_successful_replacements():
         # rescued it. Silently dropping the fact is what this forbids.
         assert timing["rrt_paths_produced"] >= timing["rrt_segments"], name
         if timing["rrt_paths_produced"] > timing["rrt_segments"]:
+            checked += 1
             assert "rrt_path_rejected" in labelled, (
                 f"{name}: {timing['rrt_paths_produced']} paths produced but "
                 f"only {timing['rrt_segments']} replaced and nothing was "
                 f"labelled rrt_path_rejected (neither in diagnostics nor in "
                 f"warnings)")
+    # The counter is the record: no scenario reaches "produced > replaced" today,
+    # because all three collision tiers agree on `collided`. The branch above is
+    # therefore a GUARD, not a covered behaviour -- and this line says so out
+    # loud, so nobody mistakes it for coverage. If it ever fires, the invariant
+    # stopped being vacuous for a real reason (a tier disagreement); the correct
+    # response is to relax THIS line to `checked >= 1` and keep the branch, not to
+    # delete the branch as dead code.
+    assert checked == 0, (
+        f"{checked} scenario(s) reached produced > replaced: E1's branch is now "
+        f"live. Relax this line to `checked >= 1` and keep the branch above.")
 
 
 def test_every_failed_segment_carries_exactly_one_main_cause():
-    """E2: a failed segment may never fall through the diagnostic ladder.
+    """E2: a failed segment **on which the fallback was attempted** never falls
+    through the diagnostic ladder.
 
     Two labels on one segment are two conflicting instructions (raise the budget?
     go investigate validation?), and a reader follows whichever comes first. Zero
     labels is worse: the segment looks like it never tried. So: exactly one
-    main-cause label, from the four-the-ladder vocabulary, per failed segment.
+    main-cause label, from the ladder's vocabulary, per failed segment.
+
+    Scope note: the one-label rule is asserted only where the fallback *ran*
+    (`enable_rrt_fallback && rrt_max_iterations > 0`). A plain blocked segment with
+    the fallback switched off carries no `rrt_` label by design -- the honest
+    report there is `collision_detected` plus, when it applies, the endpoint
+    attribution. Widening this assertion to those segments would force a label
+    onto a search that was never allowed to start.
     """
     seen = set()
     for name, planner, scene, poses, target in _scenarios():
@@ -558,15 +582,21 @@ def test_every_failed_segment_carries_exactly_one_main_cause():
     assert "rrt_goal_in_collision" in seen, seen
 
 
-def test_a_stalled_search_is_labelled_as_a_stall_not_an_exhaustion():
-    """E2/(v) case 4: no path, no rejection, budget left -> `rrt_search_stalled`.
+def test_a_search_that_consumed_no_budget_never_reports_a_stall():
+    """E2/(v) case 4's guard: a stall is never an exhaustion, and vice versa.
 
-    The stall is reached by handing the search a budget it cannot use at all: the
-    joint-space RRT stops at the first iteration when `rrt_step_rad` exceeds what
-    a single extension may cover... in practice the reachable form is a segment
-    whose every attempt makes zero progress. Rather than contrive that geometry,
-    this asserts the *shape* of the vocabulary: whenever such a segment appears it
-    must be labelled `stalled`, and a stall is never an exhaustion.
+    `max_iterations = 1` is the closest thing to "zero progress" a scenario can
+    ask for: one attempt, one iteration, nothing found. The correct label is
+    `rrt_exhausted` (the budget really was consumed) and `rrt_search_stalled` must
+    NOT appear -- the two rungs point at opposite next steps ("raise the budget"
+    vs "the search is looping"), so confusing them is a real cost.
+
+    Honesty about coverage: `rrt_search_stalled` has no reachable producer in
+    `plan()` today. Its trigger is `iterations <= 0`, and every input that could
+    starve `PlanRrtConnect*` that way (dof/size mismatch, `axisCount == 0`, axis
+    value count mismatch) is excluded by an invariant upstream of the call. This
+    test therefore guards the *other* direction; it does not exercise the stall
+    label, and it must not be read as if it did.
     """
     planner, scene, poses = enclosure_planner(63.0, step_rad=TINY_STEP_RAD,
                                               max_iterations=1)
