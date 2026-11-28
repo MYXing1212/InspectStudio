@@ -16,6 +16,7 @@ The six acceptance items from the task brief are covered by:
 
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 
@@ -223,8 +224,8 @@ def nearest_neighbor_length(stations: np.ndarray) -> float:
 # ---------------------------------------------------------------------------
 def test_t04_planner_surface_and_stage_marker():
     info = core.build_info()
-    assert "stage=T04-2a" in info, info
-    assert "T04-2a planner" in core.t04_planner_info()
+    assert "stage=T04-2b" in info, info
+    assert "T04-2b planner" in core.t04_planner_info()
     for name in ("Planner", "PlannerSettings", "RuleBasedPolicy", "Trajectory",
                  "Waypoint", "TrajectorySegment", "PlannerPolicy",
                  "PlannerState", "PlannerAction", "StationOrdering"):
@@ -377,6 +378,13 @@ def test_blocked_straight_line_fails_explicitly():
     checker = collision_checker(scene)
     planner = make_planner(scene, report, kinematics=kinematics,
                            checker=checker)
+    # This case pins the T04-2a "straight line blocked -> explicit failure"
+    # semantics, so the L3 RRT fallback is switched OFF here. With the fallback
+    # on, a detour may exist and the segment could become valid; that behaviour
+    # is covered by the T04-2b fallback tests below.
+    settings = planner.settings()
+    settings.enable_rrt_fallback = False
+    planner.set_settings(settings)
     trajectory = planner.plan([target], poses, scene, core.RuleBasedPolicy())
 
     # Precondition: the two endpoint configurations themselves are collision
@@ -494,6 +502,10 @@ def test_valid_requires_both_coverage_and_collision_free():
     planner = make_planner(blocked_scene, blocked_report,
                            kinematics=kinematics,
                            checker=collision_checker(blocked_scene))
+    # Isolate the collision-free-vs-coverage semantics from the L3 fallback.
+    blocked_settings = planner.settings()
+    blocked_settings.enable_rrt_fallback = False
+    planner.set_settings(blocked_settings)
     blocked = planner.plan([target], blocked_poses, blocked_scene,
                            core.RuleBasedPolicy())
     assert blocked.global_coverage >= 1.0 - 1e-12
@@ -787,3 +799,165 @@ def test_default_modes_keep_precise_out_of_the_sampling_loop():
     for segment in fine_trajectory.segments:
         assert segment.collision_free is True
     assert fine_trajectory.valid is True
+
+
+# ---------------------------------------------------------------------------
+# 10. T04-2b: L3 fallback (bidirectional RRT-Connect + shortcut + revalidate)
+# ---------------------------------------------------------------------------
+def _fallback_planner(scene, report, kinematics, *, fallback=True,
+                      max_iterations=5000, shortcut=200, seed=42):
+    """Planner wired with the L3 fallback settings for the detour scenarios."""
+    planner = make_planner(scene, report, kinematics=kinematics,
+                           checker=collision_checker(scene))
+    settings = planner.settings()
+    settings.enable_rrt_fallback = fallback
+    settings.rrt_max_iterations = max_iterations
+    settings.shortcut_iterations = shortcut
+    settings.seed = seed
+    planner.set_settings(settings)
+    return planner
+
+
+def test_t04_2b_settings_defaults_match_the_contract():
+    settings = core.PlannerSettings()
+    assert settings.enable_rrt_fallback is True
+    assert settings.rrt_max_iterations == 5000
+    assert settings.rrt_step_rad == pytest.approx(0.15)
+    assert settings.rrt_goal_bias == pytest.approx(0.05)
+    assert settings.rrt_connect_tol_rad == pytest.approx(0.05)
+    assert settings.shortcut_iterations == 200
+
+
+@pytest.mark.parametrize(
+    ("attribute", "value", "field"),
+    [
+        ("rrt_max_iterations", -1, "planner.rrt_max_iterations"),
+        ("rrt_step_rad", 0.0, "planner.rrt_step_rad"),
+        ("rrt_step_rad", -0.1, "planner.rrt_step_rad"),
+        ("rrt_goal_bias", -0.01, "planner.rrt_goal_bias"),
+        ("rrt_goal_bias", 1.5, "planner.rrt_goal_bias"),
+        ("rrt_connect_tol_rad", 0.0, "planner.rrt_connect_tol_rad"),
+        ("shortcut_iterations", -1, "planner.shortcut_iterations"),
+    ],
+)
+def test_t04_2b_settings_validation(attribute, value, field):
+    planner = core.Planner(core.Scene())
+    settings = core.PlannerSettings()
+    setattr(settings, attribute, value)
+    with pytest.raises(core.InspectRuntimeError) as excinfo:
+        planner.set_settings(settings)
+    assert error_code(excinfo) == "CONFIG_INVALID"
+    assert error_details(excinfo)["field"] == field
+
+
+def test_t04_2b_detour_is_found_and_marked_as_fallback():
+    scene, target, poses, report, kinematics = blocked_setup()
+    planner = _fallback_planner(scene, report, kinematics)
+    trajectory = planner.plan([target], poses, scene, core.RuleBasedPolicy())
+    timing = planner.last_timing()
+
+    # (1) the straight line was blocked, yet a detour exists -> valid, all free.
+    assert trajectory.valid is True, list(trajectory.warnings)
+    assert trajectory.measurement_station_count == 2
+    assert trajectory.segments
+    assert all(segment.collision_free for segment in trajectory.segments)
+    assert len(trajectory.segments) == len(trajectory.waypoints) - 1
+
+    # The replacement is marked, so "valid" proves the fallback really ran (the
+    # straight line could not have become free by accident).
+    fallback = [index for index, segment in enumerate(trajectory.segments)
+                if segment.requires_rrt_fallback]
+    assert fallback, "the fallback path must be marked requires_rrt_fallback"
+    assert fallback == list(range(fallback[0], fallback[-1] + 1)), (
+        "the replaced original segment must expand into a contiguous run")
+
+    assert timing["rrt_segments"] == 1
+    assert timing["rrt_iterations"] > 0
+
+    # Transition waypoints are well formed (contract §2 features + task brief).
+    transitions = [index for index, wp in enumerate(trajectory.waypoints)
+                   if not wp.is_measurement]
+    assert transitions, "RRT replacement must insert transition waypoints"
+    previous_coverage = trajectory.waypoints[0].cumulative_coverage
+    for index in transitions:
+        wp = trajectory.waypoints[index]
+        assert wp.source_pose_index == -1
+        assert wp.coverage_gain == 0.0
+        assert len(wp.q) == kinematics.dof()
+        assert np.allclose(pose_matrix(wp.sensor_pose),
+                           pose_matrix(kinematics.forward_kinematics(
+                               np.array(wp.q, dtype=float))), atol=1e-9)
+        assert wp.cumulative_coverage == pytest.approx(previous_coverage)
+    assert trajectory.warnings == []
+
+
+def test_t04_2b_fallback_is_deterministic():
+    scene, target, poses, report, kinematics = blocked_setup()
+
+    def digest() -> str:
+        planner = _fallback_planner(scene, report, kinematics)
+        trajectory = planner.plan([target], poses, scene,
+                                  core.RuleBasedPolicy())
+        assert trajectory.valid is True, list(trajectory.warnings)
+        return hashlib.sha256(trajectory.to_json().encode("utf-8")).hexdigest()
+
+    assert digest() == digest()
+
+
+def test_t04_2b_exhaustion_fails_explicitly():
+    scene, target, poses, report, kinematics = blocked_setup()
+    # A one-iteration budget guarantees exhaustion; the detour (found with the
+    # default budget) is unreachable in a single step.
+    planner = _fallback_planner(scene, report, kinematics, max_iterations=1)
+    trajectory = planner.plan([target], poses, scene, core.RuleBasedPolicy())
+    timing = planner.last_timing()
+
+    assert trajectory.valid is False
+    assert timing["rrt_segments"] == 0
+    blocked = [segment for segment in trajectory.segments
+               if not segment.collision_free]
+    assert blocked, "exhaustion must leave an explicit blocked segment"
+    text = " ".join(" ".join(segment.diagnostics) for segment in blocked)
+    assert "rrt_exhausted@seg=" in text, text
+    assert any("collision_detected" in warning
+               for warning in trajectory.warnings), list(trajectory.warnings)
+
+
+def test_t04_2b_shortcut_never_worsens_travel():
+    scene, target, poses, report, kinematics = blocked_setup()
+
+    def plan_with(shortcut: int):
+        planner = _fallback_planner(scene, report, kinematics,
+                                    shortcut=shortcut)
+        return planner.plan([target], poses, scene, core.RuleBasedPolicy())
+
+    unsmoothed = plan_with(0)
+    smoothed = plan_with(200)
+
+    assert unsmoothed.valid is True, list(unsmoothed.warnings)
+    assert smoothed.valid is True, list(smoothed.warnings)
+    # Removing waypoints can only shorten the Cartesian polyline (triangle
+    # inequality), so smoothing must never increase travel.
+    assert smoothed.total_travel_mm <= unsmoothed.total_travel_mm + 1e-9, (
+        f"smoothed travel {smoothed.total_travel_mm:.3f} exceeds unsmoothed "
+        f"{unsmoothed.total_travel_mm:.3f}")
+    assert len(smoothed.waypoints) <= len(unsmoothed.waypoints)
+
+
+def test_t04_2b_timing_counts_are_per_call_site():
+    scene, target, poses, report, kinematics = blocked_setup()
+    planner = _fallback_planner(scene, report, kinematics)
+    trajectory = planner.plan([target], poses, scene, core.RuleBasedPolicy())
+    timing = planner.last_timing()
+
+    modes = timing["queries_by_mode"]
+    assert timing["collision_query_calls"] > 0
+    assert timing["fk_capsule_calls"] == timing["collision_query_calls"]
+    assert timing["collision_query_calls"] == sum(modes)
+    # Sampling (including the RRT internals and shortcut edges) uses kFast only;
+    # terminal validation uses kPrecise only.
+    assert modes[0] == timing["sample_pass_queries"], timing
+    assert modes[2] == timing["validate_pass_queries"], timing
+    assert timing["rrt_iterations"] > 0
+    assert timing["rrt_segments"] == 1
+    assert trajectory.collision_query_count == timing["collision_query_calls"]

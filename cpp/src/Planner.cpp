@@ -16,6 +16,7 @@
 #include <limits>
 #include <numeric>
 #include <optional>
+#include <random>
 #include <sstream>
 #include <string>
 #include <utility>
@@ -398,6 +399,44 @@ void Planner::setSettings(const PlannerSettings& settings) {
                        {"mode", static_cast<int>(settings.validateMode)},
                        {"allowed", {"fast", "balanced", "precise"}}});
   }
+  // --- T04-2b L3 fallback settings (design 03 §3) -------------------------
+  if (settings.rrtMaxIterations < 0) {
+    throw InspectError(
+        ErrorCode::kConfigInvalid,
+        "PlannerSettings::rrtMaxIterations must be non-negative",
+        nlohmann::json{{"field", "planner.rrt_max_iterations"},
+                       {"value", settings.rrtMaxIterations}});
+  }
+  if (!std::isfinite(settings.rrtStepRad) || settings.rrtStepRad <= 0.0) {
+    throw InspectError(
+        ErrorCode::kConfigInvalid,
+        "PlannerSettings::rrtStepRad must be finite and positive",
+        nlohmann::json{{"field", "planner.rrt_step_rad"},
+                       {"value", settings.rrtStepRad}});
+  }
+  if (!std::isfinite(settings.rrtGoalBias) || settings.rrtGoalBias < 0.0 ||
+      settings.rrtGoalBias > 1.0) {
+    throw InspectError(
+        ErrorCode::kConfigInvalid,
+        "PlannerSettings::rrtGoalBias must be inside [0, 1]",
+        nlohmann::json{{"field", "planner.rrt_goal_bias"},
+                       {"value", settings.rrtGoalBias}});
+  }
+  if (!std::isfinite(settings.rrtConnectTolRad) ||
+      settings.rrtConnectTolRad <= 0.0) {
+    throw InspectError(
+        ErrorCode::kConfigInvalid,
+        "PlannerSettings::rrtConnectTolRad must be finite and positive",
+        nlohmann::json{{"field", "planner.rrt_connect_tol_rad"},
+                       {"value", settings.rrtConnectTolRad}});
+  }
+  if (settings.shortcutIterations < 0) {
+    throw InspectError(
+        ErrorCode::kConfigInvalid,
+        "PlannerSettings::shortcutIterations must be non-negative",
+        nlohmann::json{{"field", "planner.shortcut_iterations"},
+                       {"value", settings.shortcutIterations}});
+  }
   settings_ = settings;
 }
 
@@ -654,6 +693,257 @@ Planner::SegmentCheck Planner::CheckJointLineSegment(const VecXd& qFrom,
 
   result.collisionFree = true;
   return result;
+}
+
+// ---------------------------------------------------------------------------
+// L3 fallback: straight-edge sampling, deterministic bidirectional RRT-Connect,
+// deterministic shortcut smoothing (design 03 §3 items 1-7).
+// ---------------------------------------------------------------------------
+
+double Planner::JointInfinityNorm(const VecXd& a, const VecXd& b) {
+  double worst = 0.0;
+  const Eigen::Index count = std::min(a.size(), b.size());
+  for (Eigen::Index i = 0; i < count; ++i) {
+    worst = std::max(worst, std::abs(a[i] - b[i]));
+  }
+  return worst;
+}
+
+bool Planner::StraightLineCollisionFree(const VecXd& qA, const VecXd& qB,
+                                        CollisionMode mode,
+                                        PassKind pass) const {
+  if (!settings_.requireCollisionFree) return true;
+  const std::size_t dof = chain_.dof();
+  if (qA.size() != qB.size() ||
+      static_cast<std::size_t>(qA.size()) != dof) {
+    throw InspectError(
+        ErrorCode::kInternal,
+        "joint vector size mismatch while checking an RRT edge",
+        nlohmann::json{{"dof", dof}, {"from", qA.size()}, {"to", qB.size()}});
+  }
+  double span = 0.0;
+  for (std::size_t i = 0; i < dof; ++i) {
+    const Eigen::Index index = static_cast<Eigen::Index>(i);
+    span = std::max(span, std::abs(qB[index] - qA[index]));
+  }
+  int steps = static_cast<int>(std::ceil(span / settings_.jointSampleStepRad));
+  steps = std::max(1, steps);
+  steps = std::min(steps, kMaxSamplesPerSegment);
+  for (int step = 1; step <= steps; ++step) {
+    const double t =
+        static_cast<double>(step) / static_cast<double>(steps);
+    VecXd q = VecXd::Zero(static_cast<Eigen::Index>(dof));
+    for (std::size_t i = 0; i < dof; ++i) {
+      const Eigen::Index index = static_cast<Eigen::Index>(i);
+      q[index] = qA[index] + t * (qB[index] - qA[index]);
+    }
+    if (QueryConfiguration(q, mode, pass).collided) return false;
+  }
+  return true;
+}
+
+bool Planner::ValidateJointPath(const std::vector<VecXd>& path,
+                                CollisionMode mode, PassKind pass) const {
+  if (path.size() < 2) return true;
+  for (std::size_t i = 1; i < path.size(); ++i) {
+    if (!StraightLineCollisionFree(path[i - 1], path[i], mode, pass)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+std::vector<VecXd> Planner::PlanRrtConnect(const VecXd& qStart,
+                                           const VecXd& qGoal,
+                                           std::uint32_t seed,
+                                           int* iterations) const {
+  std::vector<VecXd> result;
+  const std::size_t dof = chain_.dof();
+  if (dof == 0 || qStart.size() != qGoal.size() ||
+      static_cast<std::size_t>(qStart.size()) != dof) {
+    return result;
+  }
+
+  // Determinism: a per-segment std::mt19937 seeded by the caller's derived seed.
+  // No global rand(), no address/time dependence.
+  std::mt19937 rng(seed);
+  std::uniform_real_distribution<double> unit(0.0, 1.0);
+
+  // Joint limits: sample uniformly inside [qMin, qMax] per axis, so every random
+  // configuration is in-limits by construction. This avoids "clamp after
+  // sampling", which would pile probability mass onto the box boundary.
+  const std::vector<ChainJoint>& joints = chain_.joints();
+  constexpr double kPi = 3.14159265358979323846;
+  std::vector<double> lower(dof, -kPi);
+  std::vector<double> upper(dof, kPi);
+  for (std::size_t i = 0; i < dof; ++i) {
+    const double lo = joints[i].qMin;
+    const double hi = joints[i].qMax;
+    if (std::isfinite(lo) && std::isfinite(hi) && hi > lo) {
+      lower[i] = lo;
+      upper[i] = hi;
+    }
+  }
+  const auto sampleUniform = [&]() {
+    VecXd q = VecXd::Zero(static_cast<Eigen::Index>(dof));
+    for (std::size_t i = 0; i < dof; ++i) {
+      const Eigen::Index index = static_cast<Eigen::Index>(i);
+      q[index] = lower[i] + unit(rng) * (upper[i] - lower[i]);
+    }
+    return q;
+  };
+
+  struct Node {
+    VecXd q;
+    int parent = -1;
+  };
+  std::vector<Node> treeA;
+  std::vector<Node> treeB;
+  treeA.push_back(Node{qStart, -1});
+  treeB.push_back(Node{qGoal, -1});
+  bool aIsStart = true;
+
+  const auto nearest = [&](const std::vector<Node>& tree,
+                           const VecXd& q) -> int {
+    int best = 0;
+    double bestDistance = std::numeric_limits<double>::infinity();
+    for (std::size_t i = 0; i < tree.size(); ++i) {
+      const double distance = (tree[i].q - q).squaredNorm();
+      // Strict comparison: ties keep the lower index -> reproducible.
+      if (distance < bestDistance) {
+        bestDistance = distance;
+        best = static_cast<int>(i);
+      }
+    }
+    return best;
+  };
+
+  // One extension step toward qTarget, capped at rrtStepRad in infinity norm.
+  // Returns the new node index, or -1 when trapped (no progress / collision).
+  const auto extend = [&](std::vector<Node>& tree,
+                          const VecXd& qTarget) -> int {
+    const int nearIndex = nearest(tree, qTarget);
+    const VecXd& qNear = tree[static_cast<std::size_t>(nearIndex)].q;
+    const double distance = JointInfinityNorm(qNear, qTarget);
+    if (distance < 1e-12) return -1;  // already there; no progress
+    VecXd qNew = VecXd::Zero(static_cast<Eigen::Index>(dof));
+    if (distance <= settings_.rrtStepRad) {
+      qNew = qTarget;
+    } else {
+      const double scale = settings_.rrtStepRad / distance;
+      qNew = qNear + scale * (qTarget - qNear);
+    }
+    // Interpolating between two in-box configurations cannot leave the box; this
+    // is a defensive guard only.
+    if (!chain_.withinLimits(qNew)) return -1;
+    if (!StraightLineCollisionFree(qNear, qNew, settings_.sampleMode,
+                                   PassKind::kSample)) {
+      return -1;
+    }
+    tree.push_back(Node{qNew, nearIndex});
+    return static_cast<int>(tree.size()) - 1;
+  };
+
+  // Grow `tree` toward qTarget until blocked or within the connect tolerance.
+  const auto connect = [&](std::vector<Node>& tree,
+                           const VecXd& qTarget) -> int {
+    const int initial = nearest(tree, qTarget);
+    if (JointInfinityNorm(tree[static_cast<std::size_t>(initial)].q, qTarget) <=
+        settings_.rrtConnectTolRad) {
+      return initial;
+    }
+    while (true) {
+      const int index = extend(tree, qTarget);
+      if (index < 0) return -1;
+      if (JointInfinityNorm(tree[static_cast<std::size_t>(index)].q, qTarget) <=
+          settings_.rrtConnectTolRad) {
+        return index;
+      }
+    }
+  };
+
+  const int budget = std::max(0, settings_.rrtMaxIterations);
+  for (int iteration = 0; iteration < budget; ++iteration) {
+    if (iterations != nullptr) ++(*iterations);
+
+    VecXd qRand;
+    if (unit(rng) < settings_.rrtGoalBias) {
+      // Bias toward the opposite tree's root, which is the far endpoint.
+      qRand = aIsStart ? treeB.front().q : treeA.front().q;
+    } else {
+      qRand = sampleUniform();
+    }
+
+    const int indexA = extend(treeA, qRand);
+    if (indexA >= 0) {
+      const int indexB = connect(treeB, treeA[static_cast<std::size_t>(indexA)].q);
+      // Contract §3 item 5: connection tolerance and step are independent, and
+      // the bridging straight edge must still be collision-sampled.
+      if (indexB >= 0 &&
+          StraightLineCollisionFree(treeB[static_cast<std::size_t>(indexB)].q,
+                                    treeA[static_cast<std::size_t>(indexA)].q,
+                                    settings_.sampleMode, PassKind::kSample)) {
+        const std::vector<Node>& startTree = aIsStart ? treeA : treeB;
+        const std::vector<Node>& goalTree = aIsStart ? treeB : treeA;
+        const int startIndex = aIsStart ? indexA : indexB;
+        const int goalIndex = aIsStart ? indexB : indexA;
+
+        std::vector<VecXd> head;
+        for (int i = startIndex; i >= 0;
+             i = startTree[static_cast<std::size_t>(i)].parent) {
+          head.push_back(startTree[static_cast<std::size_t>(i)].q);
+        }
+        std::reverse(head.begin(), head.end());
+        std::vector<VecXd> tail;
+        for (int i = goalIndex; i >= 0;
+             i = goalTree[static_cast<std::size_t>(i)].parent) {
+          tail.push_back(goalTree[static_cast<std::size_t>(i)].q);
+        }
+        result = std::move(head);
+        result.insert(result.end(), tail.begin(), tail.end());
+        return result;
+      }
+    }
+
+    // Alternate which tree grows next (classic RRT-Connect).
+    std::swap(treeA, treeB);
+    aIsStart = !aIsStart;
+  }
+  return result;  // exhausted: caller records an explicit failure
+}
+
+std::vector<VecXd> Planner::ShortcutPath(const std::vector<VecXd>& path,
+                                         std::uint32_t seed) const {
+  if (path.size() < 3 || settings_.shortcutIterations <= 0) return path;
+
+  std::mt19937 rng(seed);
+  std::uniform_real_distribution<double> unit(0.0, 1.0);
+  std::vector<VecXd> current = path;
+
+  for (int iteration = 0; iteration < settings_.shortcutIterations; ++iteration) {
+    const int count = static_cast<int>(current.size());
+    if (count < 3) break;
+    const int i = std::min(count - 1, static_cast<int>(unit(rng) * count));
+    const int j = std::min(count - 1, static_cast<int>(unit(rng) * count));
+    if (i >= j) continue;
+    // Candidate: drop the intermediate nodes and keep the direct edge i -> j.
+    // Sample that edge before accepting; the caller re-validates the whole path
+    // at validateMode afterwards (contract §3 item 6).
+    if (!StraightLineCollisionFree(current[static_cast<std::size_t>(i)],
+                                   current[static_cast<std::size_t>(j)],
+                                   settings_.sampleMode, PassKind::kSample)) {
+      continue;
+    }
+    std::vector<VecXd> candidate;
+    candidate.reserve(current.size() - static_cast<std::size_t>(j - i));
+    candidate.insert(candidate.end(), current.begin(),
+                     current.begin() + static_cast<std::ptrdiff_t>(i) + 1);
+    candidate.insert(candidate.end(),
+                     current.begin() + static_cast<std::ptrdiff_t>(j),
+                     current.end());
+    current.swap(candidate);
+  }
+  return current;
 }
 
 Planner::Selection Planner::SelectStations(
@@ -1038,30 +1328,159 @@ Trajectory Planner::plan(const std::vector<DetectionTarget>& targets,
 
   bool allSegmentsFree = true;
   int blockedSegments = 0;
-  for (std::size_t i = 1; i < trajectory.waypoints.size(); ++i) {
-    TrajectorySegment segment;
-    segment.startWaypoint = static_cast<int>(i - 1);
-    segment.endWaypoint = static_cast<int>(i);
-    segment.cartesianLengthMm = trajectory.waypoints[i].travelFromPrevMm;
-    const VecXd& qFrom = trajectory.waypoints[i - 1].q;
-    const VecXd& qTo = trajectory.waypoints[i].q;
-    double span = 0.0;
-    for (Eigen::Index index = 0; index < qFrom.size() && index < qTo.size();
-         ++index) {
-      span = std::max(span, std::abs(qTo[index] - qFrom[index]));
+
+  // Rebuild the waypoint/segment chain so an RRT-replaced segment can splice in
+  // transition waypoints while keeping segments.size() == waypoints.size() - 1.
+  std::vector<Waypoint> finalWaypoints;
+  std::vector<TrajectorySegment> finalSegments;
+  if (!trajectory.waypoints.empty()) {
+    finalWaypoints.push_back(trajectory.waypoints.front());
+    for (std::size_t i = 1; i < trajectory.waypoints.size(); ++i) {
+      const Waypoint& from = trajectory.waypoints[i - 1];
+      const Waypoint& to = trajectory.waypoints[i];
+      const VecXd& qFrom = from.q;
+      const VecXd& qTo = to.q;
+      const SegmentCheck check =
+          CheckJointLineSegment(qFrom, qTo, &collisionQueryCount);
+      const std::size_t segIndex = finalSegments.size();
+
+      if (!check.collisionFree && settings_.enableRrtFallback &&
+          settings_.rrtMaxIterations > 0) {
+        int iterations = 0;
+        // Per-segment derived seed: changing one segment must not perturb the
+        // random stream of the others (design 03 §3 item 7).
+        const std::uint32_t subSeed =
+            settings_.seed ^
+            (static_cast<std::uint32_t>(i - 1) * 2654435761u);
+        std::vector<VecXd> rrtPath =
+            PlanRrtConnect(qFrom, qTo, subSeed, &iterations);
+        timing_.rrtIterations += iterations;
+
+        bool replaced = false;
+        if (!rrtPath.empty()) {
+          timing_.rrtSegments += 1;
+          std::vector<VecXd> chosenPath = rrtPath;
+          bool validated = false;
+          if (settings_.shortcutIterations > 0) {
+            std::vector<VecXd> smoothed =
+                ShortcutPath(rrtPath, subSeed ^ 0x9e3779b9u);
+            if (smoothed.size() < rrtPath.size()) {
+              if (ValidateJointPath(smoothed, settings_.validateMode,
+                                    PassKind::kValidate)) {
+                chosenPath = std::move(smoothed);
+                validated = true;
+              } else {
+                // Smoothing failed precise re-validation: discard it, keep the
+                // pre-smoothing path (contract §3 item 6 -- a downgrade, so it
+                // is a warning, not a blocking diagnostic).
+                trajectory.warnings.push_back(
+                    "shortcut_rejected@seg=" + std::to_string(segIndex));
+              }
+            }
+          }
+          if (!validated) {
+            validated = ValidateJointPath(chosenPath, settings_.validateMode,
+                                          PassKind::kValidate);
+          }
+          if (validated) {
+            Pose previous = finalWaypoints.back().sensorPose;
+            const double inheritedCoverage =
+                finalWaypoints.back().cumulativeCoverage;
+            for (std::size_t k = 1; k + 1 < chosenPath.size(); ++k) {
+              Waypoint transition;
+              transition.q = chosenPath[k];
+              transition.sensorPose = chain_.forwardKinematics(chosenPath[k]);
+              transition.sourcePoseIndex = -1;
+              transition.isMeasurement = false;
+              transition.coverageGain = 0.0;
+              transition.cumulativeCoverage = inheritedCoverage;
+              transition.travelFromPrevMm =
+                  (transition.sensorPose.position - previous.position).norm();
+              previous = transition.sensorPose;
+              const int startWp = static_cast<int>(finalWaypoints.size()) - 1;
+              finalWaypoints.push_back(transition);
+              TrajectorySegment segment;
+              segment.startWaypoint = startWp;
+              segment.endWaypoint = startWp + 1;
+              segment.cartesianLengthMm = transition.travelFromPrevMm;
+              segment.maxJointSpanRad = JointInfinityNorm(
+                  finalWaypoints[static_cast<std::size_t>(startWp)].q,
+                  transition.q);
+              segment.collisionFree = true;
+              // Marked as part of an RRT-replaced segment so callers can prove
+              // the fallback actually ran (contract §5 item 1).
+              segment.requiresRrtFallback = true;
+              finalSegments.push_back(segment);
+            }
+            Waypoint goal = to;
+            goal.travelFromPrevMm =
+                (goal.sensorPose.position - previous.position).norm();
+            const int startWp = static_cast<int>(finalWaypoints.size()) - 1;
+            finalWaypoints.push_back(goal);
+            TrajectorySegment segment;
+            segment.startWaypoint = startWp;
+            segment.endWaypoint = startWp + 1;
+            segment.cartesianLengthMm = goal.travelFromPrevMm;
+            segment.maxJointSpanRad = JointInfinityNorm(
+                finalWaypoints[static_cast<std::size_t>(startWp)].q, goal.q);
+            segment.collisionFree = true;
+            segment.requiresRrtFallback = true;
+            finalSegments.push_back(segment);
+            replaced = true;
+          }
+        }
+
+        if (!replaced) {
+          // RRT exhausted its budget (or produced no precise-valid path): record
+          // an explicit failure. Never return an unvalidated "success".
+          const int startWp = static_cast<int>(finalWaypoints.size()) - 1;
+          finalWaypoints.push_back(to);
+          TrajectorySegment segment;
+          segment.startWaypoint = startWp;
+          segment.endWaypoint = startWp + 1;
+          segment.cartesianLengthMm = to.travelFromPrevMm;
+          segment.maxJointSpanRad = JointInfinityNorm(from.q, to.q);
+          segment.collisionFree = false;
+          segment.requiresRrtFallback = true;
+          segment.diagnostics = check.diagnostics;
+          segment.diagnostics.push_back(
+              "rrt_exhausted@seg=" + std::to_string(segIndex));
+          finalSegments.push_back(segment);
+          allSegmentsFree = false;
+          ++blockedSegments;
+        }
+        continue;
+      }
+
+      // Plain straight-line segment: free, or the fallback is off/unavailable.
+      Waypoint goal = to;
+      const int startWp = static_cast<int>(finalWaypoints.size()) - 1;
+      finalWaypoints.push_back(goal);
+      TrajectorySegment segment;
+      segment.startWaypoint = startWp;
+      segment.endWaypoint = startWp + 1;
+      segment.cartesianLengthMm = goal.travelFromPrevMm;
+      segment.maxJointSpanRad = JointInfinityNorm(from.q, to.q);
+      segment.collisionFree = check.collisionFree;
+      segment.requiresRrtFallback = check.requiresRrtFallback;
+      segment.diagnostics = check.diagnostics;
+      finalSegments.push_back(segment);
+      if (!segment.collisionFree) {
+        allSegmentsFree = false;
+        ++blockedSegments;
+      }
     }
-    segment.maxJointSpanRad = span;
-    const SegmentCheck check =
-        CheckJointLineSegment(qFrom, qTo, &collisionQueryCount);
-    segment.collisionFree = check.collisionFree;
-    segment.requiresRrtFallback = check.requiresRrtFallback;
-    segment.diagnostics = check.diagnostics;
-    if (!segment.collisionFree) {
-      allSegmentsFree = false;
-      ++blockedSegments;
-    }
-    trajectory.segments.push_back(segment);
   }
+  trajectory.waypoints = std::move(finalWaypoints);
+  trajectory.segments = std::move(finalSegments);
+
+  // Travel over the final chain (transition waypoints included). For an
+  // unmodified straight chain this equals the value computed above.
+  double finalTravel = 0.0;
+  for (std::size_t k = 1; k < trajectory.waypoints.size(); ++k) {
+    finalTravel += trajectory.waypoints[k].travelFromPrevMm;
+  }
+  trajectory.totalTravelMm = finalTravel;
 
   trajectory.measurementStationCount = 0;
   for (const Waypoint& waypoint : trajectory.waypoints) {
@@ -1100,7 +1519,9 @@ Trajectory Planner::plan(const std::vector<DetectionTarget>& targets,
                      !stationDropped && stationConfigurationFree &&
                      trajectory.measurementStationCount > 0;
   trajectory.ikSolveCount = ikSolveCount;
-  trajectory.collisionQueryCount = collisionQueryCount;
+  // Every collision query issued during plan() flows through QueryConfiguration,
+  // which increments timing_.collisionQueryCalls exactly once per query.
+  trajectory.collisionQueryCount = timing_.collisionQueryCalls;
   return trajectory;
 }
 

@@ -64,7 +64,7 @@ std::string BuildInfo() {
   return "inspect_core " + Version() +
          " | cxxstd=" + std::to_string(INSPECT_CXX_STANDARD) +
          " | cuda=" + (INSPECT_USE_CUDA ? "ON" : "OFF") +
-         " | stage=T04-2a2";
+         " | stage=T04-2b";
 }
 
 std::string ErrorCodeName(const InspectError& error) {
@@ -939,10 +939,11 @@ PYBIND11_MODULE(inspect_core, m) {
   // RRT-Connect (T04-2b) and external-axis discretisation (T04-2c) are absent.
   // =======================================================================
   m.def("t04_planner_info", []() {
-    return std::string("inspect_core T04-2a planner | name=sequential_station | "
+    return std::string("inspect_core T04-2b planner | name=sequential_station | "
                        "L1=policy_replay(coverage_report) | "
                        "L2=held_karp|nearest_neighbor+2opt | "
-                       "L3=joint_linear+bisection | rrt_fallback=T04-2b");
+                       "L3=joint_linear+bisection+rrt_connect+shortcut | "
+                       "rrt_fallback=T04-2b");
   });
 
   py::class_<Waypoint>(m, "Waypoint")
@@ -1004,7 +1005,18 @@ PYBIND11_MODULE(inspect_core, m) {
       .def_readwrite("validate_mode", &PlannerSettings::validateMode)
       .def_readwrite("seed", &PlannerSettings::seed)
       .def_readwrite("require_collision_free",
-                     &PlannerSettings::requireCollisionFree);
+                     &PlannerSettings::requireCollisionFree)
+      // T04-2b L3 fallback settings (design 03 §3).
+      .def_readwrite("enable_rrt_fallback",
+                     &PlannerSettings::enableRrtFallback)
+      .def_readwrite("rrt_max_iterations",
+                     &PlannerSettings::rrtMaxIterations)
+      .def_readwrite("rrt_step_rad", &PlannerSettings::rrtStepRad)
+      .def_readwrite("rrt_goal_bias", &PlannerSettings::rrtGoalBias)
+      .def_readwrite("rrt_connect_tol_rad",
+                     &PlannerSettings::rrtConnectTolRad)
+      .def_readwrite("shortcut_iterations",
+                     &PlannerSettings::shortcutIterations);
 
   py::class_<PlannerAction>(m, "PlannerAction")
       .def(py::init<>())

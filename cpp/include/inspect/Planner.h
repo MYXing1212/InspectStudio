@@ -70,6 +70,14 @@ struct PlannerSettings {
   CollisionMode validateMode = CollisionMode::kPrecise;  // 终验期
   std::uint32_t seed = 42;
   bool requireCollisionFree = true;
+
+  // --- T04-2b: L3 fallback (design 03 §3, defaults frozen by the contract) ---
+  bool enableRrtFallback = true;   // straight line blocked -> bidirectional RRT
+  int rrtMaxIterations = 5000;     // per-segment iteration budget
+  double rrtStepRad = 0.15;        // one extension step, joint-space inf-norm
+  double rrtGoalBias = 0.05;       // probability of sampling toward the far root
+  double rrtConnectTolRad = 0.05;  // dual-tree connection threshold, inf-norm
+  int shortcutIterations = 200;    // shortcut smoothing attempts, 0 = disabled
 };
 
 // ---------------------------------------------------------------------------
@@ -371,6 +379,37 @@ class Planner {
 
   CollisionHit QueryConfiguration(const VecXd& q, CollisionMode mode,
                                   PassKind pass) const;
+
+  /// Max per-axis absolute difference (joint-space infinity norm). The L3
+  /// fallback uses this rather than the Euclidean norm (design 03 §3 item 4):
+  /// with ~equal per-axis ranges it makes "step 0.15 rad" mean the same thing
+  /// on every axis and keeps the small wrist axis from being drowned out.
+  static double JointInfinityNorm(const VecXd& a, const VecXd& b);
+
+  /// True when every configuration sampled along the straight joint-space edge
+  /// qA -> qB is collision free at `mode` (sampling step = jointSampleStepRad).
+  bool StraightLineCollisionFree(const VecXd& qA, const VecXd& qB,
+                                 CollisionMode mode, PassKind pass) const;
+
+  /// Validates every consecutive edge of `path` at `mode` (never skipped).
+  bool ValidateJointPath(const std::vector<VecXd>& path, CollisionMode mode,
+                         PassKind pass) const;
+
+  /// Deterministic bidirectional RRT-Connect in joint space. Returns the full
+  /// path [qStart .. qGoal] on success, or an empty vector when the iteration
+  /// budget is exhausted (caller turns that into an explicit failure, never a
+  /// fabricated success). `iterations` accumulates the outer-loop iterations
+  /// actually performed. Randomness comes only from `seed`; sampling stays
+  /// inside the joint limits by construction.
+  std::vector<VecXd> PlanRrtConnect(const VecXd& qStart, const VecXd& qGoal,
+                                    std::uint32_t seed, int* iterations) const;
+
+  /// Deterministic shortcut smoothing over an already-valid path: repeatedly
+  /// replace a sub-path [i..j] with the direct edge i->j when that edge is
+  /// collision free at sampleMode. Removing nodes never increases the Cartesian
+  /// polyline length (triangle inequality), so smoothed travel <= unsmoothed.
+  std::vector<VecXd> ShortcutPath(const std::vector<VecXd>& path,
+                                  std::uint32_t seed) const;
 
   const Scene& scene_;
   PlannerSettings settings_;
