@@ -166,6 +166,63 @@ MeasurementPrediction RadiometricPrediction(
   const double sigmaI = imaging::IntensitySigmaGrey(ip.camera, A);
   const double sigmaPhi = imaging::PhaseNoiseRad(ip.pattern.steps, sigmaI, B);
   prediction.phaseNoiseRad = sigmaPhi;
+
+  // P1: U4/U5. The heterodyne chain is judged only when three increasing
+  // periods exist. With a Gray channel the coarse order comes from the code,
+  // so the residual is bounded by the finest-phase noise instead of by the
+  // heterodyne gain; its bit reliability is checked with Gupta–Nayar (2.12).
+  const imaging::HeterodyneAnalysis heterodyne =
+      imaging::AnalyzeHeterodyne(ip.pattern, sigmaPhi);
+  prediction.unwrapMarginPeriods = heterodyne.marginPeriods;
+  prediction.unwrapNoiseGain = heterodyne.noiseGain;
+  prediction.phaseOrderFraction = heterodyne.valid
+      ? std::fmod(std::max(0.0, sigmaPhi * heterodyne.noiseGain), 1.0)
+      : 0.0;
+  if (heterodyne.valid && heterodyne.marginPeriods <= 0.0) {
+    prediction.reason = "unwrap_order_ambiguity";
+    return prediction;
+  }
+
+  const bool hasCodeword =
+      ip.pattern.kind == PatternPlan::Kind::kPhaseShiftWithCodeword;
+  double residual =
+      imaging::UnwrapResidualRad(sigmaPhi, heterodyne.noiseGain, hasCodeword);
+  if (hasCodeword &&
+      ip.pattern.codewordBits > 1) {
+    const double widthPx = ip.projector.intrinsics.widthPx > 0
+        ? static_cast<double>(ip.projector.intrinsics.widthPx)
+        : static_cast<double>(ip.camera.intrinsics.widthPx);
+    const double bitPeriod =
+        widthPx / std::pow(2.0, ip.pattern.codewordBits - 1);
+    const double sigmaC = imaging::BlurSigmaPx(
+        ip.camera.apertureNa, ip.camera.focusDistanceMm, rangeCamera,
+        ip.camera.intrinsics.fxPx, ip.blurCoefficient);
+    const double sigmaP = imaging::BlurSigmaPx(
+        ip.projector.apertureNa, ip.projector.focusDistanceMm, rangeProjector,
+        ip.projector.intrinsics.fxPx, ip.blurCoefficient);
+    const double alpha =
+        bitPeriod > 0.0 && (sigmaC > 0.0 || sigmaP > 0.0)
+            ? std::exp(-2.0 * detail::kPi * detail::kPi *
+                       (sigmaC * sigmaC + sigmaP * sigmaP) /
+                       (bitPeriod * bitPeriod))
+            : 1.0;
+    const double k = std::max(0.0, ip.interreflectionK);
+    const double beta = k / (1.0 + k);
+    const double rho = imaging::CodewordMarginRatio(alpha, beta, k);
+    prediction.worstBitMarginRatio = rho;
+    // rho == 1 is the ideal case (alpha = 1, no interreflection): the bit is
+    // exactly determined, so it is accepted rather than treated as borderline.
+    if (rho + 1e-12 < 1.0) {
+      prediction.reason = "interreflection_limited";
+      return prediction;
+    }
+  }
+  prediction.unwrapResidualRad = residual;
+  if (residual > 0.5 * detail::kPi) {
+    prediction.reason = "unwrap_residual";
+    return prediction;
+  }
+
   const double period = ip.pattern.periodsPx.front();
   const double sigmaKappa =
       period > 0 ? static_cast<double>(period) * sigmaPhi /
@@ -242,10 +299,6 @@ MeasurementPrediction RadiometricPrediction(
   }
   prediction.measurable = true;
   prediction.reason = "ok";
-  prediction.unwrapMarginPeriods =
-      ip.unwrapMarginDiv > 0
-          ? static_cast<double>(ip.unwrapMarginDiv)
-          : 0.0;
   return prediction;
 }
 

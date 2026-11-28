@@ -8,6 +8,7 @@
 
 #include <cmath>
 #include <iostream>
+#include <limits>
 
 namespace inspect_studio {
 
@@ -151,6 +152,52 @@ double PhaseNoiseRad(int steps, double intensitySigmaGrey,
   if (steps < 2 || !(modulationGrey > 0.0)) return 0.0;
   return std::sqrt(2.0 / static_cast<double>(steps)) * intensitySigmaGrey /
          modulationGrey;
+}
+
+HeterodyneAnalysis AnalyzeHeterodyne(const PatternPlan& plan,
+                                     double sigmaPhiRad) {
+  HeterodyneAnalysis out;
+  if (plan.periodsPx.size() < 3) return out;  // no chain -> U4 is not judged
+  const double t1 = static_cast<double>(plan.periodsPx[0]);
+  const double t2 = static_cast<double>(plan.periodsPx[1]);
+  const double t3 = static_cast<double>(plan.periodsPx[2]);
+  if (!(t1 > 0.0) || !(t2 > t1) || !(t3 > t2)) return out;
+  const double t12 = t1 * t2 / (t2 - t1);
+  const double t23 = t2 * t3 / (t3 - t2);
+  if (!(t23 > t12)) return out;
+  const double t123 = t12 * t23 / (t23 - t12);
+  if (!(t123 > 0.0)) return out;
+  out.t12 = t12;
+  out.t23 = t23;
+  out.t123 = t123;
+  out.noiseGain = 2.0 * t123 / t1;
+  out.marginPeriods =
+      0.5 - 3.0 * std::max(0.0, sigmaPhiRad) * out.noiseGain /
+                (2.0 * detail::kPi);
+  out.valid = true;
+  return out;
+}
+
+double CodewordMarginRatio(double alpha, double beta,
+                           double globalToDirectRatio) {
+  if (!(alpha > 0.5) || !(beta < 0.5)) return 0.0;
+  const double denominator = (1.0 - 2.0 * beta) *
+                             std::max(0.0, globalToDirectRatio);
+  if (!(denominator > 0.0)) {
+    return std::numeric_limits<double>::infinity();  // L_g == 0: no ambiguity
+  }
+  return (2.0 * alpha - 1.0) / denominator;
+}
+
+double UnwrapResidualRad(double sigmaPhiRad, double noiseGain,
+                         bool codewordChannel) {
+  if (codewordChannel) return std::max(0.0, sigmaPhiRad);
+  return std::max(0.0, sigmaPhiRad) * std::max(1.0, noiseGain);
+}
+
+bool DiscontinuityBeyondRange(double deltaColumnsPx, int finestPeriodPx) {
+  return finestPeriodPx > 0 && std::abs(deltaColumnsPx) >
+                                   static_cast<double>(finestPeriodPx);
 }
 
 double AreaDepthSensitivity(double depthMm, double baselineMm) {

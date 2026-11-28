@@ -780,6 +780,15 @@ PYBIND11_MODULE(inspect_core, m) {
         py::arg("range_projector_mm"));
   m.def("phase_noise_rad", &imaging::PhaseNoiseRad, py::arg("steps"),
         py::arg("intensity_sigma_grey"), py::arg("modulation_grey"));
+  m.def("analyze_heterodyne", &imaging::AnalyzeHeterodyne, py::arg("pattern"),
+        py::arg("sigma_phi_rad"));
+  m.def("codeword_margin_ratio", &imaging::CodewordMarginRatio,
+        py::arg("alpha"), py::arg("beta"), py::arg("global_to_direct"));
+  m.def("unwrap_residual_rad", &imaging::UnwrapResidualRad,
+        py::arg("sigma_phi_rad"), py::arg("noise_gain"),
+        py::arg("codeword_channel"));
+  m.def("discontinuity_beyond_range", &imaging::DiscontinuityBeyondRange,
+        py::arg("delta_columns_px"), py::arg("finest_period_px"));
   m.def("area_depth_sensitivity", &imaging::AreaDepthSensitivity,
         py::arg("depth_mm"), py::arg("baseline_mm"));
 
@@ -872,6 +881,15 @@ PYBIND11_MODULE(inspect_core, m) {
       .def_readwrite("codeword_bits", &PatternPlan::codewordBits)
       .def_readwrite("codeword_inverted", &PatternPlan::codewordInverted);
 
+  py::class_<imaging::HeterodyneAnalysis>(m, "HeterodyneAnalysis")
+      .def(py::init<>())
+      .def_readwrite("t12", &imaging::HeterodyneAnalysis::t12)
+      .def_readwrite("t23", &imaging::HeterodyneAnalysis::t23)
+      .def_readwrite("t123", &imaging::HeterodyneAnalysis::t123)
+      .def_readwrite("noise_gain", &imaging::HeterodyneAnalysis::noiseGain)
+      .def_readwrite("margin_periods", &imaging::HeterodyneAnalysis::marginPeriods)
+      .def_readwrite("valid", &imaging::HeterodyneAnalysis::valid);
+
   py::enum_<MaterialOptics::Brdf>(m, "Brdf")
       .value("LAMBERT", MaterialOptics::Brdf::kLambert)
       .value("PHONG", MaterialOptics::Brdf::kPhong)
@@ -937,6 +955,14 @@ PYBIND11_MODULE(inspect_core, m) {
       .def_readwrite("phase_noise_rad", &MeasurementPrediction::phaseNoiseRad)
       .def_readwrite("unwrap_margin_periods",
                      &MeasurementPrediction::unwrapMarginPeriods)
+      .def_readwrite("unwrap_noise_gain",
+                     &MeasurementPrediction::unwrapNoiseGain)
+      .def_readwrite("phase_order_fraction",
+                     &MeasurementPrediction::phaseOrderFraction)
+      .def_readwrite("worst_bit_margin_ratio",
+                     &MeasurementPrediction::worstBitMarginRatio)
+      .def_readwrite("unwrap_residual_rad",
+                     &MeasurementPrediction::unwrapResidualRad)
       .def_readwrite("incidence_rad", &MeasurementPrediction::incidenceRad)
       .def_readwrite("projector_incidence_rad",
                      &MeasurementPrediction::projectorIncidenceRad)

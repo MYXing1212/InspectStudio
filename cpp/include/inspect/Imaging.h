@@ -249,6 +249,10 @@ struct MeasurementPrediction {
   double backgroundGrey = 0.0;
   double phaseNoiseRad = 0.0;
   double unwrapMarginPeriods = 0.0;
+  double unwrapNoiseGain = 0.0;       // G = 2·T_123/T_1 (§2.10)
+  double phaseOrderFraction = 0.0;    // |k − round(k)| diagnostic (U4)
+  double worstBitMarginRatio = 0.0;   // ρ_min from the Gray channel (§2.12)
+  double unwrapResidualRad = 0.0;     // U5 residual bound
 
   // Output position.
   Mat3 covarianceMm2 = Mat3::Zero();
@@ -284,6 +288,10 @@ struct MeasurementPrediction {
             {"background_grey", backgroundGrey},
             {"phase_noise_rad", phaseNoiseRad},
             {"unwrap_margin_periods", unwrapMarginPeriods},
+            {"unwrap_noise_gain", unwrapNoiseGain},
+            {"phase_order_fraction", phaseOrderFraction},
+            {"worst_bit_margin_ratio", worstBitMarginRatio},
+            {"unwrap_residual_rad", unwrapResidualRad},
             {"sigma_normal_mm", sigmaNormalMm},
             {"bias_normal_mm", biasNormalMm},
             {"lateral_limit_mm", lateralLimitMm},
@@ -401,6 +409,42 @@ double ModulationGrey(const ImagingParams& ip, const MaterialOptics& mat,
 
 /// σ_Φ = sqrt(2/N) σ_I / B  [rad].
 double PhaseNoiseRad(int steps, double intensitySigmaGrey, double modulationGrey);
+
+/// Multi-frequency heterodyne analysis (design §2.3.3–§2.3.4).
+///
+/// `T_12`, `T_23`, `T_123` follow (2.8); `noiseGain` is G = 2·T_123/T_1
+/// (2.10) and `marginPeriods` is U4's 0.5 − 3σ_Φ·G/(2π). A plan with fewer
+/// than three periods has no heterodyne chain: `valid=false`, `margin=0.5`,
+/// and U4 must not fire. All three periods must be increasing and distinct.
+struct HeterodyneAnalysis {
+  double t12 = 0.0;
+  double t23 = 0.0;
+  double t123 = 0.0;
+  double noiseGain = 0.0;
+  double marginPeriods = 0.5;
+  bool valid = false;
+};
+HeterodyneAnalysis AnalyzeHeterodyne(const PatternPlan& plan,
+                                     double sigmaPhiRad);
+
+/// Gupta–Nayar bit margin ρ_j (design §2.3.5, eq. 2.12), evaluated at the
+/// highest-frequency Gray bit. `alpha` is the defocus MTF at that bit period,
+/// `beta` the interreflection share and `globalToDirect = L_g/L_d`. With no
+/// global component the ratio is unbounded (a clean direct image), not 1:
+/// dropping L_g from the denominator would falsely reject an in-focus scan.
+/// Values <= 1 mean the bit cannot be binarised reliably; 0 means "defocused".
+double CodewordMarginRatio(double alpha, double beta,
+                           double globalToDirectRatio);
+
+/// U5 first-order residual bound: the codeword channel resolves the integer
+/// order, leaving only the finest-phase noise; without it the heterodyne gain
+/// multiplies the same noise (design §2.4 U5).
+double UnwrapResidualRad(double sigmaPhiRad, double noiseGain,
+                         bool codewordChannel);
+
+/// U6: two neighbouring rays separated by more than one finest fringe period
+/// in projector-column space cannot be distinguished from a surface step.
+bool DiscontinuityBeyondRange(double deltaColumnsPx, int finestPeriodPx);
 
 using DepthVarianceTerms = std::vector<std::pair<std::string, double>>;
 

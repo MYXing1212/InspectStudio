@@ -94,14 +94,14 @@ P0B_KEYS = (
     '0.004895021938237843,0.004765722282876934,0.003427050054518451,'
     '0.003757653630711721,0.0055140615655534225,0.0037416693236062646,'
     '0.003390809285629662],',
-    '"per_point_worst_failure":[10,10,10,10,10,10,10,10,10],')
+    '"per_point_worst_failure":[18,18,18,18,18,18,18,18,18],')
 REPORT_KEYS = A3_KEYS + P0B_KEYS
 P0B_SHA256 = (
     "733889646008c358afd326f016a3a98a6f87393a5d04e9f0400e278c9d2e1501")
 P0C_STRIPPED_SHA256 = (
-    "2bc3f44a07c088b385a3c62c232e5a4f648b3706dcbdee926eac6b429745965c")
+    "ef6a94ff588b4a5f11c7069bcf967087ee1980f3916fe8015ad974170fe07937")
 CURRENT_SHA256 = (
-    "edb444da7ca998a6745e79053a94546f868dee3c74372c4ea57549f6e3375b48")
+    "63ab3be8b91d49a6849b80cf632a33b83e482e210c2eec56ef55ef909fcbbc69")
 
 #: QA's enclosure reproducer (a 12-triangle axis-aligned box).
 ENCLOSURE_CENTRE = (177.224, -207.435, 782.342)
@@ -212,8 +212,8 @@ def test_golden_trajectory_is_unchanged_by_the_l3_fix():
     stripped = trajectory.to_json().replace('"external_axis_values":[],', "")
     assert hashlib.sha256(stripped.encode("utf-8")).hexdigest() == CURRENT_SHA256
 
-    # P0-c hard gate: only the five added keys exist, but their values now
-    # come from radiometrics; stripping them returns the P0-c stripped baseline.
+    # P1 hard gate: only the five added keys exist, but their values now
+    # come from radiometrics; stripping them returns the P1 stripped baseline.
     before_a3 = stripped
     for key in REPORT_KEYS:
         assert trajectory.to_json().count(key) == 1
