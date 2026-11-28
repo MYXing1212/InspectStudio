@@ -420,35 +420,46 @@ def test_blocked_straight_line_fails_explicitly():
         first_blocked = float(probe["t"])
         assert 0.0 < first_blocked < 1.0, text
 
-        # Design 03 §3.6 rows 11-12 are the ONLY two entries a
-        # sample-pass-blocked segment carries, and they are written one after
-        # the other with no branch between them. Pinning the pair (not just the
-        # presence of the first) is what keeps the bisection bracket from
-        # silently disappearing: without it the diagnostics would still pass
-        # every assertion above while `t_blocked` stopped being reproducible.
-        assert len(segment.diagnostics) == 2, list(segment.diagnostics)
-        assert segment.diagnostics[0].startswith("segment_blocked "), (
-            segment.diagnostics[0])
-        assert segment.diagnostics[1].startswith("bisection "), (
-            segment.diagnostics[1])
+        # Design 03 §3.6 rows 11-12: a sample-pass-blocked segment carries exactly
+        # one `segment_blocked` and exactly one `bisection`, written one after the
+        # other with no branch between them. Selected by PREFIX, not by position:
+        # `joint_sampling_truncated` (§3.6 row 26) is deliberately written BEFORE
+        # any verdict, so a positional assertion here would have encoded an
+        # ordering the product no longer guarantees -- green today only because
+        # this fixture does not hit the sampling cap.
+        blocked_entries = [entry for entry in segment.diagnostics
+                           if entry.startswith("segment_blocked ")]
+        bisected = [entry for entry in segment.diagnostics
+                    if entry.startswith("bisection ")]
+        truncated = [entry for entry in segment.diagnostics
+                     if entry.startswith("joint_sampling_truncated:")]
+        assert len(blocked_entries) == 1, list(segment.diagnostics)
+        assert len(bisected) == 1, list(segment.diagnostics)
+        if truncated:
+            # Truncation describes the RESOLUTION, not the verdict: it applies to
+            # free segments too, so it is written before any verdict and
+            # therefore sits at the front. Pinning that order is what stops a
+            # future edit from moving it after the verdict, where a reader would
+            # take it for a consequence rather than a precondition.
+            assert segment.diagnostics[0] is truncated[0], list(segment.diagnostics)
         bracket = dict(item.split("=", 1)
-                       for item in segment.diagnostics[1].split()
+                       for item in bisected[0].split()
                        if "=" in item)
         t_free = float(bracket["t_free"])
         t_blocked = float(bracket["t_blocked"])
         samples = int(bracket["samples"])
-        assert 0.0 <= t_free < t_blocked <= 1.0, segment.diagnostics[1]
+        assert 0.0 <= t_free < t_blocked <= 1.0, bisected[0]
         # The site reported by `segment_blocked` IS the upper end of the
         # bracket (the code formats `highT`), so the two lines must agree on
         # it. A regression that reported a bisection midpoint here would make
         # the diagnostic point at a parameter the sampler never visited.
-        assert t_blocked == first_blocked, (segment.diagnostics[1], text)
+        assert t_blocked == first_blocked, (bisected[0], text)
         # Both stop conditions of the loop (interval <= 1e-4, or 24 halvings)
         # leave the bracket at most 1e-4 wide: 24 halvings shrink anything
         # <= 1 to <= 6e-8, so the iteration cap can never be the looser one.
-        assert t_blocked - t_free <= 1e-4 + 1e-12, segment.diagnostics[1]
-        assert int(bracket["iterations"]) <= 24, segment.diagnostics[1]
-        assert samples >= 1, segment.diagnostics[1]
+        assert t_blocked - t_free <= 1e-4 + 1e-12, bisected[0]
+        assert int(bracket["iterations"]) <= 24, bisected[0]
+        assert samples >= 1, bisected[0]
         # The field must quote the mode that was actually in force (`sampleMode`,
         # not `validateMode`): this fixture runs the default kFast sampler, and
         # a regression that printed the validation tier here would send the
@@ -457,7 +468,7 @@ def test_blocked_straight_line_fails_explicitly():
                          core.CollisionMode.BALANCED: "balanced",
                          core.CollisionMode.PRECISE: "precise"}[
                              planner.settings().sample_mode]
-        assert bracket["sample_mode"] == expected_mode, segment.diagnostics[1]
+        assert bracket["sample_mode"] == expected_mode, bisected[0]
 
     assert trajectory.warnings, "a blocked trajectory must carry a warning"
     assert any("collision_detected" in warning
@@ -544,6 +555,100 @@ def test_a_finer_configured_step_than_the_cap_allows_is_announced():
     # No axis is enabled here, so the axis addendum must be absent rather than
     # printed as zeros (a zero span would read like a measured value).
     assert "axis_span=" not in segment.diagnostics[0], segment.diagnostics[0]
+
+
+def test_a_free_segment_still_reports_the_truncated_resolution():
+    """The regression that the "written before any verdict" rule exists for.
+
+    A colliding segment at least fails loudly. A FREE segment carries no
+    diagnostics at all, so a resolution that was silently coarsened there is
+    invisible: the trajectory says `valid`, every segment says `collision_free`,
+    and yet the check that produced those verdicts was 12x coarser than the
+    operator configured. This is the one case where nobody would ever notice, so
+    it gets its own test rather than riding on the blocked fixture.
+
+    The scene has no collision triangles, which is why the whole thing is cheap
+    (40k queries against an empty broadphase) and also why `valid` stays true:
+    the truncation is a statement about resolution, never about the verdict.
+    """
+    kinematics = chain()
+    poses = [kinematics.forward_kinematics(np.array(q, dtype=float))
+             for q in (BLOCKED_Q_FROM, BLOCKED_Q_TO)]
+    scene = core.Scene()
+    report = fabricated_report([0, 1], poses, [1.0, 1.0], [1.0], 1.0)
+    planner = make_planner(scene, report, kinematics=kinematics)
+    settings = planner.settings()
+    settings.joint_sample_step_rad = 1e-5
+    planner.set_settings(settings)
+
+    trajectory = planner.plan([toy_target()], poses, scene, core.RuleBasedPolicy())
+    assert len(trajectory.segments) == 1
+    segment = trajectory.segments[0]
+    assert segment.collision_free is True
+    # Exactly one entry: a free segment has nothing else to say, so the
+    # truncation must be the whole diagnostic list, not one item among many.
+    assert len(segment.diagnostics) == 1, list(segment.diagnostics)
+    entry = segment.diagnostics[0]
+    assert entry.startswith("joint_sampling_truncated: seg=0 "), entry
+    fields = dict(item.split("=", 1) for item in entry.split() if "=" in item)
+    assert float(fields["effective_step_rad"]) > float(
+        fields["configured_step_rad"]), entry
+    # Degraded resolution must not turn into a failed verdict, and the trajectory
+    # stays valid -- with the E8 warning saying why `valid` is not a certificate
+    # in a geometry-free scene.
+    assert trajectory.valid is True, list(trajectory.warnings)
+    assert any(warning.startswith("no_collision_geometry")
+               for warning in trajectory.warnings), list(trajectory.warnings)
+
+
+def test_an_unreachable_station_is_reported_and_dropped():
+    """`ik_unreachable` is the last "reachable but never produced" label in §3.6.
+
+    The reachable input is a pose outside the arm's workspace in a caller-supplied
+    pose list. It is deliberately NOT the "put a box far away" detour: the label
+    means "this pose has no inverse kinematics", so the fixture must be an
+    unreachable POSE, otherwise the test would be exercising a different failure
+    and could keep passing after this branch broke.
+
+    The shipped CLI cannot produce this (its candidate poses are forward
+    kinematics of a joint lattice, `scenario.py`), which is exactly why it needs
+    a test: nothing on the CLI path would ever exercise it.
+
+    What this test deliberately does NOT assert: `trajectory.global_coverage`.
+    After a station is dropped that figure is still the report's value (1.0) while
+    the emitted trajectory's cumulative curve ends at 0.5, i.e. it now contradicts
+    itself and no warning says the coverage claim lost its support. That is a
+    separate defect, registered for its own batch; asserting the current number
+    here would freeze it, and asserting the correct number would smuggle a
+    planner change into a test commit.
+    """
+    kinematics = chain()
+    reachable = kinematics.forward_kinematics(
+        np.array(BLOCKED_Q_FROM, dtype=float))
+    unreachable = core.Pose()
+    # 20 m away: no IK branch reaches it from any of the three seeds.
+    unreachable.position = [20000.0, 0.0, 0.0]
+    unreachable.orientation = reachable.orientation
+
+    poses = [reachable, unreachable]
+    scene = core.Scene()
+    report = fabricated_report([0, 1], poses, [1.0, 1.0], [1.0], 1.0)
+    planner = make_planner(scene, report, kinematics=kinematics)
+    trajectory = planner.plan([toy_target()], poses, scene, core.RuleBasedPolicy())
+
+    dropped = [warning for warning in trajectory.warnings
+               if warning.startswith("ik_unreachable")]
+    assert len(dropped) == 1, list(trajectory.warnings)
+    assert "candidate_pose_index=1" in dropped[0], dropped[0]
+    # The station is REMOVED, not kept with a placeholder configuration: the
+    # report promised two stations and the trajectory emits one.
+    assert trajectory.measurement_station_count == 1
+    assert len(trajectory.waypoints) == 1
+    # §2 constraint 3/8: a trajectory that could not visit a report station is
+    # never valid, and there is no segment left to blame -- so `valid == false`
+    # here can only come from the drop.
+    assert trajectory.valid is False
+    assert trajectory.segments == []
 
 
 # ---------------------------------------------------------------------------
