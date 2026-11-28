@@ -330,10 +330,28 @@ Measurability MultiLineStructuredLightSensor::isMeasurable(
   // clamp below is strictly tighter (half fan angle <= 17.5125 deg => |x| <=
   // 0.3154*d < 0.5*d), so that comparison could never fire; its only effect
   // was to make frame_width_mm look like a live criterion. Removed together
-  // with the now-unused halfWidth. The `|y|` branch is LIVE and is kept as-is
-  // (its 1.61x over-width is E13, fixed in a separate P0-a2' commit).
-  const double scale = depth / params_.workingDistanceMm;
-  const double halfHeight = 0.5 * params_.frameHeightMm * scale;
+  // with the now-unused halfWidth. The `|y|` branch is LIVE; its 1.61x
+  // over-width (E13) is corrected in P0-a2' below, in its own commit as the
+  // single rejection source B.
+  // P0-a2′ (single rejection source B, E13): V9-c1 declares frame_width_station
+  // = max for this device, and the SAME declaration governs frame_height_mm.
+  // A `max` swath belongs at the far station, not at workingDistanceMm, so the
+  // old nominal scaling widened the gate by ~1.61x (640@982.3 treated as
+  // 640@610). Derive the far station from the live fan geometry instead of
+  // hard-coding 982.3. Nominal-declared devices keep the previous formula.
+  double halfHeight = 0.0;
+  if (params_.frameWidthStation == FrameWidthStation::kMax) {
+    const double fanHalfDeg =
+        0.5 * static_cast<double>(params_.lineCount - 1) *
+        params_.lineSpacingDeg;
+    const double tangent = std::tan(fanHalfDeg * detail::kDegToRad);
+    if (!(tangent > 0.0)) return {false, 0.0, "out_of_fov"};
+    const double farStationMm = 0.5 * params_.frameWidthMm / tangent;
+    halfHeight = 0.5 * params_.frameHeightMm * depth / farStationMm;
+  } else {
+    halfHeight = 0.5 * params_.frameHeightMm *
+                 (depth / params_.workingDistanceMm);
+  }
   if (std::abs(p_sensor.y()) > halfHeight) {
     return {false, 0.0, "out_of_fov"};
   }
