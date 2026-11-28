@@ -168,8 +168,10 @@ def scene_with(markers: core.MarkerSet, occluder: bool = False) -> core.Scene:
 # ---------------------------------------------------------------------------
 def test_t03_surface_present_without_t04_t05_business_logic():
     assert "T03 kernel" in core.t03_info()
-    # T03 must NOT ship the planner / collision / CLI / visualiser surface.
-    for forbidden in ("Planner", "CollisionChecker", "Visualizer", "Trajectory"):
+    # T03 must NOT ship the planner / CLI / visualiser surface. The collision
+    # surface was added by T04-1 (self-built BVH, D14) and is verified by
+    # tests/test_t04_collision.py; Planner and trajectory output remain T04-2.
+    for forbidden in ("Planner", "Visualizer", "Trajectory"):
         assert not hasattr(core, forbidden), f"{forbidden} belongs to T04/T05"
 
 

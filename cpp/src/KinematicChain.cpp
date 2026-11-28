@@ -264,11 +264,17 @@ KinematicChain KinematicChain::FromSimulationConfig(
 // Forward / inverse kinematics
 // ---------------------------------------------------------------------------
 
-Isometry3d KinematicChain::ChainTransform(const VecXd& q) const {
+Isometry3d KinematicChain::AccumulateFrames(
+    const VecXd& q, std::vector<Isometry3d>* frames) const {
   INSPECT_CHECK(static_cast<std::size_t>(q.size()) == joints_.size(),
                 ErrorCode::kConfigInvalid,
                 "joint vector size does not match the kinematic chain");
   Isometry3d transform = Isometry3d::Identity();
+  if (frames != nullptr) {
+    frames->clear();
+    frames->reserve(joints_.size() + 1);
+    frames->push_back(transform);  // linkFrames[0] == base frame
+  }
   for (std::size_t i = 0; i < joints_.size(); ++i) {
     const ChainJoint& joint = joints_[i];
     const double value = q[static_cast<Eigen::Index>(i)] + joint.offset;
@@ -280,8 +286,25 @@ Isometry3d KinematicChain::ChainTransform(const VecXd& q) const {
       motion.translation() = joint.axis * value;
     }
     transform = transform * motion * joint.fixedAfter;
+    if (frames != nullptr) frames->push_back(transform);
   }
-  return transform * toolTransform_;
+  transform = transform * toolTransform_;
+  if (frames != nullptr && !frames->empty()) {
+    // The last entry is the tool frame, i.e. exactly ChainTransform(q).
+    frames->back() = transform;
+  }
+  return transform;
+}
+
+Isometry3d KinematicChain::ChainTransform(const VecXd& q) const {
+  return AccumulateFrames(q, nullptr);
+}
+
+std::vector<Isometry3d> KinematicChain::linkFrames(const VecXd& q) const {
+  std::vector<Isometry3d> frames;
+  frames.reserve(joints_.size() + 1);
+  AccumulateFrames(q, &frames);
+  return frames;
 }
 
 Pose KinematicChain::forwardKinematics(const VecXd& q) const {

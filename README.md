@@ -75,16 +75,21 @@ InspectStudio/
 │       ├── 01-系统架构与任务分解.md             # 架构、类图、T01–T05
 │       └── 02-接口契约与配置规范.md             # T01：接口/配置字段字典
 ├── cpp/include/inspect/                         # T02：Types / Scene / DetectionTarget / ComputeBackend / ConfigLoader
+│                                                # T03：SensorModel / CoverageEvaluator / TrackerVisibilityChecker / KinematicChain
+│                                                # T04：GeometryPrimitives / CollisionChecker
 ├── cpp/src/                                     # T02：DetectionTarget / ConfigLoader / ComputeBackend
-├── cpp/bindings/bindings.cpp                    # T01 最小集 + T02 契约子集（完整绑定属 T04）
+│                                                # T04：GeometryPrimitives / CollisionChecker
+├── cpp/bindings/bindings.cpp                    # T01 最小集 + T02 契约子集 + T03 评估内核 + T04-1 碰撞内核
 ├── python/inspect_studio/__init__.py            # T01：包初始化与版本号
-├── configs/                                     # T01 骨架 + T02 参考值回填
+├── configs/                                     # T01 骨架 + T02 参考值回填 + T04 碰撞段
 │   ├── robot.json
 │   ├── sensors.json
 │   ├── cell.json
 │   └── fidelity.json
 ├── sim/scene_builder.py                         # T02：URDF / OCP B-rep / Open3D 场景构建
 ├── tests/test_t02_contract.py                   # T02：契约与确定性测试
+├── tests/test_t03_core.py                       # T03：传感器 / 覆盖 / 可见性 / FK-IK
+├── tests/test_t04_collision.py                  # T04-1：几何原语 / BVH 对拍 / 三档精度 / CCD
 ├── third_party/                                 # 离线构建所需绿灯头文件（Eigen / nlohmann-json）
 ├── CMakeLists.txt                               # C++17 + pybind11 + USE_CUDA + EIGEN_MPL2_ONLY
 ├── pyproject.toml                               # PEP 517, scikit-build-core
@@ -119,7 +124,7 @@ python -c "import inspect_studio; print(inspect_studio.__version__)"
 
 | 文件 | 内容 | 关键决策 |
 |---|---|---|
-| `configs/robot.json` | 6 轴臂 DH/URDF 引用、关节限位、法兰→传感器变换、外部轴数组（默认空） | D1 |
+| `configs/robot.json` | 6 轴臂 DH/URDF 引用、关节限位、法兰→传感器变换、外部轴数组（默认空）、碰撞段 `collision`（连杆胶囊半径/安全余量/精度档） | D1 / D14 |
 | `configs/sensors.json` | 面结构光与多线结构光两套 FOV/景深/工作距离/精度/入射角/条纹与相位参数 | D2 |
 | `configs/cell.json` | 球笼标志点排布与 N_min、固定式双目 Tracker 内外参、场景与采样密度、seed | D3/D4 |
 | `configs/fidelity.json` | 低/中/高三档噪声、遮挡、光学退化、标定误差开关/强度与 N_min | D7 |
@@ -155,6 +160,7 @@ python -c "import inspect_studio; print(inspect_studio.__version__)"
 - 无 CLI、无传感器/覆盖/可见性/规划算法、无可视化；配置中的待确认参数尚未回填，规划前 `ConfigLoader` 的运行就绪校验会抛 `CONFIG_INVALID`。
 - `USE_CUDA=ON` 只切换调度框架编译宏，不含任何 CUDA kernel 实体（P1）；无 GPU 时 `--verify-cuda` 优雅跳过。
 - 工件 STEP/IGES 三角化依赖 OCP/OCCT（黄灯），须遵守下方第三方许可声明。
+- 碰撞检测（T04-1）为自研 BVH + capsule-vs-triangle 近似，**不引入 hpp-fcl/OMPL**（D14）：`configs/robot.json` 的 `collision.link_radii_mm` 为 `TODO_CONFIRM` 待标定占位值；`querySwept` 的连通域检查是粗筛（两端点球扫掠为精确包络，连杆体中部依赖旋转矢高修正），长步长仍需规划器用 `precise` 档逐帧复验。
 
 ## 9. 第三方许可声明
 
@@ -174,3 +180,16 @@ python -c "import inspect_studio; print(inspect_studio.__version__)"
 **未引入项（合规规避）**：未引入 `cadquery` 本体，因此未传递引入 casadi（LGPL）、VTK 等依赖；使用 `-novtk` 分发以保持依赖面最小。PyPI 上同名但无关的 `OCP==0.1.x` 是 Node.js IoT 平台，**不是** OCCT 绑定，禁止混用。
 
 **绿灯组件**：Eigen 3.4.0（MPL-2.0，构建时定义 `EIGEN_MPL2_ONLY`，源码随 `third_party/` 提供）、nlohmann/json 3.11.3（MIT）、Open3D 0.20.0（MIT）、pybind11（BSD-3）、urdf_parser_py（BSD-3）、PyYAML（MIT）、lxml（BSD-3）。
+
+**自有资产（见 `docs/内部资产复用授权记录.md`）** — 依决策 D13，下列内容为本单位（项目所有者）自有知识产权，已授权本项目以 Apache-2.0 复用，**不属于第三方组件**，在此登记以满足授权记录的合规要求：
+
+| 本项目文件 | 来源 | 原始位置 | 说明 |
+|---|---|---|---|
+| `cpp/src/GeometryPrimitives.cpp` | 内部仓库 `E:\Hexagon\InspectPlanner` | `CollisionChecker.cpp:345-365`（`pointTriangleDistance`，Ericson） | 改用 `Eigen::Vector3d` 重写，非 `KDL::Vector`；补充退化输入数值保护 |
+| 同上 | 同上 | `CollisionChecker.cpp:367-383`（`segmentTriangleIntersection`，Möller–Trumbore） | 同上；新增可选线段参数输出 |
+| 同上 | 同上 | `CollisionChecker.cpp:400-417`（`segmentSegmentDistance`） | 同上；退化/近平行分支改为不可能除零 |
+| 同上 | 同上 | `CollisionChecker.cpp:34-64`（`capsuleAABBOverlap`，slab 法） | 同上 |
+
+来源仓库的其余部分（三档精度枚举、场景组织、`CollisionChecker` 整体逻辑）**不在授权范围**（授权记录 §3），本项目未复用。
+
+**明确未引入**（D14：自研 BVH + 自研几何谓词，零第三方碰撞依赖）：hpp-fcl、python-fcl、FCL、OMPL、Boost.Geometry、CGAL。T04 碰撞检测的 BVH 结构、构建器、遍历与三档精度语义均为本项目原创；仅借鉴 `TubeInspectSimu` 的 `Geometry/SpatialIndex.h:131-300` 中"节点压进连续数组"的内存布局**思想**（该文件依赖 CGAL，代码未复用）。

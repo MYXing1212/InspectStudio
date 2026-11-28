@@ -89,6 +89,12 @@
     "calibration_source": "TODO_CONFIRM"
   },
   "external_axes": [],
+  "collision": {
+    "_note": "T04 碰撞检测配置（自研 BVH，决策 D14）。link_radii_mm 长度必须等于 linkFrames 长度 = dof + 1 = 7（第 0..5 项为 6 段连杆的胶囊包络半径，第 6 项为法兰→工具的传感器体包络）。数值为 TODO_CONFIRM 待标定占位值：按实际连杆截面/护罩外形测量后回填，实机迁移前必须复核。safety_margin_mm 为碰撞安全余量；mode ∈ fast | balanced | precise，须与 fidelity.json 的档位语义一致（low→fast, mid→balanced, high→precise）。",
+    "link_radii_mm": [70, 65, 55, 45, 38, 32, 30],
+    "safety_margin_mm": 5.0,
+    "mode": "balanced"
+  },
   "simulation_assumptions": {
     "_note": "T03 仿真运动学假设值（非型号参数）：正式 dh_parameters / urdf_reference / joint limits / flange_to_sensor 仍为 null/TODO_CONFIRM，实机迁移前必须按所选机械臂标定回填。FK/IK 与黄金用例只读取本块，代码中不写死任何型号数值。",
     "dh_parameters": [
@@ -124,6 +130,7 @@
     "joints": "恰好 6 项（D1 固定 6 轴单臂）；索引 0 为基座关节，5 为法兰关节。限位角度单位 rad（架构 §9.2）。",
     "flange_to_sensor": "法兰系 tool0 → 传感器系 sensor 的刚性变换；位移 mm，四元数顺序 (qx,qy,qz,qw)，标量 qw 在最后；Q1/Q7 待确认。",
     "external_axes": "可插拔外部轴数组（D1：首版为空）。元素结构见 _external_axes_element_schema；Q1/Q9 待确认后追加。",
+    "collision": "T04 碰撞段：link_radii_mm 必须为 dof+1=7 项（6 段连杆 + 工具/传感器），长度不符时 CollisionChecker::build() 抛 CONFIG_INVALID 并在 details 给出 expected/actual；safety_margin_mm 单位 mm；mode 为 fast|balanced|precise（由 FidelityProfile 档位映射，不另立语义）。当前半径为 TODO_CONFIRM 待标定占位值。",
     "_external_axes_element_schema": {
       "id": "TODO_CONFIRM",
       "kind": "TODO_CONFIRM",

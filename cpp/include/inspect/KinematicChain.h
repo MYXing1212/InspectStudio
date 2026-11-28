@@ -87,6 +87,15 @@ class KinematicChain {
                                          const VecXd& seed) const;
   bool withinLimits(const VecXd& q) const;
 
+  /// Complete link-frame sequence for one joint configuration:
+  ///   linkFrames[0]  = base frame (identity),
+  ///   linkFrames[i]  = frame after joint i-1 (i = 1 .. dof),
+  ///   linkFrames.back() = tool frame == forwardKinematics(q).
+  /// Length is always `joints().size() + 1`; T04 builds the collision capsule
+  /// chain from consecutive frames. Introduced in T04 without touching any
+  /// existing signature (append-only extension of the public API).
+  std::vector<Isometry3d> linkFrames(const VecXd& q) const;
+
   /// Pluggable external axis (rotary table / linear rail). The container is
   /// empty by default (decision D1); adding one never changes the 6-DoF FK/IK
   /// contract of the manipulator itself.
@@ -102,6 +111,11 @@ class KinematicChain {
   nlohmann::json ToJson() const;
 
  private:
+  /// Shared forward-accumulation core used by ChainTransform() and
+  /// linkFrames(); `frames` is optional so the FK/IK inner loop allocates
+  /// nothing. Returns the tool transform.
+  Isometry3d AccumulateFrames(const VecXd& q,
+                              std::vector<Isometry3d>* frames) const;
   Isometry3d ChainTransform(const VecXd& q) const;
   VecXd ClampToLimits(const VecXd& q) const;
 

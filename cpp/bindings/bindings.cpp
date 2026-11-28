@@ -10,9 +10,11 @@
 #include <pybind11/stl.h>
 
 #include "inspect/ComputeBackend.h"
+#include "inspect/CollisionChecker.h"
 #include "inspect/ConfigLoader.h"
 #include "inspect/CoverageEvaluator.h"
 #include "inspect/DetectionTarget.h"
+#include "inspect/GeometryPrimitives.h"
 #include "inspect/KinematicChain.h"
 #include "inspect/Scene.h"
 #include "inspect/SensorModel.h"
@@ -23,6 +25,7 @@
 #include <exception>
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace py = pybind11;
 using namespace inspect_studio;
@@ -55,7 +58,7 @@ std::string BuildInfo() {
   return "inspect_core " + Version() +
          " | cxxstd=" + std::to_string(INSPECT_CXX_STANDARD) +
          " | cuda=" + (INSPECT_USE_CUDA ? "ON" : "OFF") +
-         " | stage=T03-core";
+         " | stage=T04-collision";
 }
 
 std::string ErrorCodeName(const InspectError& error) {
@@ -111,6 +114,41 @@ void ValidateComputeKernel(ComputeKernel kernel) {
           nlohmann::json{{"kernel", static_cast<int>(kernel)},
                          {"allowed", {0, 1, 2}}});
   }
+}
+
+/// T04 mirror of ValidateComputeKernel: reject CollisionMode(999) at the
+/// language boundary instead of silently treating it as an unknown tier.
+void ValidateCollisionMode(CollisionMode mode) {
+  if (IsValidCollisionMode(mode)) return;
+  throw InspectError(
+      ErrorCode::kConfigInvalid,
+      "Invalid CollisionMode value passed to CollisionChecker::query",
+      nlohmann::json{{"mode", static_cast<int>(mode)},
+                     {"allowed", {"fast", "balanced", "precise"}}});
+}
+
+/// Bridges a Python list of 4x4 numpy matrices to the Isometry3d sequence used
+/// by the C++ kernel (an explicit bridge keeps the binding free of a
+/// std::vector<Eigen::Transform> caster dependency).
+std::vector<Isometry3d> MatricesToLinkFrames(
+    const std::vector<Eigen::Matrix4d>& matrices) {
+  std::vector<Isometry3d> frames;
+  frames.reserve(matrices.size());
+  for (const Eigen::Matrix4d& matrix : matrices) {
+    Isometry3d transform = Isometry3d::Identity();
+    transform.matrix() = matrix;
+    frames.push_back(transform);
+  }
+  return frames;
+}
+
+/// Inverse bridge: link frames -> list of 4x4 numpy matrices.
+std::vector<Eigen::Matrix4d> LinkFramesToMatrices(
+    const std::vector<Isometry3d>& frames) {
+  std::vector<Eigen::Matrix4d> matrices;
+  matrices.reserve(frames.size());
+  for (const Isometry3d& frame : frames) matrices.push_back(frame.matrix());
+  return matrices;
 }
 
 // pybind11 3.x exception translators are plain function pointers, so the
@@ -678,6 +716,141 @@ PYBIND11_MODULE(inspect_core, m) {
       .def("external_axis_count", &KinematicChain::externalAxisCount)
       .def("apply_external_axes", &KinematicChain::applyExternalAxes)
       .def("dof", &KinematicChain::dof)
+      .def("link_frames", [](const KinematicChain& chain, const VecXd& q) {
+        return LinkFramesToMatrices(chain.linkFrames(q));
+      })
       .def("to_json",
            [](const KinematicChain& chain) { return chain.ToJson().dump(); });
+
+  // =======================================================================
+  // T04-1 collision kernel: dependency-free geometric primitives, the
+  // self-built BVH CollisionChecker (D14), and the KinematicChain link-frame
+  // extension it consumes. Planner / trajectory output remain T04-2 / T05.
+  // =======================================================================
+  m.def("t04_info", []() {
+    return std::string("inspect_core T04-1 collision | primitives=eigen_only | "
+                       "bvh=flat_array_median_split | modes=fast|balanced|"
+                       "precise | ccd=swept_capsule");
+  });
+
+  py::module_ geomModule = m.def_submodule(
+      "geom", "Dependency-free geometric predicates (T04 collision kernel).");
+
+  geomModule.def("point_triangle_distance", &geom::PointTriangleDistance,
+                 py::arg("p"), py::arg("a"), py::arg("b"), py::arg("c"),
+                 "Closest distance between a point and a triangle (mm).");
+  geomModule.def(
+      "segment_triangle_intersect",
+      [](const Vec3& p0, const Vec3& p1, const Vec3& a, const Vec3& b,
+         const Vec3& c) {
+        double t = 0.0;
+        const bool hit = geom::SegmentTriangleIntersect(p0, p1, a, b, c, &t);
+        return py::make_tuple(hit, t);
+      },
+      py::arg("p0"), py::arg("p1"), py::arg("a"), py::arg("b"), py::arg("c"),
+      "Returns (hit, t) with t the normalised segment parameter of the "
+      "crossing point (clamped to [0, 1]); t is 0.0 when hit is False.");
+  geomModule.def("segment_segment_distance", &geom::SegmentSegmentDistance,
+                 py::arg("p0"), py::arg("p1"), py::arg("q0"), py::arg("q1"),
+                 "Closest distance between two segments (mm).");
+  geomModule.def("capsule_aabb_overlap", &geom::CapsuleAabbOverlap,
+                 py::arg("cap_a"), py::arg("cap_b"), py::arg("radius"),
+                 py::arg("aabb_min"), py::arg("aabb_max"),
+                 "Conservative capsule vs AABB overlap test (slab method).");
+  geomModule.def("capsule_triangle_distance", &geom::CapsuleTriangleDistance,
+                 py::arg("cap_a"), py::arg("cap_b"), py::arg("radius"),
+                 py::arg("a"), py::arg("b"), py::arg("c"),
+                 "Signed capsule vs triangle distance (negative = penetration "
+                 "depth).");
+  geomModule.def("point_aabb_distance", &geom::PointAabbDistance,
+                 py::arg("p"), py::arg("aabb_min"), py::arg("aabb_max"));
+  geomModule.def("segment_aabb_lower_bound",
+                 &geom::SegmentAabbDistanceLowerBound, py::arg("p0"),
+                 py::arg("p1"), py::arg("aabb_min"), py::arg("aabb_max"));
+
+  py::enum_<CollisionMode>(m, "CollisionMode")
+      .value("FAST", CollisionMode::kFast)
+      .value("BALANCED", CollisionMode::kBalanced)
+      .value("PRECISE", CollisionMode::kPrecise)
+      .export_values();
+
+  m.def("collision_mode_from_fidelity", &CollisionModeFromFidelity,
+        py::arg("level"),
+        "Maps the project-wide fidelity level onto the collision tier "
+        "(low->fast, mid->balanced, high->precise).");
+
+  py::class_<LinkCapsule>(m, "LinkCapsule")
+      .def(py::init<>())
+      .def_readwrite("link_index", &LinkCapsule::linkIndex)
+      .def_readwrite("a", &LinkCapsule::a)
+      .def_readwrite("b", &LinkCapsule::b)
+      .def_readwrite("radius_mm", &LinkCapsule::radiusMm)
+      .def("is_valid", &LinkCapsule::IsValid);
+
+  py::class_<CollisionQuery>(m, "CollisionQuery")
+      .def(py::init<>())
+      .def_readwrite("capsules", &CollisionQuery::capsules)
+      .def_readwrite("safety_margin_mm", &CollisionQuery::safetyMarginMm)
+      .def_readwrite("mode", &CollisionQuery::mode);
+
+  py::class_<CollisionHit>(m, "CollisionHit")
+      .def(py::init<>())
+      .def_readwrite("collided", &CollisionHit::collided)
+      .def_readwrite("min_distance_mm", &CollisionHit::minDistanceMm)
+      .def_readwrite("link_index", &CollisionHit::linkIndex)
+      .def_readwrite("mesh_index", &CollisionHit::meshIndex)
+      .def_readwrite("triangle_index", &CollisionHit::triangleIndex)
+      .def("to_json",
+           [](const CollisionHit& hit) { return hit.ToJson().dump(); });
+
+  py::class_<CollisionChecker>(m, "CollisionChecker")
+      .def(py::init<const Scene&>(), py::arg("scene"), py::keep_alive<1, 2>())
+      .def(py::init<const Scene&, const DoubleVec&>(), py::arg("scene"),
+           py::arg("link_radii_mm"), py::keep_alive<1, 2>())
+      .def_static("from_config", &CollisionChecker::FromConfig, py::arg("scene"),
+                  py::arg("robot_json"), py::keep_alive<0, 1>())
+      .def("set_link_radii", &CollisionChecker::setLinkRadii,
+           py::arg("link_radii_mm"))
+      .def("link_radii", &CollisionChecker::linkRadii)
+      .def("link_radii_specified", &CollisionChecker::linkRadiiSpecified)
+      .def("expected_link_count", &CollisionChecker::expectedLinkCount)
+      .def("set_safety_margin_mm", &CollisionChecker::setSafetyMarginMm,
+           py::arg("safety_margin_mm"))
+      .def("safety_margin_mm", &CollisionChecker::safetyMarginMm)
+      .def("set_default_mode", &CollisionChecker::setDefaultMode,
+           py::arg("mode"))
+      .def("default_mode", &CollisionChecker::defaultMode)
+      .def("make_query", &CollisionChecker::makeQuery, py::arg("capsules"))
+      .def("build_link_capsules",
+           [](const CollisionChecker& self,
+              const std::vector<Eigen::Matrix4d>& linkFrames,
+              double sensorOffsetMm) {
+             return self.buildLinkCapsules(MatricesToLinkFrames(linkFrames),
+                                           sensorOffsetMm);
+           },
+           py::arg("link_frames"), py::arg("sensor_offset_mm") = 0.0)
+      .def("build", &CollisionChecker::build)
+      .def("built", &CollisionChecker::built)
+      .def("query",
+           [](const CollisionChecker& self, const CollisionQuery& query) {
+             ValidateCollisionMode(query.mode);
+             return self.query(query);
+           },
+           py::arg("query"))
+      .def("query_brute_force",
+           [](const CollisionChecker& self, const CollisionQuery& query) {
+             ValidateCollisionMode(query.mode);
+             return self.queryBruteForce(query);
+           },
+           py::arg("query"))
+      .def("query_swept",
+           [](const CollisionChecker& self, const CollisionQuery& prev,
+              const CollisionQuery& curr) {
+             ValidateCollisionMode(prev.mode);
+             ValidateCollisionMode(curr.mode);
+             return self.querySwept(prev, curr);
+           },
+           py::arg("prev"), py::arg("curr"))
+      .def("bvh_node_count", &CollisionChecker::bvhNodeCount)
+      .def("triangle_count", &CollisionChecker::triangleCount);
 }
