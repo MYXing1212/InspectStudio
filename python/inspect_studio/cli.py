@@ -765,9 +765,10 @@ def _command_run(args: argparse.Namespace) -> int:
     )
 
     # 1. Tracker visibility hard pruning, before any coverage work.
-    checker = core.make_tracker_visibility_checker(
-        config.cell_json(), config.fidelity_json(), config.fidelity_level, "cpu"
-    )
+    # The profile is already resolved above; handing it over instead of the
+    # level text keeps one run to one fidelity resolution (passing the level
+    # made the kernel re-derive -- and re-warn about -- the same fields).
+    checker = core.make_tracker_visibility_checker(config.cell_json(), profile, "cpu")
     filter_report = checker.filter_candidates_detailed(
         scenario.candidate_poses, scenario.scene, scenario.profile
     )

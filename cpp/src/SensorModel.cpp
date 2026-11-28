@@ -18,12 +18,6 @@
 namespace inspect_studio {
 namespace {
 
-void EmitWarnings(const StringVec& warnings) {
-  for (const std::string& warning : warnings) {
-    std::cerr << warning << std::endl;
-  }
-}
-
 double IncidenceDegrees(const Vec3& normalInSensor) {
   const double cosine = detail::Clamp(std::abs(normalInSensor.z()), -1.0, 1.0);
   return std::acos(cosine) * detail::kRadToDeg;
@@ -56,17 +50,15 @@ double ApplyFidelity(double quality, const FidelityProfile& fp,
 
 AreaSensorParams AreaSensorParams::FromConfig(
     const nlohmann::json& sensorNode, const nlohmann::json& assumptionNode,
-    StringVec* warnings) {
+    ConfigResolutionLog* log) {
   AreaSensorParams params;
-  StringVec local;
-  StringVec& out = warnings != nullptr ? *warnings : local;
   const auto num = [&](const char* path, double fallback) {
-    return detail::NumberWithFallback(sensorNode, assumptionNode, path,
-                                      fallback, &out, "[SensorModel]");
+    return detail::NumberWithFallback(sensorNode, assumptionNode, path, fallback,
+                                      log, "sensor.area");
   };
   const auto integer = [&](const char* path, int fallback) {
     return detail::IntWithFallback(sensorNode, assumptionNode, path, fallback,
-                                   &out, "[SensorModel]");
+                                   log, "sensor.area");
   };
   params.fovWidthDeg = num("fov_width_deg", 38.26);
   params.fovHeightDeg = num("fov_height_deg", 21.94);
@@ -94,17 +86,15 @@ AreaSensorParams AreaSensorParams::FromConfig(
 
 MultiLineSensorParams MultiLineSensorParams::FromConfig(
     const nlohmann::json& sensorNode, const nlohmann::json& assumptionNode,
-    StringVec* warnings) {
+    ConfigResolutionLog* log) {
   MultiLineSensorParams params;
-  StringVec local;
-  StringVec& out = warnings != nullptr ? *warnings : local;
   const auto num = [&](const char* path, double fallback) {
-    return detail::NumberWithFallback(sensorNode, assumptionNode, path,
-                                      fallback, &out, "[SensorModel]");
+    return detail::NumberWithFallback(sensorNode, assumptionNode, path, fallback,
+                                      log, "sensor.multiline");
   };
   const auto integer = [&](const char* path, int fallback) {
     return detail::IntWithFallback(sensorNode, assumptionNode, path, fallback,
-                                   &out, "[SensorModel]");
+                                   log, "sensor.multiline");
   };
   params.lineCount = integer("line_count", 116);
   params.lineSpacingDeg = num("line_spacing_deg", 0.30);
@@ -335,35 +325,14 @@ Footprint MultiLineStructuredLightSensor::sampleFootprint(
 // Factory helpers
 // ---------------------------------------------------------------------------
 
-namespace {
-
-nlohmann::json SensorAssumptions(const nlohmann::json& root,
-                                 const std::string& key) {
-  const nlohmann::json* assumptions =
-      detail::FindJsonPath(root, "simulation_assumptions." + key);
-  return assumptions != nullptr ? *assumptions : nlohmann::json::object();
-}
-
-nlohmann::json SensorNode(const nlohmann::json& root, const std::string& key) {
-  const nlohmann::json* node = detail::FindJsonPath(root, "sensors." + key);
-  if (node == nullptr || !node->is_object()) {
-    throw InspectError(ErrorCode::kConfigInvalid,
-                       "sensors.json is missing sensors." + key,
-                       nlohmann::json{{"field", "sensors." + key}});
-  }
-  return *node;
-}
-
-}  // namespace
-
 std::unique_ptr<AreaStructuredLightSensor> MakeAreaSensorFromConfig(
     const std::string& sensorsJsonText) {
   const nlohmann::json root = ConfigLoader::ParseJson(sensorsJsonText, "sensors.json");
-  StringVec warnings;
+  ConfigResolutionLog log;
   AreaSensorParams params = AreaSensorParams::FromConfig(
-      SensorNode(root, "area_structured_light"),
-      SensorAssumptions(root, "area_structured_light"), &warnings);
-  EmitWarnings(warnings);
+      detail::SensorConfigBlock(root, "area_structured_light"),
+      detail::SensorAssumptionBlock(root, "area_structured_light"), &log);
+  log.EmitTo(std::cerr);
   return std::unique_ptr<AreaStructuredLightSensor>(
       new AreaStructuredLightSensor(params));
 }
@@ -371,11 +340,11 @@ std::unique_ptr<AreaStructuredLightSensor> MakeAreaSensorFromConfig(
 std::unique_ptr<MultiLineStructuredLightSensor> MakeMultiLineSensorFromConfig(
     const std::string& sensorsJsonText) {
   const nlohmann::json root = ConfigLoader::ParseJson(sensorsJsonText, "sensors.json");
-  StringVec warnings;
+  ConfigResolutionLog log;
   MultiLineSensorParams params = MultiLineSensorParams::FromConfig(
-      SensorNode(root, "multi_line_structured_light"),
-      SensorAssumptions(root, "multi_line_structured_light"), &warnings);
-  EmitWarnings(warnings);
+      detail::SensorConfigBlock(root, "multi_line_structured_light"),
+      detail::SensorAssumptionBlock(root, "multi_line_structured_light"), &log);
+  log.EmitTo(std::cerr);
   return std::unique_ptr<MultiLineStructuredLightSensor>(
       new MultiLineStructuredLightSensor(params));
 }

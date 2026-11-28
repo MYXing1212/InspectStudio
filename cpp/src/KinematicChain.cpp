@@ -28,13 +28,13 @@ Quat ReadQuat(const nlohmann::json& node, const std::string& path) {
   const nlohmann::json* value = detail::FindJsonPath(node, path);
   if (value == nullptr || !value->is_object()) return Quat::Identity();
   const double qx = detail::NumberWithFallback(*value, nlohmann::json::object(),
-                                               "qx", 0.0, nullptr, "[KinematicChain]");
+                                               "qx", 0.0, nullptr, "kinematics");
   const double qy = detail::NumberWithFallback(*value, nlohmann::json::object(),
-                                               "qy", 0.0, nullptr, "[KinematicChain]");
+                                               "qy", 0.0, nullptr, "kinematics");
   const double qz = detail::NumberWithFallback(*value, nlohmann::json::object(),
-                                               "qz", 0.0, nullptr, "[KinematicChain]");
+                                               "qz", 0.0, nullptr, "kinematics");
   const double qw = detail::NumberWithFallback(*value, nlohmann::json::object(),
-                                               "qw", 1.0, nullptr, "[KinematicChain]");
+                                               "qw", 1.0, nullptr, "kinematics");
   Quat quaternion(qw, qx, qy, qz);
   if (!(quaternion.norm() > 0.0)) return Quat::Identity();
   quaternion.normalize();
@@ -196,15 +196,15 @@ KinematicChain KinematicChain::FromSimulationConfig(
   for (const nlohmann::json& item : *dhNode) {
     DhParameters row;
     row.aMm = detail::NumberWithFallback(item, nlohmann::json::object(),
-                                         "a_mm", 0.0, nullptr, "[KinematicChain]");
+                                         "a_mm", 0.0, nullptr, "kinematics");
     row.alphaRad = detail::NumberWithFallback(
         item, nlohmann::json::object(), "alpha_rad", 0.0, nullptr,
-        "[KinematicChain]");
+        "kinematics");
     row.dMm = detail::NumberWithFallback(item, nlohmann::json::object(),
-                                         "d_mm", 0.0, nullptr, "[KinematicChain]");
+                                         "d_mm", 0.0, nullptr, "kinematics");
     row.thetaOffsetRad = detail::NumberWithFallback(
         item, nlohmann::json::object(), "theta_offset_rad", 0.0, nullptr,
-        "[KinematicChain]");
+        "kinematics");
     dh.push_back(row);
   }
 
@@ -233,11 +233,11 @@ KinematicChain KinematicChain::FromSimulationConfig(
       detail::FindJsonPath(sim, "flange_to_sensor.translation_mm");
   if (flange != nullptr && flange->is_object()) {
     flangeToSensor.translation().x() = detail::NumberWithFallback(
-        *flange, nlohmann::json::object(), "x", 0.0, nullptr, "[KinematicChain]");
+        *flange, nlohmann::json::object(), "x", 0.0, nullptr, "kinematics");
     flangeToSensor.translation().y() = detail::NumberWithFallback(
-        *flange, nlohmann::json::object(), "y", 0.0, nullptr, "[KinematicChain]");
+        *flange, nlohmann::json::object(), "y", 0.0, nullptr, "kinematics");
     flangeToSensor.translation().z() = detail::NumberWithFallback(
-        *flange, nlohmann::json::object(), "z", 0.0, nullptr, "[KinematicChain]");
+        *flange, nlohmann::json::object(), "z", 0.0, nullptr, "kinematics");
   }
   flangeToSensor.linear() =
       ReadQuat(sim, "flange_to_sensor.rotation_quat").toRotationMatrix();
@@ -246,16 +246,16 @@ KinematicChain KinematicChain::FromSimulationConfig(
   IkSettings settings;
   settings.toleranceMm = detail::NumberWithFallback(
       sim, nlohmann::json::object(), "ik.tolerance_mm", settings.toleranceMm,
-      nullptr, "[KinematicChain]");
+      nullptr, "kinematics");
   settings.maxIterations = detail::IntWithFallback(
       sim, nlohmann::json::object(), "ik.max_iterations", settings.maxIterations,
-      nullptr, "[KinematicChain]");
+      nullptr, "kinematics");
   settings.damping = detail::NumberWithFallback(
       sim, nlohmann::json::object(), "ik.damping", settings.damping, nullptr,
-      "[KinematicChain]");
+      "kinematics");
   settings.maxStepRad = detail::NumberWithFallback(
       sim, nlohmann::json::object(), "ik.max_step_rad", settings.maxStepRad,
-      nullptr, "[KinematicChain]");
+      nullptr, "kinematics");
   chain.setIkSettings(settings);
   return chain;
 }

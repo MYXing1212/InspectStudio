@@ -11,6 +11,7 @@
 #ifndef INSPECT_SENSOR_MODEL_H_
 #define INSPECT_SENSOR_MODEL_H_
 
+#include "inspect/ConfigResolution.h"
 #include "inspect/Types.h"
 
 #include <algorithm>
@@ -64,38 +65,105 @@ inline bool IsFiniteNumber(const nlohmann::json* value) noexcept {
 }
 
 /// Config-first number lookup with an explicitly logged simulation fallback.
+///
+/// The value is recorded in `log` for every outcome (config, simulation
+/// assumption, built-in default) so the structured sources table is complete;
+/// only the built-in-default case produces a warning. `log == nullptr` means
+/// "resolve silently", which is what callers that never report anything use.
+///
+/// `key` is the record identity, passed in full because the JSON path and the
+/// key are not always the same string: the Tracker reads
+/// `ball_cage.t_sensor_cage...` out of `sim` but reports it under the `tracker`
+/// namespace, so the caller has to say which key it means.
+inline double NumberWithFallbackKeyed(const nlohmann::json& primary,
+                                      const nlohmann::json& assumption,
+                                      const std::string& path, double fallback,
+                                      ConfigResolutionLog* log,
+                                      const std::string& key) {
+  const nlohmann::json* a = FindJsonPath(primary, path);
+  if (IsFiniteNumber(a)) {
+    const double value = a->get<double>();
+    if (log != nullptr) log->Record(key, ValueSource::kConfig, value);
+    return value;
+  }
+  const nlohmann::json* b = FindJsonPath(assumption, path);
+  if (IsFiniteNumber(b)) {
+    const double value = b->get<double>();
+    if (log != nullptr) {
+      log->Record(key, ValueSource::kSimulationAssumption, value);
+    }
+    return value;
+  }
+  if (log != nullptr) log->Record(key, ValueSource::kBuiltinDefault, fallback);
+  return fallback;
+}
+
+/// Same, for an integer field.
+inline int IntWithFallbackKeyed(const nlohmann::json& primary,
+                                const nlohmann::json& assumption,
+                                const std::string& path, int fallback,
+                                ConfigResolutionLog* log,
+                                const std::string& key) {
+  const nlohmann::json* a = FindJsonPath(primary, path);
+  if (a != nullptr && a->is_number_integer()) {
+    const int value = a->get<int>();
+    if (log != nullptr) log->RecordInt(key, ValueSource::kConfig, value);
+    return value;
+  }
+  const nlohmann::json* b = FindJsonPath(assumption, path);
+  if (b != nullptr && b->is_number_integer()) {
+    const int value = b->get<int>();
+    if (log != nullptr) {
+      log->RecordInt(key, ValueSource::kSimulationAssumption, value);
+    }
+    return value;
+  }
+  if (log != nullptr) log->RecordInt(key, ValueSource::kBuiltinDefault, fallback);
+  return fallback;
+}
+
+/// Config-first number lookup keyed as `<keyPrefix>.<path>`.
 inline double NumberWithFallback(const nlohmann::json& primary,
                                  const nlohmann::json& assumption,
                                  const std::string& path, double fallback,
-                                 StringVec* warnings,
-                                 const std::string& module) {
-  const nlohmann::json* a = FindJsonPath(primary, path);
-  if (IsFiniteNumber(a)) return a->get<double>();
-  const nlohmann::json* b = FindJsonPath(assumption, path);
-  if (IsFiniteNumber(b)) return b->get<double>();
-  if (warnings != nullptr) {
-    warnings->push_back("[" + module + "] WARN field '" + path +
-                        "' missing; using documented simulation default " +
-                        std::to_string(fallback));
-  }
-  return fallback;
+                                 ConfigResolutionLog* log = nullptr,
+                                 const std::string& keyPrefix = std::string()) {
+  return NumberWithFallbackKeyed(primary, assumption, path, fallback, log,
+                                 MakeConfigKey(keyPrefix, path));
 }
 
 inline int IntWithFallback(const nlohmann::json& primary,
                            const nlohmann::json& assumption,
                            const std::string& path, int fallback,
-                           StringVec* warnings,
-                           const std::string& module) {
-  const nlohmann::json* a = FindJsonPath(primary, path);
-  if (a != nullptr && a->is_number_integer()) return a->get<int>();
-  const nlohmann::json* b = FindJsonPath(assumption, path);
-  if (b != nullptr && b->is_number_integer()) return b->get<int>();
-  if (warnings != nullptr) {
-    warnings->push_back("[" + module + "] WARN field '" + path +
-                        "' missing; using documented simulation default " +
-                        std::to_string(fallback));
+                           ConfigResolutionLog* log = nullptr,
+                           const std::string& keyPrefix = std::string()) {
+  return IntWithFallbackKeyed(primary, assumption, path, fallback, log,
+                              MakeConfigKey(keyPrefix, path));
+}
+
+/// The `simulation_assumptions.<key>` block for one sensor, or an empty object.
+///
+/// Inline so the aggregate config-resolution entry point can locate the same
+/// blocks the factories read, instead of re-deriving the JSON paths.
+inline nlohmann::json SensorAssumptionBlock(const nlohmann::json& root,
+                                            const std::string& key) {
+  const nlohmann::json* assumptions =
+      FindJsonPath(root, "simulation_assumptions." + key);
+  return assumptions != nullptr ? *assumptions : nlohmann::json::object();
+}
+
+/// The `sensors.<key>` block. Absence is a hard configuration error: the
+/// device definition itself is not something a simulation assumption may fill
+/// in.
+inline nlohmann::json SensorConfigBlock(const nlohmann::json& root,
+                                        const std::string& key) {
+  const nlohmann::json* node = FindJsonPath(root, "sensors." + key);
+  if (node == nullptr || !node->is_object()) {
+    throw InspectError(ErrorCode::kConfigInvalid,
+                       "sensors.json is missing sensors." + key,
+                       nlohmann::json{{"field", "sensors." + key}});
   }
-  return fallback;
+  return *node;
 }
 
 inline double Clamp(double value, double low, double high) noexcept {
@@ -153,11 +221,12 @@ struct AreaSensorParams {
   int gridCols = 0;
   int gridRows = 0;
 
-  /// Reads home config first, then simulation_assumptions, then logs a
-  /// documented fallback. Every fallback is reported in `warnings`.
+  /// Reads home config first, then simulation_assumptions, then uses a
+  /// documented fallback. Every field is recorded in `log` (nullptr = resolve
+  /// silently); the fields that fell back become warnings.
   static AreaSensorParams FromConfig(const nlohmann::json& sensorNode,
                                      const nlohmann::json& assumptionNode,
-                                     StringVec* warnings = nullptr);
+                                     ConfigResolutionLog* log = nullptr);
 };
 
 struct MultiLineSensorParams {
@@ -178,7 +247,7 @@ struct MultiLineSensorParams {
 
   static MultiLineSensorParams FromConfig(const nlohmann::json& sensorNode,
                                           const nlohmann::json& assumptionNode,
-                                          StringVec* warnings = nullptr);
+                                          ConfigResolutionLog* log = nullptr);
 };
 
 // ---------------------------------------------------------------------------

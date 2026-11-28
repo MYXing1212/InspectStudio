@@ -86,6 +86,80 @@ std::string MakeFidelityProfileJson(const std::string& fidelityText,
   return MakeFidelityFromConfig(fidelityText, level).Serialize().dump();
 }
 
+/// Aggregate config-resolution entry point: one pass, two outlets.
+///
+/// A single ConfigResolutionLog is walked through the same parse functions one
+/// `inspect-studio run` touches, and both outlets of that one pass are returned
+/// -- the human warnings and the structured sources table. No field is resolved
+/// here: every value comes from the function that owns it, so this cannot drift
+/// from what the kernel actually used.
+///
+/// Nothing is printed. The existing entry points keep their stderr behaviour;
+/// this one is a query, and a caller that wants the warnings on stderr already
+/// gets them from the functions above.
+nlohmann::json ResolveConfigWarnings(const std::string& cellText,
+                                     const std::string& sensorsText,
+                                     const std::string& fidelityText,
+                                     const std::string& level) {
+  ConfigResolutionLog resolution;
+
+  // Both structured-light devices are resolved: one sensors.json describes
+  // both, and a report has to be able to explain either of them.
+  const nlohmann::json sensors =
+      ConfigLoader::ParseJson(sensorsText, "sensors.json");
+  (void)AreaSensorParams::FromConfig(
+      detail::SensorConfigBlock(sensors, "area_structured_light"),
+      detail::SensorAssumptionBlock(sensors, "area_structured_light"),
+      &resolution);
+  (void)MultiLineSensorParams::FromConfig(
+      detail::SensorConfigBlock(sensors, "multi_line_structured_light"),
+      detail::SensorAssumptionBlock(sensors, "multi_line_structured_light"),
+      &resolution);
+
+  const nlohmann::json cell = ConfigLoader::ParseJson(cellText, "cell.json");
+  (void)MakeFidelityFromConfig(fidelityText, level, &resolution);
+  TrackerVisibilityChecker checker("cpu");  ConfigureTrackerFromCellJson(cell, checker, level, &resolution);
+
+  nlohmann::json warnings = nlohmann::json::array();
+  for (const std::string& warning : resolution.Warnings()) {
+    warnings.push_back(warning);
+  }
+  return {{"config_warnings", warnings},
+          {"value_sources", resolution.ValueSourcesJson()}};
+}
+
+/// Adapter only: nlohmann::json has no pybind11 caster in this module (the rest
+/// of the binding surface crosses the boundary as JSON text), so the two
+/// containers are copied across field by field. Integer values stay integers.
+py::dict ResolveConfigWarningsDict(const std::string& cellText,
+                                   const std::string& sensorsText,
+                                   const std::string& fidelityText,
+                                   const std::string& level) {
+  const nlohmann::json payload =
+      ResolveConfigWarnings(cellText, sensorsText, fidelityText, level);
+  py::list warnings;
+  for (const nlohmann::json& warning : payload.at("config_warnings")) {
+    warnings.append(warning.get<std::string>());
+  }
+  py::dict sources;
+  for (auto entry = payload.at("value_sources").begin();
+       entry != payload.at("value_sources").end(); ++entry) {
+    const nlohmann::json& value = entry.value().at("value");
+    py::dict row;
+    row["source"] = entry.value().at("source").get<std::string>();
+    if (value.is_number_integer()) {
+      row["value"] = value.get<long long>();
+    } else {
+      row["value"] = value.get<double>();
+    }
+    sources[py::str(entry.key())] = row;
+  }
+  py::dict out;
+  out["config_warnings"] = warnings;
+  out["value_sources"] = sources;
+  return out;
+}
+
 KinematicChain ChainFromParsedUrdfJson(const std::string& text) {
   return KinematicChain::FromParsedUrdf(ConfigLoader::ParseJson(text, "urdf"));
 }
@@ -744,11 +818,31 @@ PYBIND11_MODULE(inspect_core, m) {
       .def("dispatch_log_json", &TrackerVisibilityChecker::dispatchLogJson)
       .def("camera_count", &TrackerVisibilityChecker::cameraCount);
 
-  m.def("make_tracker_visibility_checker", &MakeTrackerVisibilityChecker,
+  // The explicit function-pointer type keeps this binding pointing at the
+  // level-taking overload now that a profile-taking overload exists. The bound
+  // name, the argument names and the default are unchanged.
+  m.def("make_tracker_visibility_checker",
+        static_cast<std::unique_ptr<TrackerVisibilityChecker> (*)(
+            const std::string&, const std::string&, const std::string&,
+            const std::string&)>(&MakeTrackerVisibilityChecker),
         py::arg("cell_json"), py::arg("fidelity_json"), py::arg("level"),
         py::arg("backend") = "cpu");
+  // Added overload: reuse a FidelityProfile the caller already resolved, so one
+  // run resolves the fidelity fields once instead of twice. The explicit
+  // function-pointer type is what pins the overload -- a bare
+  // `&MakeTrackerVisibilityChecker` is now ambiguous.
+  m.def("make_tracker_visibility_checker",
+        static_cast<std::unique_ptr<TrackerVisibilityChecker> (*)(
+            const std::string&, const FidelityProfile&, const std::string&)>(
+            &MakeTrackerVisibilityChecker),
+        py::arg("cell_json"), py::arg("profile"), py::arg("backend") = "cpu");
   m.def("make_fidelity_profile_json", &MakeFidelityProfileJson,
         py::arg("fidelity_json"), py::arg("level"));
+  // One config-resolution pass with both outlets: the human warnings and the
+  // structured sources table, rendered from the same records.
+  m.def("resolve_config_warnings", &ResolveConfigWarningsDict,
+        py::arg("cell_json"), py::arg("sensors_json"), py::arg("fidelity_json"),
+        py::arg("level"));
 
   py::class_<JointSpec>(m, "JointSpec")
       .def(py::init<>())

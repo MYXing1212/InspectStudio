@@ -11,6 +11,7 @@
 #define INSPECT_TRACKER_VISIBILITY_CHECKER_H_
 
 #include "inspect/ComputeBackend.h"
+#include "inspect/ConfigResolution.h"
 #include "inspect/Scene.h"
 #include "inspect/Types.h"
 
@@ -141,8 +142,26 @@ class TrackerVisibilityChecker {
 
 /// FidelityProfile with visibility-quality thresholds overlaid from the
 /// explicitly-labelled fidelity.json simulation_assumptions block.
+///
+/// With `log == nullptr` the resolved profile owns a private log and prints its
+/// warnings to stderr, which is the behaviour every existing caller relies on.
+/// With `log != nullptr` the fields are recorded there and nothing is printed:
+/// the caller owns both emission and the structured sources view.
 FidelityProfile MakeFidelityFromConfig(const std::string& fidelityJsonText,
-                                       const std::string& level);
+                                       const std::string& level,
+                                       ConfigResolutionLog* log = nullptr);
+
+/// Parses cell.json's `simulation_assumptions` block into `checker`.
+///
+/// Split out of MakeTrackerVisibilityChecker so a caller that already has a
+/// FidelityProfile can configure a checker without deriving the profile a
+/// second time, and so the aggregate config-resolution entry point can reuse
+/// this exact parsing instead of keeping a parallel copy of it. `level` picks
+/// the per-tier marker dropout probability.
+void ConfigureTrackerFromCellJson(const nlohmann::json& cell,
+                                  TrackerVisibilityChecker& checker,
+                                  const std::string& level,
+                                  ConfigResolutionLog* log = nullptr);
 
 /// Builds a fully configured checker from cell.json + fidelity.json
 /// simulation_assumptions so no Tracker extrinsic/FOV value is hard-coded in
@@ -150,6 +169,16 @@ FidelityProfile MakeFidelityFromConfig(const std::string& fidelityJsonText,
 std::unique_ptr<TrackerVisibilityChecker> MakeTrackerVisibilityChecker(
     const std::string& cellJsonText, const std::string& fidelityJsonText,
     const std::string& level, const std::string& backendName = "cpu");
+
+/// Same, for a caller that has already resolved the FidelityProfile.
+///
+/// This overload does NOT call MakeFidelityFromConfig. The CLI builds the
+/// profile once for the report and once for the checker; going through the
+/// level-taking overload made the kernel resolve (and warn about) the very same
+/// fidelity fields twice in a single run.
+std::unique_ptr<TrackerVisibilityChecker> MakeTrackerVisibilityChecker(
+    const std::string& cellJsonText, const FidelityProfile& profile,
+    const std::string& backendName = "cpu");
 
 }  // namespace inspect_studio
 

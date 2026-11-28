@@ -24,17 +24,20 @@
 namespace inspect_studio {
 namespace {
 
-void EmitWarnings(const StringVec& warnings) {
-  for (const std::string& warning : warnings) std::cerr << warning << std::endl;
-}
-
 Quat ReadQuat(const nlohmann::json& node, const std::string& path,
-              StringVec* warnings) {
+              const std::string& key, ConfigResolutionLog* log) {
   Quat quaternion = Quat::Identity();
   const nlohmann::json* value = detail::FindJsonPath(node, path);
   if (value == nullptr || !value->is_object()) {
-    warnings->push_back("[TrackerVisibilityChecker] WARN '" + path +
-                        "' missing; using identity quaternion (simulation default)");
+    // One row, one warning: an orientation is not a scalar, so the record
+    // carries a sentence instead of the standard numeric one. Keeping it in the
+    // same log is what lets the text outlet and the sources table stay equal.
+    if (log != nullptr) {
+      log->RecordWithMessage(
+          key, ValueSource::kBuiltinDefault, quaternion.w(),
+          "field '" + detail::PathOfKey(key) +
+              "' missing; using identity quaternion (simulation default)");
+    }
     return quaternion;
   }
   double components[4] = {0.0, 0.0, 0.0, 1.0};
@@ -53,29 +56,43 @@ Quat ReadQuat(const nlohmann::json& node, const std::string& path,
                           components[2] * components[2] +
                           components[3] * components[3] >
                       0.0)) {
-    warnings->push_back("[TrackerVisibilityChecker] WARN '" + path +
-                        "' is not a normalisable quaternion; using identity");
+    // The configured value was rejected, so what is used is the built-in
+    // identity -- the source is the default, not the config. Recording it as
+    // kConfig would silently drop the warning, because only defaulted fields
+    // produce one.
+    if (log != nullptr) {
+      log->RecordWithMessage(
+          key, ValueSource::kBuiltinDefault, quaternion.w(),
+          "field '" + detail::PathOfKey(key) +
+              "' is not a normalisable quaternion; using identity");
+    }
     return quaternion;
   }
   quaternion = Quat(components[3], components[0], components[1], components[2]);
   quaternion.normalize();
+  if (log != nullptr) log->Record(key, ValueSource::kConfig, quaternion.w());
   return quaternion;
 }
 
+/// `path` is where the transform lives inside `node`; `keyPrefix` is the record
+/// identity it is reported under. They differ whenever the JSON block and the
+/// device namespace disagree (everything here is reported under `tracker`).
 Isometry3d ReadTransform(const nlohmann::json& node, const std::string& path,
-                         StringVec* warnings) {
+                         const std::string& keyPrefix,
+                         ConfigResolutionLog* log) {
   Isometry3d transform = Isometry3d::Identity();
-  transform.translation().x() = detail::NumberWithFallback(
-      node, nlohmann::json::object(), path + ".translation_mm.x", 0.0, warnings,
-      "[TrackerVisibilityChecker]");
-  transform.translation().y() = detail::NumberWithFallback(
-      node, nlohmann::json::object(), path + ".translation_mm.y", 0.0, warnings,
-      "[TrackerVisibilityChecker]");
-  transform.translation().z() = detail::NumberWithFallback(
-      node, nlohmann::json::object(), path + ".translation_mm.z", 0.0, warnings,
-      "[TrackerVisibilityChecker]");
-  transform.linear() = ReadQuat(node, path + ".rotation_quat", warnings)
-                           .toRotationMatrix();
+  transform.translation().x() = detail::NumberWithFallbackKeyed(
+      node, nlohmann::json::object(), path + ".translation_mm.x", 0.0, log,
+      keyPrefix + ".translation_mm.x");
+  transform.translation().y() = detail::NumberWithFallbackKeyed(
+      node, nlohmann::json::object(), path + ".translation_mm.y", 0.0, log,
+      keyPrefix + ".translation_mm.y");
+  transform.translation().z() = detail::NumberWithFallbackKeyed(
+      node, nlohmann::json::object(), path + ".translation_mm.z", 0.0, log,
+      keyPrefix + ".translation_mm.z");
+  transform.linear() =
+      ReadQuat(node, path + ".rotation_quat", keyPrefix + ".rotation_quat", log)
+          .toRotationMatrix();
   return transform;
 }
 
@@ -446,10 +463,15 @@ PoseVec TrackerVisibilityChecker::filterCandidates(
 // ---------------------------------------------------------------------------
 
 FidelityProfile MakeFidelityFromConfig(const std::string& fidelityJsonText,
-                                       const std::string& level) {
+                                       const std::string& level,
+                                       ConfigResolutionLog* log) {
+  // One private log when the caller does not supply one, so the stderr
+  // behaviour of the level-taking entry points is unchanged.
+  ConfigResolutionLog localLog;
+  ConfigResolutionLog* sink = log != nullptr ? log : &localLog;
+
   const nlohmann::json fidelity =
       ConfigLoader::ParseJson(fidelityJsonText, "fidelity.json");
-  StringVec warnings;
   const nlohmann::json* levels = detail::FindJsonPath(fidelity, "levels");
   INSPECT_CHECK(levels != nullptr && levels->is_object(),
                 ErrorCode::kConfigInvalid, "fidelity.json has no levels object");
@@ -464,17 +486,16 @@ FidelityProfile MakeFidelityFromConfig(const std::string& fidelityJsonText,
       profile.visibility.fimEnabled = enabled->get<bool>();
     }
     profile.visibility.logDetFimMin = detail::NumberWithFallback(
-        *qualityNode, nlohmann::json::object(), "log_det_fim_min", 0.0,
-        &warnings, "[TrackerVisibilityChecker]");
+        *qualityNode, nlohmann::json::object(), "log_det_fim_min", 0.0, sink,
+        "tracker");
     profile.visibility.minRank = detail::IntWithFallback(
-        *qualityNode, nlohmann::json::object(), "min_rank", 3, &warnings,
-        "[TrackerVisibilityChecker]");
+        *qualityNode, nlohmann::json::object(), "min_rank", 3, sink, "tracker");
     profile.visibility.gdopMax = detail::NumberWithFallback(
-        *qualityNode, nlohmann::json::object(), "gdop_max", 1e6, &warnings,
-        "[TrackerVisibilityChecker]");
+        *qualityNode, nlohmann::json::object(), "gdop_max", 1e6, sink,
+        "tracker");
     profile.visibility.probabilisticVisibilityMin = detail::NumberWithFallback(
         *qualityNode, nlohmann::json::object(), "probabilistic_visibility_min",
-        0.0, &warnings, "[TrackerVisibilityChecker]");
+        0.0, sink, "tracker");
   }
   const nlohmann::json* assumptions =
       detail::FindJsonPath(fidelity, "simulation_assumptions");
@@ -498,69 +519,100 @@ FidelityProfile MakeFidelityFromConfig(const std::string& fidelityJsonText,
   if (!tierProvides("tracker_n_min")) {
     profile.trackerNMin = detail::IntWithFallback(
         sim, nlohmann::json::object(), "tracker_n_min", profile.trackerNMin,
-        &warnings, "[TrackerVisibilityChecker]");
+        sink, "tracker");
   }
   if (!tierProvides("noncoplanarity_threshold")) {
     profile.noncoplanarityThreshold = detail::NumberWithFallback(
         sim, nlohmann::json::object(), "noncoplanarity_threshold_mm",
-        profile.noncoplanarityThreshold, &warnings,
-        "[TrackerVisibilityChecker]");
+        profile.noncoplanarityThreshold, sink, "tracker");
   }
   if (!tierProvides("coverage_tolerance")) {
     profile.coverageTolerance = detail::NumberWithFallback(
         sim, nlohmann::json::object(), "coverage_tolerance",
-        profile.coverageTolerance, &warnings, "[TrackerVisibilityChecker]");
+        profile.coverageTolerance, sink, "tracker");
   }
-  EmitWarnings(warnings);
+  if (log == nullptr) localLog.EmitTo(std::cerr);
   return profile;
+}
+
+void ConfigureTrackerFromCellJson(const nlohmann::json& cell,
+                                  TrackerVisibilityChecker& checker,
+                                  const std::string& level,
+                                  ConfigResolutionLog* log) {
+  const nlohmann::json* assumptions =
+      detail::FindJsonPath(cell, "simulation_assumptions");
+  const nlohmann::json sim = assumptions != nullptr ? *assumptions
+                                                    : nlohmann::json::object();
+
+  checker.setTrackerExtrinsic(ReadTransform(sim, "tracker.t_world_tracker",
+                                            "tracker.t_world_tracker", log));
+  checker.setCageToSensor(ReadTransform(sim, "ball_cage.t_sensor_cage",
+                                        "tracker.ball_cage.t_sensor_cage", log));
+  checker.setRequiredCameras(detail::IntWithFallbackKeyed(
+      sim, nlohmann::json::object(), "tracker.required_cameras", 2, log,
+      "tracker.required_cameras"));
+  // N_min / non-coplanarity thresholds come from the FidelityProfile (contract
+  // §7.5: fidelity overrides cell.json). The profile has already populated
+  // them, so the checker keeps its "no override" default.
+
+  const std::string dropoutPath = "tracker.marker_dropout_probability." + level;
+  checker.setMarkerDropoutProbability(detail::NumberWithFallbackKeyed(
+      sim, nlohmann::json::object(), dropoutPath, 0.0, log, dropoutPath));
+
+  const nlohmann::json* camerasNode = detail::FindJsonPath(sim, "tracker.cameras");
+  if (camerasNode != nullptr && camerasNode->is_array()) {
+    TrackerCameraVec cameras;
+    // The camera index is part of the field identity: without it the two
+    // cameras' `fov_deg` fallbacks would collapse into one indistinguishable
+    // warning, the same defect the sensor namespaces exist to prevent.
+    std::size_t cameraIndex = 0;
+    for (const nlohmann::json& item : *camerasNode) {
+      const std::string cameraKey =
+          "tracker.cameras." + std::to_string(cameraIndex);
+      TrackerCamera camera;
+      camera.id = item.value("id", std::string(kTodoConfirm));
+      camera.extrinsic =
+          ReadTransform(item, "extrinsic", cameraKey + ".extrinsic", log);
+      camera.fovDeg = detail::NumberWithFallbackKeyed(
+          item, nlohmann::json::object(), "fov_deg", 60.0, log,
+          cameraKey + ".fov_deg");
+      camera.attachedToArm = item.value("attached_to_arm", false);
+      cameras.push_back(camera);
+      ++cameraIndex;
+    }
+    checker.useConfiguredCameras(cameras);
+  }
 }
 
 std::unique_ptr<TrackerVisibilityChecker> MakeTrackerVisibilityChecker(
     const std::string& cellJsonText, const std::string& fidelityJsonText,
     const std::string& level, const std::string& backendName) {
   const nlohmann::json cell = ConfigLoader::ParseJson(cellJsonText, "cell.json");
-  StringVec warnings;
-  const FidelityProfile profile = MakeFidelityFromConfig(fidelityJsonText, level);
+  ConfigResolutionLog log;
+  // The profile is derived here because this overload's contract is "you give
+  // me the level text, I resolve everything". Callers that already have the
+  // profile use the overload below, which is what removes the double parse.
+  MakeFidelityFromConfig(fidelityJsonText, level, &log);
 
   std::unique_ptr<TrackerVisibilityChecker> checker(
       new TrackerVisibilityChecker(backendName));
-  const nlohmann::json* assumptions =
-      detail::FindJsonPath(cell, "simulation_assumptions");
-  const nlohmann::json sim = assumptions != nullptr ? *assumptions
-                                                    : nlohmann::json::object();
+  ConfigureTrackerFromCellJson(cell, *checker, level, &log);
+  log.EmitTo(std::cerr);
+  return checker;
+}
 
-  checker->setTrackerExtrinsic(ReadTransform(sim, "tracker.t_world_tracker",
-                                              &warnings));
-  checker->setCageToSensor(
-      ReadTransform(sim, "ball_cage.t_sensor_cage", &warnings));
-  checker->setRequiredCameras(detail::IntWithFallback(
-      sim, nlohmann::json::object(), "tracker.required_cameras", 2, &warnings,
-      "[TrackerVisibilityChecker]"));
-  // N_min / non-coplanarity thresholds come from the FidelityProfile (contract
-  // §7.5: fidelity overrides cell.json). MakeFidelityFromConfig() has already
-  // populated them from config, so the checker keeps its "no override" default.
-
-  const std::string dropoutPath = "tracker.marker_dropout_probability." + level;
-  checker->setMarkerDropoutProbability(detail::NumberWithFallback(
-      sim, nlohmann::json::object(), dropoutPath, 0.0, &warnings,
-      "[TrackerVisibilityChecker]"));
-
-  const nlohmann::json* camerasNode = detail::FindJsonPath(sim, "tracker.cameras");
-  if (camerasNode != nullptr && camerasNode->is_array()) {
-    TrackerCameraVec cameras;
-    for (const nlohmann::json& item : *camerasNode) {
-      TrackerCamera camera;
-      camera.id = item.value("id", std::string(kTodoConfirm));
-      camera.extrinsic = ReadTransform(item, "extrinsic", &warnings);
-      camera.fovDeg = detail::NumberWithFallback(
-          item, nlohmann::json::object(), "fov_deg", 60.0, &warnings,
-          "[TrackerVisibilityChecker]");
-      camera.attachedToArm = item.value("attached_to_arm", false);
-      cameras.push_back(camera);
-    }
-    checker->useConfiguredCameras(cameras);
-  }
-  EmitWarnings(warnings);
+std::unique_ptr<TrackerVisibilityChecker> MakeTrackerVisibilityChecker(
+    const std::string& cellJsonText, const FidelityProfile& profile,
+    const std::string& backendName) {
+  const nlohmann::json cell = ConfigLoader::ParseJson(cellJsonText, "cell.json");
+  std::unique_ptr<TrackerVisibilityChecker> checker(
+      new TrackerVisibilityChecker(backendName));
+  ConfigResolutionLog log;
+  // The tier still selects the per-tier marker dropout probability, and the
+  // profile is the only place a caller has already told us which tier is live.
+  ConfigureTrackerFromCellJson(cell, *checker,
+                               std::string(LevelToString(profile.level)), &log);
+  log.EmitTo(std::cerr);
   return checker;
 }
 
