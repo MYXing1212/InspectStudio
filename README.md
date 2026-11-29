@@ -203,6 +203,10 @@ python -m inspect_studio run \
 
 ### 5.2 Ribbon 工作台（`--studio`，T07/T08/T09）
 
+**Windows 双击启动**：直接双击项目根目录的 `启动InspectStudio.bat`。脚本会切换到项目根目录、按优先级查找带齐依赖的 Python 解释器（`INSPECT_STUDIO_PYTHON` 环境变量 → `.venv` → PATH 中的 `python` → `py -3.13` → 常见 3.13 安装路径），每个候选都做真实 import 自检（内核 pyd 是 cp313 专用），选中后启动下面的 Ribbon 工作台命令。可用 `启动InspectStudio.bat check` 只做环境检查而不打开界面。
+
+手动命令行等价形式：
+
 ```bash
 python -m inspect_studio run --config configs/cell.json \
   --studio --urdf configs/demo_arm.urdf \
