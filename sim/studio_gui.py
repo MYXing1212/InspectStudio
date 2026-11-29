@@ -659,6 +659,18 @@ class _StudioWorkspace:
         frame = self.dpg.get_frame_count() + max(4, int(24 / self.state.playback_speed))
         self.dpg.set_frame_callback(frame, lambda: self._schedule_tick())
 
+    def dispose(self) -> None:
+        """Stop playback before the DPG context is destroyed.
+
+        ``set_frame_callback`` queues callbacks that DearPyGui may still fire
+        while tearing down the viewport. If one of those runs after
+        ``destroy_context`` it touches an unadopted thread and raises a C++
+        precondition (``getState: ... This thread has not been adopted``).
+        Clearing the flag makes ``_schedule_tick`` a no-op so a pending tick
+        chain cannot touch the context during teardown.
+        """
+        self._playing = False
+
     def _on_replan_clicked(self) -> None:
         if self.on_replan is None:
             self.state.last_action = "replan:no-callback"
@@ -767,6 +779,7 @@ def run_studio(
     import dearpygui.dearpygui as dpg
 
     dpg.create_context()
+    workspace: Optional[_StudioWorkspace] = None
     try:
         workspace = _StudioWorkspace(payload, on_replan, urdf_path, initial_views)
         dpg.create_viewport(
@@ -786,4 +799,8 @@ def run_studio(
             + traceback.format_exc(limit=6),
         }
     finally:
+        # Stop the playback tick chain before destroying the context; a queued
+        # tick firing during teardown raises DPG's "thread not adopted" assert.
+        if workspace is not None:
+            workspace.dispose()
         dpg.destroy_context()

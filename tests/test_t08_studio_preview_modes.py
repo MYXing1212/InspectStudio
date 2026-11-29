@@ -1,6 +1,7 @@
 """T08: preview-window mode switching without opening a GUI window."""
 
 import sys
+import types
 from pathlib import Path
 
 import numpy as np
@@ -71,3 +72,91 @@ def test_detection_overlay_can_be_switched_off_without_changing_frame():
     ws._paint_preview("tracker_left")
     assert ws.dpg.values["hud_tracker_left"] == "模式 RGB | 检测 1 | 匹配 0"
     assert not np.array_equal(ws.dpg.values["tex_tracker_left"], with_overlay)
+
+
+class _TickDpg(_FakeDpg):
+    """Fake DPG that records queued frame callbacks."""
+
+    def __init__(self):
+        super().__init__()
+        self.queued = []
+        self.frame = 0
+
+    def get_frame_count(self):
+        return self.frame
+
+    def set_frame_callback(self, frame, callback):
+        self.queued.append((frame, callback))
+
+
+def test_dispose_stops_playback_and_queued_tick_chain_is_inert():
+    ws = _workspace()
+    tick_dpg = _TickDpg()
+    ws.dpg = tick_dpg
+    ws._playing = True
+    ws.state.playback_speed = 1.0
+
+    # Pre-dispose: a tick applies a station step and re-queues itself.
+    ws._apply = lambda action: None  # keep the test focused on scheduling
+    ws._schedule_tick()
+    assert tick_dpg.queued, "a live tick must re-queue itself"
+    first_frame, first_cb = tick_dpg.queued[-1]
+    assert first_frame > tick_dpg.frame
+
+    # A queued callback captured before teardown must become inert after dispose.
+    ws.dispose()
+    assert ws._playing is False
+    before = len(tick_dpg.queued)
+    first_cb()
+    assert len(tick_dpg.queued) == before, "disposed tick must not re-queue"
+
+
+def test_run_studio_disposes_before_destroy_context(monkeypatch):
+    """Teardown must stop playback before DPG drops its context."""
+    events = []
+
+    class FakeDpg(types.ModuleType):
+        def create_context(self):
+            events.append("create")
+
+        def create_viewport(self, **kwargs):
+            pass
+
+        def setup_dearpygui(self):
+            pass
+
+        def show_viewport(self):
+            pass
+
+        def start_dearpygui(self):
+            raise RuntimeError("viewport closed")
+
+        def destroy_context(self):
+            events.append("destroy")
+
+    fake_dpg = FakeDpg("dearpygui.dearpygui")
+    fake_pkg = types.ModuleType("dearpygui")
+    fake_pkg.dearpygui = fake_dpg
+    monkeypatch.setitem(sys.modules, "dearpygui", fake_pkg)
+    monkeypatch.setitem(sys.modules, "dearpygui.dearpygui", fake_dpg)
+    monkeypatch.setattr(studio_gui, "studio_available", lambda: (True, ""))
+
+    class FakeWorkspace:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def refresh(self):
+            pass
+
+        def dispose(self):
+            events.append("dispose")
+
+        def snapshot(self):
+            return {"status": "rendered"}
+
+    monkeypatch.setattr(studio_gui, "_StudioWorkspace", FakeWorkspace)
+
+    result = studio_gui.run_studio({})
+    assert result["status"] == "degraded"
+    assert events == ["create", "dispose", "destroy"]
+
