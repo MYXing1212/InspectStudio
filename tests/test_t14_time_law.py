@@ -20,6 +20,8 @@ from inspect_studio import agent as agent_contract
 from inspect_studio.config import ConfigError, load_config
 from inspect_studio.report import ARTIFACT_MOTION_TIMING, DETERMINISTIC_ARTIFACTS
 
+from _scurve_area_util import scurve_profile_area
+
 ROOT = Path(__file__).resolve().parents[1]
 CONFIGS = ROOT / "configs"
 V = [2.0] * 6
@@ -51,40 +53,6 @@ def _q(delta=0.0, joint=0):
     values = [0.0] * 6
     values[joint] = delta
     return values
-
-
-def _scurve_profile_area(motion, steps=20000):
-    """Numerically integrate the full symmetric 7-segment speed curve.
-
-    Published field semantics (design/08 v1.1 §B.4): t_accel_s = 2*tJ + tA is
-    the COMPLETE accel ramp (jerk-up + constant-accel + jerk-down); the decel
-    ramp mirrors it; t_total_s = 2*t_accel_s + t_cruise_s.
-    """
-    vpk, apk, jpk = (motion["v_peak_rad_s"], motion["a_peak_rad_s2"],
-                     motion["jerk_peak_rad_s3"])
-    t_acc, t_cru = motion["t_accel_s"], motion["t_cruise_s"]
-    if vpk <= 0.0 or apk <= 0.0 or jpk <= 0.0:
-        return 0.0
-    tj = apk / jpk  # a_peak == j_peak * tJ holds in SCurveAccel
-    ta = max(0.0, t_acc - 2.0 * tj)
-    t_total = 2.0 * t_acc + t_cru
-
-    def v_of(t):
-        if t > t_acc + t_cru:  # mirrored deceleration ramp
-            t = t_total - t
-        if t <= 0.0:
-            return 0.0
-        if t >= t_acc:
-            return vpk
-        if t < tj:
-            return 0.5 * jpk * t * t
-        if t < tj + ta:
-            return 0.5 * jpk * tj * tj + apk * (t - tj)
-        s = t - tj - ta
-        return 0.5 * jpk * tj * tj + apk * ta + apk * s - 0.5 * jpk * s * s
-
-    dt = t_total / steps
-    return sum(0.5 * (v_of(i * dt) + v_of((i + 1) * dt)) * dt for i in range(steps))
 
 
 def run_cli(*args, cwd=ROOT, timeout=300.0):
@@ -218,7 +186,7 @@ def test_scurve_travel_conservation():
         assert joint["a_peak_rad_s2"] <= 4.0 + 1e-12
         assert joint["jerk_peak_rad_s3"] <= 12.0 + 1e-12
         # extra: numeric integral of the full accel+cruise+decel rebuild
-        assert _scurve_profile_area(joint) == pytest.approx(delta, rel=1e-3), delta
+        assert scurve_profile_area(joint) == pytest.approx(delta, rel=1e-3), delta
 
 
 def test_waypoint_times_monotonic_and_identity():
