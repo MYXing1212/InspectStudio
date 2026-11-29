@@ -26,12 +26,27 @@ _ROOT = str(Path(__file__).resolve().parent.parent)
 if _ROOT not in sys.path:
     sys.path.insert(0, _ROOT)
 
-from sim import camera_sim, sensor_views, studio_state, urdf_visual, visualizer  # noqa: E402
+from sim import (  # noqa: E402
+    camera_sim,
+    robot_kinematics,
+    sensor_views,
+    studio_state,
+    urdf_visual,
+    visualizer,
+)
 
 __all__ = ["run_studio", "studio_available"]
 
 _SCENE_W, _SCENE_H = 960, 600
 _PREVIEW_W, _PREVIEW_H = 640, 400
+_TAB_TAGS = {
+    "规划": "tab_planning",
+    "视图": "tab_view",
+    "场景树": "tab_tree",
+    "URDF": "tab_urdf",
+    "运动学": "tab_kinematics",
+    "诊断": "tab_diagnostic",
+}
 _CENTER = np.array([250.0, -150.0, 350.0])
 _NEAR_MM, _FAR_MM = 10.0, 20000.0
 
@@ -97,11 +112,14 @@ class _StudioWorkspace:
         self.on_replan = on_replan
         self._replans = 0
         self._urdf: Optional[urdf_visual.UrdfRobotVisual] = None
+        self._robot_kin: Optional[robot_kinematics.RobotKinematics] = None
         self._yaw = -0.85
         self._pitch = 0.42
         self._distance = 1650.0
         self._playing = False
         self._last_playback_tick = 0.0
+        self._kin_demo = False
+        self._last_kin_demo_tick = 0.0
         self._scene_dirty = False          # 3D GPU re-render deferred to pump()
         self._drag_mouse: Optional[Tuple[float, float]] = None
         self.view_windows: Dict[str, bool] = {}
@@ -118,6 +136,17 @@ class _StudioWorkspace:
             station_index=0 if stations else -1,
             urdf_path=urdf_path,
         )
+        # Optional initial joint vector (degrees) for kiosk/automated runs.
+        joint_env = os.environ.get("INSPECT_STUDIO_Q", "").strip()
+        if joint_env:
+            try:
+                values = [math.radians(float(part)) for part in joint_env.split(",")]
+                if len(values) == 6:
+                    self.state.joint_angles = values
+            except (TypeError, ValueError):
+                pass
+        if os.environ.get("INSPECT_STUDIO_DEMO", "").strip().lower() in ("1", "true", "yes"):
+            self._kin_demo = True
         self.renderer = rendering.OffscreenRenderer(_SCENE_W, _SCENE_H)
         self.scene = self.renderer.scene
         self._build_ui()
@@ -135,15 +164,50 @@ class _StudioWorkspace:
     # ------------------------------------------------------------------
     # UI construction
     # ------------------------------------------------------------------
+    def _bind_theme(self) -> None:
+        """Industrial dark theme with larger hit targets and accent colours.
+
+        Colour/constant names differ slightly between DearPyGui builds, so a
+        missing enum must not prevent the workspace from opening.
+        """
+        dpg = self.dpg
+        try:
+            with dpg.theme(tag="studio_theme") as theme:
+                with dpg.theme_component(dpg.mvAll):
+                    dpg.add_theme_style(dpg.mvStyleVar_WindowPadding, 10, 8)
+                    dpg.add_theme_style(dpg.mvStyleVar_FramePadding, 7, 5)
+                    dpg.add_theme_style(dpg.mvStyleVar_ItemSpacing, 8, 6)
+                    dpg.add_theme_style(dpg.mvStyleVar_ItemInnerSpacing, 5, 4)
+                    dpg.add_theme_style(dpg.mvStyleVar_GrabMinSize, 13)
+                    dpg.add_theme_color(dpg.mvThemeCol_FrameBg, (30, 36, 47, 255))
+                    dpg.add_theme_color(dpg.mvThemeCol_FrameBgHovered, (40, 48, 62, 255))
+                    dpg.add_theme_color(dpg.mvThemeCol_Button, (26, 86, 140, 255))
+                    dpg.add_theme_color(dpg.mvThemeCol_ButtonHovered, (34, 116, 182, 255))
+                    dpg.add_theme_color(dpg.mvThemeCol_ButtonActive, (44, 146, 220, 255))
+                    dpg.add_theme_color(dpg.mvThemeCol_Header, (24, 78, 126, 255))
+                    dpg.add_theme_color(dpg.mvThemeCol_HeaderHovered, (32, 106, 168, 255))
+                    dpg.add_theme_color(dpg.mvThemeCol_TabActive, (210, 96, 28, 255))
+                    dpg.add_theme_color(dpg.mvThemeCol_TabHovered, (232, 118, 42, 255))
+                    dpg.add_theme_color(dpg.mvThemeCol_SliderGrab, (240, 138, 44, 255))
+                    dpg.add_theme_color(dpg.mvThemeCol_SliderGrabActive, (255, 164, 66, 255))
+            dpg.bind_theme(theme)
+        except Exception:  # pragma: no cover - depends on DPG build
+            pass
+
     def _build_ui(self) -> None:
         dpg = self.dpg
         # Chinese labels need an explicit CJK font: DearPyGui's default font
-        # has no glyphs for them and silently renders '?' instead.
+        # has no glyphs for them and silently renders '?' instead.  The size
+        # is deliberately generous -- at 18 px the ribbon and slider readouts
+        # are unreadable on a scaled desktop.  Override with
+        # INSPECT_STUDIO_FONT_SIZE if the display needs a different size.
         font_path = str(Path(os.environ.get("WINDIR", "C:/Windows")) / "Fonts" / "msyh.ttc")
+        font_size = int(os.environ.get("INSPECT_STUDIO_FONT_SIZE", "26"))
         if Path(font_path).is_file():
             with dpg.font_registry():
-                dpg.add_font(font_path, 18, tag="studio_cjk_font")
+                dpg.add_font(font_path, font_size, tag="studio_cjk_font")
             dpg.bind_font("studio_cjk_font")
+        self._bind_theme()
         with dpg.texture_registry(show=False):
             blank = _texture_data(
                 np.zeros((_SCENE_H, _SCENE_W, 3), dtype=np.uint8)
@@ -197,20 +261,26 @@ class _StudioWorkspace:
                 with dpg.child_window(
                     label="控制面板", width=540, height=660, border=True
                 ):
-                    with dpg.tab_bar():
+                    with dpg.tab_bar(tag="studio_tabs"):
                         self._build_planning_tab()
                         self._build_view_tab()
                         self._build_tree_tab()
                         self._build_urdf_tab()
+                        self._build_kinematics_tab()
                         self._build_diagnostic_tab()
             dpg.add_separator()
             dpg.add_text("状态：初始化", tag="studio_status", wrap=1420)
 
         self._build_preview_windows()
+        # Optional deep link used by automation and kiosk setups, e.g.
+        # INSPECT_STUDIO_TAB=运动学 opens straight into the teach pendant.
+        startup_tab = os.environ.get("INSPECT_STUDIO_TAB", "").strip()
+        if startup_tab in _TAB_TAGS:
+            dpg.set_value("studio_tabs", _TAB_TAGS[startup_tab])
 
     def _build_planning_tab(self) -> None:
         dpg = self.dpg
-        with dpg.tab(label="规划 / 参数"):
+        with dpg.tab(label="规划 / 参数", tag="tab_planning"):
             dpg.add_text("参数改动后按“重新规划并应用”才会生效")
             dpg.add_combo(
                 label="保真度档位",
@@ -256,7 +326,7 @@ class _StudioWorkspace:
     def _build_tree_tab(self) -> None:
         """Hierarchical scene tree mirroring InspectPlanner's SceneTree."""
         dpg = self.dpg
-        with dpg.tab(label="场景树"):
+        with dpg.tab(label="场景树", tag="tab_tree"):
             dpg.add_text("场景对象 · 勾选控制可见性 · 点击选中高亮")
             dpg.add_separator()
             groups = (
@@ -316,7 +386,7 @@ class _StudioWorkspace:
 
     def _build_view_tab(self) -> None:
         dpg = self.dpg
-        with dpg.tab(label="视图 / 回放"):
+        with dpg.tab(label="视图 / 回放", tag="tab_view"):
             dpg.add_text("图层")
             for name, text in (
                 ("workpiece", "工件"),
@@ -361,7 +431,7 @@ class _StudioWorkspace:
 
     def _build_urdf_tab(self) -> None:
         dpg = self.dpg
-        with dpg.tab(label="URDF 机械臂"):
+        with dpg.tab(label="URDF 机械臂", tag="tab_urdf"):
             dpg.add_text("正式模型请导入 URDF；演示 URDF 仅为仿真示意几何")
             dpg.add_button(label="导入 URDF 文件…", callback=self._on_import_urdf)
             dpg.add_button(label="加载演示 URDF", callback=self._on_load_demo_urdf)
@@ -379,11 +449,66 @@ class _StudioWorkspace:
             if hasattr(dpg, "add_file_extension"):
                 dpg.add_file_extension(".urdf", color=(120, 190, 255, 255))
 
+    def _build_kinematics_tab(self) -> None:
+        """Industrial-style teach pendant: live joints, TCP readout and IK."""
+        dpg = self.dpg
+        with dpg.tab(label="运动学仿真", tag="tab_kinematics"):
+            dpg.add_text("实时关节控制 · 关节角以度显示 · 限位内有效", wrap=500)
+            dpg.add_text("TCP 位置：—", tag="kin_tcp_pos", wrap=500)
+            dpg.add_text("TCP 姿态 RPY：—", tag="kin_tcp_rpy", wrap=500)
+            dpg.add_text("状态：手动示教", tag="kin_mode", wrap=500)
+            dpg.add_text("IK：—", tag="kin_ik_status", wrap=500)
+            dpg.add_separator()
+            dpg.add_text("关节轴", tag="kin_joint_header")
+            for index in range(6):
+                with dpg.group(horizontal=True):
+                    dpg.add_text(f"J{index + 1}")
+                    dpg.add_slider_float(
+                        tag=f"kin_joint_{index}",
+                        min_value=-180.0,
+                        max_value=180.0,
+                        default_value=0.0,
+                        width=276,
+                        format="%.1f",
+                        callback=lambda _s, value, idx=index: self._apply(
+                            {
+                                "kind": "joint",
+                                "index": idx,
+                                "value": math.radians(float(value)),
+                            }
+                        ),
+                    )
+                    dpg.add_text("0.0°", tag=f"kin_angle_{index}")
+            dpg.add_separator()
+            with dpg.group(horizontal=True):
+                dpg.add_button(label="回零", callback=self._on_joint_home, width=112)
+                dpg.add_button(label="随机位姿", callback=self._on_joint_random, width=122)
+                dpg.add_button(label="记录示教点", callback=self._on_teach_save, width=140)
+            with dpg.group(horizontal=True):
+                dpg.add_button(label="演示运动", callback=self._toggle_kin_demo, width=112)
+                dpg.add_text("关节按正弦轨迹循环", tag="kin_demo_hint")
+            with dpg.group(horizontal=True):
+                dpg.add_combo(tag="kin_teach_combo", items=[], width=206)
+                dpg.add_button(label="调用", callback=self._on_teach_recall, width=78)
+                dpg.add_button(label="清空", callback=self._on_teach_clear, width=78)
+            dpg.add_separator()
+            dpg.add_text("笛卡尔 IK 目标（mm / deg）")
+            with dpg.group(horizontal=True):
+                dpg.add_input_float(label="X", tag="kin_ik_x", default_value=300.0, width=142)
+                dpg.add_input_float(label="Y", tag="kin_ik_y", default_value=-200.0, width=142)
+                dpg.add_input_float(label="Z", tag="kin_ik_z", default_value=600.0, width=142)
+            with dpg.group(horizontal=True):
+                dpg.add_input_float(label="R", tag="kin_ik_roll", default_value=0.0, width=142)
+                dpg.add_input_float(label="P", tag="kin_ik_pitch", default_value=0.0, width=142)
+                dpg.add_input_float(label="Y", tag="kin_ik_yaw", default_value=0.0, width=142)
+            dpg.add_button(label="IK 求解并应用", callback=self._on_ik_solve, width=220)
+            dpg.add_text("提示：先加载 URDF，再拖动关节滑块观察 3D 实时联动。", wrap=500)
+
     def _build_diagnostic_tab(self) -> None:
         dpg = self.dpg
         coverage = (self.payload.get("coverage_payload") or {}).get("global_coverage", "—")
         trajectory = self.payload.get("trajectory_payload") or {}
-        with dpg.tab(label="诊断"):
+        with dpg.tab(label="诊断", tag="tab_diagnostic"):
             dpg.add_text(f"覆盖率：{coverage}")
             dpg.add_text(
                 f"测量站点：{trajectory.get('measurement_station_count', '—')}",
@@ -431,6 +556,10 @@ class _StudioWorkspace:
     # Rendering
     # ------------------------------------------------------------------
     def _current_frames(self, payload: Optional[Mapping[str, Any]] = None) -> List[Any]:
+        # Teaching mode drives both the 3D arm and the tool-mounted cameras.
+        kin = getattr(self, "_robot_kin", None)
+        if kin is not None and len(self.state.joint_angles) == kin.dof:
+            return [frame.tolist() for frame in kin.link_frames(self.state.joint_angles)]
         source = payload or self.payload
         frames = source.get("station_link_frames") or []
         index = self.state.station_index
@@ -496,6 +625,10 @@ class _StudioWorkspace:
 
     def render_scene(self) -> np.ndarray:
         self.scene.clear_geometry()
+        # The teaching model owns the displayed arm pose: it uses the standard
+        # URDF frame order so every visual link stays attached when a joint
+        # moves.  The planner's own frames are only a fallback before a URDF
+        # kinematics model is available.
         frames = self._current_frames()
         source = self.payload
         layers, _counts = visualizer._build_layers(
@@ -716,6 +849,7 @@ class _StudioWorkspace:
         self.render_scene()
         self.refresh_previews()
         self._refresh_labels()
+        self._sync_kinematics()
 
     # ------------------------------------------------------------------
     # State + callbacks
@@ -757,10 +891,22 @@ class _StudioWorkspace:
     def _apply(self, action: Mapping[str, Any]) -> None:
         description = studio_state.apply_action(self.state, action)
         kind = action.get("kind")
-        if kind in ("layer", "station", "fidelity", "sensor", "tree_visibility"):
+        kinematics_kinds = (
+            "joint_limits", "joint", "joint_vector", "joint_home",
+            "teach_save", "teach_recall", "teach_clear", "ik",
+        )
+        if kind in (
+            "layer", "station", "fidelity", "sensor", "tree_visibility",
+            "joint_limits", "joint", "joint_vector", "joint_home",
+            "teach_recall", "ik",
+        ):
             self._scene_dirty = True
             if kind in ("station", "tree_visibility"):
                 self.refresh_previews()
+        if kind in kinematics_kinds:
+            # A slider drag already shows the new value; do not fight the user
+            # by writing the slider back while it is being dragged.
+            self._sync_kinematics(sync_sliders=(kind != "joint"))
         if kind in ("layer", "tree_visibility"):
             self._sync_tree_checks()
         if kind == "view":
@@ -810,6 +956,8 @@ class _StudioWorkspace:
         # renders happen here in the main loop, never in a DPG event callback
         # that might be flushed during teardown.
         self._pump_drag()
+        if getattr(self, "_kin_demo", False):
+            self._kin_demo_step()
         if getattr(self, "_scene_dirty", False):
             self._scene_dirty = False
             self.render_scene()
@@ -824,8 +972,9 @@ class _StudioWorkspace:
         self._playback_step()
 
     def dispose(self) -> None:
-        """Stop playback. Safe to call before dropping the DPG context."""
+        """Stop playback and joint demo before dropping the DPG context."""
         self._playing = False
+        self._kin_demo = False
 
     def _on_replan_clicked(self) -> None:
         if self.on_replan is None:
@@ -879,12 +1028,176 @@ class _StudioWorkspace:
             self._refresh_labels()
             return
         self._urdf = robot
+        try:
+            self._robot_kin = robot_kinematics.RobotKinematics(robot)
+            limits = [
+                [joint.lower_rad, joint.upper_rad]
+                for joint in self._robot_kin.joints
+            ]
+            studio_state.apply_action(
+                self.state, {"kind": "joint_limits", "value": limits}
+            )
+        except ValueError:
+            # A non-chain URDF can still be rendered; the teach panel stays
+            # inactive rather than breaking the workspace.
+            self._robot_kin = None
         studio_state.apply_action(
             self.state,
             {"kind": "urdf", "value": path, "link_count": len(robot.links)},
         )
         self._scene_dirty = True
         self._refresh_labels()
+        self._sync_kinematics()
+
+    # ------------------------------------------------------------------
+    # Kinematics teaching callbacks
+    # ------------------------------------------------------------------
+    def _sync_kinematics(self, sync_sliders: bool = True) -> None:
+        """Mirrors the joint state into the teach-pendant readouts."""
+        dpg = self.dpg
+        has_item = getattr(dpg, "does_item_exist", None)
+        kin = getattr(self, "_robot_kin", None)
+        q = list(getattr(self.state, "joint_angles", []))
+
+        def present(tag: str) -> bool:
+            return has_item is None or bool(has_item(tag))
+
+        for index, value in enumerate(q[:6]):
+            if present(f"kin_angle_{index}"):
+                dpg.set_value(f"kin_angle_{index}", f"{math.degrees(float(value)):.1f}°")
+            if sync_sliders and present(f"kin_joint_{index}"):
+                dpg.set_value(f"kin_joint_{index}", math.degrees(float(value)))
+        mode = getattr(self.state, "kinematics_mode", "manual")
+        if present("kin_mode"):
+            dpg.set_value("kin_mode", f"状态：{'手动示教' if mode == 'manual' else mode}")
+        if present("kin_ik_status"):
+            dpg.set_value(
+                "kin_ik_status", f"IK：{getattr(self.state, 'ik_status', '') or '—'}"
+            )
+        if kin is not None and len(q) == kin.dof:
+            pose = kin.tcp_pose(q)
+            if present("kin_tcp_pos"):
+                xyz = pose["position_mm"]
+                dpg.set_value(
+                    "kin_tcp_pos",
+                    f"TCP 位置：{xyz[0]:.1f}, {xyz[1]:.1f}, {xyz[2]:.1f} mm",
+                )
+            if present("kin_tcp_rpy"):
+                rpy = pose["rpy_deg"]
+                dpg.set_value(
+                    "kin_tcp_rpy",
+                    f"TCP 姿态 RPY：{rpy[0]:.1f}°, {rpy[1]:.1f}°, {rpy[2]:.1f}°",
+                )
+        configure = getattr(dpg, "configure_item", None)
+        if configure is not None and present("kin_teach_combo"):
+            labels = [
+                f"P{index + 1} · "
+                + ", ".join(f"{math.degrees(value):.0f}" for value in point[:3])
+                + "°"
+                for index, point in enumerate(getattr(self.state, "teach_points", []))
+            ]
+            configure("kin_teach_combo", items=labels)
+
+    def _toggle_kin_demo(self) -> None:
+        self._kin_demo = not getattr(self, "_kin_demo", False)
+        hint = "演示运动中 · 再次点击停止" if self._kin_demo else "关节按正弦轨迹循环"
+        if getattr(self.dpg, "set_value", None):
+            self.dpg.set_value("kin_demo_hint", hint)
+        self.state.last_action = f"kin_demo:{'on' if self._kin_demo else 'off'}"
+        self._refresh_labels()
+
+    def _kin_demo_step(self) -> None:
+        """Advance one smooth joint-space demo frame from the main loop."""
+        kin = getattr(self, "_robot_kin", None)
+        if kin is None:
+            self._kin_demo = False
+            return
+        now = time.monotonic()
+        last = getattr(self, "_last_kin_demo_tick", 0.0)
+        if last and (now - last) < 0.04:
+            return
+        self._last_kin_demo_tick = now
+        low, high = kin.lower_limits, kin.upper_limits
+        amplitude = np.minimum(1.2, (high - low) * 0.35)
+        centre = (low + high) * 0.5
+        q = centre + amplitude * np.sin(
+            now * 0.9 + np.arange(kin.dof, dtype=float) * 0.85
+        )
+        self._apply(
+            {"kind": "joint_vector", "value": list(q), "mode": "demo"}
+        )
+
+    def _on_joint_home(self) -> None:
+        self._apply({"kind": "joint_home"})
+
+    def _on_joint_random(self) -> None:
+        kin = getattr(self, "_robot_kin", None)
+        if kin is None:
+            self.state.last_action = "joint_random:no-urdf"
+            self._refresh_labels()
+            return
+        self._apply(
+            {"kind": "joint_vector", "value": list(kin.random_configuration())}
+        )
+
+    def _on_teach_save(self) -> None:
+        self._apply({"kind": "teach_save"})
+
+    def _on_teach_recall(self) -> None:
+        dpg = self.dpg
+        index = 0
+        get_value = getattr(dpg, "get_value", None)
+        if get_value is not None:
+            try:
+                label = get_value("kin_teach_combo")
+                if isinstance(label, str) and label.startswith("P"):
+                    index = int(label[1:].split(" ", 1)[0]) - 1
+            except (TypeError, ValueError):
+                index = 0
+        self._apply({"kind": "teach_recall", "index": index})
+
+    def _on_teach_clear(self) -> None:
+        self._apply({"kind": "teach_clear"})
+
+    def _on_ik_solve(self) -> None:
+        dpg = self.dpg
+        kin = getattr(self, "_robot_kin", None)
+        if kin is None:
+            self.state.ik_status = "未加载 URDF，无法求解 IK"
+            self._sync_kinematics(sync_sliders=False)
+            self._refresh_labels()
+            return
+        get_value = getattr(dpg, "get_value", None)
+        if get_value is None:  # pragma: no cover - real DPG always provides it
+            return
+
+        def read(tag: str, default: float) -> float:
+            try:
+                return float(get_value(tag))
+            except (TypeError, ValueError):
+                return default
+
+        xyz = [
+            read(f"kin_ik_{axis}", default)
+            for axis, default in zip("xyz", (300.0, -200.0, 600.0))
+        ]
+        rpy_deg = [read(f"kin_ik_{axis}", 0.0) for axis in ("roll", "pitch", "yaw")]
+        result = kin.inverse_kinematics(
+            xyz,
+            [math.radians(value) for value in rpy_deg],
+            seed=self.state.joint_angles,
+        )
+        if result.success:
+            status = (
+                f"收敛 · 误差 {result.position_error_mm:.2f} mm / "
+                f"{math.degrees(result.rotation_error_rad):.2f}°"
+            )
+        else:
+            status = (
+                f"未收敛 · 误差 {result.position_error_mm:.1f} mm"
+                "（目标可能超出工作空间）"
+            )
+        self._apply({"kind": "ik", "q": list(result.q), "status": status})
 
     def _show_help(self) -> None:
         self.state.last_action = (

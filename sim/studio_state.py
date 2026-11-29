@@ -8,6 +8,7 @@ owner re-plans and confirms it.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 
@@ -51,7 +52,7 @@ SENSOR_TYPES: Tuple[str, ...] = (
     "area_structured_light",
     "multi_line_structured_light",
 )
-RIBBON_TABS: Tuple[str, ...] = ("规划", "视图", "场景树", "URDF", "诊断")
+RIBBON_TABS: Tuple[str, ...] = ("规划", "视图", "场景树", "URDF", "运动学", "诊断")
 VIEW_NAMES: Tuple[str, ...] = (
     "tracker_left",
     "tracker_right",
@@ -101,6 +102,19 @@ class StudioState:
     selected: str = ""
     last_action: str = ""
     dirty_parameters: bool = False
+    # Interactive teaching model (radians internally, degrees at the UI edge).
+    joint_angles: List[float] = field(
+        default_factory=lambda: [0.0] * 6
+    )
+    joint_limits: List[Tuple[float, float]] = field(
+        default_factory=lambda: [(-math.pi, math.pi)] * 6
+    )
+    teach_points: List[List[float]] = field(default_factory=list)
+    tcp_pose: Dict[str, List[float]] = field(
+        default_factory=lambda: {"position_mm": [0.0] * 3, "rpy_deg": [0.0] * 3}
+    )
+    ik_status: str = ""
+    kinematics_mode: str = "manual"
 
     def to_dict(self) -> Dict[str, Any]:
         """JSON-friendly snapshot used by CLI reports and tests."""
@@ -124,6 +138,12 @@ class StudioState:
             "selected": self.selected,
             "last_action": self.last_action,
             "dirty_parameters": self.dirty_parameters,
+            "joint_angles": list(self.joint_angles),
+            "joint_limits": [list(limit) for limit in self.joint_limits],
+            "teach_points": [list(point) for point in self.teach_points],
+            "tcp_pose": {key: list(value) for key, value in self.tcp_pose.items()},
+            "ik_status": self.ik_status,
+            "kinematics_mode": self.kinematics_mode,
         }
 
 
@@ -146,7 +166,9 @@ def apply_action(state: StudioState, action: Mapping[str, Any]) -> str:
     ``station``, ``playback_speed``, ``fidelity``, ``sensor``,
     ``target_coverage``, ``safety_margin``, ``tracker_n_min``,
     ``occlusion``, ``urdf``, ``view_mode``, ``detections``, ``select``,
-    ``tree_visibility``, ``confirm``.
+    ``tree_visibility``, ``joint_limits``, ``joint``, ``joint_vector``,
+    ``joint_home``, ``teach_save``, ``teach_recall``, ``teach_clear``,
+    ``ik``, ``confirm``.
     Unknown actions are reported as
     ``ignored:<kind>`` rather than mutating state silently.
     """
@@ -244,6 +266,71 @@ def apply_action(state: StudioState, action: Mapping[str, Any]) -> str:
         state.urdf_path = str(action.get("value", ""))
         state.urdf_link_count = int(action.get("link_count", 0))
         description = f"urdf:{state.urdf_path}"
+    elif kind == "joint_limits":
+        limits = action.get("value") or []
+        if len(limits) != len(state.joint_limits):
+            return "ignored:joint_limits"
+        parsed: List[Tuple[float, float]] = []
+        for pair in limits:
+            low, high = float(pair[0]), float(pair[1])
+            if not (low < high):
+                return "ignored:joint_limits"
+            parsed.append((low, high))
+        state.joint_limits = parsed
+        state.joint_angles = [
+            _clamp(value, *pair)
+            for value, pair in zip(state.joint_angles, parsed)
+        ]
+        description = "joint_limits:updated"
+    elif kind == "joint":
+        index = int(action.get("index", -1))
+        if not (0 <= index < len(state.joint_angles)):
+            return "ignored:joint"
+        low, high = state.joint_limits[index]
+        state.joint_angles[index] = _clamp(action.get("value", 0.0), low, high)
+        state.kinematics_mode = "manual"
+        description = f"joint:{index + 1}:{state.joint_angles[index]:.4f}"
+    elif kind == "joint_vector":
+        values = [float(value) for value in (action.get("value") or [])]
+        if len(values) != len(state.joint_angles):
+            return "ignored:joint_vector"
+        state.joint_angles = [
+            _clamp(value, *pair) for value, pair in zip(values, state.joint_limits)
+        ]
+        state.kinematics_mode = str(action.get("mode") or "manual")
+        description = "joint_vector:applied"
+    elif kind == "joint_home":
+        state.joint_angles = [0.0] * len(state.joint_angles)
+        state.kinematics_mode = "manual"
+        state.ik_status = "已回零"
+        description = "joint_home"
+    elif kind == "teach_save":
+        point = [float(value) for value in state.joint_angles]
+        if point in state.teach_points:
+            description = "teach_save:duplicate"
+        else:
+            state.teach_points.append(point)
+            description = f"teach_save:{len(state.teach_points)}"
+    elif kind == "teach_recall":
+        index = int(action.get("index", -1))
+        if not (0 <= index < len(state.teach_points)):
+            return "ignored:teach_recall"
+        state.joint_angles = list(state.teach_points[index])
+        state.kinematics_mode = "manual"
+        description = f"teach_recall:{index + 1}"
+    elif kind == "teach_clear":
+        state.teach_points.clear()
+        description = "teach_clear"
+    elif kind == "ik":
+        values = [float(value) for value in (action.get("q") or [])]
+        if len(values) != len(state.joint_angles):
+            return "ignored:ik"
+        state.joint_angles = [
+            _clamp(value, *pair) for value, pair in zip(values, state.joint_limits)
+        ]
+        state.ik_status = str(action.get("status") or "")
+        state.kinematics_mode = "manual"
+        description = "ik:applied"
     elif kind == "confirm":
         state.dirty_parameters = False
         description = "confirm"

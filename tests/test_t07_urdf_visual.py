@@ -54,12 +54,17 @@ def test_build_link_meshes_applies_link_frames_and_colours():
     robot = urdf_visual.parse_urdf_visual(str(DEMO))
     frames = [np.eye(4) for _ in range(7)]
     meshes = urdf_visual.build_link_meshes(o3d, robot, frames)
-    assert len(meshes) == 25  # multi-primitive industrial demo arm
+    assert len(meshes) == 33  # multi-primitive industrial demo arm
     assert all(len(geometry.vertices) > 0 for _, geometry, _ in meshes)
     assert all(len(colour) == 3 for _, _, colour in meshes)
     assert meshes[0][0].startswith("urdf:base_link")
     assert meshes[0][2] == pytest.approx([0.16, 0.19, 0.23])
-    assert meshes[1][2] == pytest.approx([0.95, 0.42, 0.10])
+    assert any(
+        tag.startswith("urdf:base_link") and colour == pytest.approx([0.95, 0.42, 0.10])
+        for tag, _geometry, colour in meshes
+    )
+    assert meshes[6][0].startswith("urdf:link_1")
+    assert meshes[6][2] == pytest.approx([0.95, 0.42, 0.10])
 
 
 def test_mesh_file_missing_is_skipped_not_fatal():
@@ -98,6 +103,25 @@ def test_demo_link_members_follow_the_folded_dh_chain():
         assert direction == pytest.approx(want, abs=1e-6), (
             f"link {link_index} member points at {direction}, expected {want}"
         )
+
+
+def test_demo_primary_members_bridge_consecutive_joint_origins():
+    """Every long link must actually reach its child joint, not float nearby."""
+    from sim import robot_kinematics  # noqa: E402
+
+    robot = urdf_visual.parse_urdf_visual(str(DEMO))
+    kin = robot_kinematics.RobotKinematics(robot)
+    frames = kin.link_frames(kin.zero())
+    for index in (1, 2, 3, 5):
+        child_vector = np.linalg.inv(frames[index]) @ frames[index + 1]
+        target = child_vector[:3, 3]
+        member = next(v for v in robot.links[index].visuals if v.kind == "cylinder")
+        direction = urdf_visual._rpy_matrix(member.origin_rpy_rad) @ np.array([0.0, 0.0, 1.0])
+        half = 0.5 * float(member.params["height_mm"])
+        start = np.asarray(member.origin_xyz_mm) - direction * half
+        end = np.asarray(member.origin_xyz_mm) + direction * half
+        assert np.linalg.norm(start) < 1e-3, f"link {index} member does not start at its joint"
+        assert np.linalg.norm(end - target) < 1e-3, f"link {index} member misses its child joint"
 
 
 def test_demo_joint_origins_match_consecutive_dh_frames():

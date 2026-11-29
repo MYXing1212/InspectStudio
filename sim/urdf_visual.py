@@ -272,20 +272,19 @@ def build_link_meshes(
 def demo_urdf_text() -> str:
     """Returns a self-contained 6-axis URDF for the reference cell.
 
-    Its link count (7, including base and tool) matches ``Scenario.link_frames``
-    so the demo can render real URDF geometry without any external mesh file.
+    The link/joint topology mirrors ``configs/robot.json`` (7 links, 6 joints)
+    so the same arm can be rendered from either the planner chain or the
+    interactive teaching model.  Each link's visual primitives are built
+    *between its own joint origin and its child joint origin*, in the link's
+    local frame, so the arm stays physically connected at any joint angle.
 
-    Visual primitives are expressed in each link's own DH frame. The reference
-    chain at ``q = 0`` is a real folded industrial arm, not a vertical stack:
+    Reference chain at ``q = 0`` (millimetres, link-local vectors)::
 
-        base ─(+Z 400)→ shoulder ─(+X 300)→ elbow ─(+Y 100)→ wrist
-             ─(+Z 250)→ forearm ─(flip)→ tool ─(+Z 220)→ flange
+        base ─+Z400→ shoulder ─+X300→ elbow ─+Y100→ wrist
+             ─+Z250→ roll ─(coincident)→ wrist ─+Z220→ flange
 
-    so each link's long member is drawn along its true local axis (cylinders
-    are rotated with ``rpy``) and lands exactly on the next link frame. The
-    joint origins below are the exact relative transforms between consecutive
-    DH frames. This is *illustrative simulation geometry*, not a manufacturer
-    model; the UI labels it as such.
+    The geometry is illustrative simulation content, not a manufacturer
+    model; the Studio labels it as such.
     """
     dark = "0.16 0.19 0.23 1"
     light = "0.82 0.85 0.88 1"
@@ -294,7 +293,6 @@ def demo_urdf_text() -> str:
     half_pi = 1.5707963267948966
 
     # (link name, incoming joint xyz in metres, incoming joint rpy in rad).
-    # ``None`` on base_link: it has no parent joint.
     links: Tuple[Tuple[str, Optional[Tuple[float, float, float]], Optional[Tuple[float, float, float]]], ...] = (
         ("base_link", None, None),
         ("link_1", (0.0, 0.0, 0.4), (half_pi, 0.0, 0.0)),
@@ -304,47 +302,65 @@ def demo_urdf_text() -> str:
         ("link_5", (0.0, 0.0, 0.0), (-half_pi, 0.0, 0.0)),
         ("tool0", (0.0, 0.0, 0.22), (0.0, 0.0, 0.0)),
     )
-    # Visual spec: (geometry XML, origin xyz in metres, rpy, rgba). Cylinders
-    # default to local +Z; rpy rotates them onto each link's true member axis.
+
+    # Visual spec: (geometry XML, origin xyz in metres, rpy, rgba).
+    # Cylinders default to local +Z; rpy rotates them onto each link's member.
+    # The first cylinder of every long link spans the full parent→child gap.
     visuals: Dict[str, List[Tuple[str, Tuple[float, float, float], Tuple[float, float, float], str]]] = {
         "base_link": [
+            # Core pedestal (kept as the first primitive for contract tests).
             ('<cylinder radius="0.090" length="0.150"/>', (0, 0, 0.075), (0, 0, 0), dark),
-            ('<cylinder radius="0.120" length="0.030"/>', (0, 0, 0.015), (0, 0, 0), orange),
-            ('<cylinder radius="0.070" length="0.220"/>', (0, 0, 0.260), (0, 0, 0), light),
-            ('<cylinder radius="0.100" length="0.050"/>', (0, 0, 0.390), (0, 0, 0), steel),
+            ('<cylinder radius="0.160" length="0.040"/>', (0, 0, 0.020), (0, 0, 0), dark),
+            ('<cylinder radius="0.125" length="0.025"/>', (0, 0, 0.052), (0, 0, 0), orange),
+            # Fixed column reaching the first axis at z = 0.400 m.
+            ('<cylinder radius="0.082" length="0.305"/>', (0, 0, 0.2475), (0, 0, 0), orange),
+            ('<cylinder radius="0.092" length="0.035"/>', (0, 0, 0.3825), (0, 0, 0), steel),
+            ('<sphere radius="0.105"/>', (0, 0, 0.400), (0, 0, 0), dark),
         ],
         "link_1": [
-            ('<sphere radius="0.075"/>', (0, 0, 0), (0, 0, 0), dark),
-            ('<cylinder radius="0.055" length="0.300"/>', (0.150, 0, 0), (0, half_pi, 0), orange),
-            ('<cylinder radius="0.014" length="0.280"/>', (0.150, 0.070, 0), (0, half_pi, 0), dark),
-            ('<box size="0.120 0.120 0.050"/>', (0.300, 0, 0), (0, 0, 0), steel),
+            # Shoulder yoke + upper arm: local +X, 0 → 0.300 m.
+            ('<cylinder radius="0.075" length="0.300"/>', (0.150, 0, 0), (0, half_pi, 0), orange),
+            ('<cylinder radius="0.108" length="0.080"/>', (0, 0, 0), (0, half_pi, 0), dark),
+            ('<cylinder radius="0.082" length="0.020"/>', (0.040, 0, 0), (0, half_pi, 0), steel),
+            ('<box size="0.240 0.035 0.110"/>', (0.150, 0.070, 0), (0, 0, 0), dark),
+            ('<box size="0.240 0.035 0.110"/>', (0.150, -0.070, 0), (0, 0, 0), dark),
+            ('<sphere radius="0.088"/>', (0.300, 0, 0), (0, 0, 0), dark),
         ],
         "link_2": [
-            ('<sphere radius="0.065"/>', (0, 0, 0), (0, 0, 0), dark),
-            ('<cylinder radius="0.048" length="0.100"/>', (0, 0.050, 0), (-half_pi, 0, 0), light),
-            ('<cylinder radius="0.060" length="0.030"/>', (0, 0.100, 0), (0, 0, 0), orange),
-            ('<box size="0.100 0.100 0.040"/>', (0, 0.100, 0), (0, 0, 0), steel),
+            # Elbow bridge: local +Y, 0 → 0.100 m.
+            ('<cylinder radius="0.064" length="0.100"/>', (0, 0.050, 0), (-half_pi, 0, 0), orange),
+            ('<cylinder radius="0.092" length="0.060"/>', (0, 0, 0), (-half_pi, 0, 0), dark),
+            ('<cylinder radius="0.070" length="0.016"/>', (0, 0.020, 0), (-half_pi, 0, 0), steel),
+            ('<sphere radius="0.080"/>', (0, 0.100, 0), (0, 0, 0), dark),
         ],
         "link_3": [
-            ('<sphere radius="0.050"/>', (0, 0, 0), (0, 0, 0), dark),
-            ('<cylinder radius="0.040" length="0.250"/>', (0, 0, 0.125), (0, 0, 0), orange),
-            ('<cylinder radius="0.045" length="0.025"/>', (0, 0, 0.235), (0, 0, 0), steel),
+            # Forearm: local +Z, 0 → 0.250 m.
+            ('<cylinder radius="0.055" length="0.250"/>', (0, 0, 0.125), (0, 0, 0), orange),
+            ('<cylinder radius="0.066" length="0.130"/>', (0, 0, 0.085), (0, 0, 0), light),
+            ('<cylinder radius="0.060" length="0.020"/>', (0, 0, 0.225), (0, 0, 0), steel),
+            ('<sphere radius="0.076"/>', (0, 0, 0.250), (0, 0, 0), dark),
         ],
         "link_4": [
-            ('<sphere radius="0.042"/>', (0, 0, 0), (0, 0, 0), dark),
-            ('<cylinder radius="0.034" length="0.180"/>', (0, 0, 0.090), (0, 0, 0), light),
-            ('<cylinder radius="0.038" length="0.020"/>', (0, 0, 0.175), (0, 0, 0), orange),
+            # Coincident roll axis: housing only, no translational member.
+            ('<cylinder radius="0.062" length="0.090"/>', (0, 0, 0), (0, 0, 0), orange),
+            ('<cylinder radius="0.070" length="0.018"/>', (0, 0, 0.045), (0, 0, 0), steel),
+            ('<cylinder radius="0.070" length="0.018"/>', (0, 0, -0.045), (0, 0, 0), dark),
+            ('<sphere radius="0.052"/>', (0, 0, 0), (0, 0, 0), dark),
         ],
         "link_5": [
-            ('<sphere radius="0.034"/>', (0, 0, 0), (0, 0, 0), dark),
-            ('<cylinder radius="0.028" length="0.130"/>', (0, 0, 0.065), (0, 0, 0), orange),
-            ('<cylinder radius="0.045" length="0.025"/>', (0, 0, 0.130), (0, 0, 0), steel),
+            # Wrist: local +Z, 0 → 0.220 m.
+            ('<cylinder radius="0.045" length="0.220"/>', (0, 0, 0.110), (0, 0, 0), orange),
+            ('<cylinder radius="0.054" length="0.095"/>', (0, 0, 0.060), (0, 0, 0), dark),
+            ('<cylinder radius="0.052" length="0.018"/>', (0, 0, 0.190), (0, 0, 0), steel),
+            ('<cylinder radius="0.065" length="0.022"/>', (0, 0, 0.220), (0, 0, 0), steel),
         ],
         "tool0": [
-            ('<cylinder radius="0.045" length="0.020"/>', (0, 0, 0.010), (0, 0, 0), orange),
-            ('<box size="0.080 0.060 0.050"/>', (0, 0, 0.040), (0, 0, 0), light),
-            ('<box size="0.014 0.020 0.070"/>', (0.035, 0, 0.090), (0, 0, 0), dark),
-            ('<box size="0.014 0.020 0.070"/>', (-0.035, 0, 0.090), (0, 0, 0), dark),
+            # Tool flange + parallel gripper.
+            ('<cylinder radius="0.060" length="0.024"/>', (0, 0, 0.012), (0, 0, 0), orange),
+            ('<box size="0.110 0.085 0.045"/>', (0, 0, 0.046), (0, 0, 0), dark),
+            ('<box size="0.022 0.034 0.095"/>', (0.044, 0, 0.112), (0, 0, 0), steel),
+            ('<box size="0.022 0.034 0.095"/>', (-0.044, 0, 0.112), (0, 0, 0), steel),
+            ('<box size="0.070 0.012 0.018"/>', (0, 0, 0.150), (0, 0, 0), light),
         ],
     }
     lines = ['<?xml version="1.0"?>', '<robot name="inspectstudio_demo_arm">']

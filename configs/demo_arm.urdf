@@ -9,184 +9,240 @@
       <material name="studio_material"><color rgba="0.16 0.19 0.23 1"/></material>
     </visual>
     <visual>
-      <origin xyz="0.000000 0.000000 0.015000" rpy="0.000000 0.000000 0.000000"/>
+      <origin xyz="0.000000 0.000000 0.020000" rpy="0.000000 0.000000 0.000000"/>
       <geometry>
-        <cylinder radius="0.120" length="0.030"/>
-      </geometry>
-      <material name="studio_material"><color rgba="0.95 0.42 0.10 1"/></material>
-    </visual>
-    <visual>
-      <origin xyz="0.000000 0.000000 0.260000" rpy="0.000000 0.000000 0.000000"/>
-      <geometry>
-        <cylinder radius="0.070" length="0.220"/>
-      </geometry>
-      <material name="studio_material"><color rgba="0.82 0.85 0.88 1"/></material>
-    </visual>
-    <visual>
-      <origin xyz="0.000000 0.000000 0.390000" rpy="0.000000 0.000000 0.000000"/>
-      <geometry>
-        <cylinder radius="0.100" length="0.050"/>
-      </geometry>
-      <material name="studio_material"><color rgba="0.55 0.60 0.66 1"/></material>
-    </visual>
-  </link>
-  <link name="link_1">
-    <visual>
-      <origin xyz="0.000000 0.000000 0.000000" rpy="0.000000 0.000000 0.000000"/>
-      <geometry>
-        <sphere radius="0.075"/>
+        <cylinder radius="0.160" length="0.040"/>
       </geometry>
       <material name="studio_material"><color rgba="0.16 0.19 0.23 1"/></material>
     </visual>
     <visual>
-      <origin xyz="0.150000 0.000000 0.000000" rpy="0.000000 1.570796 0.000000"/>
+      <origin xyz="0.000000 0.000000 0.052000" rpy="0.000000 0.000000 0.000000"/>
       <geometry>
-        <cylinder radius="0.055" length="0.300"/>
+        <cylinder radius="0.125" length="0.025"/>
       </geometry>
       <material name="studio_material"><color rgba="0.95 0.42 0.10 1"/></material>
     </visual>
     <visual>
-      <origin xyz="0.150000 0.070000 0.000000" rpy="0.000000 1.570796 0.000000"/>
+      <origin xyz="0.000000 0.000000 0.247500" rpy="0.000000 0.000000 0.000000"/>
       <geometry>
-        <cylinder radius="0.014" length="0.280"/>
+        <cylinder radius="0.082" length="0.305"/>
+      </geometry>
+      <material name="studio_material"><color rgba="0.95 0.42 0.10 1"/></material>
+    </visual>
+    <visual>
+      <origin xyz="0.000000 0.000000 0.382500" rpy="0.000000 0.000000 0.000000"/>
+      <geometry>
+        <cylinder radius="0.092" length="0.035"/>
+      </geometry>
+      <material name="studio_material"><color rgba="0.55 0.60 0.66 1"/></material>
+    </visual>
+    <visual>
+      <origin xyz="0.000000 0.000000 0.400000" rpy="0.000000 0.000000 0.000000"/>
+      <geometry>
+        <sphere radius="0.105"/>
+      </geometry>
+      <material name="studio_material"><color rgba="0.16 0.19 0.23 1"/></material>
+    </visual>
+  </link>
+  <link name="link_1">
+    <visual>
+      <origin xyz="0.150000 0.000000 0.000000" rpy="0.000000 1.570796 0.000000"/>
+      <geometry>
+        <cylinder radius="0.075" length="0.300"/>
+      </geometry>
+      <material name="studio_material"><color rgba="0.95 0.42 0.10 1"/></material>
+    </visual>
+    <visual>
+      <origin xyz="0.000000 0.000000 0.000000" rpy="0.000000 1.570796 0.000000"/>
+      <geometry>
+        <cylinder radius="0.108" length="0.080"/>
+      </geometry>
+      <material name="studio_material"><color rgba="0.16 0.19 0.23 1"/></material>
+    </visual>
+    <visual>
+      <origin xyz="0.040000 0.000000 0.000000" rpy="0.000000 1.570796 0.000000"/>
+      <geometry>
+        <cylinder radius="0.082" length="0.020"/>
+      </geometry>
+      <material name="studio_material"><color rgba="0.55 0.60 0.66 1"/></material>
+    </visual>
+    <visual>
+      <origin xyz="0.150000 0.070000 0.000000" rpy="0.000000 0.000000 0.000000"/>
+      <geometry>
+        <box size="0.240 0.035 0.110"/>
+      </geometry>
+      <material name="studio_material"><color rgba="0.16 0.19 0.23 1"/></material>
+    </visual>
+    <visual>
+      <origin xyz="0.150000 -0.070000 0.000000" rpy="0.000000 0.000000 0.000000"/>
+      <geometry>
+        <box size="0.240 0.035 0.110"/>
       </geometry>
       <material name="studio_material"><color rgba="0.16 0.19 0.23 1"/></material>
     </visual>
     <visual>
       <origin xyz="0.300000 0.000000 0.000000" rpy="0.000000 0.000000 0.000000"/>
       <geometry>
-        <box size="0.120 0.120 0.050"/>
+        <sphere radius="0.088"/>
       </geometry>
-      <material name="studio_material"><color rgba="0.55 0.60 0.66 1"/></material>
+      <material name="studio_material"><color rgba="0.16 0.19 0.23 1"/></material>
     </visual>
   </link>
   <link name="link_2">
     <visual>
-      <origin xyz="0.000000 0.000000 0.000000" rpy="0.000000 0.000000 0.000000"/>
-      <geometry>
-        <sphere radius="0.065"/>
-      </geometry>
-      <material name="studio_material"><color rgba="0.16 0.19 0.23 1"/></material>
-    </visual>
-    <visual>
       <origin xyz="0.000000 0.050000 0.000000" rpy="-1.570796 0.000000 0.000000"/>
       <geometry>
-        <cylinder radius="0.048" length="0.100"/>
-      </geometry>
-      <material name="studio_material"><color rgba="0.82 0.85 0.88 1"/></material>
-    </visual>
-    <visual>
-      <origin xyz="0.000000 0.100000 0.000000" rpy="0.000000 0.000000 0.000000"/>
-      <geometry>
-        <cylinder radius="0.060" length="0.030"/>
+        <cylinder radius="0.064" length="0.100"/>
       </geometry>
       <material name="studio_material"><color rgba="0.95 0.42 0.10 1"/></material>
     </visual>
     <visual>
-      <origin xyz="0.000000 0.100000 0.000000" rpy="0.000000 0.000000 0.000000"/>
+      <origin xyz="0.000000 0.000000 0.000000" rpy="-1.570796 0.000000 0.000000"/>
       <geometry>
-        <box size="0.100 0.100 0.040"/>
+        <cylinder radius="0.092" length="0.060"/>
+      </geometry>
+      <material name="studio_material"><color rgba="0.16 0.19 0.23 1"/></material>
+    </visual>
+    <visual>
+      <origin xyz="0.000000 0.020000 0.000000" rpy="-1.570796 0.000000 0.000000"/>
+      <geometry>
+        <cylinder radius="0.070" length="0.016"/>
       </geometry>
       <material name="studio_material"><color rgba="0.55 0.60 0.66 1"/></material>
+    </visual>
+    <visual>
+      <origin xyz="0.000000 0.100000 0.000000" rpy="0.000000 0.000000 0.000000"/>
+      <geometry>
+        <sphere radius="0.080"/>
+      </geometry>
+      <material name="studio_material"><color rgba="0.16 0.19 0.23 1"/></material>
     </visual>
   </link>
   <link name="link_3">
     <visual>
-      <origin xyz="0.000000 0.000000 0.000000" rpy="0.000000 0.000000 0.000000"/>
-      <geometry>
-        <sphere radius="0.050"/>
-      </geometry>
-      <material name="studio_material"><color rgba="0.16 0.19 0.23 1"/></material>
-    </visual>
-    <visual>
       <origin xyz="0.000000 0.000000 0.125000" rpy="0.000000 0.000000 0.000000"/>
       <geometry>
-        <cylinder radius="0.040" length="0.250"/>
+        <cylinder radius="0.055" length="0.250"/>
       </geometry>
       <material name="studio_material"><color rgba="0.95 0.42 0.10 1"/></material>
     </visual>
     <visual>
-      <origin xyz="0.000000 0.000000 0.235000" rpy="0.000000 0.000000 0.000000"/>
+      <origin xyz="0.000000 0.000000 0.085000" rpy="0.000000 0.000000 0.000000"/>
       <geometry>
-        <cylinder radius="0.045" length="0.025"/>
+        <cylinder radius="0.066" length="0.130"/>
+      </geometry>
+      <material name="studio_material"><color rgba="0.82 0.85 0.88 1"/></material>
+    </visual>
+    <visual>
+      <origin xyz="0.000000 0.000000 0.225000" rpy="0.000000 0.000000 0.000000"/>
+      <geometry>
+        <cylinder radius="0.060" length="0.020"/>
       </geometry>
       <material name="studio_material"><color rgba="0.55 0.60 0.66 1"/></material>
+    </visual>
+    <visual>
+      <origin xyz="0.000000 0.000000 0.250000" rpy="0.000000 0.000000 0.000000"/>
+      <geometry>
+        <sphere radius="0.076"/>
+      </geometry>
+      <material name="studio_material"><color rgba="0.16 0.19 0.23 1"/></material>
     </visual>
   </link>
   <link name="link_4">
     <visual>
       <origin xyz="0.000000 0.000000 0.000000" rpy="0.000000 0.000000 0.000000"/>
       <geometry>
-        <sphere radius="0.042"/>
+        <cylinder radius="0.062" length="0.090"/>
+      </geometry>
+      <material name="studio_material"><color rgba="0.95 0.42 0.10 1"/></material>
+    </visual>
+    <visual>
+      <origin xyz="0.000000 0.000000 0.045000" rpy="0.000000 0.000000 0.000000"/>
+      <geometry>
+        <cylinder radius="0.070" length="0.018"/>
+      </geometry>
+      <material name="studio_material"><color rgba="0.55 0.60 0.66 1"/></material>
+    </visual>
+    <visual>
+      <origin xyz="0.000000 0.000000 -0.045000" rpy="0.000000 0.000000 0.000000"/>
+      <geometry>
+        <cylinder radius="0.070" length="0.018"/>
       </geometry>
       <material name="studio_material"><color rgba="0.16 0.19 0.23 1"/></material>
     </visual>
     <visual>
-      <origin xyz="0.000000 0.000000 0.090000" rpy="0.000000 0.000000 0.000000"/>
+      <origin xyz="0.000000 0.000000 0.000000" rpy="0.000000 0.000000 0.000000"/>
       <geometry>
-        <cylinder radius="0.034" length="0.180"/>
+        <sphere radius="0.052"/>
       </geometry>
-      <material name="studio_material"><color rgba="0.82 0.85 0.88 1"/></material>
-    </visual>
-    <visual>
-      <origin xyz="0.000000 0.000000 0.175000" rpy="0.000000 0.000000 0.000000"/>
-      <geometry>
-        <cylinder radius="0.038" length="0.020"/>
-      </geometry>
-      <material name="studio_material"><color rgba="0.95 0.42 0.10 1"/></material>
+      <material name="studio_material"><color rgba="0.16 0.19 0.23 1"/></material>
     </visual>
   </link>
   <link name="link_5">
     <visual>
-      <origin xyz="0.000000 0.000000 0.000000" rpy="0.000000 0.000000 0.000000"/>
+      <origin xyz="0.000000 0.000000 0.110000" rpy="0.000000 0.000000 0.000000"/>
       <geometry>
-        <sphere radius="0.034"/>
-      </geometry>
-      <material name="studio_material"><color rgba="0.16 0.19 0.23 1"/></material>
-    </visual>
-    <visual>
-      <origin xyz="0.000000 0.000000 0.065000" rpy="0.000000 0.000000 0.000000"/>
-      <geometry>
-        <cylinder radius="0.028" length="0.130"/>
+        <cylinder radius="0.045" length="0.220"/>
       </geometry>
       <material name="studio_material"><color rgba="0.95 0.42 0.10 1"/></material>
     </visual>
     <visual>
-      <origin xyz="0.000000 0.000000 0.130000" rpy="0.000000 0.000000 0.000000"/>
+      <origin xyz="0.000000 0.000000 0.060000" rpy="0.000000 0.000000 0.000000"/>
       <geometry>
-        <cylinder radius="0.045" length="0.025"/>
+        <cylinder radius="0.054" length="0.095"/>
+      </geometry>
+      <material name="studio_material"><color rgba="0.16 0.19 0.23 1"/></material>
+    </visual>
+    <visual>
+      <origin xyz="0.000000 0.000000 0.190000" rpy="0.000000 0.000000 0.000000"/>
+      <geometry>
+        <cylinder radius="0.052" length="0.018"/>
+      </geometry>
+      <material name="studio_material"><color rgba="0.55 0.60 0.66 1"/></material>
+    </visual>
+    <visual>
+      <origin xyz="0.000000 0.000000 0.220000" rpy="0.000000 0.000000 0.000000"/>
+      <geometry>
+        <cylinder radius="0.065" length="0.022"/>
       </geometry>
       <material name="studio_material"><color rgba="0.55 0.60 0.66 1"/></material>
     </visual>
   </link>
   <link name="tool0">
     <visual>
-      <origin xyz="0.000000 0.000000 0.010000" rpy="0.000000 0.000000 0.000000"/>
+      <origin xyz="0.000000 0.000000 0.012000" rpy="0.000000 0.000000 0.000000"/>
       <geometry>
-        <cylinder radius="0.045" length="0.020"/>
+        <cylinder radius="0.060" length="0.024"/>
       </geometry>
       <material name="studio_material"><color rgba="0.95 0.42 0.10 1"/></material>
     </visual>
     <visual>
-      <origin xyz="0.000000 0.000000 0.040000" rpy="0.000000 0.000000 0.000000"/>
+      <origin xyz="0.000000 0.000000 0.046000" rpy="0.000000 0.000000 0.000000"/>
       <geometry>
-        <box size="0.080 0.060 0.050"/>
+        <box size="0.110 0.085 0.045"/>
+      </geometry>
+      <material name="studio_material"><color rgba="0.16 0.19 0.23 1"/></material>
+    </visual>
+    <visual>
+      <origin xyz="0.044000 0.000000 0.112000" rpy="0.000000 0.000000 0.000000"/>
+      <geometry>
+        <box size="0.022 0.034 0.095"/>
+      </geometry>
+      <material name="studio_material"><color rgba="0.55 0.60 0.66 1"/></material>
+    </visual>
+    <visual>
+      <origin xyz="-0.044000 0.000000 0.112000" rpy="0.000000 0.000000 0.000000"/>
+      <geometry>
+        <box size="0.022 0.034 0.095"/>
+      </geometry>
+      <material name="studio_material"><color rgba="0.55 0.60 0.66 1"/></material>
+    </visual>
+    <visual>
+      <origin xyz="0.000000 0.000000 0.150000" rpy="0.000000 0.000000 0.000000"/>
+      <geometry>
+        <box size="0.070 0.012 0.018"/>
       </geometry>
       <material name="studio_material"><color rgba="0.82 0.85 0.88 1"/></material>
-    </visual>
-    <visual>
-      <origin xyz="0.035000 0.000000 0.090000" rpy="0.000000 0.000000 0.000000"/>
-      <geometry>
-        <box size="0.014 0.020 0.070"/>
-      </geometry>
-      <material name="studio_material"><color rgba="0.16 0.19 0.23 1"/></material>
-    </visual>
-    <visual>
-      <origin xyz="-0.035000 0.000000 0.090000" rpy="0.000000 0.000000 0.000000"/>
-      <geometry>
-        <box size="0.014 0.020 0.070"/>
-      </geometry>
-      <material name="studio_material"><color rgba="0.16 0.19 0.23 1"/></material>
     </visual>
   </link>
   <joint name="joint_1" type="revolute">
