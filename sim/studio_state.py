@@ -18,16 +18,40 @@ __all__ = [
     "SENSOR_TYPES",
     "RIBBON_TABS",
     "VIEW_NAMES",
+    "SCENE_TREE",
     "StudioState",
     "apply_action",
+    "selected_layer",
 ]
+
+#: Scene-tree node catalogue: (node id, human label, controlling layer or "").
+#: Children with a layer id drive visibility; structural groups have "".
+#: Kept here (pure data) so the tree can be validated without a GUI.
+SCENE_TREE: Tuple[Tuple[str, str, str], ...] = (
+    ("root_arm", "机械臂 (Robot Arm)", ""),
+    ("arm_base", "基座 / base_link", "arm"),
+    ("arm_links", "关节连杆 (6 轴)", "arm"),
+    ("arm_tool", "末端工具 / tool0", "arm"),
+    ("root_scene", "检测场景 (Scene)", ""),
+    ("scene_workpiece", "工件 (Workpiece)", "workpiece"),
+    ("scene_markers", "球笼标志点 (Markers)", "markers"),
+    ("scene_heatmap", "覆盖率热力图 (Heatmap)", "heatmap"),
+    ("scene_obstacles", "障碍物 (Obstacles)", "obstacles"),
+    ("root_sensors", "传感器 (Sensors)", ""),
+    ("sensor_tracker", "Tracker 双目", "tracker"),
+    ("sensor_stations", "测量站点 (Stations)", "stations"),
+    ("root_path", "轨迹 (Trajectory)", ""),
+    ("path_line", "路径线", "path"),
+    ("root_ref", "参考系 (Reference)", ""),
+    ("ref_grid", "地面网格", "grid"),
+)
 
 FIDELITY_LEVELS: Tuple[str, ...] = ("low", "mid", "high")
 SENSOR_TYPES: Tuple[str, ...] = (
     "area_structured_light",
     "multi_line_structured_light",
 )
-RIBBON_TABS: Tuple[str, ...] = ("规划", "视图", "URDF", "诊断")
+RIBBON_TABS: Tuple[str, ...] = ("规划", "视图", "场景树", "URDF", "诊断")
 VIEW_NAMES: Tuple[str, ...] = (
     "tracker_left",
     "tracker_right",
@@ -44,6 +68,7 @@ _LAYER_NAMES: Tuple[str, ...] = (
     "heatmap",
     "path",
     "stations",
+    "grid",
 )
 
 
@@ -73,6 +98,7 @@ class StudioState:
         default_factory=lambda: {name: "rgb" for name in VIEW_NAMES}
     )
     show_detections: bool = True
+    selected: str = ""
     last_action: str = ""
     dirty_parameters: bool = False
 
@@ -95,9 +121,18 @@ class StudioState:
             "views": dict(self.views),
             "view_modes": dict(self.view_modes),
             "show_detections": self.show_detections,
+            "selected": self.selected,
             "last_action": self.last_action,
             "dirty_parameters": self.dirty_parameters,
         }
+
+
+def selected_layer(state: "StudioState") -> str:
+    """Returns the scene layer a tree selection highlights, or "" for none."""
+    for node_id, _label, layer in SCENE_TREE:
+        if node_id == state.selected:
+            return layer
+    return ""
 
 
 def _clamp(value: float, low: float, high: float) -> float:
@@ -110,7 +145,8 @@ def apply_action(state: StudioState, action: Mapping[str, Any]) -> str:
     Supported actions (``kind`` key): ``tab``, ``layer``, ``view``,
     ``station``, ``playback_speed``, ``fidelity``, ``sensor``,
     ``target_coverage``, ``safety_margin``, ``tracker_n_min``,
-    ``occlusion``, ``urdf``, ``view_mode``, ``detections``, ``confirm``.
+    ``occlusion``, ``urdf``, ``view_mode``, ``detections``, ``select``,
+    ``tree_visibility``, ``confirm``.
     Unknown actions are reported as
     ``ignored:<kind>`` rather than mutating state silently.
     """
@@ -188,6 +224,22 @@ def apply_action(state: StudioState, action: Mapping[str, Any]) -> str:
     elif kind == "detections":
         state.show_detections = bool(action.get("value", not state.show_detections))
         description = f"detections:{'on' if state.show_detections else 'off'}"
+    elif kind == "select":
+        node = str(action.get("name", ""))
+        valid = {item[0] for item in SCENE_TREE}
+        if node and node not in valid:
+            return "ignored:select"
+        state.selected = node
+        description = f"select:{node or 'none'}"
+    elif kind == "tree_visibility":
+        node = str(action.get("name", ""))
+        layer_by_id = {item[0]: item[2] for item in SCENE_TREE}
+        layer = layer_by_id.get(node, "")
+        if not layer or layer not in state.layers:
+            return f"ignored:tree_visibility"
+        enabled = bool(action.get("value", not state.layers[layer]))
+        state.layers[layer] = enabled
+        description = f"tree_visibility:{node}:{'on' if enabled else 'off'}"
     elif kind == "urdf":
         state.urdf_path = str(action.get("value", ""))
         state.urdf_link_count = int(action.get("link_count", 0))

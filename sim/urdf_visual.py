@@ -274,46 +274,60 @@ def demo_urdf_text() -> str:
 
     Its link count (7, including base and tool) matches ``Scenario.link_frames``
     so the demo can render real URDF geometry without any external mesh file.
-    Each link carries several industrial-looking primitives and a URDF
-    ``<material>`` colour; this is *illustrative simulation geometry*, not a
-    manufacturer model, and the UI labels it as such.
+
+    Visual primitives are expressed in each link's own DH frame. The reference
+    chain at ``q = 0`` is a real folded industrial arm, not a vertical stack:
+
+        base ─(+Z 400)→ shoulder ─(+X 300)→ elbow ─(+Y 100)→ wrist
+             ─(+Z 250)→ forearm ─(flip)→ tool ─(+Z 220)→ flange
+
+    so each link's long member is drawn along its true local axis (cylinders
+    are rotated with ``rpy``) and lands exactly on the next link frame. The
+    joint origins below are the exact relative transforms between consecutive
+    DH frames. This is *illustrative simulation geometry*, not a manufacturer
+    model; the UI labels it as such.
     """
     dark = "0.16 0.19 0.23 1"
     light = "0.82 0.85 0.88 1"
     orange = "0.95 0.42 0.10 1"
     steel = "0.55 0.60 0.66 1"
-    segments = (
-        ("base_link", 150.0),
-        ("link_1", 320.0),
-        ("link_2", 300.0),
-        ("link_3", 240.0),
-        ("link_4", 180.0),
-        ("link_5", 130.0),
-        ("tool0", 60.0),
+    half_pi = 1.5707963267948966
+
+    # (link name, incoming joint xyz in metres, incoming joint rpy in rad).
+    # ``None`` on base_link: it has no parent joint.
+    links: Tuple[Tuple[str, Optional[Tuple[float, float, float]], Optional[Tuple[float, float, float]]], ...] = (
+        ("base_link", None, None),
+        ("link_1", (0.0, 0.0, 0.4), (half_pi, 0.0, 0.0)),
+        ("link_2", (0.3, 0.0, 0.0), (0.0, 0.0, 0.0)),
+        ("link_3", (0.0, 0.1, 0.0), (0.0, 0.0, half_pi)),
+        ("link_4", (0.0, 0.0, 0.25), (half_pi, 0.0, 0.0)),
+        ("link_5", (0.0, 0.0, 0.0), (-half_pi, 0.0, 0.0)),
+        ("tool0", (0.0, 0.0, 0.22), (0.0, 0.0, 0.0)),
     )
-    # visual specs: (geometry XML, origin xyz in metres, rpy, rgba)
+    # Visual spec: (geometry XML, origin xyz in metres, rpy, rgba). Cylinders
+    # default to local +Z; rpy rotates them onto each link's true member axis.
     visuals: Dict[str, List[Tuple[str, Tuple[float, float, float], Tuple[float, float, float], str]]] = {
         "base_link": [
             ('<cylinder radius="0.090" length="0.150"/>', (0, 0, 0.075), (0, 0, 0), dark),
             ('<cylinder radius="0.120" length="0.030"/>', (0, 0, 0.015), (0, 0, 0), orange),
-            ('<cylinder radius="0.080" length="0.040"/>', (0, 0, 0.160), (0, 0, 0), steel),
-            ('<box size="0.180 0.160 0.120"/>', (0, 0, 0.230), (0, 0, 0), light),
+            ('<cylinder radius="0.070" length="0.220"/>', (0, 0, 0.260), (0, 0, 0), light),
+            ('<cylinder radius="0.100" length="0.050"/>', (0, 0, 0.390), (0, 0, 0), steel),
         ],
         "link_1": [
             ('<sphere radius="0.075"/>', (0, 0, 0), (0, 0, 0), dark),
-            ('<cylinder radius="0.055" length="0.320"/>', (0, 0, 0.160), (0, 0, 0), light),
-            ('<cylinder radius="0.014" length="0.280"/>', (0.070, 0, 0.160), (0, 0, 0), dark),
-            ('<box size="0.120 0.120 0.050"/>', (0, 0, 0.320), (0, 0, 0), orange),
+            ('<cylinder radius="0.055" length="0.300"/>', (0.150, 0, 0), (0, half_pi, 0), orange),
+            ('<cylinder radius="0.014" length="0.280"/>', (0.150, 0.070, 0), (0, half_pi, 0), dark),
+            ('<box size="0.120 0.120 0.050"/>', (0.300, 0, 0), (0, 0, 0), steel),
         ],
         "link_2": [
             ('<sphere radius="0.065"/>', (0, 0, 0), (0, 0, 0), dark),
-            ('<cylinder radius="0.048" length="0.300"/>', (0, 0, 0.150), (0, 0, 0), light),
-            ('<cylinder radius="0.060" length="0.030"/>', (0, 0, 0.290), (0, 0, 0), steel),
-            ('<box size="0.100 0.100 0.040"/>', (0, 0, 0.310), (0, 0, 0), orange),
+            ('<cylinder radius="0.048" length="0.100"/>', (0, 0.050, 0), (-half_pi, 0, 0), light),
+            ('<cylinder radius="0.060" length="0.030"/>', (0, 0.100, 0), (0, 0, 0), orange),
+            ('<box size="0.100 0.100 0.040"/>', (0, 0.100, 0), (0, 0, 0), steel),
         ],
         "link_3": [
             ('<sphere radius="0.050"/>', (0, 0, 0), (0, 0, 0), dark),
-            ('<cylinder radius="0.040" length="0.240"/>', (0, 0, 0.120), (0, 0, 0), light),
+            ('<cylinder radius="0.040" length="0.250"/>', (0, 0, 0.125), (0, 0, 0), orange),
             ('<cylinder radius="0.045" length="0.025"/>', (0, 0, 0.235), (0, 0, 0), steel),
         ],
         "link_4": [
@@ -323,7 +337,7 @@ def demo_urdf_text() -> str:
         ],
         "link_5": [
             ('<sphere radius="0.034"/>', (0, 0, 0), (0, 0, 0), dark),
-            ('<cylinder radius="0.028" length="0.130"/>', (0, 0, 0.065), (0, 0, 0), light),
+            ('<cylinder radius="0.028" length="0.130"/>', (0, 0, 0.065), (0, 0, 0), orange),
             ('<cylinder radius="0.045" length="0.025"/>', (0, 0, 0.130), (0, 0, 0), steel),
         ],
         "tool0": [
@@ -334,9 +348,9 @@ def demo_urdf_text() -> str:
         ],
     }
     lines = ['<?xml version="1.0"?>', '<robot name="inspectstudio_demo_arm">']
-    for name, _length in segments:
-        lines.append(f'  <link name="{name}">')
-        for geometry, origin, rpy, colour in visuals[name]:
+    for link_name, _joint_xyz, _joint_rpy in links:
+        lines.append(f'  <link name="{link_name}">')
+        for geometry, origin, rpy, colour in visuals[link_name]:
             xyz = " ".join(f"{value:.6f}" for value in origin)
             angles = " ".join(f"{value:.6f}" for value in rpy)
             lines.append("    <visual>")
@@ -347,15 +361,16 @@ def demo_urdf_text() -> str:
             lines.append(f'      <material name="studio_material"><color rgba="{colour}"/></material>')
             lines.append("    </visual>")
         lines.append("  </link>")
-    joint_names = ("joint_1", "joint_2", "joint_3", "joint_4", "joint_5", "joint_6")
-    for index, joint_name in enumerate(joint_names):
-        parent = segments[index][0]
-        child = segments[index + 1][0]
-        length_m = segments[index][1] / _MM_PER_M
-        lines.append(f'  <joint name="{joint_name}" type="revolute">')
+    for index in range(1, len(links)):
+        parent = links[index - 1][0]
+        child, child_xyz, child_rpy = links[index]
+        assert child_xyz is not None and child_rpy is not None
+        xyz = " ".join(f"{value:.6f}" for value in child_xyz)
+        angles = " ".join(f"{value:.6f}" for value in child_rpy)
+        lines.append(f'  <joint name="joint_{index}" type="revolute">')
         lines.append(f'    <parent link="{parent}"/>')
         lines.append(f'    <child link="{child}"/>')
-        lines.append(f'    <origin xyz="0 0 {length_m:.6f}" rpy="0 0 0"/>')
+        lines.append(f'    <origin xyz="{xyz}" rpy="{angles}"/>')
         lines.append('    <axis xyz="0 0 1"/>')
         lines.append('    <limit lower="-3.14159" upper="3.14159" effort="100" velocity="2"/>')
         lines.append("  </joint>")

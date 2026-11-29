@@ -75,3 +75,43 @@ def test_mesh_file_missing_is_skipped_not_fatal():
 
 def test_demo_urdf_text_is_stable():
     assert urdf_visual.demo_urdf_text() == DEMO.read_text(encoding="utf-8")
+
+
+def test_demo_link_members_follow_the_folded_dh_chain():
+    """Each link's main member must point at the next DH frame, not straight up.
+
+    Regression guard: an earlier demo stacked every primitive along local +Z,
+    which rendered as a pile of disconnected blocks instead of an arm.
+    """
+    robot = urdf_visual.parse_urdf_visual(str(DEMO))
+    # (link index, expected local member direction of its long cylinder)
+    expected = {
+        1: (1.0, 0.0, 0.0),   # upper arm along +X
+        2: (0.0, 1.0, 0.0),   # elbow bridge along +Y
+        3: (0.0, 0.0, 1.0),   # forearm along +Z
+        5: (0.0, 0.0, 1.0),   # wrist along +Z
+    }
+    for link_index, want in expected.items():
+        visuals = robot.links[link_index].visuals
+        member = next(v for v in visuals if v.kind == "cylinder")
+        direction = urdf_visual._rpy_matrix(member.origin_rpy_rad) @ np.array([0.0, 0.0, 1.0])
+        assert direction == pytest.approx(want, abs=1e-6), (
+            f"link {link_index} member points at {direction}, expected {want}"
+        )
+
+
+def test_demo_joint_origins_match_consecutive_dh_frames():
+    """Joint origins are the exact relative transforms of the reference chain."""
+    import sys as _sys
+    from pathlib import Path as _Path
+
+    _sys.path.insert(0, str(_Path(__file__).resolve().parents[1]))
+    from inspect_studio.config import load_config  # noqa: E402
+    from inspect_studio.scenario import build_kinematics  # noqa: E402
+
+    chain = build_kinematics(load_config(_Path(__file__).resolve().parents[1] / "configs"))
+    frames = [np.asarray(f) for f in chain.link_frames(np.zeros(chain.dof()))]
+    robot = urdf_visual.parse_urdf_visual(str(DEMO))
+    for index, joint in enumerate(robot.joints):
+        relative = np.linalg.inv(frames[index]) @ frames[index + 1]
+        assert joint.origin_xyz_mm == pytest.approx(relative[:3, 3], abs=1e-3)

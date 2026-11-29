@@ -8,10 +8,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from sim.studio_state import (  # noqa: E402
     FIDELITY_LEVELS,
     RIBBON_TABS,
+    SCENE_TREE,
     SENSOR_TYPES,
     VIEW_NAMES,
     StudioState,
     apply_action,
+    selected_layer,
 )
 
 
@@ -83,3 +85,30 @@ def test_snapshot_is_json_serialisable():
     assert restored["station_index"] == 1
     assert restored["urdf_link_count"] == 7
     assert set(restored["views"]) == set(VIEW_NAMES)
+
+
+def test_scene_tree_catalogue_is_well_formed():
+    ids = [item[0] for item in SCENE_TREE]
+    assert len(ids) == len(set(ids)), "tree node ids must be unique"
+    layer_names = set(StudioState().layers)
+    for _id, label, layer in SCENE_TREE:
+        assert label, "every node needs a label"
+        assert not layer or layer in layer_names, f"unknown layer {layer}"
+    assert "场景树" in RIBBON_TABS
+
+
+def test_tree_visibility_action_drives_layer_and_selection_maps_to_layer():
+    state = StudioState()
+    assert apply_action(state, {"kind": "tree_visibility", "name": "scene_workpiece", "value": False}) == "tree_visibility:scene_workpiece:off"
+    assert state.layers["workpiece"] is False
+    # multiple tree nodes can share a layer
+    apply_action(state, {"kind": "tree_visibility", "name": "arm_tool", "value": False})
+    assert state.layers["arm"] is False
+    assert apply_action(state, {"kind": "tree_visibility", "name": "root_arm", "value": False}) == "ignored:tree_visibility"
+
+    apply_action(state, {"kind": "select", "name": "scene_heatmap"})
+    assert state.selected == "scene_heatmap"
+    assert selected_layer(state) == "heatmap"
+    assert apply_action(state, {"kind": "select", "name": "not_a_node"}) == "ignored:select"
+    apply_action(state, {"kind": "select", "name": ""})
+    assert selected_layer(state) == ""

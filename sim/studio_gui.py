@@ -55,6 +55,28 @@ def _texture_data(rgb: np.ndarray) -> np.ndarray:
     return np.ascontiguousarray(rgba).reshape(-1)
 
 
+def _grid_lineset(o3d: Any, half: float = 1600.0, step: float = 200.0) -> Any:
+    """Builds a sparse, low-contrast XY grid.
+
+    Open3D's built-in ``show_ground_plane`` draws a dense high-frequency grid
+    that aliases into strong moiré bands at oblique camera angles. A coarse
+    fixed-spacing line set keeps the spatial reference without the shimmer.
+    """
+    coords = np.arange(-half, half + step, step, dtype=float)
+    points: List[List[float]] = []
+    lines: List[List[int]] = []
+    for value in coords:
+        points.append([value, -half, 0.0]); points.append([value, half, 0.0])
+        lines.append([len(points) - 2, len(points) - 1])
+        points.append([-half, value, 0.0]); points.append([half, value, 0.0])
+        lines.append([len(points) - 2, len(points) - 1])
+    grid = o3d.geometry.LineSet()
+    grid.points = o3d.utility.Vector3dVector(np.asarray(points, dtype=float))
+    grid.lines = o3d.utility.Vector2iVector(np.asarray(lines, dtype=int))
+    grid.paint_uniform_color([0.17, 0.20, 0.26])
+    return grid
+
+
 class _StudioWorkspace:
     def __init__(
         self,
@@ -174,6 +196,7 @@ class _StudioWorkspace:
                     with dpg.tab_bar():
                         self._build_planning_tab()
                         self._build_view_tab()
+                        self._build_tree_tab()
                         self._build_urdf_tab()
                         self._build_diagnostic_tab()
             dpg.add_separator()
@@ -226,6 +249,67 @@ class _StudioWorkspace:
             )
             dpg.add_button(label="重新规划并应用", callback=self._on_replan_clicked, width=200)
 
+    def _build_tree_tab(self) -> None:
+        """Hierarchical scene tree mirroring InspectPlanner's SceneTree."""
+        dpg = self.dpg
+        with dpg.tab(label="场景树"):
+            dpg.add_text("场景对象 · 勾选控制可见性 · 点击选中高亮")
+            dpg.add_separator()
+            groups = (
+                ("机械臂 (Robot Arm)", (
+                    ("arm_base", "基座 / base_link"),
+                    ("arm_links", "关节连杆 (6 轴)"),
+                    ("arm_tool", "末端工具 / tool0"),
+                )),
+                ("检测场景 (Scene)", (
+                    ("scene_workpiece", "工件 (Workpiece)"),
+                    ("scene_markers", "球笼标志点 (Markers)"),
+                    ("scene_heatmap", "覆盖率热力图 (Heatmap)"),
+                    ("scene_obstacles", "障碍物 (Obstacles)"),
+                )),
+                ("传感器 (Sensors)", (
+                    ("sensor_tracker", "Tracker 双目"),
+                    ("sensor_stations", "测量站点 (Stations)"),
+                )),
+                ("轨迹 (Trajectory)", (
+                    ("path_line", "路径线"),
+                )),
+                ("参考系 (Reference)", (
+                    ("ref_grid", "地面网格"),
+                )),
+            )
+            layer_by_id = {item[0]: item[2] for item in studio_state.SCENE_TREE}
+            for group_label, children in groups:
+                with dpg.tree_node(label=group_label, default_open=True):
+                    for node_id, child_label in children:
+                        layer = layer_by_id.get(node_id, "")
+                        with dpg.group(horizontal=True):
+                            dpg.add_checkbox(
+                                tag=f"tree_chk_{node_id}",
+                                default_value=self.state.layers.get(layer, True),
+                                callback=lambda _s, v, n=node_id: self._apply(
+                                    {"kind": "tree_visibility", "name": n, "value": v}
+                                ),
+                            )
+                            dpg.add_selectable(
+                                label=child_label,
+                                span_columns=True,
+                                tag=f"tree_sel_{node_id}",
+                                callback=lambda n=node_id: self._on_tree_select(n),
+                            )
+            dpg.add_separator()
+            dpg.add_text("选中：未选择", tag="tree_selected_text", wrap=480)
+            dpg.add_text("可见性勾选会同步到「视图」页签图层", wrap=480)
+
+    def _on_tree_select(self, node_id: str) -> None:
+        self._apply({"kind": "select", "name": node_id})
+        label = next(
+            (item[1] for item in studio_state.SCENE_TREE if item[0] == node_id),
+            node_id,
+        )
+        self.dpg.set_value("tree_selected_text", f"选中：{label}")
+        self.render_scene()
+
     def _build_view_tab(self) -> None:
         dpg = self.dpg
         with dpg.tab(label="视图 / 回放"):
@@ -239,9 +323,11 @@ class _StudioWorkspace:
                 ("heatmap", "覆盖热图"),
                 ("path", "轨迹"),
                 ("stations", "测量站点"),
+                ("grid", "地面网格"),
             ):
                 dpg.add_checkbox(
                     label=text,
+                    tag=f"layer_chk_{name}",
                     default_value=self.state.layers[name],
                     callback=lambda _s, v, layer=name: self._apply(
                         {"kind": "layer", "name": layer, "value": v}
@@ -405,6 +491,7 @@ class _StudioWorkspace:
             marker_visibility=source.get("marker_visibility"),
             link_frames=frames,
         )
+        highlight = studio_state.selected_layer(self.state)
         for name, geometry, shader in layers:
             group = _layer_group(name)
             if group and not self.state.layers.get(group, True):
@@ -415,8 +502,11 @@ class _StudioWorkspace:
                 material.line_width = 3.0
             elif shader == "unlit":
                 material.point_size = float(visualizer.POINT_SIZE_PX)
+            if highlight and group == highlight and shader == "defaultLit":
+                material.base_emissive = [0.30, 0.34, 0.40, 1.0]
             self.scene.add_geometry(name, geometry, material)
         if self._urdf is not None and self.state.layers.get("arm", True):
+            arm_highlight = highlight == "arm"
             for name, geometry, colour in urdf_visual.build_link_meshes(self.o3d, self._urdf, frames):
                 material = self.rendering.MaterialRecord()
                 material.shader = "defaultLit"
@@ -425,13 +515,21 @@ class _StudioWorkspace:
                 material.base_roughness = 0.32
                 material.base_clearcoat = 0.25
                 material.base_clearcoat_roughness = 0.2
+                if arm_highlight:
+                    material.base_emissive = [0.34, 0.18, 0.04, 1.0]
                 self.scene.add_geometry(name, geometry, material)
         self.scene.set_background([0.09, 0.11, 0.15, 1.0])
         self.scene.set_lighting(
             self.rendering.Open3DScene.LightingProfile.SOFT_SHADOWS,
             np.array([0.45, -0.65, -0.61], dtype=np.float32),
         )
-        self.scene.show_ground_plane(True, self.rendering.Scene.GroundPlane.XY)
+        # Sparse custom grid replaces Open3D's dense ground plane (heavy moiré).
+        self.scene.show_ground_plane(False, self.rendering.Scene.GroundPlane.XY)
+        if self.state.layers.get("grid", True):
+            grid_material = self.rendering.MaterialRecord()
+            grid_material.shader = "unlitLine"
+            grid_material.line_width = 1.0
+            self.scene.add_geometry("__grid__", _grid_lineset(self.o3d), grid_material)
         eye = _CENTER + self._distance * np.array(
             [
                 math.cos(self._yaw) * math.cos(self._pitch),
@@ -626,13 +724,30 @@ class _StudioWorkspace:
         dpg.set_value("urdf_path_text", self.state.urdf_path or "未加载")
         dpg.set_value("urdf_link_text", f"link 数：{self.state.urdf_link_count}")
 
+    def _sync_tree_checks(self) -> None:
+        """Keeps the view-tab layer boxes and scene-tree boxes in agreement."""
+        dpg = self.dpg
+        has_item = getattr(dpg, "does_item_exist", None)
+        for layer_name, enabled in self.state.layers.items():
+            tag = f"layer_chk_{layer_name}"
+            if has_item is None or has_item(tag):
+                dpg.set_value(tag, enabled)
+        for node_id, _label, layer in studio_state.SCENE_TREE:
+            if not layer:
+                continue
+            tag = f"tree_chk_{node_id}"
+            if has_item is None or has_item(tag):
+                dpg.set_value(tag, self.state.layers.get(layer, True))
+
     def _apply(self, action: Mapping[str, Any]) -> None:
         description = studio_state.apply_action(self.state, action)
         kind = action.get("kind")
-        if kind in ("layer", "station", "fidelity", "sensor"):
+        if kind in ("layer", "station", "fidelity", "sensor", "tree_visibility"):
             self.render_scene()
-            if kind == "station":
+            if kind in ("station", "tree_visibility"):
                 self.refresh_previews()
+        if kind in ("layer", "tree_visibility"):
+            self._sync_tree_checks()
         if kind == "view":
             name = str(action.get("name", ""))
             enabled = bool(self.state.views.get(name))
