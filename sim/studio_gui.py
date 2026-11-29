@@ -933,7 +933,11 @@ class _StudioWorkspace:
         # on top double-multiplies and can wash dark props out to white.
         if shader == "unlitLine":
             material.line_width = line_width
-        elif shader == "unlit":
+        elif shader == "defaultUnlit":
+            # Point clouds (marker layer, coverage heat map) arrive with the
+            # "defaultUnlit" shader. This branch used to test for a bare
+            # "unlit" that no caller ever passes, so point_size was silently
+            # dropped and every point fell through to the lit branch below.
             material.point_size = float(visualizer.POINT_SIZE_PX)
         elif not matte:
             material.base_metallic = 0.35

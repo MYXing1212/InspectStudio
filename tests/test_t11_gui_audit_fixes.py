@@ -263,6 +263,25 @@ def test_add_material_matte_uses_rough_non_metallic_shading():
     assert float(body.base_metallic) == pytest.approx(0.0, abs=1e-6)
 
 
+def test_add_material_default_unlit_sets_point_size_for_point_clouds():
+    """T16/QA: point clouds arrive as "defaultUnlit"; the old branch tested a
+    bare "unlit" that no caller passes, so point_size was silently dropped and
+    marker/heat-map points rendered at the default tiny size."""
+    ws, o3d = _scene_workspace()
+    cloud = o3d.geometry.PointCloud()
+    cloud.points = o3d.utility.Vector3dVector(np.array([[0.0, 0.0, 0.0]]))
+    ws._add_material("__points__", cloud, (0.5, 0.5, 0.5), "defaultUnlit")
+    material = ws.scene.items["__points__"]
+    assert float(material.point_size) == pytest.approx(
+        float(visualizer.POINT_SIZE_PX), abs=1e-6
+    ), "defaultUnlit point clouds must carry the project point size"
+    # A lit mesh must NOT receive the project point size (it is a mesh shader).
+    ws._add_material("__mesh__", cloud, (0.5, 0.5, 0.5), "defaultLit", matte=True)
+    assert float(ws.scene.items["__mesh__"].point_size) != pytest.approx(
+        float(visualizer.POINT_SIZE_PX), abs=1e-6
+    ), "only unlit point clouds should get the enlarged point size"
+
+
 def test_populate_scene_signature_cache_skips_rebuild_when_unchanged():
     ws, _o3d = _scene_workspace()
 
