@@ -336,7 +336,6 @@ class _StudioWorkspace:
             dpg.set_item_pos(f"win_{name}", positions[name])
             self.view_windows[name] = False
         dpg.set_item_pos("studio_main", [20, 20])
-        dpg.configure_item("studio_main", width=1470, height=790)
 
     # ------------------------------------------------------------------
     # Rendering
