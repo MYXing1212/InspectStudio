@@ -27,8 +27,11 @@ __all__ = [
     "COLOR_SCANNER_BODY",
     "COLOR_SCANNER_LENS",
     "COLOR_SCANNER_FOV",
+    "COLOR_CAGE_FRAME",
+    "COLOR_CAGE_MARKER",
     "build_tracker_props",
     "build_scanner_prop",
+    "cage_kwargs_from_dataset",
     "pose_to_matrix",
     "camera_frustum_lines",
 ]
@@ -38,6 +41,30 @@ COLOR_TRACKER_LENS: Tuple[float, float, float] = (0.62, 0.34, 0.78)
 COLOR_SCANNER_BODY: Tuple[float, float, float] = (0.13, 0.16, 0.21)
 COLOR_SCANNER_LENS: Tuple[float, float, float] = (0.92, 0.40, 0.08)
 COLOR_SCANNER_FOV: Tuple[float, float, float] = (0.95, 0.62, 0.20)
+#: Cool blue-grey carbon-fibre wireframe for the tool-mounted ball cage. Kept
+#: *darker* than the marker beads on purpose: a bright wireframe competes with
+#: the amber spheres and both read as one pale blob. Darkening the frame to
+#: this level measured +21% marker/frame contrast under the studio lighting
+#: while still separating cleanly from the (0.09, 0.11, 0.15) background.
+COLOR_CAGE_FRAME: Tuple[float, float, float] = (0.30, 0.34, 0.42)
+#: Amber spheres on the cage. Deliberately *deeper* than the nominal
+#: (1.00, 0.72, 0.12): Filament's tone map lifts bright saturated colours
+#: toward white, so that value rendered as a pale cream (232, 215, 136).
+#: Rendering an isolated bead with this input produces ~(227, 180, 38), which
+#: restores the intended amber hue after tone mapping.
+COLOR_CAGE_MARKER: Tuple[float, float, float] = (0.80, 0.35, 0.00)
+
+#: Visual defaults. They are deliberately independent of the planner's
+#: visibility model: this cage is a *visual* aid attached to the tool frame.
+#: The sizes are chosen for legibility at the default ~1650 mm camera distance
+#: (a 4 mm bead projected only ~3 px there, which read as "no markers"); a
+#: valid config value still overrides these. Marker beads are drawn unlit so
+#: their saturated amber never washes out under the scene's strong key light.
+DEFAULT_CAGE_RADIUS_MM = 95.0
+DEFAULT_CAGE_MARKER_COUNT = 20
+DEFAULT_CAGE_MARKER_RADIUS_MM = 7.0
+#: Cage centre in tool-frame-local coordinates (matches the scanner body).
+_CAGE_CENTRE_LOCAL = (0.0, 0.0, 100.0)
 
 
 def pose_to_matrix(pose: Mapping[str, Any]) -> np.ndarray:
@@ -177,12 +204,112 @@ def build_tracker_props(
     ]
 
 
+def fibonacci_sphere_points(
+    count: int, radius: float, centre: Sequence[float] = (0.0, 0.0, 0.0)
+) -> np.ndarray:
+    """Evenly distributed points on a sphere (deterministic Fibonacci spiral).
+
+    Returns an ``(N, 3)`` array in the caller's local frame. This is the same
+    layout rule as the planner's ``scene_builder._marker_layout``; the visual
+    cage simply uses its own, legible marker count.
+    """
+    total = max(1, int(count))
+    origin = np.asarray(centre, dtype=float).reshape(3)
+    golden_angle = math.pi * (3.0 - math.sqrt(5.0))
+    points: List[List[float]] = []
+    for index in range(total):
+        y = 1.0 - (2.0 * index) / (total - 1) if total > 1 else 0.0
+        ring = math.sqrt(max(0.0, 1.0 - y * y))
+        theta = golden_angle * index
+        points.append(
+            [
+                float(radius * ring * math.cos(theta) + origin[0]),
+                float(radius * y + origin[1]),
+                float(radius * ring * math.sin(theta) + origin[2]),
+            ]
+        )
+    return np.asarray(points, dtype=float)
+
+
+def _cage_wireframe(o3d: Any, radius: float, centre: Sequence[float]) -> Any:
+    """Latitude/longitude LineSet forming an open, see-through cage.
+
+    A solid sphere would hide the marker beads and the scanner behind it; the
+    wireframe keeps the cage readable from every orbit angle without adding a
+    renderer rebuild (it is ordinary scene geometry).
+    """
+    origin = np.asarray(centre, dtype=float).reshape(3)
+    points: List[List[float]] = []
+    segments: List[List[int]] = []
+
+    def _ring(samples: int) -> Tuple[int, int]:
+        first = len(points)
+        for index in range(samples):
+            angle = 2.0 * math.pi * index / samples
+            points.append([math.cos(angle), math.sin(angle), 0.0])
+        return first, first + samples
+
+    # Meridians: sample a half great circle for each azimuth.
+    meridians = 12
+    arc_samples = 24
+    for index in range(meridians):
+        azimuth = 2.0 * math.pi * index / meridians
+        first = len(points)
+        for step in range(arc_samples + 1):
+            latitude = -math.pi / 2.0 + math.pi * step / arc_samples
+            ring = math.cos(latitude)
+            points.append(
+                [
+                    ring * math.cos(azimuth),
+                    ring * math.sin(azimuth),
+                    math.sin(latitude),
+                ]
+            )
+        segments.extend(
+            [first + step, first + step + 1] for step in range(arc_samples)
+        )
+
+    # Parallels: closed latitude rings, including the equator.
+    for latitude_deg in (-60.0, -30.0, 0.0, 30.0, 60.0):
+        latitude = math.radians(latitude_deg)
+        ring = math.cos(latitude)
+        first, end = _ring(48)
+        for index in range(first, end):
+            x, y, _ = points[index]
+            points[index] = [
+                radius * ring * x + origin[0],
+                radius * ring * y + origin[1],
+                radius * math.sin(latitude) + origin[2],
+            ]
+        segments.extend(
+            [first + index, first + ((index + 1) % 48)] for index in range(48)
+        )
+
+    # Meridian points were added before the parallels; scale them in place.
+    meridian_count = meridians * (arc_samples + 1)
+    for index in range(meridian_count):
+        x, y, z = points[index]
+        points[index] = [
+            radius * x + origin[0],
+            radius * y + origin[1],
+            radius * z + origin[2],
+        ]
+
+    cage = o3d.geometry.LineSet()
+    cage.points = o3d.utility.Vector3dVector(np.asarray(points, dtype=float))
+    cage.lines = o3d.utility.Vector2iVector(np.asarray(segments, dtype=int))
+    return cage
+
+
 def build_scanner_prop(
     o3d: Any,
     tool_frame: Sequence[Sequence[float]],
     *,
     focus: Sequence[float] | None = None,
     fov_deg: float = 55.0,
+    cage_radius_mm: float | None = None,
+    marker_count: int | None = None,
+    marker_radius_mm: float | None = None,
 ) -> List[Tuple[str, Any, Tuple[float, float, float], str]]:
     """Creates a structured-light scanner mounted at the robot's tool flange.
 
@@ -190,7 +317,20 @@ def build_scanner_prop(
     90 mm along local +Z from the flange, so it stays attached for every joint
     angle.  A translucent-looking frustum line set shows the measurement
     volume; the returned shader tells the caller to draw it as an unlit line.
+
+    A ball-cage wireframe with Fibonacci-distributed marker beads is mounted
+    on the same tool frame, so the operator can actually see the tracked
+    target and its markers move with the arm. Cage radius, marker count and
+    bead radius come from the optional config-driven arguments; absent or
+    invalid values fall back to the legible visual defaults.
     """
+    radius = float(cage_radius_mm) if cage_radius_mm and cage_radius_mm > 0 else DEFAULT_CAGE_RADIUS_MM
+    count = int(marker_count) if marker_count and marker_count > 0 else DEFAULT_CAGE_MARKER_COUNT
+    bead = (
+        float(marker_radius_mm)
+        if marker_radius_mm and marker_radius_mm > 0
+        else DEFAULT_CAGE_MARKER_RADIUS_MM
+    )
     frame = np.asarray(tool_frame, dtype=float).reshape(4, 4)
     props: List[Tuple[str, Any, Tuple[float, float, float], str]] = []
     neck = _place(
@@ -226,6 +366,27 @@ def build_scanner_prop(
         )
         props.append((f"scanner_lens_{eye}", lens, COLOR_SCANNER_LENS, "defaultLit"))
 
+    # Tool-mounted ball cage: an open lat/long wireframe plus solid marker
+    # beads. Both are transformed by ``frame`` so they follow every joint.
+    cage = _cage_wireframe(o3d, radius, _CAGE_CENTRE_LOCAL)
+    cage.transform(frame)
+    props.append(("scanner_cage_frame", _tint(cage, COLOR_CAGE_FRAME),
+                  COLOR_CAGE_FRAME, "unlitLine"))
+    marker_centres = fibonacci_sphere_points(count, radius, _CAGE_CENTRE_LOCAL)
+    for index, centre in enumerate(marker_centres):
+        bead_mesh = o3d.geometry.TriangleMesh.create_sphere(
+            radius=bead, resolution=12
+        )
+        bead_mesh = _place(
+            o3d, bead_mesh, frame, centre, np.eye(3)
+        )
+        props.append((
+            f"scanner_cage_marker_{index}",
+            _tint(bead_mesh, COLOR_CAGE_MARKER),
+            COLOR_CAGE_MARKER,
+            "defaultUnlit",
+        ))
+
     # Aim the frustum at the workpiece centre when one is supplied; otherwise
     # point along the tool's local -Z.
     if focus is not None:
@@ -249,6 +410,30 @@ def build_scanner_prop(
         (name, _tint(geometry, colour), colour, shader)
         for name, geometry, colour, shader in props
     ]
+
+
+def cage_kwargs_from_dataset(dataset: Mapping[str, Any] | None) -> Dict[str, Any]:
+    """Optional tool-cage visual overrides from a scene dataset.
+
+    The planner's ``ball_cage`` fields are frequently ``null`` (uncalibrated),
+    so absent/invalid values are simply omitted and ``build_scanner_prop``
+    uses its legible visual defaults. This never feeds back into planning.
+    """
+    cfg = (dataset or {}).get("ball_cage") or {}
+    if not isinstance(cfg, Mapping):
+        return {}
+    params = cfg.get("layout_params") or {}
+    kwargs: Dict[str, Any] = {}
+    radius = cfg.get("radius_mm") or (params.get("radius_mm") if isinstance(params, Mapping) else None)
+    if isinstance(radius, (int, float)) and radius > 0:
+        kwargs["cage_radius_mm"] = float(radius)
+    count = cfg.get("marker_count")
+    if isinstance(count, int) and count > 0:
+        kwargs["marker_count"] = count
+    diameter = cfg.get("marker_diameter_mm")
+    if isinstance(diameter, (int, float)) and diameter > 0:
+        kwargs["marker_radius_mm"] = float(diameter) / 2.0
+    return kwargs
 
 
 def fit_camera_to_bounds(

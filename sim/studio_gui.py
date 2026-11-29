@@ -28,6 +28,7 @@ if _ROOT not in sys.path:
 
 from sim import (  # noqa: E402
     camera_sim,
+    preview_transform,
     robot_kinematics,
     scene_builder,
     scene_props,
@@ -52,11 +53,41 @@ _CENTER = np.array([250.0, -150.0, 350.0])
 #: Extensions accepted by the workpiece import dialog.
 _PART_EXTENSIONS = (".stl", ".obj", ".ply", ".step", ".stp", ".iges", ".igs")
 _NEAR_MM, _FAR_MM = 10.0, 20000.0
-#: |pitch| (radians) at which the camera switches from a world-Z up to a
-#: world-Y up. Filament's lookAt basis becomes ill-conditioned when the view
-#: direction approaches the fixed world-Z up; past this angle the view's Z
-#: component is large enough that world-Y is always the safer reference.
-_UP_SWITCH_PITCH = 1.0
+#: Pitch limits shared by drag, presets and programmatic set_view(). The range
+#: stays strictly inside +-pi/2 so the world-Z projection used for ``up``
+#: never degenerates (see :func:`_scene_camera_up`).
+_PITCH_LIMIT = 1.4
+
+#: Preview window origins (viewport coordinates). Shared with the mouse
+#: routing in pump() so a wheel/drag over a preview never orbits the 3D scene.
+_PREVIEW_POSITIONS: Dict[str, List[float]] = {
+    "tracker_left": [1740.0, 40.0],
+    "tracker_right": [2460.0, 40.0],
+    "scanner_camera": [1740.0, 600.0],
+    "scanner_pointcloud": [2460.0, 600.0],
+}
+_PREVIEW_WINDOW_SIZE = (_PREVIEW_W + 20, _PREVIEW_H + 100)
+#: The 3D scene child window plus a small padding tolerance. The teach sliders
+#: live in the control panel to the right of this region and must never orbit
+#: the camera when dragged. The right edge stops at the tree panel's left edge
+#: (~858) minus a margin so a drag that starts on the leftmost tree checkbox
+#: (x~866) cannot orbit the camera.
+_SCENE_REGION = (0.0, 0.0, 850.0, 730.0)
+
+
+def _preview_window_at(x: float, y: float) -> Optional[str]:
+    """Name of the preview window under a viewport point, if any."""
+    width, height = _PREVIEW_WINDOW_SIZE
+    for name, (left, top) in _PREVIEW_POSITIONS.items():
+        if left <= x <= left + width and top <= y <= top + height:
+            return name
+    return None
+
+
+def _scene_region_contains(x: float, y: float) -> bool:
+    """True when a viewport point belongs to the 3D scene interaction area."""
+    left, top, right, bottom = _SCENE_REGION
+    return left <= x <= right and top <= y <= bottom
 
 #: Ordered CJK font fallback chain.  DearPyGui's default font has no Chinese
 #: glyphs; without an explicit font the whole ribbon renders as tofu boxes.
@@ -121,6 +152,51 @@ def _grid_lineset(o3d: Any, half: float = 1600.0, step: float = 200.0) -> Any:
     return grid
 
 
+def _scene_view_direction(yaw: float, pitch: float) -> np.ndarray:
+    """Unit vector from the orbit centre towards the eye (world Z-up)."""
+    return np.array(
+        [
+            math.cos(float(yaw)) * math.cos(float(pitch)),
+            math.sin(float(yaw)) * math.cos(float(pitch)),
+            math.sin(float(pitch)),
+        ],
+        dtype=float,
+    )
+
+
+def _scene_camera_up(yaw: float, pitch: float) -> np.ndarray:
+    """Continuous, non-collinear ``up`` for the offscreen orbit camera.
+
+    The old implementation switched ``up`` between world-Z and world-Y at a
+    pitch threshold. The threshold is a hard binary decision, so dragging the
+    mouse across it changed the camera roll in a single frame -- a visible
+    jump. A linear Z->Y blend is no better: for some yaw/pitch the blended
+    vector points *towards* the view axis and makes the lookAt basis worse.
+
+    Here ``up`` is the Gram-Schmidt projection of world-Z onto the plane
+    perpendicular to the view axis, i.e. ``normalize(Z - (Z·d) d)``. Within
+    the reachable pitch range (``|pitch| <= 1.4 < pi/2``) this is a smooth
+    function of yaw and pitch: the projection length is ``cos(pitch) >= 0.17``,
+    so it never approaches zero and ``dot(view, up)`` is exactly 0 by
+    construction. No threshold, no blend, no discontinuity, no renderer
+    rebuild -- the renderer and its scene are untouched by camera motion.
+
+    A world-Y fallback remains for defensive use if a caller ever supplies a
+    view axis aligned with world-Z (outside the reachable pitch range).
+    """
+    direction = _scene_view_direction(yaw, pitch)
+    ref = np.array([0.0, 0.0, 1.0])
+    up = ref - float(ref @ direction) * direction
+    length = float(np.linalg.norm(up))
+    if length < 1e-6:
+        ref = np.array([0.0, 1.0, 0.0])
+        up = ref - float(ref @ direction) * direction
+        length = float(np.linalg.norm(up))
+    if length < 1e-6:  # pragma: no cover - unreachable within the pitch clamp
+        return np.array([0.0, 1.0, 0.0])
+    return up / length
+
+
 class _StudioWorkspace:
     def __init__(
         self,
@@ -166,6 +242,13 @@ class _StudioWorkspace:
         self.frames: Dict[str, camera_sim.ViewFrame] = {}
         self.detections: Dict[str, Any] = {}
         self._drag_pos: Optional[Tuple[float, float]] = None
+        # Per-preview view transform lives in the workspace, never in
+        # StudioState, so the CLI/JSON payload stays byte-for-byte unchanged.
+        self._preview_transform: Dict[str, Dict[str, float]] = {
+            name: {"zoom": 1.0, "pan_x": 0.0, "pan_y": 0.0}
+            for name in studio_state.VIEW_NAMES
+        }
+        self._wheel_request = 0.0  # deferred wheel delta, resolved in pump()
 
         stations = len(self.payload.get("station_link_frames") or [])
         self.state = studio_state.StudioState(
@@ -424,15 +507,21 @@ class _StudioWorkspace:
                             dpg.add_checkbox(
                                 tag=f"tree_chk_{node_id}",
                                 default_value=self.state.layers.get(layer, True),
-                                callback=lambda _s, v, n=node_id: self._apply(
+                                # DPG's run_callbacks passes (sender, app_data,
+                                # user_data) for a 3-parameter callback. A
+                                # default arg here would be overwritten by
+                                # user_data=None when the widget has none.
+                                callback=lambda _s, v, n: self._apply(
                                     {"kind": "tree_visibility", "name": n, "value": v}
                                 ),
+                                user_data=node_id,
                             )
                             dpg.add_selectable(
                                 label=child_label,
                                 span_columns=True,
                                 tag=f"tree_sel_{node_id}",
-                                callback=lambda n=node_id: self._on_tree_select(n),
+                                callback=lambda _s, _v, n: self._on_tree_select(n),
+                                user_data=node_id,
                             )
             dpg.add_separator()
             dpg.add_text("选中：未选择", tag="tree_selected_text", wrap=width - 24)
@@ -483,9 +572,10 @@ class _StudioWorkspace:
                     label=text,
                     tag=f"layer_chk_{name}",
                     default_value=self.state.layers[name],
-                    callback=lambda _s, v, layer=name: self._apply(
+                    callback=lambda _s, v, layer: self._apply(
                         {"kind": "layer", "name": layer, "value": v}
                     ),
+                    user_data=name,
                 )
             dpg.add_separator()
             dpg.add_checkbox(
@@ -504,9 +594,10 @@ class _StudioWorkspace:
                     label=text,
                     default_value=False,
                     tag=f"chk_{name}",
-                    callback=lambda _s, v, view=name: self._apply(
+                    callback=lambda _s, v, view: self._apply(
                         {"kind": "view", "name": view, "value": v}
                     ),
+                    user_data=name,
                 )
 
     def _build_urdf_tab(self) -> None:
@@ -558,13 +649,17 @@ class _StudioWorkspace:
                     ) if index < len(self.state.joint_angles) else 0.0,
                     width=276,
                     format="%.1f",
-                    callback=lambda _s, value, idx=index: self._apply(
+                    callback=lambda _s, value, idx: self._apply(
                         {
                             "kind": "joint",
                             "index": idx,
                             "value": math.radians(float(value)),
                         }
                     ),
+                    # P0: without explicit user_data DPG overwrites idx with
+                    # None, int(None) raises and the joint action is silently
+                    # swallowed -- the arm never moves.
+                    user_data=index,
                 )
                 dpg.add_text("0.0°", tag=f"kin_angle_{index}")
         self._joint_slider_rows = self._joint_dof()
@@ -656,12 +751,7 @@ class _StudioWorkspace:
             "scanner_pointcloud": "Scanner · 视场点云",
         }
         # Keep the previews clear of the permanent tree panel and the ribbon.
-        positions = {
-            "tracker_left": [1740, 40],
-            "tracker_right": [2460, 40],
-            "scanner_camera": [1740, 600],
-            "scanner_pointcloud": [2460, 600],
-        }
+        # The same table drives mouse routing in pump().
         for name in studio_state.VIEW_NAMES:
             with dpg.window(
                 label=titles[name], tag=f"win_{name}", width=_PREVIEW_W + 20,
@@ -674,11 +764,19 @@ class _StudioWorkspace:
                         default_value=self.state.view_modes[name],
                         width=120,
                         tag=f"mode_{name}",
-                        callback=lambda _s, v, view=name: self._on_view_mode(view, v),
+                        callback=lambda _s, v, view: self._on_view_mode(view, v),
+                        user_data=name,
+                    )
+                    dpg.add_button(
+                        label="重置",
+                        tag=f"reset_{name}",
+                        callback=lambda _s, _v, view: self._reset_preview(view),
+                        user_data=name,
+                        width=70,
                     )
                 dpg.add_image(f"tex_{name}", width=_PREVIEW_W, height=_PREVIEW_H)
                 dpg.add_text("模式：RGB", tag=f"hud_{name}", wrap=_PREVIEW_W)
-            dpg.set_item_pos(f"win_{name}", positions[name])
+            dpg.set_item_pos(f"win_{name}", _PREVIEW_POSITIONS[name])
             self.view_windows[name] = False
         dpg.set_item_pos("studio_main", [20, 20])
 
@@ -706,7 +804,7 @@ class _StudioWorkspace:
         if yaw is not None:
             self._yaw = float(yaw)
         if pitch is not None:
-            self._pitch = max(-1.4, min(1.4, float(pitch)))
+            self._pitch = max(-_PITCH_LIMIT, min(_PITCH_LIMIT, float(pitch)))
         if distance is not None:
             self._distance = max(600.0, min(3200.0, float(distance)))
         self._scene_dirty = True
@@ -732,26 +830,90 @@ class _StudioWorkspace:
         self._drag_mouse = ("drag",)
 
     def _on_scene_wheel(self, _sender: Any, app_data: Any, _user: Any) -> None:
+        """Stash the wheel delta; routing happens in pump() where we may query."""
         try:
             delta = float(app_data)
         except (TypeError, ValueError):
             return
+        self._wheel_request = getattr(self, "_wheel_request", 0.0) + delta
+
+    def _pump_wheel(self) -> None:
+        """Route a deferred wheel event to the preview under the cursor."""
+        delta = getattr(self, "_wheel_request", 0.0)
+        self._wheel_request = 0.0
+        if not delta:
+            return
+        x, y = [float(value) for value in self.dpg.get_mouse_pos(local=False)]
+        name = _preview_window_at(x, y)
+        if name is not None:
+            self._zoom_preview(name, delta)
+            return
+        if not _scene_region_contains(x, y):
+            return  # a wheel over the sliders/tree must not change the camera
         self._distance = max(600.0, min(3200.0, self._distance - delta * 80.0))
-        self._scene_dirty = True  # re-render on the next pump, not in the callback
+        self._scene_dirty = True
 
     def _pump_drag(self) -> None:
-        """Resolve a deferred drag request from the main render loop."""
+        """Resolve a deferred drag request from the main render loop.
+
+        Hit-testing happens here (never in the DPG callback): a drag over a
+        sensor preview pans that preview, a drag over the scene orbits it, and
+        a drag anywhere else -- notably the teach sliders -- does neither.
+        """
         request = getattr(self, "_drag_mouse", None)
         self._drag_mouse = None
         if not request:
             return
         x, y = [float(value) for value in self.dpg.get_mouse_pos(local=False)]
+        name = _preview_window_at(x, y)
         if self._drag_pos is not None:
             dx, dy = x - self._drag_pos[0], y - self._drag_pos[1]
-            self._yaw -= dx * 0.006
-            self._pitch = max(-1.4, min(1.4, self._pitch + dy * 0.006))
-            self._scene_dirty = True
+            if name is not None:
+                self._pan_preview(name, dx, dy)
+            elif _scene_region_contains(x, y):
+                self._yaw -= dx * 0.006
+                self._pitch = max(-_PITCH_LIMIT, min(_PITCH_LIMIT, self._pitch + dy * 0.006))
+                self._scene_dirty = True
         self._drag_pos = (x, y)
+
+    def _preview_state(self, name: str) -> Dict[str, float]:
+        transforms = getattr(self, "_preview_transform", None)
+        if transforms is None:
+            transforms = {
+                view: {"zoom": 1.0, "pan_x": 0.0, "pan_y": 0.0}
+                for view in studio_state.VIEW_NAMES
+            }
+            self._preview_transform = transforms
+        return transforms.setdefault(name, {"zoom": 1.0, "pan_x": 0.0, "pan_y": 0.0})
+
+    def _zoom_preview(self, name: str, delta: float) -> None:
+        state = self._preview_state(name)
+        factor = 1.1 if delta > 0 else 1.0 / 1.1
+        state["zoom"] = max(
+            preview_transform.ZOOM_MIN,
+            min(preview_transform.ZOOM_MAX, float(state["zoom"]) * factor),
+        )
+        state["pan_x"], state["pan_y"] = preview_transform.clamp_preview_pan(
+            state["zoom"], state["pan_x"], state["pan_y"], _PREVIEW_W, _PREVIEW_H
+        )
+        self._previews_dirty = True
+
+    def _pan_preview(self, name: str, dx: float, dy: float) -> None:
+        state = self._preview_state(name)
+        pan_x, pan_y = preview_transform.clamp_preview_pan(
+            state["zoom"],
+            float(state["pan_x"]) + dx,
+            float(state["pan_y"]) + dy,
+            _PREVIEW_W,
+            _PREVIEW_H,
+        )
+        state["pan_x"], state["pan_y"] = pan_x, pan_y
+        self._previews_dirty = True
+
+    def _reset_preview(self, name: str) -> None:
+        """Reset one view to identity; called from a DPG button callback."""
+        self._preview_transform[name] = {"zoom": 1.0, "pan_x": 0.0, "pan_y": 0.0}
+        self._previews_dirty = True
 
     def _add_material(
         self,
@@ -886,8 +1048,10 @@ class _StudioWorkspace:
         # Scanner rides on the last URDF link frame, so it follows the joints.
         if frames and self.state.layers.get("scanner", True):
             focus = self._scene_focus()
+            dataset = source.get("scene_dataset") or {}
+            cage_kwargs = scene_props.cage_kwargs_from_dataset(dataset)
             for name, geometry, colour, shader in scene_props.build_scanner_prop(
-                self.o3d, frames[-1], focus=focus
+                self.o3d, frames[-1], focus=focus, **cage_kwargs
             ):
                 self._add_material(
                     name,
@@ -924,32 +1088,22 @@ class _StudioWorkspace:
         return np.array([280.0, -180.0, 100.0])
 
     def _set_scene_camera(self) -> None:
-        """Aim the offscreen camera without letting ``up`` align with the view.
+        """Aim the offscreen camera with a continuous, non-collinear up axis.
 
-        Drag and presets allow |pitch| up to ~1.4 rad. With a fixed world-Z up
-        the eye-to-centre direction approaches that axis near either pole, the
-        lookAt basis degenerates and Filament emits an all-black frame. Switch
-        to a world-Y up past ``_UP_SWITCH_PITCH``: there the view's Z component
-        dominates, so Y stays far from the view at every yaw. A hard switch is
-        deliberate -- a linear Z->Y blend passes *through* the view direction
-        for some yaw/pitch and is worse than either endpoint. This covers every
-        caller (drag, preset and programmatic set_view), unlike clamping drag.
+        ``up`` is the world-Z projection onto the plane perpendicular to the
+        eye-to-centre axis (see :func:`_scene_camera_up`). Unlike the old
+        threshold switch it is a smooth function of yaw and pitch, so dragging
+        across a pole never changes roll in a single frame. ``dot(view, up)``
+        is zero at every reachable angle, so the lookAt basis stays well
+        conditioned and Filament never emits an all-black frame.
+
+        This method only calls ``setup_camera`` on the renderer created in
+        ``__init__``. It never replaces or rebuilds the renderer, including on
+        black frames or render exceptions (see :meth:`_safe_render`).
         """
-        pitch = float(self._pitch)
-        direction = np.array(
-            [
-                math.cos(self._yaw) * math.cos(pitch),
-                math.sin(self._yaw) * math.cos(pitch),
-                math.sin(pitch),
-            ],
-            dtype=float,
-        )
+        direction = _scene_view_direction(self._yaw, self._pitch)
         eye = self._center + self._distance * direction
-        up = (
-            [0.0, 1.0, 0.0]
-            if abs(pitch) > _UP_SWITCH_PITCH
-            else [0.0, 0.0, 1.0]
-        )
+        up = _scene_camera_up(self._yaw, self._pitch)
         self.renderer.setup_camera(
             50.0, self._center, eye, up, 1.0, 20000.0
         )
@@ -1083,6 +1237,18 @@ class _StudioWorkspace:
                 len(self.detections.get("visible_ids") or []),
                 show=True,
             )
+        transform = (getattr(self, "_preview_transform", {}) or {}).get(name) or {}
+        zoom = float(transform.get("zoom", 1.0))
+        pan_x = float(transform.get("pan_x", 0.0))
+        pan_y = float(transform.get("pan_y", 0.0))
+        zoomed = not preview_transform.is_default_transform(zoom, pan_x, pan_y)
+        if zoomed:
+            # The transform is applied to the final image (after mode and
+            # detection overlays) so every pixel the operator sees is zoomed.
+            image = preview_transform.apply_zoom_pan(
+                image, zoom, pan_x, pan_y,
+                out_w=int(image.shape[1]), out_h=int(image.shape[0]),
+            )
         self.dpg.set_value(f"tex_{name}", _texture_data(image))
         detail = ""
         if name.startswith("tracker") and self.detections:
@@ -1091,7 +1257,8 @@ class _StudioWorkspace:
                 f" | 检测 {len(self.detections.get(side) or [])}"
                 f" | 匹配 {len(self.detections.get('matched') or [])}"
             )
-        self.dpg.set_value(f"hud_{name}", f"模式 {mode.upper()}{detail}")
+        zoom_text = f" | 缩放 {zoom:.1f}x" if zoomed else ""
+        self.dpg.set_value(f"hud_{name}", f"模式 {mode.upper()}{detail}{zoom_text}")
 
     def _on_view_mode(self, name: str, mode: str) -> None:
         description = studio_state.apply_action(
@@ -1328,6 +1495,7 @@ class _StudioWorkspace:
         # renders happen here in the main loop, never in a DPG event callback
         # that might be flushed during teardown.
         self._pump_drag()
+        self._pump_wheel()
         pending = getattr(self, "_pending_part_path", None)
         if pending:
             self._pending_part_path = None
