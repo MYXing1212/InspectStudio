@@ -64,6 +64,7 @@ from .report import (
     dumps,
     write_artifacts,
 )
+from .object_axis_plan import has_object_axes, plan_object_axes
 from .scenario import (
     Scenario,
     build_fidelity_profile,
@@ -477,7 +478,7 @@ def _resolve_backend(name: str) -> str:
     return str(backend.name())
 
 
-def _evaluator_for(scenario: Scenario) -> Any:
+def _evaluator_for(scenario: Scenario, backend: str = "cpu") -> Any:
     """Builds the matching coverage evaluator for the scenario's sensor type."""
     if scenario.sensor_type == "area_structured_light":
         evaluator: Any = core.AreaCoverageEvaluator()
@@ -489,7 +490,7 @@ def _evaluator_for(scenario: Scenario) -> Any:
             f"no coverage evaluator for sensor type {scenario.sensor_type!r}",
             {"field": "sensors.active_sensor", "value": scenario.sensor_type},
         )
-    evaluator.use_backend("cpu")
+    evaluator.use_backend(backend)
     return evaluator
 
 
@@ -808,7 +809,9 @@ def _command_schema(_args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
-def _plan_core(args: argparse.Namespace, config: LoadedConfig) -> Dict[str, Any]:
+def _plan_core(
+    args: argparse.Namespace, config: LoadedConfig, backend: str = "cpu"
+) -> Dict[str, Any]:
     """Runs config -> scene -> visibility -> coverage -> planning -> collision.
 
     Extracted so the interactive viewer can replan at a different fidelity tier
@@ -831,9 +834,21 @@ def _plan_core(args: argparse.Namespace, config: LoadedConfig) -> Dict[str, Any]
         target_spec_path=getattr(args, "target_spec", None),
     )
 
+    # Workpiece-side axes move the target geometry, not the sensor. The sliced
+    # path returns exactly the same seven keys, so report export stays untouched.
+    if has_object_axes(scenario.scene):
+        return plan_object_axes(
+            {
+                "args": args,
+                "config": config,
+                "scenario": scenario,
+                "backend": backend,
+            }
+        )
+
     # 1. Tracker visibility hard pruning, before any coverage work.
     checker = core.make_tracker_visibility_checker_with_profile(
-        config.cell_json(), profile, "cpu"
+        config.cell_json(), profile, backend
     )
     filter_report = checker.filter_candidates_detailed(
         scenario.candidate_poses, scenario.scene, scenario.profile
@@ -845,7 +860,7 @@ def _plan_core(args: argparse.Namespace, config: LoadedConfig) -> Dict[str, Any]
     visible_poses = [scenario.candidate_poses[index] for index in visible_indices]
 
     # 2. Coverage over the survivors only (numerator rule, contract §2.2).
-    evaluator = _evaluator_for(scenario)
+    evaluator = _evaluator_for(scenario, backend)
     coverage = evaluator.evaluate(
         scenario.targets,
         visible_poses,
@@ -1010,7 +1025,7 @@ def _command_run(args: argparse.Namespace) -> int:
             {"field": "planner.target_coverage", "value": args.target_coverage},
         )
 
-    planned = _plan_core(args, config)
+    planned = _plan_core(args, config, backend=backend)
     scenario = planned["scenario"]
     filter_report = planned["filter_report"]
     visible_indices = planned["visible_indices"]

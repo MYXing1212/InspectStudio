@@ -272,9 +272,16 @@ def test_verify_cuda_framework_skips_gracefully_without_kernel():
         assert report["message"]
     cuda = core.make_backend("cuda")
     assert cuda.name() == "cuda"
-    with pytest.raises(core.InspectRuntimeError) as exc_info:
-        cuda.run(core.ComputeKernel.COVERAGE_SAMPLE, _sample_params())
-    assert _error_code(exc_info) == "BACKEND_MISMATCH"
+    if not core.CudaBackend.kernel_registered():
+        with pytest.raises(core.InspectRuntimeError) as exc_info:
+            cuda.run(core.ComputeKernel.COVERAGE_SAMPLE, _sample_params())
+        assert _error_code(exc_info) == "BACKEND_MISMATCH"
+    else:
+        # A real kernel must be bit-exact with the CPU reference, not throw.
+        result = cuda.run(core.ComputeKernel.COVERAGE_SAMPLE, _sample_params())
+        assert result.ok is True
+        assert list(result.flags) == [1, 1, 0]
+        assert result.values == pytest.approx([0.1, 0.5, 0.9])
 
 
 # ---------------------------------------------------------------------------

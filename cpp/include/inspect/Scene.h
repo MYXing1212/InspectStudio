@@ -98,9 +98,23 @@ struct ExternalAxisSpec {
   bool enabled = false;
   bool carriedObject = false;
 
+  // Workpiece-side opt-in (ADR-001). mountPose is T_WP, the pivot of this axis
+  // in world coordinates; objectMount is the workpiece pose at zero axis value.
+  // These fields are deliberately NOT serialised by KinematicChain::ToJson().
+  Isometry3d mountPose = Isometry3d::Identity();
+  bool hasMountPose = false;
+  Isometry3d objectMount = Isometry3d::Identity();
+
   bool Validate() const noexcept {
-    return std::isfinite(limitMin) && std::isfinite(limitMax) &&
-           limitMin < limitMax;
+    if (!std::isfinite(limitMin) || !std::isfinite(limitMax) ||
+        limitMin >= limitMax) {
+      return false;
+    }
+    if (hasMountPose &&
+        (!mountPose.matrix().allFinite() || !objectMount.matrix().allFinite())) {
+      return false;
+    }
+    return true;
   }
 };
 

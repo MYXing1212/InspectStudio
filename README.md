@@ -1,6 +1,6 @@
 # InspectStudio — 结构光三维测量路径规划软件
 
-> 阶段状态：**T01–T12 已完成**（构建骨架、内核、评估、规划、CLI、成像、Ribbon 工作台、运动学、3D 场景、审查整改、能力补齐）。T13+ 的分阶段项见 `docs/requirements/01-工业级需求细化与差距分析.md` §4。
+> 阶段状态：**T01–T13 已完成**（构建骨架、内核、评估、规划、CLI、成像、Ribbon 工作台、运动学、3D 场景、审查整改、能力补齐、工件侧转台 + CUDA kernel 实体）。剩余分阶段项（RL 策略实体、轨迹动力学时间律）见 `docs/requirements/01-工业级需求细化与差距分析.md` §4。
 > 仓库策略：单仓 monorepo，需求/设计/代码/配置同仓（决策 D10）。
 > 技术路线：C++17 算法内核 + pybind11 绑定（`inspect_core`），Python 只做配置、CLI、Agent 契约与 Open3D 可视化（决策 D8）。
 > 需求细化：`docs/requirements/00` 为冻结基线（15 项决策），`docs/requirements/01` 为工业级验收矩阵与实现差距分析。
@@ -19,8 +19,9 @@
 | T06 | 成像正向模型：辐射链、多频相位展开、真实表面求交、确定性噪声、高光拒点，低/中/高三档 fail-closed |
 | T07–T11 | Ribbon 工作台、四路相机预览（RGB/灰度/深度/点云）、标准 URDF 工业造型、运动学示教、3D 道具与零件导入、黑屏防护、审查整改（QA verdict=pass） |
 | T12 | 三类检测目标命令行可达（`--target-spec`）、外部轴配置接线（`robot.json.external_axes` → 链 + Scene）、工业级需求细化矩阵 |
+| T13 | 工件侧转台/导轨（`T_world_object` 变换链 + 显式 opt-in + Python 分片编排，工件轴不进运动链、Planner 零改动）；自研 CUDA kernel 实体（元素级判定、sm_89、三 kernel CPU/CUDA 逐字节对拍 9/9 通过、`--verify-cuda consistent=true`） |
 
-**分阶段项**（对应冻结决策，当前不做非缺陷）：工件侧承载外部轴（D1）、CUDA kernel 实体（D9）、RL 策略实体（D6）、轨迹动力学时间律（Q9）。判定依据与晋级条件见 `docs/requirements/01-工业级需求细化与差距分析.md` §4。
+**分阶段项**（对应冻结决策，当前不做非缺陷）：RL 策略实体（D6）、轨迹动力学时间律（Q9）。判定依据与晋级条件见 `docs/requirements/01-工业级需求细化与差距分析.md` §4。工件侧转台与 CUDA kernel 已于 T13 实现并验证。
 
 ## 2. 环境准备
 
@@ -30,7 +31,7 @@
 | 编译器 | VS2022 Community + BuildTools；MSVC 工具集 14.29.30133 / 14.44.35207 可用 |
 | CMake / Ninja | **无需系统安装**，由 pip wheel 提供（架构 §1.3 首选方案） |
 | Git | 任意现代版本（已验证 2.55.0） |
-| 可选 GPU | RTX 4070 Ti SUPER / CUDA 12.8；当前保留 `USE_CUDA` 调度开关，无 kernel 实体（D9，见需求细化 §4） |
+| 可选 GPU | RTX 4070 Ti SUPER / CUDA 12.8（sm_89）；`USE_CUDA=ON` 编译自研 kernel 实体（默认 OFF，CPU-only 交付）；三 kernel CPU/CUDA 逐字节对拍已通过 |
 
 > `cl.exe` 不在 PATH：CMake 通常能自动发现 MSVC；若报找不到编译器，先运行 `vcvars64.bat` 再构建。
 
@@ -62,11 +63,18 @@ python -m pip install cmake ninja scikit-build-core pybind11
 python -m pip install -e .
 ```
 
-CUDA 分支（当前只有条件分支/调度框架、无 kernel 实体，默认 OFF；D9 分阶段项）：
+CUDA 分支（自研元素级 kernel 实体，默认 OFF，CPU-only 交付；需 CUDA 12.8 + sm_89 或按 GPU 覆盖架构）：
 
 ```bash
-SKBUILD_CMAKE_ARGS="-DUSE_CUDA=ON" python -m pip install -e .
+# VS2022 生成器 + 显式 nvcc（本机同时装有 VS2026 Insider，CUDA 12.8 不支持，须指定 VS2022）
+SKBUILD_CMAKE_DEFINE='USE_CUDA=ON' \
+CMAKE_GENERATOR='Visual Studio 17 2022' \
+CMAKE_CUDA_COMPILER='C:/Program Files/NVIDIA GPU Computing Toolkit/CUDA/v12.8/bin/nvcc.exe' \
+python -m pip install -e . --no-build-isolation
+# 其他 GPU 可覆盖架构：追加 -DCMAKE_CUDA_ARCHITECTURES=75（默认 89）
 ```
+
+运行期：cuda=ON 版 `.pyd` 动态链接 `cudart64_12.dll`（不打包进 wheel），需 CUDA `bin` 目录在 DLL 搜索路径中；加载前用 `os.add_dll_directory(r"...\CUDA\v12.8\bin")` 注册。验证：`--backend cuda --verify-cuda` 应输出 `consistent: true`；`pytest tests/test_t13_cuda_parity.py -q` 在 ON 构建下 9/9 通过，CPU-only 下 6 例优雅跳过。
 
 若需单独补装可视化依赖：
 
@@ -264,12 +272,12 @@ python -c "import inspect_studio; print(inspect_studio.__version__)"
 
 ## 8. 已知限制
 
-- `inspect_core` 暴露 T02 数据模型/配置/后端契约、T03 传感器/覆盖/可见性、T04-1 碰撞与 T04-2b/2c 三层规划、T06 成像谓词；上层 T05–T12 的 CLI/报告/Agent 契约/Ribbon 工作台/运动学/场景/能力补齐随 Python 交付。
-- **工件侧承载外部轴**（转台载工件）当前不支持：`robot.json.external_axes` 中 `carried_object=true` 会在装配阶段抛 `CONFIG_INVALID`（不静默忽略）。仅支持轴载机械臂（D1 分阶段项，见 `docs/requirements/01` §4）。
-- **CUDA kernel 实体**、**RL 策略实体**、**轨迹速度/加速度时间律**均为已冻结的分阶段项（D9/D6/Q9），当前为空壳/占位——判定与晋级条件见 `docs/requirements/01` §4。
+- `inspect_core` 暴露 T02 数据模型/配置/后端契约、T03 传感器/覆盖/可见性、T04-1 碰撞与 T04-2b/2c 三层规划、T06 成像谓词、T13 工件轴变换 helper；上层 T05–T13 的 CLI/报告/Agent 契约/Ribbon 工作台/运动学/场景/能力补齐随 Python 交付。
+- **工件侧承载外部轴**（转台载工件）于 T13 实现：需在 `robot.json.external_axes` 提供 `mount_pose`（+可选 `object_mount`/`grid_step`/`grid_max`）显式 opt-in；无 mount 的 `carried_object=true` 仍抛 `CONFIG_INVALID`（不静默忽略）。工件轴不进运动链，采用 Python 分片编排（每轴角独立评估+规划后合并），Planner 与双运动学约定零改动。详见 `docs/design/07` 与 ADR-001。
+- **CUDA kernel 实体**于 T13 实现：三枚举元素级 kernel（自研、sm_89、动态 cudart），CPU/CUDA 逐字节对拍 9/9 通过、`--verify-cuda consistent=true`；默认 CPU-only 构建（cuda=OFF）。**RL 策略实体**、**轨迹速度/加速度时间律**仍为已冻结分阶段项（D6/Q9），判定与晋级条件见 `docs/requirements/01` §4。
 - 配置中的待确认参数仍未回填（`null` / `"TODO_CONFIRM"`）：CLI 不做静默兜底，而是把它们逐条列在报告的 `config.unresolved_fields` 里；内核当前实际消费的是各配置文件中**显式标注**的 `simulation_assumptions` 仿真假设块，报告用 `value_sources` 记录每个回退值的来源。实机迁移前必须用标定结果回填正式字段。
 - 可视化在无 GPU/无显示器环境下走 Open3D 离屏渲染；若离屏渲染不可用，会降级为 PLY 导出并把原因写进 `visualization.reason`（不假装成功）。交互式窗口仅在显式 `--visualize` 且未加 `--headless` 时尝试。
-- `USE_CUDA=ON` 只切换调度框架编译宏，不含任何 CUDA kernel 实体（P1）；无 GPU 时 `--verify-cuda` 优雅跳过。
+- `USE_CUDA=ON` 编译自研 CUDA kernel 实体（三枚举元素级判定）；CUDA 为 opt-in 加速后端，默认 CPU-only 构建完整正确，无 GPU/无 kernel 时 `--verify-cuda` 优雅跳过（不静默降级）。
 - 工件 STEP/IGES 三角化依赖 OCP/OCCT（黄灯），须遵守下方第三方许可声明。
 - 碰撞检测（T04-1）为自研 BVH + capsule-vs-triangle 近似，**不引入 hpp-fcl/OMPL**（D14）：`configs/robot.json` 的 `collision.link_radii_mm` 为 `TODO_CONFIRM` 待标定占位值；`querySwept` 的连通域检查是粗筛（两端点球扫掠为精确包络，连杆体中部依赖旋转矢高修正），长步长仍需规划器用 `precise` 档逐帧复验。
 

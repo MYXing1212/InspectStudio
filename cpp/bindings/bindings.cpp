@@ -23,6 +23,7 @@
 #include "inspect/TrackerVisibilityChecker.h"
 #include "inspect/Trajectory.h"
 #include "inspect/Types.h"
+#include "inspect/WorkpieceAxisTransform.h"
 
 #include <cstdint>
 #include <exception>
@@ -529,6 +530,25 @@ PYBIND11_MODULE(inspect_core, m) {
       // with CONFIG_INVALID (design 03 §6.1 item 2), so the flag has to be
       // settable from Python -- otherwise a test could not express the case.
       .def_readwrite("carried_object", &ExternalAxisSpec::carriedObject)
+      // Workpiece-side opt-in. Exposed as w-first Pose objects (the internal
+      // members stay Isometry3d); no new key enters KinematicChain::ToJson().
+      .def_property(
+          "mount_pose",
+          [](const ExternalAxisSpec& axis) {
+            return Pose::FromIsometry(axis.mountPose);
+          },
+          [](ExternalAxisSpec& axis, const Pose& pose) {
+            axis.mountPose = pose.ToIsometry();
+          })
+      .def_readwrite("has_mount_pose", &ExternalAxisSpec::hasMountPose)
+      .def_property(
+          "object_mount",
+          [](const ExternalAxisSpec& axis) {
+            return Pose::FromIsometry(axis.objectMount);
+          },
+          [](ExternalAxisSpec& axis, const Pose& pose) {
+            axis.objectMount = pose.ToIsometry();
+          })
       .def("validate", &ExternalAxisSpec::Validate);
 
   py::enum_<AxisKind>(m, "AxisKind")
@@ -1112,6 +1132,7 @@ PYBIND11_MODULE(inspect_core, m) {
       .def_readwrite("selected_pose_indices",
                      &CoverageReport::selectedPoseIndices)
       .def_readwrite("selected_poses", &CoverageReport::selectedPoses)
+      .def_readwrite("per_point_covered", &CoverageReport::perPointCovered)
       .def_readwrite("per_point_best_quality",
                      &CoverageReport::perPointBestQuality)
       .def_readwrite("per_point_best_sigma_mm",
@@ -1301,6 +1322,31 @@ PYBIND11_MODULE(inspect_core, m) {
       })
       .def("to_json",
            [](const KinematicChain& chain) { return chain.ToJson().dump(); });
+
+  // Workpiece-side rigid helpers (ADR-001). The arm chain and its frozen JSON
+  // keys stay exactly as they were.
+  m.def("carries_workpiece", &CarriesWorkpiece, py::arg("axis"));
+  // Eigen::Isometry3d has no pybind11 caster in this module; reuse the existing
+  // 4x4 matrix bridge so callers always see plain numpy arrays.
+  m.def("workpiece_object_transform",
+        [](const ExternalAxisSpecVec& axes, const DoubleVec& values) {
+          return PoseMatrix4(
+              Pose::FromIsometry(WorkpieceObjectTransform(axes, values)));
+        },
+        py::arg("axes"), py::arg("values"));
+  m.def("transform_scene_workpiece",
+        [](const Scene& scene, const Eigen::Matrix4d& matrix) {
+          return TransformSceneWorkpiece(
+              scene, PoseFromMatrix4(matrix).ToIsometry());
+        },
+        py::arg("scene"), py::arg("transform"));
+  m.def("transform_detection_targets",
+        [](const std::vector<DetectionTarget>& targets,
+           const Eigen::Matrix4d& matrix) {
+          return TransformDetectionTargets(
+              targets, PoseFromMatrix4(matrix).ToIsometry());
+        },
+        py::arg("targets"), py::arg("transform"));
 
   // =======================================================================
   // T04-1 collision kernel: dependency-free geometric primitives, the

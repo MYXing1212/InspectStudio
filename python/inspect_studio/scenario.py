@@ -70,6 +70,7 @@ __all__ = [
     "build_targets",
     "candidate_joint_angles",
     "probe_kernel_params",
+    "ObjectAxisMeta",
 ]
 
 #: Number of markers in the reference ball cage when the config is silent.
@@ -148,7 +149,69 @@ def build_fidelity_profile(
 # ---------------------------------------------------------------------------
 # Robot / kinematics
 # ---------------------------------------------------------------------------
-def _external_axes(config: LoadedConfig) -> List[core.ExternalAxisSpec]:
+@dataclass(frozen=True)
+class ObjectAxisMeta:
+    """Python-side grid metadata for one workpiece-carrying axis.
+
+    Grid parameters deliberately stay out of the frozen C++
+    ``ExternalAxisSpec`` wire shape; only the rigid mount information crosses
+    the boundary. ``kind`` is the lower-case config spelling, which is what the
+    grid generator compares.
+    """
+
+    index: int
+    id: str
+    kind: str
+    limit_min: float
+    limit_max: float
+    grid_step: float
+    grid_max: int
+
+
+def _carried_axis_error(field_path: str) -> ConfigError:
+    """The original T04-2c fail-loud error, kept byte-identical for no-mount axes."""
+    return ConfigError(
+        f"{field_path}.carried_object=true is not supported: workpiece-side "
+        "axes require transforming the target point set, which this build "
+        "does not implement (fail loud, never silently ignore)",
+        field=f"{field_path}.carried_object",
+        violations=[
+            {
+                "field": f"{field_path}.carried_object",
+                "message": "only axes carrying the manipulator are supported",
+            }
+        ],
+    )
+
+
+def _axis_pose(value: Any, field_path: str) -> core.Pose:
+    """Parses a w-first rigid pose, failing with the original carried-axis error."""
+    try:
+        if not isinstance(value, Mapping):
+            raise _carried_axis_error(field_path)
+        position = value.get("position_mm")
+        orientation = value.get("orientation_wxyz")
+        if not isinstance(position, (list, tuple)) or len(position) != 3:
+            raise _carried_axis_error(field_path)
+        if not isinstance(orientation, (list, tuple)) or len(orientation) != 4:
+            raise _carried_axis_error(field_path)
+        pos = np.asarray(position, dtype=float)
+        quat = np.asarray(orientation, dtype=float)
+        if not np.all(np.isfinite(pos)) or not np.all(np.isfinite(quat)):
+            raise _carried_axis_error(field_path)
+        pose = core.Pose()
+        pose.position = pos
+        pose.orientation = quat  # setter normalises; rejects a zero quaternion
+        return pose
+    except (TypeError, ValueError, core.InspectRuntimeError) as exc:
+        raise _carried_axis_error(field_path) from exc
+
+
+def _external_axes(
+    config: LoadedConfig,
+    *,
+    meta: Optional[List[ObjectAxisMeta]] = None,
+) -> List[core.ExternalAxisSpec]:
     """Builds :class:`ExternalAxisSpec` objects from ``robot.json``.
 
     The shipped configuration declares ``external_axes: []`` (D1: first release
@@ -159,10 +222,12 @@ def _external_axes(config: LoadedConfig) -> List[core.ExternalAxisSpec]:
     (``linear`` / ``rotational``), ``limit_min`` / ``limit_max`` (numbers),
     ``enabled`` (bool) and ``carried_object`` (bool).
 
-    An axis that carries the *workpiece* is rejected here, at assembly time,
-    with the same ``CONFIG_INVALID`` code the T04-2c planner would raise. Failing
-    early keeps the scene and the chain consistent and gives a precise field
-    path instead of a downstream error.
+    An axis that carries the *workpiece* is only admitted when it opts in with
+    a finite ``mount_pose``. Without one it is rejected here with the original
+    ``CONFIG_INVALID`` message and details, so the T04/T12 fail-loud contracts
+    stay byte-identical. A workpiece axis never enters the manipulator chain
+    (see :func:`build_kinematics`); its ``grid_step``/``grid_max`` are recorded
+    in ``meta`` for the Python-side分片编排.
     """
     raw = config.documents["robot"].get("external_axes") or []
     if not isinstance(raw, list) or not raw:
@@ -211,20 +276,57 @@ def _external_axes(config: LoadedConfig) -> List[core.ExternalAxisSpec]:
         axis.carried_object = bool(item.get("carried_object", False))
 
         if axis.carried_object:
-            # T04-2c only supports axes carrying the manipulator (design 03 §6.1).
-            raise ConfigError(
-                f"{field_path}.carried_object=true is not supported: workpiece-side "
-                "axes require transforming the target point set, which this build "
-                "does not implement (fail loud, never silently ignore)",
-                field=f"{field_path}.carried_object",
-                violations=[
-                    {
-                        "field": f"{field_path}.carried_object",
-                        "message": "only axes carrying the manipulator are supported",
-                    }
-                ],
-            )
+            # Explicit opt-in only. Missing / null / non-finite mount keeps the
+            # original fail-loud error verbatim.
+            axis.mount_pose = _axis_pose(item.get("mount_pose"), field_path)
+            axis.has_mount_pose = True
+            axis.object_mount = _axis_pose(
+                item["object_mount"], field_path
+            ) if item.get("object_mount") is not None else core.Pose()
+            step_raw = item.get("grid_step")
+            try:
+                step = float(step_raw)
+            except (TypeError, ValueError) as exc:
+                raise _carried_axis_error(field_path) from exc
+            if not math.isfinite(step) or step <= 0.0:
+                raise _carried_axis_error(field_path)
+            max_raw = item.get("grid_max", 64)
+            try:
+                grid_max = int(max_raw)
+            except (TypeError, ValueError) as exc:
+                raise _carried_axis_error(field_path) from exc
+            if grid_max < 1:
+                raise _carried_axis_error(field_path)
+            if meta is not None:
+                meta.append(
+                    ObjectAxisMeta(
+                        index=len(axes),
+                        id=axis_id,
+                        kind="rotational" if kind == core.AxisKind.ROTATIONAL else "linear",
+                        limit_min=axis.limit_min,
+                        limit_max=axis.limit_max,
+                        grid_step=step,
+                        grid_max=grid_max,
+                    )
+                )
         axes.append(axis)
+
+    carrying = [axis for axis in axes if axis.carried_object and axis.has_mount_pose]
+    if carrying and any(
+        axis.enabled and not axis.carried_object for axis in axes
+    ):
+        raise ConfigError(
+            "robot.external_axes mixes workpiece-side and manipulator-side "
+            "enabled axes; this build supports only one carriage kind",
+            field="robot.external_axes",
+            violations=[
+                {
+                    "field": "robot.external_axes",
+                    "reason": "mixed_carriage",
+                    "message": "mixed workpiece-side and manipulator-side axes",
+                }
+            ],
+        )
     return axes
 
 
@@ -259,6 +361,11 @@ def build_kinematics(config: LoadedConfig) -> core.KinematicChain:
             ],
         )
     for axis in _external_axes(config):
+        # A workpiece-side axis moves the target geometry, not the sensor. It
+        # must never enter chain_, otherwise Planner would apply the opposite
+        # kinematics convention (and reject carriedObject outright).
+        if axis.carried_object:
+            continue
         chain.add_external_axis(axis)
     return chain
 
@@ -705,6 +812,7 @@ class Scenario:
     candidate_poses: List[core.Pose]
     dataset: Dict[str, Any] = field(default_factory=dict)
     value_sources: Dict[str, Dict[str, Any]] = field(default_factory=dict)
+    object_axis_meta: List[ObjectAxisMeta] = field(default_factory=list)
     _sensor_instance: Any = field(default=None, repr=False, compare=False)
 
     def sensor_model(self) -> Any:
@@ -839,10 +947,11 @@ def build_scenario(
     scene.obstacles = obstacles
     scene.ball_cage_markers = markers
     scene.active_fidelity = resolved_profile
-    # Keep the scene's axis list in lockstep with the kinematics chain: the
-    # planner consumes both, and a divergence would let visibility/collision
-    # see a different workcell from the one IK solved against.
-    scene.axes = _external_axes(config)
+    # The scene keeps every configured axis (including workpiece-side ones) as
+    # provenance and as input to the rigid transform helper. The arm chain is
+    # built separately and excludes workpiece axes.
+    object_axis_meta: List[ObjectAxisMeta] = []
+    scene.axes = _external_axes(config, meta=object_axis_meta)
 
     targets, target_datasets = build_targets(config, target_spec_path)
 
@@ -907,6 +1016,7 @@ def build_scenario(
         candidate_poses=candidate_poses,
         dataset=dataset,
         value_sources=value_sources,
+        object_axis_meta=object_axis_meta,
     )
     return scenario
 
@@ -927,6 +1037,9 @@ def probe_kernel_params(config: LoadedConfig) -> core.KernelParams:
     params = core.KernelParams()
     params.points = [[0.0, 0.0, 0.0], [10.0, 0.0, 0.0]]
     params.normals = [[0.0, 0.0, 1.0], [0.0, 0.0, 1.0]]
-    params.primary = [0.0, 0.0, 1.0]
+    # IsConsistent() requires primary.size() == points.size(); an extra sample
+    # made --verify-cuda skip forever even after a kernel was registered.
+    params.primary = [0.1, 0.9]
+    params.thresholds = [0.6]
     params.seed = config.seed()
     return params

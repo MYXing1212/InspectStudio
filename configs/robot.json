@@ -138,7 +138,11 @@
       "limit_max": null,
       "limit_unit": "TODO_CONFIRM",
       "enabled": false,
-      "carried_object": "TODO_CONFIRM"
+      "carried_object": "TODO_CONFIRM",
+      "mount_pose": "工件侧轴可选 opt-in：世界系枢轴位姿 {position_mm:[x,y,z], orientation_wxyz:[w,x,y,z]}；carried_object=true 时必填且必须有限",
+      "object_mount": "可选：零轴值时的工件位姿，格式同 mount_pose；省略即世界系恒等",
+      "grid_step": "工件侧分片步长：rotational 为 rad，linear 为 mm；carried_object=true 时必填且为正",
+      "grid_max": "工件侧每轴最多分片点数（闭区间），默认 64"
     }
   }
 }

@@ -16,6 +16,11 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 option(USE_CUDA "Enable the optional CUDA acceleration backend (kernels arrive in later tasks)" OFF)
 message(STATUS "[inspect_core] USE_CUDA=${USE_CUDA}")
 
+# Must be set before pybind11_add_module() creates the target, otherwise the
+# generated CUDA target has no CUDA_ARCHITECTURES and the ON build fails.
+# CACHE without FORCE lets other GPUs override with -DCMAKE_CUDA_ARCHITECTURES=75.
+set(CMAKE_CUDA_ARCHITECTURES "89" CACHE STRING "Target GPU architecture")
+
 # --- Dependencies ------------------------------------------------------------
 # Python headers and pybind11 come from pip wheels. Eigen 3.4.0 and
 # nlohmann/json 3.11.3 are vendored under third_party/ so the build is fully
@@ -45,7 +50,8 @@ pybind11_add_module(inspect_core
         cpp/src/KinematicChain.cpp
         cpp/src/GeometryPrimitives.cpp
         cpp/src/CollisionChecker.cpp
-        cpp/src/Planner.cpp)
+        cpp/src/Planner.cpp
+        cpp/src/WorkpieceAxisTransform.cpp)
 
 target_include_directories(inspect_core PRIVATE
         "${INSPECT_INCLUDE_DIR}"
@@ -56,6 +62,10 @@ target_include_directories(inspect_core PRIVATE
 # for the closed-source-commercial rule (开发规则 §2, 许可证审查记录 §1).
 target_compile_definitions(inspect_core PRIVATE
         EIGEN_MPL2_ONLY
+        # MSVC 14.44 (VS2022 17.14) asserts on std::aligned_storage with
+        # extended alignment unless this compatibility macro is defined.
+        # Harmless on older MSVC and on the default CPU-only toolchain.
+        _ENABLE_EXTENDED_ALIGNED_STORAGE
         INSPECT_CORE_VERSION_MAJOR=${PROJECT_VERSION_MAJOR}
         INSPECT_CORE_VERSION_MINOR=${PROJECT_VERSION_MINOR}
         INSPECT_CORE_VERSION_PATCH=${PROJECT_VERSION_PATCH}
@@ -63,9 +73,14 @@ target_compile_definitions(inspect_core PRIVATE
 
 # nlohmann/json's single header can exceed the default MSVC object-file limit.
 if(MSVC)
-    # /utf-8 keeps Chinese doc comments and third-party headers warning-free;
-    # /bigobj accommodates nlohmann/json's large template instantiations.
-    target_compile_options(inspect_core PRIVATE /utf-8 /bigobj)
+    # /utf-8 keeps Chinese doc comments warning-free; /bigobj accommodates
+    # nlohmann/json. CUDA path must wrap them with -Xcompiler, otherwise nvcc
+    # treats them as input files (MSB3721 "A single input file is required").
+    target_compile_options(inspect_core PRIVATE
+            $<$<COMPILE_LANGUAGE:CXX>:/utf-8>
+            $<$<COMPILE_LANGUAGE:CXX>:/bigobj>
+            $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/utf-8>
+            $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/bigobj>)
 endif()
 
 # --- CUDA switch -------------------------------------------------------------
@@ -74,8 +89,14 @@ if(USE_CUDA)
     check_language(CUDA)
     if(CMAKE_CUDA_COMPILER)
         enable_language(CUDA)
+        find_package(CUDAToolkit REQUIRED)
+        target_sources(inspect_core PRIVATE
+                cpp/cuda/KernelBridge.cu)
+        # Dynamic cudart only: static would bundle proprietary binaries into
+        # the wheel, which the licence ledger forbids.
+        target_link_libraries(inspect_core PRIVATE CUDA::cudart)
         target_compile_definitions(inspect_core PRIVATE INSPECT_USE_CUDA=1)
-        message(STATUS "[inspect_core] CUDA compiler found: ${CMAKE_CUDA_COMPILER}; scheduling branch enabled (no kernels in T02).")
+        message(STATUS "[inspect_core] CUDA compiler found: ${CMAKE_CUDA_COMPILER}; sm_89 kernel compiled in.")
     else()
         target_compile_definitions(inspect_core PRIVATE INSPECT_USE_CUDA=0)
         message(WARNING "[inspect_core] USE_CUDA=ON but no CUDA compiler was found; falling back to the CPU-only branch.")
