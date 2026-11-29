@@ -96,8 +96,8 @@ def test_dispose_stops_playback_and_queued_tick_chain_is_inert():
     ws._playing = True
     ws.state.playback_speed = 1.0
 
-    # Pre-dispose: a tick applies a station step and re-queues itself.
-    ws._apply = lambda action: None  # keep the test focused on scheduling
+    # Pre-dispose: a tick advances a station and re-queues itself.
+    ws._playback_step = lambda: None  # keep the test focused on scheduling
     ws._schedule_tick()
     assert tick_dpg.queued, "a live tick must re-queue itself"
     first_frame, first_cb = tick_dpg.queued[-1]
@@ -109,6 +109,30 @@ def test_dispose_stops_playback_and_queued_tick_chain_is_inert():
     before = len(tick_dpg.queued)
     first_cb()
     assert len(tick_dpg.queued) == before, "disposed tick must not re-queue"
+
+
+def test_playback_step_never_renders_3d_scene():
+    """A playback tick must not drive the Open3D GPU scene.
+
+    DPG 2.x flushes queued frame callbacks during viewport teardown. If a tick
+    called ``render_scene`` there, Open3D's Filament/Vulkan backend would abort
+    the process with ``getState: ... This thread has not been adopted``.
+    """
+    ws = _workspace()
+    calls = {"render": 0, "preview": 0}
+
+    def fake_render():
+        calls["render"] += 1
+        return np.zeros((2, 2, 3), dtype=np.uint8)
+
+    def fake_preview():
+        calls["preview"] += 1
+
+    ws.render_scene = fake_render
+    ws.refresh_previews = fake_preview
+    ws._playback_step()
+    assert calls["render"] == 0, "playback must not touch the 3D GPU scene"
+    assert calls["preview"] == 1, "playback must still repaint previews"
 
 
 def test_run_studio_disposes_before_destroy_context(monkeypatch):

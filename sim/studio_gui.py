@@ -767,22 +767,39 @@ class _StudioWorkspace:
         if self._playing:
             self._schedule_tick()
 
+    def _playback_step(self) -> None:
+        """Advance one station during playback without touching the 3D GPU scene.
+
+        ``set_frame_callback`` callbacks cannot be cancelled in DearPyGui 2.x:
+        on viewport teardown DPG flushes any queued tick itself, and a queued
+        tick that calls :meth:`render_scene` drives Open3D's Filament/Vulkan
+        backend while it is being destroyed. That raises a native C++
+        precondition (``getState: ... This thread has not been adopted``) and
+        aborts the process before Python can intercept it.
+
+        Playback therefore only advances the station index and repaints the
+        CPU-rendered preview windows; the 3D scene is refreshed on explicit
+        user actions (parameter change, replan, camera drag), which cannot run
+        during teardown. This keeps playback functional and teardown clean.
+        """
+        studio_state.apply_action(self.state, {"kind": "station", "value": 1})
+        self.refresh_previews()
+        self._refresh_labels()
+
     def _schedule_tick(self) -> None:
         if not self._playing:
             return
-        self._apply({"kind": "station", "value": 1})
+        self._playback_step()
         frame = self.dpg.get_frame_count() + max(4, int(24 / self.state.playback_speed))
         self.dpg.set_frame_callback(frame, lambda: self._schedule_tick())
 
     def dispose(self) -> None:
         """Stop playback before the DPG context is destroyed.
 
-        ``set_frame_callback`` queues callbacks that DearPyGui may still fire
-        while tearing down the viewport. If one of those runs after
-        ``destroy_context`` it touches an unadopted thread and raises a C++
-        precondition (``getState: ... This thread has not been adopted``).
-        Clearing the flag makes ``_schedule_tick`` a no-op so a pending tick
-        chain cannot touch the context during teardown.
+        Clearing the flag makes any ``_schedule_tick`` that DPG flushes during
+        teardown a no-op. Playback itself never touches the 3D GPU scene (see
+        :meth:`_playback_step`), so a flushed tick cannot hit the Open3D
+        backend either.
         """
         self._playing = False
 
