@@ -52,6 +52,11 @@ _CENTER = np.array([250.0, -150.0, 350.0])
 #: Extensions accepted by the workpiece import dialog.
 _PART_EXTENSIONS = (".stl", ".obj", ".ply", ".step", ".stp", ".iges", ".igs")
 _NEAR_MM, _FAR_MM = 10.0, 20000.0
+#: |pitch| (radians) at which the camera switches from a world-Z up to a
+#: world-Y up. Filament's lookAt basis becomes ill-conditioned when the view
+#: direction approaches the fixed world-Z up; past this angle the view's Z
+#: component is large enough that world-Y is always the safer reference.
+_UP_SWITCH_PITCH = 1.0
 
 #: Ordered CJK font fallback chain.  DearPyGui's default font has no Chinese
 #: glyphs; without an explicit font the whole ribbon renders as tofu boxes.
@@ -786,8 +791,8 @@ class _StudioWorkspace:
 
         A stable signature lets ``render_scene`` skip the expensive
         ``_build_layers`` / ``build_link_meshes`` work on frames where nothing
-        changed (e.g. a pure camera drag).  The black-frame rebuild path clears
-        the cached signature so a fresh renderer always gets fresh geometry.
+        changed (e.g. a pure camera drag). The renderer and its scene live for
+        the whole GUI session; a black frame never touches the cache.
         """
         layers = frozenset(
             name for name, enabled in self.state.layers.items() if enabled
@@ -822,8 +827,8 @@ class _StudioWorkspace:
 
         Geometry is rebuilt only when the scene signature changes, so a
         100-frame camera drag does not re-tessellate the whole workcell every
-        frame.  Clearing ``_scene_signature_cache`` (done by the black-frame
-        rebuild path) always forces a fresh rebuild since a tuple != None.
+        frame.  Clearing ``_scene_signature_cache`` (e.g. after a replan)
+        forces a fresh rebuild since a tuple != None.
         """
         signature = self._scene_signature()
         if signature == getattr(self, "_scene_signature_cache", None):
@@ -919,15 +924,34 @@ class _StudioWorkspace:
         return np.array([280.0, -180.0, 100.0])
 
     def _set_scene_camera(self) -> None:
-        eye = self._center + self._distance * np.array(
+        """Aim the offscreen camera without letting ``up`` align with the view.
+
+        Drag and presets allow |pitch| up to ~1.4 rad. With a fixed world-Z up
+        the eye-to-centre direction approaches that axis near either pole, the
+        lookAt basis degenerates and Filament emits an all-black frame. Switch
+        to a world-Y up past ``_UP_SWITCH_PITCH``: there the view's Z component
+        dominates, so Y stays far from the view at every yaw. A hard switch is
+        deliberate -- a linear Z->Y blend passes *through* the view direction
+        for some yaw/pitch and is worse than either endpoint. This covers every
+        caller (drag, preset and programmatic set_view), unlike clamping drag.
+        """
+        pitch = float(self._pitch)
+        direction = np.array(
             [
-                math.cos(self._yaw) * math.cos(self._pitch),
-                math.sin(self._yaw) * math.cos(self._pitch),
-                math.sin(self._pitch),
-            ]
+                math.cos(self._yaw) * math.cos(pitch),
+                math.sin(self._yaw) * math.cos(pitch),
+                math.sin(pitch),
+            ],
+            dtype=float,
+        )
+        eye = self._center + self._distance * direction
+        up = (
+            [0.0, 1.0, 0.0]
+            if abs(pitch) > _UP_SWITCH_PITCH
+            else [0.0, 0.0, 1.0]
         )
         self.renderer.setup_camera(
-            50.0, self._center, eye, [0.0, 0.0, 1.0], 1.0, 20000.0
+            50.0, self._center, eye, up, 1.0, 20000.0
         )
 
     @staticmethod
@@ -939,40 +963,40 @@ class _StudioWorkspace:
         return float(np.mean(array[:, :, :3])) < 1.5
 
     def _safe_render(self) -> np.ndarray:
-        """Renders, detects a black frame and rebuilds the renderer once.
+        """Render the current scene. The renderer is never replaced at runtime.
 
-        The offscreen Filament context can be left in a bad state after a GPU
-        hiccup; previously that produced a permanently black 3D canvas with no
-        exception.  A one-shot rebuild plus a last-good-frame fallback keeps
-        the viewer usable without ever raising into the DPG render loop.
+        The offscreen renderer is created once in :meth:`__init__` and lives
+        for the whole GUI session. Machine-level reproduction showed that
+        *any* runtime destruction of an Open3D 0.20.0 OffscreenRenderer aborts
+        this process with a Filament ``destroy`` precondition failure --
+        even when the old scene is cleared first (the material merely changes
+        from unlitBackground to defaultLit). So there is deliberately no
+        rebuild path at all, not even on an exception.
+
+        A black frame is a legitimate result (empty view, extreme pitch,
+        transient GPU state): prefer the last-good frame when one exists to
+        avoid flicker, otherwise return the frame as-is. A render exception
+        falls back the same way, with an all-black array as the last resort.
+        ``_renderer_rebuilds`` stays at 0 for diagnostic visibility.
         """
         try:
-            rgb = np.asarray(self.renderer.render_to_image())[:, :, :3].copy()
-        except Exception:  # pragma: no cover - renderer failure is environmental
-            rgb = None
+            raw = self.renderer.render_to_image()
+        except Exception:  # pragma: no cover - environmental renderer failure
+            raw = None
+        rgb: Optional[np.ndarray] = None
+        if raw is not None:
+            try:
+                array = np.asarray(raw)
+                rgb = array[:, :, :3].copy() if array.ndim >= 3 else None
+            except Exception:  # pragma: no cover - malformed renderer output
+                rgb = None
         if rgb is not None and not self._blank_frame(rgb):
             self._last_good_scene = rgb
             return rgb
-        try:
-            self.renderer = self.rendering.OffscreenRenderer(_SCENE_W, _SCENE_H)
-            self.scene = self.renderer.scene
-            # QA-A4: count the rebuild itself, not only a successful retry.
-            # A rebuild that still renders black is still a rebuild and must
-            # be visible to diagnostics/telemetry.
-            self._renderer_rebuilds += 1
-            # A new renderer owns a new, empty scene: drop the geometry cache
-            # and rebuild unconditionally so we never paint stale geometry.
-            self._scene_signature_cache = None
-            self._populate_scene()
-            self._set_scene_camera()
-            retry = np.asarray(self.renderer.render_to_image())[:, :, :3].copy()
-            if not self._blank_frame(retry):
-                self._last_good_scene = retry
-                return retry
-        except Exception:  # pragma: no cover - second failure keeps cached frame
-            pass
         if self._last_good_scene is not None:
             return self._last_good_scene
+        if rgb is not None:
+            return rgb  # a black frame is a legitimate render result
         return np.zeros((_SCENE_H, _SCENE_W, 3), dtype=np.uint8)
 
     def render_scene(self) -> np.ndarray:

@@ -128,22 +128,143 @@ def _render_workspace(frames):
     return ws
 
 
-def test_safe_render_rebuilds_after_a_black_frame():
+def test_safe_render_does_not_rebuild_after_a_black_frame():
+    """A black frame is a valid render result, never a reason to rebuild.
+
+    Rebuilding the offscreen renderer mid-session used to free a Filament
+    scene whose Renderable still held the unlitBackground MaterialInstance,
+    aborting the process. The renderer must live for the whole GUI session.
+    """
     black = np.zeros((2, 2, 3), np.uint8)
-    good = np.full((2, 2, 3), 80, np.uint8)
-    ws = _render_workspace([black, good])
+    ws = _render_workspace([black])
+    first_renderer = ws.renderer
     rgb = ws._safe_render()
-    assert not ws._blank_frame(rgb)
-    assert ws._renderer_rebuilds == 1
-    assert np.array_equal(ws._last_good_scene, good)
+    assert ws._blank_frame(rgb)
+    assert ws._renderer_rebuilds == 0
+    assert ws.renderer is first_renderer, "a black frame must not replace the renderer"
+    assert ws._last_good_scene is None
 
 
 def test_safe_render_falls_back_to_last_good_frame():
     black = np.zeros((2, 2, 3), np.uint8)
     good = np.full((2, 2, 3), 70, np.uint8)
-    ws = _render_workspace([black, black])
+    ws = _render_workspace([black])
     ws._last_good_scene = good
+    first_renderer = ws.renderer
     assert np.array_equal(ws._safe_render(), good)
+    assert ws._renderer_rebuilds == 0
+    assert ws.renderer is first_renderer
+
+
+def test_studio_rotation_never_rebuilds_renderer():
+    """40 rotating black frames across both poles must never rebuild Filament.
+
+    This is the field-crash path: drag -> dirty -> render_scene -> black frame
+    used to construct a second OffscreenRenderer whose teardown aborted the
+    process. It also pins the camera-up fix: view and up must stay non-collinear
+    at every reachable pitch.
+    """
+    black = np.zeros((2, 2, 3), np.uint8)
+
+    class _RotatingRenderer:
+        def __init__(self):
+            self.scene = _FakeScene()
+            self.cameras = []
+
+        def setup_camera(self, *_args):
+            self.cameras.append(tuple(_args))
+
+        def render_to_image(self):
+            return black
+
+    created = {"n": 0}
+
+    def factory(_w, _h):
+        created["n"] += 1
+        return _RotatingRenderer()
+
+    ws = object.__new__(studio_gui._StudioWorkspace)
+    ws.rendering = types.SimpleNamespace(OffscreenRenderer=factory)
+    ws.renderer = factory(960, 600)
+    ws.scene = ws.renderer.scene
+    ws._populate_scene = lambda: None
+    ws._last_good_scene = None
+    ws._renderer_rebuilds = 0
+    ws._scene_signature_cache = None
+    ws._yaw, ws._pitch = -0.85, -1.4
+    ws._center = np.zeros(3)
+    ws._distance = 1650.0
+    first_renderer = ws.renderer
+
+    for frame in range(40):
+        ws._yaw += 0.05
+        ws._pitch = -1.4 + frame * (2.8 / 39.0)
+        ws._set_scene_camera()  # real implementation: no instance override
+        result = ws._safe_render()
+        assert isinstance(result, np.ndarray)
+        assert result.shape == (2, 2, 3)
+        assert ws._renderer_rebuilds == 0, f"rebuild on rotating frame {frame}"
+        assert ws.renderer is first_renderer
+
+    assert created["n"] == 1, "exactly one renderer for the whole session"
+    cameras = ws.renderer.cameras
+    assert len(cameras) == 40
+    for _fov, center, eye, up, *_rest in cameras:
+        view = np.asarray(eye, dtype=float) - np.asarray(center, dtype=float)
+        view /= np.linalg.norm(view)
+        upv = np.asarray(up, dtype=float)
+        assert abs(float(upv @ upv) - 1.0) < 1e-6, "up must stay a unit vector"
+        # A fixed world-Z up reaches |dot| = sin(1.4) = 0.985 at the poles;
+        # switching to world-Y keeps this below 0.9 for every reachable angle.
+        assert abs(float(view @ upv)) < 0.9, "up must not align with view"
+
+
+def test_render_exception_falls_back_to_last_good_without_rebuilding():
+    """A render_to_image exception must never replace the renderer.
+
+    The lead's minimal reproduction showed that even clear_geometry + del +
+    gc.collect before building a replacement still aborts in Filament. So the
+    exception path is last-good fallback only, with an all-black array as the
+    last resort -- no rebuild, no scene clearing, no collection.
+    """
+    good = np.full((2, 2, 3), 90, np.uint8)
+
+    class _FailingScene(_FakeScene):
+        def clear_geometry(self):
+            pytest.fail("an exception fallback must not clear the live scene")
+
+    class _FailingRenderer:
+        def __init__(self):
+            self.scene = _FailingScene()
+
+        def render_to_image(self):
+            raise RuntimeError("GPU lost")
+
+    ws = object.__new__(studio_gui._StudioWorkspace)
+    first_renderer = _FailingRenderer()
+    ws.renderer = first_renderer
+    ws.scene = first_renderer.scene
+    ws.rendering = types.SimpleNamespace(
+        OffscreenRenderer=lambda _w, _h: pytest.fail(
+            "a render exception must never construct a second OffscreenRenderer"
+        )
+    )
+    ws._scene_signature_cache = None
+    ws._last_good_scene = good
+    ws._renderer_rebuilds = 0
+
+    # With a cached frame: return it, renderer and scene untouched.
+    assert np.array_equal(ws._safe_render(), good)
+    assert ws.renderer is first_renderer
+    assert ws._renderer_rebuilds == 0
+
+    # Without one: all-black result at the canvas size, still no rebuild.
+    ws._last_good_scene = None
+    result = ws._safe_render()
+    assert result.shape == (studio_gui._SCENE_H, studio_gui._SCENE_W, 3)
+    assert ws._blank_frame(result)
+    assert ws.renderer is first_renderer
+    assert ws._renderer_rebuilds == 0
 
 
 # ---------------------------------------------------------------------------

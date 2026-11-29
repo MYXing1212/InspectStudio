@@ -474,7 +474,7 @@ def test_blank_frame_threshold_boundary():
     assert not blank(np.full((4, 4, 3), 1.6))
 
 
-def test_safe_render_counts_rebuild_even_when_retry_is_still_black():
+def test_safe_render_black_frame_never_counts_a_rebuild():
     class _BlackRenderer:
         def __init__(self):
             self.scene = _RecordingScene()
@@ -484,8 +484,12 @@ def test_safe_render_counts_rebuild_even_when_retry_is_still_black():
 
     ws = object.__new__(studio_gui._StudioWorkspace)
     ws.renderer = _BlackRenderer()
+    # pytest.fail derives from BaseException, so it cannot be swallowed by the
+    # renderer-exception handler: any rebuild attempt fails this test loudly.
     ws.rendering = types.SimpleNamespace(
-        OffscreenRenderer=lambda _w, _h: _BlackRenderer()
+        OffscreenRenderer=lambda _w, _h: pytest.fail(
+            "a black frame must never construct a second OffscreenRenderer"
+        )
     )
     ws.scene = ws.renderer.scene
     ws._populate_scene = lambda: None
@@ -493,8 +497,10 @@ def test_safe_render_counts_rebuild_even_when_retry_is_still_black():
     ws._scene_signature_cache = None
     ws._last_good_scene = None
     ws._renderer_rebuilds = 0
+    first_renderer = ws.renderer
     result = ws._safe_render()
-    assert ws._renderer_rebuilds == 1
+    assert ws._renderer_rebuilds == 0
+    assert ws.renderer is first_renderer
     assert ws._blank_frame(result)
 
 
