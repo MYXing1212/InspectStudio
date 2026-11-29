@@ -1,0 +1,464 @@
+"""Camera-image products for the Studio sensor previews.
+
+The images in this module are deterministic simulation products, not vendor
+camera footage.  They share the millimetre world and camera poses used by the
+planner so that a marker drawn at ``(u, v)`` really is the projection of that
+marker's 3D position.  Rendering itself is done by Open3D in ``studio_gui``;
+this module owns everything that can be tested without a display: intrinsics,
+stereo detection/matching, lens artefacts and view-mode conversion.
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass, field
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+
+import numpy as np
+
+from sim import sensor_views
+
+__all__ = [
+    "VIEW_MODES",
+    "ViewFrame",
+    "camera_intrinsics",
+    "project_with_distortion",
+    "lens_effects",
+    "stereo_detections",
+    "overlay_detections",
+    "depth_colormap",
+    "depth_to_points",
+    "depth_image_from_points",
+    "depth_from_geometry",
+    "apply_view_mode",
+]
+
+VIEW_MODES: Tuple[str, ...] = ("rgb", "gray", "depth", "pointcloud")
+
+_DEPTH_STOPS: Tuple[Tuple[float, Tuple[int, int, int]], ...] = (
+    (0.00, (18, 44, 126)),
+    (0.25, (28, 168, 214)),
+    (0.50, (74, 214, 122)),
+    (0.75, (250, 208, 64)),
+    (1.00, (236, 72, 58)),
+)
+
+
+@dataclass
+class ViewFrame:
+    """One rendered camera frame plus the depth buffer it came from."""
+
+    rgb: np.ndarray
+    pose: Mapping[str, Any] = field(default_factory=dict)
+    fov_deg: float = 60.0
+    depth_mm: Optional[np.ndarray] = None
+    label: str = ""
+
+    @property
+    def shape(self) -> Tuple[int, int]:
+        return tuple(int(v) for v in self.rgb.shape[:2])  # type: ignore[return-value]
+
+
+def camera_intrinsics(fov_deg: float, width: int, height: int) -> Tuple[float, float, float, float]:
+    """Returns ``(fx, fy, cx, cy)`` for square pixels and a vertical FOV."""
+    fy = 0.5 * float(height) / math.tan(math.radians(float(fov_deg)) * 0.5)
+    return fy, fy, 0.5 * float(width), 0.5 * float(height)
+
+
+def project_with_distortion(
+    points: Sequence[Sequence[float]],
+    pose: Mapping[str, Any],
+    fov_deg: float,
+    width: int,
+    height: int,
+    k1: float = 0.0,
+    k2: float = 0.0,
+    p1: float = 0.0,
+    p2: float = 0.0,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Brown-Conrarty radial/tangential projection of world points.
+
+    The camera looks along local ``-Z``.  ``depth <= 0`` means "behind the
+    camera"; callers must filter before drawing, exactly as with
+    :func:`sensor_views.project_points`.
+    """
+    pts = np.asarray(points, dtype=float).reshape(-1, 3)
+    if len(pts) == 0:
+        empty = np.zeros(0)
+        return empty, empty, empty
+    origin = np.asarray(pose.get("position_mm", [0.0, 0.0, 0.0]), dtype=float).reshape(3)
+    rotation = sensor_views.quaternion_to_matrix(
+        pose.get("quaternion_wxyz", [1.0, 0.0, 0.0, 0.0])
+    )
+    camera = (pts - origin) @ rotation
+    depth = -camera[:, 2]
+    safe = np.where(np.abs(depth) > 1e-9, depth, 1e-9)
+    x = camera[:, 0] / safe
+    y = camera[:, 1] / safe
+    r2 = x * x + y * y
+    radial = 1.0 + float(k1) * r2 + float(k2) * r2 * r2
+    xd = x * radial + 2.0 * float(p1) * x * y + float(p2) * (r2 + 2.0 * x * x)
+    yd = y * radial + float(p1) * (r2 + 2.0 * y * y) + 2.0 * float(p2) * x * y
+    fx, fy, cx, cy = camera_intrinsics(fov_deg, width, height)
+    return cx + fx * xd, cy - fy * yd, depth
+
+
+def lens_effects(rgb: np.ndarray, seed: int) -> np.ndarray:
+    """Adds deterministic vignetting and sensor noise to a rendered frame."""
+    image = np.asarray(rgb, dtype=np.uint8)
+    height, width = image.shape[:2]
+    yy, xx = np.mgrid[0:height, 0:width].astype(np.float32)
+    nx = (xx / max(1, width - 1) - 0.5) * 2.0
+    ny = (yy / max(1, height - 1) - 0.5) * 2.0
+    radius2 = nx * nx + ny * ny
+    vignette = np.clip(1.0 - 0.28 * radius2, 0.55, 1.0)[:, :, None]
+    rng = np.random.default_rng(int(seed) & 0xFFFFFFFF)
+    noise = rng.normal(0.0, 2.0, size=(height, width, 1)).astype(np.float32)
+    shaded = image.astype(np.float32) * vignette + noise
+    return np.clip(shaded, 0.0, 255.0).astype(np.uint8)
+
+
+def _visible_set(visible_ids: Optional[Sequence[str]], ids: Sequence[str]) -> set:
+    if visible_ids is None:
+        return set(str(value) for value in ids)
+    return set(str(value) for value in visible_ids)
+
+
+def stereo_detections(
+    cameras: Sequence[Mapping[str, Any]],
+    markers: Mapping[str, Any],
+    visible_ids: Optional[Sequence[str]] = None,
+    width: int = 640,
+    height: int = 400,
+    margin_px: int = 14,
+) -> Dict[str, Any]:
+    """Detects ball markers in both cameras and pairs them by marker ID.
+
+    Detection truth comes from the planner's visibility result and the camera
+    projection.  A marker that is visible in the world but outside one camera's
+    FOV is reported as ``left_only`` / ``right_only`` instead of being silently
+    declared a match.
+    """
+    ids = [str(value) for value in (markers.get("ids") or [])]
+    positions = list(markers.get("positions") or [])
+    diameter = float(markers.get("diameter_mm") or 8.0)
+    visible = _visible_set(visible_ids, ids)
+    sides: Dict[str, List[Dict[str, Any]]] = {"left": [], "right": []}
+    for side, camera in zip(("left", "right"), list(cameras)[:2]):
+        if not ids or not positions:
+            continue
+        fov = float(camera.get("fov_deg") or 60.0)
+        u, v, depth = project_with_distortion(
+            positions, camera, fov, width, height,
+            float(camera.get("k1", 0.0)), float(camera.get("k2", 0.0)),
+            float(camera.get("p1", 0.0)), float(camera.get("p2", 0.0)),
+        )
+        _fx, fy, _cx, _cy = camera_intrinsics(fov, width, height)
+        for index, marker_id in enumerate(ids):
+            if marker_id not in visible or depth[index] <= 1.0:
+                continue
+            x, y = float(u[index]), float(v[index])
+            if not (margin_px <= x < width - margin_px and margin_px <= y < height - margin_px):
+                continue
+            sides[side].append(
+                {
+                    "id": marker_id,
+                    "index": index,
+                    "u": x,
+                    "v": y,
+                    "diameter_px": max(4.0, fy * diameter / max(1.0, depth[index])),
+                    "depth_mm": float(depth[index]),
+                }
+            )
+    left_ids = [item["id"] for item in sides["left"]]
+    right_ids = [item["id"] for item in sides["right"]]
+    matched = [marker_id for marker_id in left_ids if marker_id in set(right_ids)]
+    return {
+        "left": sides["left"],
+        "right": sides["right"],
+        "matched": matched,
+        "left_only": [value for value in left_ids if value not in set(matched)],
+        "right_only": [value for value in right_ids if value not in set(matched)],
+        "visible_ids": sorted(visible),
+    }
+
+
+def _font(size: int):
+    try:
+        from PIL import ImageFont
+
+        for candidate in ("C:/Windows/Fonts/consola.ttf", "C:/Windows/Fonts/msyh.ttc"):
+            try:
+                return ImageFont.truetype(candidate, size)
+            except OSError:
+                continue
+        return ImageFont.load_default()
+    except ImportError:  # pragma: no cover - Pillow is a declared dependency
+        return None
+
+
+def overlay_detections(
+    image: np.ndarray,
+    detections: Sequence[Mapping[str, Any]],
+    matched: Sequence[str],
+    side: str,
+    total_markers: int,
+    show: bool = True,
+) -> np.ndarray:
+    """Draws marker IDs, matched/unmatched state and a stereo HUD."""
+    result = np.asarray(image, dtype=np.uint8).copy()
+    if not show:
+        return result
+    try:
+        from PIL import Image, ImageDraw
+
+        pil = Image.fromarray(result)
+        draw = ImageDraw.Draw(pil, "RGBA")
+    except ImportError:  # pragma: no cover
+        return result
+    height, width = result.shape[:2]
+    font = _font(14)
+    def short_id(value: Any) -> str:
+        text = str(value)
+        return text.split("_")[-1] if "_" in text else text
+
+    matched_ids = set(str(value) for value in matched)
+    for item in detections:
+        x, y = float(item["u"]), float(item["v"])
+        radius = max(5.0, 0.5 * float(item["diameter_px"]))
+        is_match = str(item["id"]) in matched_ids
+        colour = (52, 226, 188, 255) if is_match else (255, 176, 64, 255)
+        draw.ellipse(
+            (x - radius, y - radius, x + radius, y + radius),
+            outline=colour, width=2,
+        )
+        draw.line((x - radius - 5, y, x - radius + 5, y), fill=colour, width=1)
+        draw.line((x + radius - 5, y, x + radius + 5, y), fill=colour, width=1)
+        draw.line((x, y - radius - 5, x, y - radius + 5), fill=colour, width=1)
+        draw.line((x, y + radius - 5, x, y + radius + 5), fill=colour, width=1)
+        label = f"{short_id(item['id'])}#{item['index']}"
+        draw.rectangle(
+            (x + radius + 2, y - 12, x + radius + 8 + 7 * len(label), y + 2),
+            fill=(8, 14, 24, 190),
+        )
+        draw.text((x + radius + 4, y - 11), label, fill=colour, font=font)
+    draw.rectangle((0, 0, width, 30), fill=(6, 12, 22, 205))
+    draw.rectangle((0, height - 26, width, height), fill=(6, 12, 22, 205))
+    side_name = "L" if str(side).lower() == "left" else "R"
+    draw.text(
+        (8, 6),
+        f"{side_name} CAM   DET {len(detections)}/{total_markers}   MATCH {len(matched_ids)}",
+        fill=(225, 238, 252, 255), font=font,
+    )
+    label = "MATCH: " + (",".join(short_id(value) for value in matched) if matched else "-")
+    draw.text((8, height - 21), label[:100], fill=(92, 228, 196, 255), font=font)
+    result[:] = np.asarray(pil.convert("RGB"))
+    return result
+
+
+def depth_colormap(
+    depth_mm: Optional[np.ndarray],
+    near_mm: Optional[float] = None,
+    far_mm: Optional[float] = None,
+) -> np.ndarray:
+    """Colourises a depth buffer with a fixed blue→red perceptual ramp."""
+    if depth_mm is None:
+        return np.zeros((1, 1, 3), dtype=np.uint8)
+    depth = np.asarray(depth_mm, dtype=np.float32)
+    height, width = depth.shape[:2]
+    result = np.zeros((height, width, 3), dtype=np.uint8)
+    result[:] = (8, 12, 20)
+    finite = np.isfinite(depth) & (depth > 1.0)
+    if not np.any(finite):
+        return result
+    lo = float(np.percentile(depth[finite], 2)) if near_mm is None else float(near_mm)
+    hi = float(np.percentile(depth[finite], 98)) if far_mm is None else float(far_mm)
+    if hi - lo < 1e-6:
+        hi = lo + 1.0
+    t = np.clip((depth - lo) / (hi - lo), 0.0, 1.0)
+    for index in range(len(_DEPTH_STOPS) - 1):
+        start, c0 = _DEPTH_STOPS[index]
+        end, c1 = _DEPTH_STOPS[index + 1]
+        segment = (t >= start) & (t <= end)
+        ratio = np.clip((t[segment] - start) / max(1e-9, end - start), 0.0, 1.0)[:, None]
+        colour = np.array(c0, dtype=np.float32)[None, :] * (1.0 - ratio) + np.array(
+            c1, dtype=np.float32
+        )[None, :] * ratio
+        result[segment] = np.clip(colour, 0, 255).astype(np.uint8)
+    result[~finite] = (8, 12, 20)
+    return result
+
+
+def depth_to_points(
+    frame: ViewFrame, stride: int = 4, max_points: int = 12000
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Unprojects a depth buffer into world-space points with camera colours."""
+    if frame.depth_mm is None:
+        return np.zeros((0, 3)), np.zeros((0, 3))
+    depth = np.asarray(frame.depth_mm, dtype=np.float32)
+    height, width = depth.shape[:2]
+    step = max(1, int(stride))
+    ys, xs = np.mgrid[0:height:step, 0:width:step]
+    values = depth[ys, xs]
+    valid = np.isfinite(values) & (values > 1.0)
+    ys, xs, values = ys[valid], xs[valid], values[valid]
+    if len(values) == 0:
+        return np.zeros((0, 3)), np.zeros((0, 3))
+    if len(values) > int(max_points):
+        chosen = np.linspace(0, len(values) - 1, int(max_points)).astype(int)
+        ys, xs, values = ys[chosen], xs[chosen], values[chosen]
+    fx, fy, cx, cy = camera_intrinsics(frame.fov_deg, width, height)
+    camera_points = np.column_stack(
+        [((xs - cx) * values / fx), ((cy - ys) * values / fy), -values]
+    )
+    origin = np.asarray(frame.pose.get("position_mm", [0.0, 0.0, 0.0]), dtype=float)
+    rotation = sensor_views.quaternion_to_matrix(
+        frame.pose.get("quaternion_wxyz", [1.0, 0.0, 0.0, 0.0])
+    )
+    world = camera_points @ rotation.T + origin
+    rgb = np.asarray(frame.rgb, dtype=np.float32)[ys, xs] / 255.0
+    return world, np.clip(rgb, 0.0, 1.0)
+
+
+def depth_image_from_points(
+    points: np.ndarray,
+    pose: Mapping[str, Any],
+    fov_deg: float,
+    width: int,
+    height: int,
+) -> np.ndarray:
+    """Rasterises the nearest depth of sampled points into an image buffer."""
+    pts = np.asarray(points, dtype=float).reshape(-1, 3)
+    result = np.zeros((height, width), dtype=np.float32)
+    if len(pts) == 0:
+        return result
+    nearest = np.full((height, width), np.inf, dtype=np.float32)
+    u, v, depth = sensor_views.project_points(
+        pts,
+        pose.get("position_mm", [0.0, 0.0, 0.0]),
+        pose.get("quaternion_wxyz", [1.0, 0.0, 0.0, 0.0]),
+        fov_deg, width, height,
+    )
+    inside = (depth > 0) & (u >= 0) & (u < width) & (v >= 0) & (v < height)
+    if not np.any(inside):
+        return result
+    indices = (np.floor(v[inside]).astype(int) * width + np.floor(u[inside]).astype(int))
+    np.minimum.at(nearest.reshape(-1), indices, depth[inside])
+    valid = np.isfinite(nearest)
+    result[valid] = nearest[valid]
+    return result
+
+
+def depth_from_geometry(
+    workpiece: Mapping[str, Any],
+    markers: Mapping[str, Any],
+    pose: Mapping[str, Any],
+    fov_deg: float,
+    width: int,
+    height: int,
+) -> np.ndarray:
+    """Rasterises workpiece triangles and marker spheres into a depth buffer.
+
+    Open3D's offscreen depth buffer is unreliable on some Vulkan drivers, so
+    the preview modes use this deterministic CPU depth instead.  It is the
+    same geometry the planner evaluates, projected with the same camera pose.
+    """
+    nearest = np.full((height, width), np.inf, dtype=np.float32)
+    vertices = np.asarray(workpiece.get("vertices") or [], dtype=float).reshape(-1, 3)
+    triangles = np.asarray(workpiece.get("triangles") or [], dtype=int).reshape(-1, 3)
+    if len(vertices) and len(triangles):
+        u, v, depth = project_with_distortion(vertices, pose, fov_deg, width, height)
+        for tri in triangles:
+            ids = [int(value) for value in tri]
+            if any(value < 0 or value >= len(vertices) for value in ids):
+                continue
+            if any(depth[value] <= 1.0 for value in ids):
+                continue
+            p0, p1, p2 = [(u[value], v[value]) for value in ids]
+            x0 = max(0, int(math.floor(min(p0[0], p1[0], p2[0]))))
+            x1 = min(width - 1, int(math.ceil(max(p0[0], p1[0], p2[0]))))
+            y0 = max(0, int(math.floor(min(p0[1], p1[1], p2[1]))))
+            y1 = min(height - 1, int(math.ceil(max(p0[1], p1[1], p2[1]))))
+            if x1 < x0 or y1 < y0 or (x1 - x0 + 1) * (y1 - y0 + 1) > 4000000:
+                continue
+            xs, ys = np.meshgrid(
+                np.arange(x0, x1 + 1, dtype=np.float32) + 0.5,
+                np.arange(y0, y1 + 1, dtype=np.float32) + 0.5,
+            )
+
+            def edge(a: Tuple[float, float], b: Tuple[float, float]) -> np.ndarray:
+                return (b[0] - a[0]) * (ys - a[1]) - (b[1] - a[1]) * (xs - a[0])
+
+            e0, e1, e2 = edge(p0, p1), edge(p1, p2), edge(p2, p0)
+            area = float((p1[0] - p0[0]) * (p2[1] - p0[1]) - (p1[1] - p0[1]) * (p2[0] - p0[0]))
+            if abs(area) < 1e-9:
+                continue
+            sign = 1.0 if area > 0 else -1.0
+            inside = (sign * e0 >= 0) & (sign * e1 >= 0) & (sign * e2 >= 0)
+            if not np.any(inside):
+                continue
+            w0 = sign * e1 / abs(area)
+            w1 = sign * e2 / abs(area)
+            w2 = sign * e0 / abs(area)
+            interpolated = (
+                w0 * depth[ids[0]] + w1 * depth[ids[1]] + w2 * depth[ids[2]]
+            )
+            block = nearest[y0 : y1 + 1, x0 : x1 + 1]
+            np.minimum(block, np.where(inside, interpolated, np.inf), out=block)
+    positions = list(markers.get("positions") or [])
+    if positions:
+        u, v, depth = project_with_distortion(positions, pose, fov_deg, width, height)
+        _fx, fy, _cx, _cy = camera_intrinsics(fov_deg, width, height)
+        diameter = float(markers.get("diameter_mm") or 8.0)
+        for index in range(len(positions)):
+            if depth[index] <= 1.0:
+                continue
+            x, y = float(u[index]), float(v[index])
+            radius = max(2.0, 0.5 * fy * diameter / depth[index])
+            x0, x1 = max(0, int(x - radius)), min(width - 1, int(x + radius))
+            y0, y1 = max(0, int(y - radius)), min(height - 1, int(y + radius))
+            if x1 < x0 or y1 < y0:
+                continue
+            xs, ys = np.meshgrid(
+                np.arange(x0, x1 + 1, dtype=np.float32) + 0.5,
+                np.arange(y0, y1 + 1, dtype=np.float32) + 0.5,
+            )
+            inside = (xs - x) ** 2 + (ys - y) ** 2 <= radius * radius
+            block = nearest[y0 : y1 + 1, x0 : x1 + 1]
+            np.minimum(
+                block,
+                np.where(inside, np.float32(depth[index]), np.inf),
+                out=block,
+            )
+    result = np.zeros((height, width), dtype=np.float32)
+    valid = np.isfinite(nearest)
+    result[valid] = nearest[valid]
+    return result
+
+
+def apply_view_mode(frame: ViewFrame, mode: str) -> np.ndarray:
+    """Converts one camera frame into the selected preview mode."""
+    selected = str(mode)
+    if selected not in VIEW_MODES:
+        selected = "rgb"
+    rgb = np.asarray(frame.rgb, dtype=np.uint8)
+    if selected == "rgb":
+        return rgb.copy()
+    if selected == "gray":
+        grey = (
+            0.2126 * rgb[:, :, 0].astype(np.float32)
+            + 0.7152 * rgb[:, :, 1].astype(np.float32)
+            + 0.0722 * rgb[:, :, 2].astype(np.float32)
+        )
+        return np.repeat(np.clip(grey, 0, 255).astype(np.uint8)[:, :, None], 3, axis=2)
+    if selected == "depth":
+        return depth_colormap(frame.depth_mm)
+    points, colours = depth_to_points(frame)
+    if len(points) == 0:
+        result = np.zeros_like(rgb)
+        result[:] = (10, 16, 28)
+        return result
+    return sensor_views.render_pointcloud_image(
+        points, colours, width=rgb.shape[1], height=rgb.shape[0],
+        pose=frame.pose, fov_deg=frame.fov_deg,
+    )

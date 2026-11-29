@@ -100,10 +100,11 @@ InspectStudio/
 ├── sim/scene_builder.py                         # T02：URDF / OCP B-rep / Open3D 场景构建
 ├── sim/visualizer.py                            # T05：Open3D 离屏可视化 + T06-UI：交互式窗口（图层/回放/档位）
 ├── sim/interactive.py                           # T06-UI：纯交互状态层（无 Open3D 依赖，可单测）
-├── sim/studio_gui.py                            # T07：Ribbon 工作台（页签/控件/预览子窗口 + Open3D 离屏 3D）
-├── sim/studio_state.py                          # T07：Ribbon 纯状态层（可单测）
-├── sim/urdf_visual.py                           # T07：URDF <visual> 几何解析与按 link frame 渲染
-├── sim/sensor_views.py                          # T07：Tracker/Scanner 合成图像与视场点云预览
+├── sim/studio_gui.py                            # T07/T08：Ribbon 工作台（页签/控件/四路预览 + Open3D 离屏 3D + 轨道交互）
+├── sim/studio_state.py                          # T07/T08：Ribbon 纯状态层（含预览模式与叠加开关，可单测）
+├── sim/urdf_visual.py                           # T07/T08：URDF <visual> 多原语 industrial 造型 / 材质色解析
+├── sim/sensor_views.py                          # T07：确定性采样点云与基础投影工具
+├── sim/camera_sim.py                            # T08：相机画面处理 / 双目识别匹配 / RGB-灰度-深度-点云模式 / CPU 深度光栅化
 ├── tests/test_t02_contract.py                   # T02：契约与确定性测试
 ├── tests/test_t03_core.py                       # T03：传感器 / 覆盖 / 可见性 / FK-IK
 ├── tests/test_t04_collision.py                  # T04-1：几何原语 / BVH 对拍 / 三档精度 / CCD
@@ -128,6 +129,8 @@ InspectStudio/
 ├── tests/test_t07_urdf_visual.py                 # T07：URDF visual 解析 / mm 换算 / link 网格（7 条）
 ├── tests/test_t07_sensor_views.py                # T07：Tracker/Scanner 合成图像与点云确定性（8 条）
 ├── tests/test_t07_studio_cli.py                  # T07：--studio / --urdf / --views 与重规划接线（4 条）
+├── tests/test_t08_camera_sim.py                  # T08：相机内参/畸变、双目识别匹配、深度与四模式切换（11 条）
+├── tests/test_t08_studio_preview_modes.py        # T08：预览模式/识别叠加开关的 GUI 接线（2 条）
 ├── third_party/                                 # 离线构建所需绿灯头文件（Eigen / nlohmann-json）
 ├── CMakeLists.txt                               # C++17 + pybind11 + USE_CUDA + EIGEN_MPL2_ONLY
 ├── pyproject.toml                               # PEP 517, scikit-build-core
@@ -183,8 +186,9 @@ python -m inspect_studio run --config configs/cell.json \
 ```
 
 - 顶部为菜单/Ribbon，右侧是四个页签：**规划 / 参数**、**视图 / 回放**、**URDF 机械臂**、**诊断**。参数控件（档位、传感器、目标覆盖率、碰撞安全余量、Tracker N_min、遮挡）改动后标记为“参数待应用”，只有点“重新规划并应用”且规划成功才刷新场景；失败保留当前场景。
-- 3D 画布由 Open3D 离屏渲染，包含工件、标志点、Tracker、轨迹与 **URDF `<visual>` 几何**。默认可加载 `configs/demo_arm.urdf`（示意几何，非型号参数），也可从“导入 URDF 文件…”选择外部模型；渲染严格使用规划器的 link frame，不会另起一套运动学。
-- 四个可单独关闭/重开的预览子窗口：Tracker 左目、Tracker 右目、Scanner 相机、Scanner 视场点云。图像由确定性合成器生成（`sim/sensor_views.py`），每次同一站点逐像素一致；子窗口可关闭，右侧页签复选框可重新打开。
+- 3D 画布由 Open3D 离屏渲染，包含工件、标志点、Tracker、轨迹与 **URDF `<visual>` 几何**。机械臂按规划器的 link frame 摆放多原语连杆/关节/夹爪，使用 PBR 材质、软阴影与地面网格；默认 `configs/demo_arm.urdf` 为工业造型示意模型（非型号参数），也可导入外部 URDF。左键拖拽旋转、滚轮缩放，菜单/按钮提供等轴、顶视、正视预设。
+- 四个可单独关闭/重开的预览子窗口：Tracker 左目、Tracker 右目、Scanner 相机、Scanner 视场点云。画面由 Open3D **按相机真实位姿离屏渲染**，再叠加确定性镜头噪声/暗角；Tracker 画面叠加标志点识别结果（编号、检测状态）与双目匹配 HUD（`L/R CAM DET n/N MATCH m`、匹配编号），未匹配目标以橙色区分。
+- 每个预览子窗口都有 **RGB / 灰度 / 深度 / 点云** 模式下拉框；深度图由 `sim/camera_sim.py` 对同一工件三角形/球笼标志点做 CPU 光栅化得到（本机 Vulkan 驱动的 Open3D 深度缓冲不可用），点云模式由该深度图按相机内参反投影生成，四种模式都逐像素确定。
 - `--views` 可指定启动时打开的预览窗口；`--urdf` 可指定启动时加载的模型。依赖 `dearpygui==2.3.1`（MIT，绿灯），仅用于 UI 容器；算法内核不依赖它。
 
 **退出码（"参数错误"与"不可行"严格区分）**

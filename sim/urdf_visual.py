@@ -35,6 +35,7 @@ class UrdfVisual:
     params: Dict[str, Any]
     origin_xyz_mm: List[float] = field(default_factory=lambda: [0.0, 0.0, 0.0])
     origin_rpy_rad: List[float] = field(default_factory=lambda: [0.0, 0.0, 0.0])
+    color_rgb: Optional[List[float]] = None
 
 
 @dataclass
@@ -127,8 +128,19 @@ def parse_urdf_visual(source: str) -> UrdfRobotVisual:
                 params["scale"] = [value / _MM_PER_M for value in scale]
             else:
                 continue
+            material = visual_node.find("material")
+            colour_node = material.find("color") if material is not None else None
+            rgba = colour_node.get("rgba") if colour_node is not None else None
+            colour: Optional[List[float]] = None
+            if rgba:
+                parts = rgba.replace(",", " ").split()
+                if len(parts) >= 3:
+                    colour = [float(value) for value in parts[:3]]
             link.visuals.append(
-                UrdfVisual(kind, params, origin_xyz_mm=xyz, origin_rpy_rad=rpy)
+                UrdfVisual(
+                    kind, params, origin_xyz_mm=xyz, origin_rpy_rad=rpy,
+                    color_rgb=colour,
+                )
             )
         links.append(link)
 
@@ -226,8 +238,9 @@ def build_link_meshes(
         frame = np.asarray(link_frames[index], dtype=float)
         if frame.shape != (4, 4):
             continue
-        colour = list(_PALETTE[index % len(_PALETTE)])
+        palette_colour = list(_PALETTE[index % len(_PALETTE)])
         for part, visual in enumerate(link.visuals):
+            colour = list(visual.color_rgb) if visual.color_rgb else list(palette_colour)
             geometry: Any = None
             if visual.kind == "box":
                 size = [max(0.1, float(v)) for v in visual.params["size_mm"]]
@@ -235,10 +248,10 @@ def build_link_meshes(
             elif visual.kind == "cylinder":
                 radius = max(0.1, float(visual.params["radius_mm"]))
                 height = max(0.1, float(visual.params["height_mm"]))
-                geometry = o3d.geometry.TriangleMesh.create_cylinder(radius, height, 20, 2)
+                geometry = o3d.geometry.TriangleMesh.create_cylinder(radius, height, 32, 2)
             elif visual.kind == "sphere":
                 geometry = o3d.geometry.TriangleMesh.create_sphere(
-                    max(0.1, float(visual.params["radius_mm"])), 16
+                    max(0.1, float(visual.params["radius_mm"])), 24
                 )
             elif visual.kind == "mesh":
                 path = _resolve_mesh_path(visual.params["filename"], robot.source)
@@ -261,47 +274,90 @@ def demo_urdf_text() -> str:
 
     Its link count (7, including base and tool) matches ``Scenario.link_frames``
     so the demo can render real URDF geometry without any external mesh file.
-    Dimensions are explicitly *illustrative simulation assumptions*, not a
-    manufacturer model; the UI labels them as such.
+    Each link carries several industrial-looking primitives and a URDF
+    ``<material>`` colour; this is *illustrative simulation geometry*, not a
+    manufacturer model, and the UI labels it as such.
     """
+    dark = "0.16 0.19 0.23 1"
+    light = "0.82 0.85 0.88 1"
+    orange = "0.95 0.42 0.10 1"
+    steel = "0.55 0.60 0.66 1"
     segments = (
-        ("base_link", 150.0, 90.0),
-        ("link_1", 320.0, 70.0),
-        ("link_2", 300.0, 62.0),
-        ("link_3", 240.0, 54.0),
-        ("link_4", 180.0, 44.0),
-        ("link_5", 130.0, 36.0),
-        ("tool0", 60.0, 26.0),
+        ("base_link", 150.0),
+        ("link_1", 320.0),
+        ("link_2", 300.0),
+        ("link_3", 240.0),
+        ("link_4", 180.0),
+        ("link_5", 130.0),
+        ("tool0", 60.0),
     )
+    # visual specs: (geometry XML, origin xyz in metres, rpy, rgba)
+    visuals: Dict[str, List[Tuple[str, Tuple[float, float, float], Tuple[float, float, float], str]]] = {
+        "base_link": [
+            ('<cylinder radius="0.090" length="0.150"/>', (0, 0, 0.075), (0, 0, 0), dark),
+            ('<cylinder radius="0.120" length="0.030"/>', (0, 0, 0.015), (0, 0, 0), orange),
+            ('<cylinder radius="0.080" length="0.040"/>', (0, 0, 0.160), (0, 0, 0), steel),
+            ('<box size="0.180 0.160 0.120"/>', (0, 0, 0.230), (0, 0, 0), light),
+        ],
+        "link_1": [
+            ('<sphere radius="0.075"/>', (0, 0, 0), (0, 0, 0), dark),
+            ('<cylinder radius="0.055" length="0.320"/>', (0, 0, 0.160), (0, 0, 0), light),
+            ('<cylinder radius="0.014" length="0.280"/>', (0.070, 0, 0.160), (0, 0, 0), dark),
+            ('<box size="0.120 0.120 0.050"/>', (0, 0, 0.320), (0, 0, 0), orange),
+        ],
+        "link_2": [
+            ('<sphere radius="0.065"/>', (0, 0, 0), (0, 0, 0), dark),
+            ('<cylinder radius="0.048" length="0.300"/>', (0, 0, 0.150), (0, 0, 0), light),
+            ('<cylinder radius="0.060" length="0.030"/>', (0, 0, 0.290), (0, 0, 0), steel),
+            ('<box size="0.100 0.100 0.040"/>', (0, 0, 0.310), (0, 0, 0), orange),
+        ],
+        "link_3": [
+            ('<sphere radius="0.050"/>', (0, 0, 0), (0, 0, 0), dark),
+            ('<cylinder radius="0.040" length="0.240"/>', (0, 0, 0.120), (0, 0, 0), light),
+            ('<cylinder radius="0.045" length="0.025"/>', (0, 0, 0.235), (0, 0, 0), steel),
+        ],
+        "link_4": [
+            ('<sphere radius="0.042"/>', (0, 0, 0), (0, 0, 0), dark),
+            ('<cylinder radius="0.034" length="0.180"/>', (0, 0, 0.090), (0, 0, 0), light),
+            ('<cylinder radius="0.038" length="0.020"/>', (0, 0, 0.175), (0, 0, 0), orange),
+        ],
+        "link_5": [
+            ('<sphere radius="0.034"/>', (0, 0, 0), (0, 0, 0), dark),
+            ('<cylinder radius="0.028" length="0.130"/>', (0, 0, 0.065), (0, 0, 0), light),
+            ('<cylinder radius="0.045" length="0.025"/>', (0, 0, 0.130), (0, 0, 0), steel),
+        ],
+        "tool0": [
+            ('<cylinder radius="0.045" length="0.020"/>', (0, 0, 0.010), (0, 0, 0), orange),
+            ('<box size="0.080 0.060 0.050"/>', (0, 0, 0.040), (0, 0, 0), light),
+            ('<box size="0.014 0.020 0.070"/>', (0.035, 0, 0.090), (0, 0, 0), dark),
+            ('<box size="0.014 0.020 0.070"/>', (-0.035, 0, 0.090), (0, 0, 0), dark),
+        ],
+    }
     lines = ['<?xml version="1.0"?>', '<robot name="inspectstudio_demo_arm">']
-    for name, length, radius in segments:
-        height_m = length / _MM_PER_M
-        radius_m = radius / _MM_PER_M
+    for name, _length in segments:
         lines.append(f'  <link name="{name}">')
-        lines.append("    <visual>")
-        lines.append(f'      <origin xyz="0 0 {height_m / 2:.6f}" rpy="0 0 0"/>')
-        lines.append("      <geometry>")
-        lines.append(
-            f'        <cylinder radius="{radius_m:.6f}" length="{height_m:.6f}"/>'
-        )
-        lines.append("      </geometry>")
-        lines.append("    </visual>")
+        for geometry, origin, rpy, colour in visuals[name]:
+            xyz = " ".join(f"{value:.6f}" for value in origin)
+            angles = " ".join(f"{value:.6f}" for value in rpy)
+            lines.append("    <visual>")
+            lines.append(f'      <origin xyz="{xyz}" rpy="{angles}"/>')
+            lines.append("      <geometry>")
+            lines.append(f"        {geometry}")
+            lines.append("      </geometry>")
+            lines.append(f'      <material name="studio_material"><color rgba="{colour}"/></material>')
+            lines.append("    </visual>")
         lines.append("  </link>")
-    joint_names = (
-        "joint_1", "joint_2", "joint_3", "joint_4", "joint_5", "joint_6"
-    )
+    joint_names = ("joint_1", "joint_2", "joint_3", "joint_4", "joint_5", "joint_6")
     for index, joint_name in enumerate(joint_names):
         parent = segments[index][0]
         child = segments[index + 1][0]
         length_m = segments[index][1] / _MM_PER_M
-        lines.append(
-            f'  <joint name="{joint_name}" type="revolute">'
-        )
+        lines.append(f'  <joint name="{joint_name}" type="revolute">')
         lines.append(f'    <parent link="{parent}"/>')
         lines.append(f'    <child link="{child}"/>')
         lines.append(f'    <origin xyz="0 0 {length_m:.6f}" rpy="0 0 0"/>')
         lines.append('    <axis xyz="0 0 1"/>')
-        lines.append("    <limit lower=\"-3.14159\" upper=\"3.14159\" effort=\"100\" velocity=\"2\"/>")
+        lines.append('    <limit lower="-3.14159" upper="3.14159" effort="100" velocity="2"/>')
         lines.append("  </joint>")
     lines.append("</robot>")
     return "\n".join(lines) + "\n"

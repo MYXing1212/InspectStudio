@@ -11,6 +11,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 
+from sim.camera_sim import VIEW_MODES
+
 __all__ = [
     "FIDELITY_LEVELS",
     "SENSOR_TYPES",
@@ -67,6 +69,10 @@ class StudioState:
     views: Dict[str, bool] = field(
         default_factory=lambda: {name: False for name in VIEW_NAMES}
     )
+    view_modes: Dict[str, str] = field(
+        default_factory=lambda: {name: "rgb" for name in VIEW_NAMES}
+    )
+    show_detections: bool = True
     last_action: str = ""
     dirty_parameters: bool = False
 
@@ -87,6 +93,8 @@ class StudioState:
             "active_tab": self.active_tab,
             "layers": dict(self.layers),
             "views": dict(self.views),
+            "view_modes": dict(self.view_modes),
+            "show_detections": self.show_detections,
             "last_action": self.last_action,
             "dirty_parameters": self.dirty_parameters,
         }
@@ -102,7 +110,8 @@ def apply_action(state: StudioState, action: Mapping[str, Any]) -> str:
     Supported actions (``kind`` key): ``tab``, ``layer``, ``view``,
     ``station``, ``playback_speed``, ``fidelity``, ``sensor``,
     ``target_coverage``, ``safety_margin``, ``tracker_n_min``,
-    ``occlusion``, ``urdf``, ``confirm``.  Unknown actions are reported as
+    ``occlusion``, ``urdf``, ``view_mode``, ``detections``, ``confirm``.
+    Unknown actions are reported as
     ``ignored:<kind>`` rather than mutating state silently.
     """
     kind = str(action.get("kind", ""))
@@ -169,6 +178,16 @@ def apply_action(state: StudioState, action: Mapping[str, Any]) -> str:
         state.occlusion = bool(action.get("value", not state.occlusion))
         state.dirty_parameters = True
         description = f"occlusion:{'on' if state.occlusion else 'off'}"
+    elif kind == "view_mode":
+        name = str(action.get("name", ""))
+        mode = str(action.get("value", ""))
+        if name not in state.view_modes or mode not in VIEW_MODES:
+            return "ignored:view_mode"
+        state.view_modes[name] = mode
+        description = f"view_mode:{name}:{mode}"
+    elif kind == "detections":
+        state.show_detections = bool(action.get("value", not state.show_detections))
+        description = f"detections:{'on' if state.show_detections else 'off'}"
     elif kind == "urdf":
         state.urdf_path = str(action.get("value", ""))
         state.urdf_link_count = int(action.get("link_count", 0))

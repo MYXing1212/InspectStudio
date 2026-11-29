@@ -54,10 +54,12 @@ def test_build_link_meshes_applies_link_frames_and_colours():
     robot = urdf_visual.parse_urdf_visual(str(DEMO))
     frames = [np.eye(4) for _ in range(7)]
     meshes = urdf_visual.build_link_meshes(o3d, robot, frames)
-    assert len(meshes) == 7
+    assert len(meshes) == 25  # multi-primitive industrial demo arm
     assert all(len(geometry.vertices) > 0 for _, geometry, _ in meshes)
     assert all(len(colour) == 3 for _, _, colour in meshes)
     assert meshes[0][0].startswith("urdf:base_link")
+    assert meshes[0][2] == pytest.approx([0.16, 0.19, 0.23])
+    assert meshes[1][2] == pytest.approx([0.95, 0.42, 0.10])
 
 
 def test_mesh_file_missing_is_skipped_not_fatal():

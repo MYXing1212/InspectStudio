@@ -25,13 +25,14 @@ _ROOT = str(Path(__file__).resolve().parent.parent)
 if _ROOT not in sys.path:
     sys.path.insert(0, _ROOT)
 
-from sim import sensor_views, studio_state, urdf_visual, visualizer  # noqa: E402
+from sim import camera_sim, sensor_views, studio_state, urdf_visual, visualizer  # noqa: E402
 
 __all__ = ["run_studio", "studio_available"]
 
 _SCENE_W, _SCENE_H = 960, 600
 _PREVIEW_W, _PREVIEW_H = 640, 400
 _CENTER = np.array([250.0, -150.0, 350.0])
+_NEAR_MM, _FAR_MM = 10.0, 20000.0
 
 
 def studio_available() -> Tuple[bool, Optional[str]]:
@@ -79,6 +80,9 @@ class _StudioWorkspace:
         self._playing = False
         self.view_windows: Dict[str, bool] = {}
         self.texture_tags: Dict[str, str] = {}
+        self.frames: Dict[str, camera_sim.ViewFrame] = {}
+        self.detections: Dict[str, Any] = {}
+        self._drag_pos: Optional[Tuple[float, float]] = None
 
         stations = len(self.payload.get("station_link_frames") or [])
         self.state = studio_state.StudioState(
@@ -132,22 +136,40 @@ class _StudioWorkspace:
         with dpg.viewport_menu_bar():
             dpg.add_menu_item(label="重新规划", callback=self._on_replan_clicked)
             dpg.add_menu_item(label="重置视角", callback=self._on_reset_view)
+            with dpg.menu(label="视角预设"):
+                dpg.add_menu_item(label="等轴", callback=lambda: self._preset("iso"))
+                dpg.add_menu_item(label="顶视", callback=lambda: self._preset("top"))
+                dpg.add_menu_item(label="正视", callback=lambda: self._preset("front"))
             dpg.add_menu_item(label="帮助", callback=self._show_help)
+
+        # Handler registries must be created at viewport scope, not inside a
+        # window/child-window context, or DPG rejects their children.
+        with dpg.handler_registry(tag="studio_scene_handlers"):
+            dpg.add_mouse_drag_handler(
+                button=dpg.mvMouseButton_Left, callback=self._on_scene_drag
+            )
+            dpg.add_mouse_release_handler(
+                button=dpg.mvMouseButton_Left,
+                callback=lambda _s, _d, _u: setattr(self, "_drag_pos", None),
+            )
+            dpg.add_mouse_wheel_handler(callback=self._on_scene_wheel)
 
         with dpg.window(label="InspectStudio · Studio", tag="studio_main"):
             with dpg.group(horizontal=True):
                 with dpg.child_window(
-                    label="3D 场景", width=780, height=560, border=True
+                    label="3D 场景", width=900, height=660, border=True
                 ):
-                    dpg.add_text("工件 / 标志点 / Tracker / 轨迹 / URDF 机械臂")
-                    dpg.add_image("studio_scene_tex", width=750, height=470)
+                    dpg.add_text("工件 / 标志点 / Tracker / 轨迹 / URDF 机械臂（左键拖拽旋转 · 滚轮缩放）")
+                    dpg.add_image("studio_scene_tex", width=870, height=580)
                     with dpg.group(horizontal=True):
                         dpg.add_button(label="◀ 上一站", callback=lambda: self._apply({"kind": "station", "value": -1}))
                         dpg.add_button(label="下一站 ▶", callback=lambda: self._apply({"kind": "station", "value": 1}))
                         dpg.add_button(label="播放 / 暂停", callback=self._toggle_playback)
-                        dpg.add_button(label="视角重置", callback=self._on_reset_view)
+                        dpg.add_button(label="等轴视角", callback=lambda: self._preset("iso"))
+                        dpg.add_button(label="顶视", callback=lambda: self._preset("top"))
+                        dpg.add_button(label="正视", callback=lambda: self._preset("front"))
                 with dpg.child_window(
-                    label="控制面板", width=540, height=560, border=True
+                    label="控制面板", width=540, height=660, border=True
                 ):
                     with dpg.tab_bar():
                         self._build_planning_tab()
@@ -155,7 +177,7 @@ class _StudioWorkspace:
                         self._build_urdf_tab()
                         self._build_diagnostic_tab()
             dpg.add_separator()
-            dpg.add_text("状态：初始化", tag="studio_status", wrap=980)
+            dpg.add_text("状态：初始化", tag="studio_status", wrap=1420)
 
         self._build_preview_windows()
 
@@ -226,7 +248,12 @@ class _StudioWorkspace:
                     ),
                 )
             dpg.add_separator()
-            dpg.add_text("传感器预览子窗口（可单独关闭）")
+            dpg.add_checkbox(
+                label="叠加标志点识别 / 双目匹配",
+                default_value=self.state.show_detections,
+                callback=lambda _s, v: self._apply({"kind": "detections", "value": v}),
+            )
+            dpg.add_text("传感器预览子窗口（可单独关闭、可切模式）")
             for name, text in (
                 ("tracker_left", "Tracker 左目"),
                 ("tracker_right", "Tracker 右目"),
@@ -285,20 +312,31 @@ class _StudioWorkspace:
             "scanner_pointcloud": "Scanner · 视场点云",
         }
         positions = {
-            "tracker_left": [40, 90],
-            "tracker_right": [760, 90],
-            "scanner_camera": [40, 590],
-            "scanner_pointcloud": [760, 590],
+            "tracker_left": [1520, 40],
+            "tracker_right": [2200, 40],
+            "scanner_camera": [1520, 600],
+            "scanner_pointcloud": [2200, 600],
         }
         for name in studio_state.VIEW_NAMES:
             with dpg.window(
                 label=titles[name], tag=f"win_{name}", width=_PREVIEW_W + 20,
-                height=_PREVIEW_H + 60, show=False
+                height=_PREVIEW_H + 100, show=False
             ):
-                dpg.add_text(titles[name])
+                with dpg.group(horizontal=True):
+                    dpg.add_text(titles[name])
+                    dpg.add_combo(
+                        items=list(camera_sim.VIEW_MODES),
+                        default_value=self.state.view_modes[name],
+                        width=120,
+                        tag=f"mode_{name}",
+                        callback=lambda _s, v, view=name: self._on_view_mode(view, v),
+                    )
                 dpg.add_image(f"tex_{name}", width=_PREVIEW_W, height=_PREVIEW_H)
+                dpg.add_text("模式：RGB", tag=f"hud_{name}", wrap=_PREVIEW_W)
             dpg.set_item_pos(f"win_{name}", positions[name])
             self.view_windows[name] = False
+        dpg.set_item_pos("studio_main", [20, 20])
+        dpg.configure_item("studio_main", width=1470, height=790)
 
     # ------------------------------------------------------------------
     # Rendering
@@ -326,7 +364,34 @@ class _StudioWorkspace:
         self.render_scene()
 
     def _on_reset_view(self) -> None:
-        self._yaw, self._pitch, self._distance = -0.85, 0.42, 1650.0
+        self._preset("iso")
+
+    def _preset(self, name: str) -> None:
+        presets = {
+            "iso": (-0.85, 0.42, 1650.0),
+            "top": (-0.90, 1.35, 1700.0),
+            "front": (-math.pi / 2.0, 0.05, 1650.0),
+        }
+        self._yaw, self._pitch, self._distance = presets.get(name, presets["iso"])
+        self.state.last_action = f"view:{name}"
+        self.render_scene()
+
+    def _on_scene_drag(self, _sender: Any, _app_data: Any, _user: Any) -> None:
+        dpg = self.dpg
+        x, y = [float(value) for value in dpg.get_mouse_pos(local=False)]
+        if self._drag_pos is not None:
+            dx, dy = x - self._drag_pos[0], y - self._drag_pos[1]
+            self._yaw -= dx * 0.006
+            self._pitch = max(-1.4, min(1.4, self._pitch + dy * 0.006))
+            self.render_scene()
+        self._drag_pos = (x, y)
+
+    def _on_scene_wheel(self, _sender: Any, app_data: Any, _user: Any) -> None:
+        try:
+            delta = float(app_data)
+        except (TypeError, ValueError):
+            return
+        self._distance = max(600.0, min(3200.0, self._distance - delta * 80.0))
         self.render_scene()
 
     def render_scene(self) -> np.ndarray:
@@ -353,11 +418,21 @@ class _StudioWorkspace:
                 material.point_size = float(visualizer.POINT_SIZE_PX)
             self.scene.add_geometry(name, geometry, material)
         if self._urdf is not None and self.state.layers.get("arm", True):
-            for name, geometry, _colour in urdf_visual.build_link_meshes(self.o3d, self._urdf, frames):
+            for name, geometry, colour in urdf_visual.build_link_meshes(self.o3d, self._urdf, frames):
                 material = self.rendering.MaterialRecord()
                 material.shader = "defaultLit"
+                material.base_color = [float(colour[0]), float(colour[1]), float(colour[2]), 1.0]
+                material.base_metallic = 0.35
+                material.base_roughness = 0.32
+                material.base_clearcoat = 0.25
+                material.base_clearcoat_roughness = 0.2
                 self.scene.add_geometry(name, geometry, material)
-        self.scene.set_background([0.06, 0.08, 0.12, 1.0])
+        self.scene.set_background([0.09, 0.11, 0.15, 1.0])
+        self.scene.set_lighting(
+            self.rendering.Open3DScene.LightingProfile.SOFT_SHADOWS,
+            np.array([0.45, -0.65, -0.61], dtype=np.float32),
+        )
+        self.scene.show_ground_plane(True, self.rendering.Scene.GroundPlane.XY)
         eye = _CENTER + self._distance * np.array(
             [
                 math.cos(self._yaw) * math.cos(self._pitch),
@@ -371,6 +446,89 @@ class _StudioWorkspace:
         self.dpg.set_value("studio_scene_tex", _texture_data(rgb))
         return rgb
 
+    def _render_camera_frame(
+        self,
+        pose: Mapping[str, Any],
+        fov_deg: float,
+        geometry: Optional[Mapping[str, Any]] = None,
+        fringe: bool = False,
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        """Renders the actual planner scene through one camera pose."""
+        rotation = sensor_views.quaternion_to_matrix(
+            pose.get("quaternion_wxyz", [1.0, 0.0, 0.0, 0.0])
+        )
+        eye = np.asarray(pose.get("position_mm", [0.0, 0.0, 0.0]), dtype=float).reshape(3)
+        forward = -rotation[:, 2]
+        up = rotation[:, 1]
+        self.renderer.setup_camera(
+            float(fov_deg), eye + forward * 1000.0, eye, up, _NEAR_MM, _FAR_MM
+        )
+        rgb = np.asarray(self.renderer.render_to_image())[:, :, :3].copy()
+        from PIL import Image
+
+        resample = getattr(getattr(Image, "Resampling", Image), "LANCZOS")
+        rgb = np.asarray(
+            Image.fromarray(rgb).resize((_PREVIEW_W, _PREVIEW_H), resample)
+        ).astype(np.uint8)
+        geometry = geometry or {}
+        depth = camera_sim.depth_from_geometry(
+            geometry.get("workpiece") or {},
+            geometry.get("markers") or {},
+            pose,
+            fov_deg,
+            _PREVIEW_W,
+            _PREVIEW_H,
+        )
+        if fringe:
+            pattern = 0.78 + 0.22 * np.cos(
+                2.0 * math.pi * np.arange(_PREVIEW_W) / 18.0
+            )
+            factor = np.where(depth > 0.0, pattern[None, :], 1.0)
+            rgb = np.clip(
+                rgb.astype(np.float32) * factor[:, :, None], 0.0, 255.0
+            ).astype(np.uint8)
+        return rgb, depth
+
+    def _paint_preview(self, name: str) -> None:
+        frame = self.frames.get(name)
+        if frame is None:
+            return
+        mode = self.state.view_modes.get(name, "rgb")
+        image = camera_sim.apply_view_mode(frame, mode)
+        if name.startswith("tracker") and self.state.show_detections and self.detections:
+            side = "left" if name == "tracker_left" else "right"
+            image = camera_sim.overlay_detections(
+                image,
+                self.detections.get(side) or [],
+                self.detections.get("matched") or [],
+                side,
+                len(self.detections.get("visible_ids") or []),
+                show=True,
+            )
+        self.dpg.set_value(f"tex_{name}", _texture_data(image))
+        detail = ""
+        if name.startswith("tracker") and self.detections:
+            side = "left" if name == "tracker_left" else "right"
+            detail = (
+                f" | 检测 {len(self.detections.get(side) or [])}"
+                f" | 匹配 {len(self.detections.get('matched') or [])}"
+            )
+        self.dpg.set_value(f"hud_{name}", f"模式 {mode.upper()}{detail}")
+
+    def _on_view_mode(self, name: str, mode: str) -> None:
+        description = studio_state.apply_action(
+            self.state, {"kind": "view_mode", "name": name, "value": mode}
+        )
+        if not description.startswith("ignored"):
+            self._paint_preview(name)
+        self._refresh_labels()
+
+    @staticmethod
+    def _seed_for(name: str, station_index: int) -> int:
+        return sum((index + 1) * ord(char) for index, char in enumerate(name)) + (
+            station_index + 1
+        ) * 7919
+
     def refresh_previews(self) -> None:
         dataset = self.payload.get("scene_dataset") or {}
         markers = dataset.get("markers") or dataset.get("ball_cage") or {}
@@ -378,49 +536,68 @@ class _StudioWorkspace:
         workpiece = dataset.get("workpiece") or {}
         visibility = self.payload.get("marker_visibility") or {}
         visible_ids = list(visibility.get("visible_ids") or [])
+        vertices = np.asarray(workpiece.get("vertices") or [], dtype=float).reshape(-1, 3)
+        focus = np.mean(vertices, axis=0) if len(vertices) else np.array([280.0, -180.0, 100.0])
         frames = self._current_frames()
-        if frames:
-            tool = sensor_views.station_camera_pose(frames[-1])
-            vertices = np.asarray(workpiece.get("vertices") or [], dtype=float).reshape(-1, 3)
-            focus = np.mean(vertices, axis=0) if len(vertices) else np.array([280.0, -180.0, 100.0])
-            pose = sensor_views.look_at_camera_pose(tool["position_mm"], focus)
-        else:
-            pose = {
-                "position_mm": [0.0, 0.0, 0.0],
-                "quaternion_wxyz": [1.0, 0.0, 0.0, 0.0],
+        tool = sensor_views.station_camera_pose(frames[-1]) if frames else {
+            "position_mm": [280.0, -180.0, 900.0],
+            "quaternion_wxyz": [1.0, 0.0, 0.0, 0.0],
+        }
+        scanner_pose = sensor_views.look_at_camera_pose(tool["position_mm"], focus)
+        cameras_2d: List[Dict[str, Any]] = []
+        for index in range(2):
+            source = cameras[index] if index < len(cameras) else {
+                "id": f"CAM{index}",
+                "position_mm": [250.0 + index * 600.0, 0.0, 1200.0],
+                "fov_deg": 60.0,
             }
+            camera = dict(source)
+            aimed = sensor_views.look_at_camera_pose(
+                camera.get("position_mm", [0.0, 0.0, 1200.0]), focus
+            )
+            camera["quaternion_wxyz"] = aimed["quaternion_wxyz"]
+            camera["fov_deg"] = float(camera.get("fov_deg") or 60.0)
+            cameras_2d.append(camera)
+        self.detections = camera_sim.stereo_detections(
+            cameras_2d, markers, visible_ids, _PREVIEW_W, _PREVIEW_H
+        )
         for name in studio_state.VIEW_NAMES:
             if not self.view_windows.get(name):
                 continue
-            image: Optional[np.ndarray] = None
             if name in ("tracker_left", "tracker_right"):
-                index = 0 if name == "tracker_left" else 1
-                camera = cameras[index] if index < len(cameras) else {
-                    "id": f"CAM{index}",
-                    "position_mm": [0.0, 0.0, 1200.0],
-                    "quaternion_wxyz": [1.0, 0.0, 0.0, 0.0],
-                    "fov_deg": 60.0,
-                }
-                tracker_pose = sensor_views.look_at_camera_pose(
-                    camera.get("position_mm", [0.0, 0.0, 1200.0]),
-                    focus,
+                camera = cameras_2d[0 if name == "tracker_left" else 1]
+                rgb, depth = self._render_camera_frame(
+                    camera, camera["fov_deg"], geometry={"workpiece": workpiece, "markers": markers}
                 )
-                camera = dict(camera)
-                camera["quaternion_wxyz"] = tracker_pose["quaternion_wxyz"]
-                image = sensor_views.render_tracker_image(
-                    camera, markers, visible_ids, _PREVIEW_W, _PREVIEW_H
+                rgb = camera_sim.lens_effects(
+                    rgb, self._seed_for(str(camera.get("id", name)), self.state.station_index)
+                )
+                self.frames[name] = camera_sim.ViewFrame(
+                    rgb, pose=camera, fov_deg=camera["fov_deg"], depth_mm=depth, label=name
                 )
             elif name == "scanner_camera":
-                image = sensor_views.render_scanner_image(
-                    pose, workpiece, _PREVIEW_W, _PREVIEW_H
+                rgb, depth = self._render_camera_frame(
+                    scanner_pose, 55.0,
+                    geometry={"workpiece": workpiece, "markers": markers}, fringe=True,
                 )
-            elif name == "scanner_pointcloud":
-                points, colours = sensor_views.scanner_pointcloud(pose, workpiece)
-                image = sensor_views.render_pointcloud_image(
-                    points, colours, _PREVIEW_W, _PREVIEW_H, pose=pose
+                rgb = camera_sim.lens_effects(
+                    rgb, self._seed_for(name, self.state.station_index)
                 )
-            if image is not None:
-                self.dpg.set_value(f"tex_{name}", _texture_data(image))
+                self.frames[name] = camera_sim.ViewFrame(
+                    rgb, pose=scanner_pose, fov_deg=55.0, depth_mm=depth, label=name
+                )
+            else:
+                points, colours = sensor_views.scanner_pointcloud(scanner_pose, workpiece)
+                rgb = sensor_views.render_pointcloud_image(
+                    points, colours, _PREVIEW_W, _PREVIEW_H, pose=scanner_pose, fov_deg=55.0
+                )
+                depth = camera_sim.depth_image_from_points(
+                    points, scanner_pose, 55.0, _PREVIEW_W, _PREVIEW_H
+                )
+                self.frames[name] = camera_sim.ViewFrame(
+                    rgb, pose=scanner_pose, fov_deg=55.0, depth_mm=depth, label=name
+                )
+            self._paint_preview(name)
 
     def refresh(self) -> None:
         self.state.last_action = "init"
@@ -464,6 +641,9 @@ class _StudioWorkspace:
             self.dpg.configure_item(f"win_{name}", show=enabled)
             if enabled:
                 self.refresh_previews()
+        if kind == "detections":
+            for name in ("tracker_left", "tracker_right"):
+                self._paint_preview(name)
         self._refresh_labels()
 
     def _toggle_playback(self) -> None:
@@ -591,7 +771,7 @@ def run_studio(
     try:
         workspace = _StudioWorkspace(payload, on_replan, urdf_path, initial_views)
         dpg.create_viewport(
-            title="InspectStudio Studio", width=1500, height=880, resizable=True
+            title="InspectStudio Studio", width=2920, height=1200, resizable=True
         )
         dpg.setup_dearpygui()
         dpg.show_viewport()
