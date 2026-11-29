@@ -94,7 +94,9 @@ def test_scene_tree_catalogue_is_well_formed():
     for _id, label, layer in SCENE_TREE:
         assert label, "every node needs a label"
         assert not layer or layer in layer_names, f"unknown layer {layer}"
-    assert "场景树" in RIBBON_TABS
+    # The tree moved out of the ribbon into a permanent side panel.
+    assert "场景树" not in RIBBON_TABS
+    assert "sensor_scanner" in ids
 
 
 def test_tree_visibility_action_drives_layer_and_selection_maps_to_layer():

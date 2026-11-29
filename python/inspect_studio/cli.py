@@ -352,6 +352,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="URDF model to load into the Studio 3D scene (requires --studio)",
     )
     run.add_argument(
+        "--part",
+        default=None,
+        metavar="PATH",
+        help="workpiece mesh to load into the Studio 3D scene "
+        "(STL/OBJ/PLY/STEP/IGES; requires --studio)",
+    )
+    run.add_argument(
         "--views",
         nargs="*",
         default=[],
@@ -690,6 +697,7 @@ def _render_visualization(
             on_replan=lambda params: _studio_replan(args, params),
             urdf_path=str(getattr(args, "urdf", None) or ""),
             initial_views=tuple(getattr(args, "views", []) or []),
+            part_path=str(getattr(args, "part", None) or ""),
         )
         if result.get("status") != "degraded":
             return result

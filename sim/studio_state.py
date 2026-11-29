@@ -40,6 +40,7 @@ SCENE_TREE: Tuple[Tuple[str, str, str], ...] = (
     ("scene_obstacles", "障碍物 (Obstacles)", "obstacles"),
     ("root_sensors", "传感器 (Sensors)", ""),
     ("sensor_tracker", "Tracker 双目", "tracker"),
+    ("sensor_scanner", "末端 3D Scanner", "scanner"),
     ("sensor_stations", "测量站点 (Stations)", "stations"),
     ("root_path", "轨迹 (Trajectory)", ""),
     ("path_line", "路径线", "path"),
@@ -52,7 +53,8 @@ SENSOR_TYPES: Tuple[str, ...] = (
     "area_structured_light",
     "multi_line_structured_light",
 )
-RIBBON_TABS: Tuple[str, ...] = ("规划", "视图", "场景树", "URDF", "运动学", "诊断")
+#: The scene tree is a permanently visible right-hand panel, not a ribbon tab.
+RIBBON_TABS: Tuple[str, ...] = ("规划", "视图", "URDF", "运动学", "诊断")
 VIEW_NAMES: Tuple[str, ...] = (
     "tracker_left",
     "tracker_right",
@@ -65,6 +67,7 @@ _LAYER_NAMES: Tuple[str, ...] = (
     "obstacles",
     "arm",
     "tracker",
+    "scanner",
     "markers",
     "heatmap",
     "path",
@@ -88,6 +91,8 @@ class StudioState:
     station_count: int = 0
     urdf_path: str = ""
     urdf_link_count: int = 0
+    part_path: str = ""
+    part_triangles: int = 0
     active_tab: str = RIBBON_TABS[0]
     layers: Dict[str, bool] = field(
         default_factory=lambda: {name: True for name in _LAYER_NAMES}
@@ -130,6 +135,8 @@ class StudioState:
             "station_count": self.station_count,
             "urdf_path": self.urdf_path,
             "urdf_link_count": self.urdf_link_count,
+            "part_path": self.part_path,
+            "part_triangles": self.part_triangles,
             "active_tab": self.active_tab,
             "layers": dict(self.layers),
             "views": dict(self.views),
@@ -168,7 +175,7 @@ def apply_action(state: StudioState, action: Mapping[str, Any]) -> str:
     ``occlusion``, ``urdf``, ``view_mode``, ``detections``, ``select``,
     ``tree_visibility``, ``joint_limits``, ``joint``, ``joint_vector``,
     ``joint_home``, ``teach_save``, ``teach_recall``, ``teach_clear``,
-    ``ik``, ``confirm``.
+    ``ik``, ``part``, ``confirm``.
     Unknown actions are reported as
     ``ignored:<kind>`` rather than mutating state silently.
     """
@@ -266,6 +273,10 @@ def apply_action(state: StudioState, action: Mapping[str, Any]) -> str:
         state.urdf_path = str(action.get("value", ""))
         state.urdf_link_count = int(action.get("link_count", 0))
         description = f"urdf:{state.urdf_path}"
+    elif kind == "part":
+        state.part_path = str(action.get("value", ""))
+        state.part_triangles = int(action.get("triangles", 0))
+        description = f"part:{state.part_path}:{state.part_triangles}"
     elif kind == "joint_limits":
         limits = action.get("value") or []
         if len(limits) != len(state.joint_limits):

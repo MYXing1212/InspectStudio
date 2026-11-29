@@ -143,7 +143,12 @@ def test_playback_step_never_renders_3d_scene():
     ws.refresh_previews = fake_preview
     ws._playback_step()
     assert calls["render"] == 0, "playback must not touch the 3D GPU scene"
-    assert calls["preview"] == 1, "playback must still repaint previews"
+    # A tick only queues the preview refresh; pump() performs it, so no DPG
+    # callback ever reaches the shared GPU renderer.
+    assert ws._previews_dirty is True
+    assert calls["preview"] == 0
+    ws.pump()
+    assert calls["preview"] == 1, "pump must repaint queued previews"
 
 
 def test_run_studio_disposes_before_destroy_context(monkeypatch):

@@ -45,7 +45,7 @@ def _workspace():
 
 def test_kinematics_tab_is_part_of_the_ribbon():
     assert "运动学" in studio_state.RIBBON_TABS
-    assert len(studio_state.RIBBON_TABS) == 6
+    assert len(studio_state.RIBBON_TABS) == 5
 
 
 def test_joint_slider_updates_angle_readout_without_overwriting_the_slider():

@@ -97,7 +97,8 @@ InspectStudio/
 │   ├── cell.json
 │   ├── fidelity.json
 │   └── demo_arm.urdf                             # T07：6 轴演示 URDF（仿真示意几何，非型号参数）
-├── sim/scene_builder.py                         # T02：URDF / OCP B-rep / Open3D 场景构建
+├── sim/scene_builder.py                         # T02/T10：URDF / OCP B-rep / Open3D 场景构建与零件导入
+├── sim/scene_props.py                           # T10：Tracker 机身/支架、末端 Scanner 与视锥 3D 道具
 ├── sim/visualizer.py                            # T05：Open3D 离屏可视化 + T06-UI：交互式窗口（图层/回放/档位）
 ├── sim/interactive.py                           # T06-UI：纯交互状态层（无 Open3D 依赖，可单测）
 ├── sim/studio_gui.py                            # T07/T08：Ribbon 工作台（页签/控件/四路预览 + Open3D 离屏 3D + 轨道交互）
@@ -134,6 +135,7 @@ InspectStudio/
 ├── tests/test_t08_studio_preview_modes.py        # T08：预览模式/识别叠加开关的 GUI 接线（2 条）
 ├── tests/test_t09_robot_kinematics.py            # T09：标准 URDF FK / IK / 限位 / 连杆连接性（10 条）
 ├── tests/test_t09_studio_kinematics_ui.py        # T09：关节滑块 / TCP 读数 / 示教点 / 演示运动（11 条）
+├── tests/test_t10_studio_scene_upgrade.py        # T10：传感器道具 / 零件导入 / 黑帧恢复 / 常驻树（8 条）
 ├── third_party/                                 # 离线构建所需绿灯头文件（Eigen / nlohmann-json）
 ├── CMakeLists.txt                               # C++17 + pybind11 + USE_CUDA + EIGEN_MPL2_ONLY
 ├── pyproject.toml                               # PEP 517, scikit-build-core
@@ -188,13 +190,14 @@ python -m inspect_studio run --config configs/cell.json \
   --out results/studio
 ```
 
-- 顶部为菜单/Ribbon，右侧是六个页签：**规划 / 参数**、**视图 / 回放**、**场景树**、**URDF 机械臂**、**运动学仿真**、**诊断**。中文界面使用 26 px 微软雅黑（可用 `INSPECT_STUDIO_FONT_SIZE` 覆盖）与放大后的控件间距/命中区域，高 DPI 桌面上可直接阅读。参数控件（档位、传感器、目标覆盖率、碰撞安全余量、Tracker N_min、遮挡）改动后标记为“参数待应用”，只有点“重新规划并应用”且规划成功才刷新场景；失败保留当前场景。
-- **场景树**（参考 InspectPlanner 的 SceneTree）：按 **机械臂 / 检测场景 / 传感器 / 轨迹 / 参考系** 分组列出所有场景对象，每个叶节点带可见性勾选（与「视图」页签图层双向同步）与点击选中（在 3D 视口中以轻微自发光高亮对应图层）。纯状态逻辑在 `sim/studio_state.py`，无 GUI 可测。
-- 3D 画布由 Open3D 离屏渲染，包含工件、标志点、Tracker、轨迹与 **URDF `<visual>` 几何**。机械臂显示由 `sim/robot_kinematics.py` 的**标准 URDF 运动学**驱动：`child = parent @ origin @ R(axis,q)`，关节绕**自身原点**旋转而不移动子原点，因此任意关节角下每个连杆都从自身关节原点精确延伸到子关节原点（关节壳体、连杆、法兰、夹爪为一套连贯工业造型）。规划内核的 `R(q) @ origin` 顺序只用于冻结轨迹契约，不参与 GUI 渲染。默认 `configs/demo_arm.urdf` 为工业造型示意模型（非型号参数），也可导入外部 URDF。地面用稀疏低对比自定义网格线（替代 Open3D 内置密集 ground plane）以消除斜视摩尔纹，可在「场景树 → 参考系」中关闭。左键拖拽旋转、滚轮缩放，菜单/按钮提供等轴、顶视、正视预设。
+- 顶部为菜单，中间从左到右依次是 **3D 场景 / 常驻场景树 / 控制面板**，控制面板含五个页签：**规划 / 参数**、**视图 / 回放**、**URDF 机械臂**、**运动学仿真**、**诊断**。中文界面使用 26 px 微软雅黑（可用 `INSPECT_STUDIO_FONT_SIZE` 覆盖）与放大后的控件间距/命中区域，高 DPI 桌面上可直接阅读。参数控件改动后标记为“参数待应用”，只有点“重新规划并应用”且规划成功才刷新场景；失败保留当前场景。
+- **场景树常驻面板**（参考 InspectPlanner 的 Workcell Tree）：按 **机械臂 / 检测场景 / 传感器 / 轨迹 / 参考系** 分组列出所有场景对象，始终显示在 3D 画布右侧、无需切换页签。每个叶节点带可见性勾选（与「视图」页签图层双向同步）与点击选中（在 3D 视口中以轻微自发光高亮对应图层）。面板顶部即「导入零件…」入口。纯状态逻辑在 `sim/studio_state.py`，无 GUI 可测。
+- **被测零件导入**：场景树面板的「导入零件…」或菜单可加载 **STL / OBJ / PLY / STEP / IGES**（`sim/scene_builder.py`：三角网格走 Open3D，STEP/IGES 走 OCP/OCCT 精确 B-rep + 0.02 mm 弦高三角化）。导入后替换规划链的占位盒子、自动隐藏失效的覆盖率热图，并把相机自动 fit 到零件 + 机械臂构成的工作单元。命令行可用 `--part configs/demo_part.stl` 在启动时导入。
+- 3D 画布由 Open3D 离屏渲染，包含被测零件、标志点、**Tracker 双目机身/镜头/落地支架**、**安装在机械臂末端的 Scanner（机身/镜头/视锥）**、轨迹与 **URDF `<visual>` 几何**。传感器实体由 `sim/scene_props.py` 按真实相机位姿和末端 link 帧生成，随关节运动实时跟随；「视图」页签可分别隐藏 `Tracker` / `末端 3D Scanner` 图层。渲染器对全黑帧做像素级检测，异常时自动重建一次并回退到上一有效帧，避免 3D 预览偶发黑屏后永久卡死。机械臂显示由 `sim/robot_kinematics.py` 的**标准 URDF 运动学**驱动：`child = parent @ origin @ R(axis,q)`，关节绕**自身原点**旋转而不移动子原点，因此任意关节角下每个连杆都从自身关节原点精确延伸到子关节原点（关节壳体、连杆、法兰、夹爪为一套连贯工业造型）。规划内核的 `R(q) @ origin` 顺序只用于冻结轨迹契约，不参与 GUI 渲染。默认 `configs/demo_arm.urdf` 为工业造型示意模型（非型号参数），也可导入外部 URDF。地面用稀疏低对比自定义网格线（替代 Open3D 内置密集 ground plane）以消除斜视摩尔纹，可在「场景树 → 参考系」中关闭。左键拖拽旋转、滚轮缩放，菜单/按钮提供等轴、顶视、正视预设。
 - **运动学仿真页签**（对标工业示教器）：6 个关节滑块实时控制机械臂，右侧同步显示当前关节角（度）；TCP 位置/姿态 RPY 实时回读；回零、随机位姿、示教点记录/调用/清空；笛卡尔目标 IK（X/Y/Z mm + R/P/Y deg，阻尼最小二乘 + 关节限位 + 多次随机重启）；「演示运动」按正弦轨迹循环所有关节。滑块/IK 改动只走 studio_state 动作，经主循环延迟重绘 3D，不会在 DPG 事件回调或 teardown 中触碰 GPU。关节状态也可通过 `INSPECT_STUDIO_Q=20,-30,25,10,-20,15`（度）与 `INSPECT_STUDIO_TAB=运动学`、`INSPECT_STUDIO_DEMO=1` 预设，便于自动化/展台运行。
 - 四个可单独关闭/重开的预览子窗口：Tracker 左目、Tracker 右目、Scanner 相机、Scanner 视场点云。画面由 Open3D **按相机真实位姿离屏渲染**，再叠加确定性镜头噪声/暗角；Tracker 画面叠加标志点识别结果（编号、检测状态）与双目匹配 HUD（`L/R CAM DET n/N MATCH m`、匹配编号），未匹配目标以橙色区分。
 - 每个预览子窗口都有 **RGB / 灰度 / 深度 / 点云** 模式下拉框；深度图由 `sim/camera_sim.py` 对同一工件三角形/球笼标志点做 CPU 光栅化得到（本机 Vulkan 驱动的 Open3D 深度缓冲不可用），点云模式由该深度图按相机内参反投影生成，四种模式都逐像素确定。
-- `--views` 可指定启动时打开的预览窗口；`--urdf` 可指定启动时加载的模型。依赖 `dearpygui==2.3.1`（MIT，绿灯），仅用于 UI 容器；算法内核不依赖它。
+- `--views` 可指定启动时打开的预览窗口；`--urdf` 可指定启动时加载的模型；`--part` 可指定启动时导入的被测零件。无桌面的 CI 环境可用 `INSPECT_STUDIO_SNAPSHOT=out.png` 在启动时导出实际 3D 渲染帧用于验证。依赖 `dearpygui==2.3.1`（MIT，绿灯），仅用于 UI 容器；算法内核不依赖它。
 
 **退出码（"参数错误"与"不可行"严格区分）**
 

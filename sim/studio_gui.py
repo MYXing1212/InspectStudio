@@ -29,6 +29,8 @@ if _ROOT not in sys.path:
 from sim import (  # noqa: E402
     camera_sim,
     robot_kinematics,
+    scene_builder,
+    scene_props,
     sensor_views,
     studio_state,
     urdf_visual,
@@ -42,12 +44,13 @@ _PREVIEW_W, _PREVIEW_H = 640, 400
 _TAB_TAGS = {
     "规划": "tab_planning",
     "视图": "tab_view",
-    "场景树": "tab_tree",
     "URDF": "tab_urdf",
     "运动学": "tab_kinematics",
     "诊断": "tab_diagnostic",
 }
 _CENTER = np.array([250.0, -150.0, 350.0])
+#: Extensions accepted by the workpiece import dialog.
+_PART_EXTENSIONS = (".stl", ".obj", ".ply", ".step", ".stp", ".iges", ".igs")
 _NEAR_MM, _FAR_MM = 10.0, 20000.0
 
 
@@ -121,6 +124,13 @@ class _StudioWorkspace:
         self._kin_demo = False
         self._last_kin_demo_tick = 0.0
         self._scene_dirty = False          # 3D GPU re-render deferred to pump()
+        self._previews_dirty = False       # camera previews also run in pump()
+        self._pending_part_path: Optional[str] = None
+        self._imported_mesh: Optional[Any] = None
+        self._imported_bounds: Optional[Tuple[np.ndarray, np.ndarray]] = None
+        self._last_good_scene: Optional[np.ndarray] = None
+        self._renderer_rebuilds = 0
+        self._center = _CENTER.copy()
         self._drag_mouse: Optional[Tuple[float, float]] = None
         self.view_windows: Dict[str, bool] = {}
         self.texture_tags: Dict[str, str] = {}
@@ -224,6 +234,7 @@ class _StudioWorkspace:
                 )
 
         with dpg.viewport_menu_bar():
+            dpg.add_menu_item(label="导入零件…", callback=self._on_import_part)
             dpg.add_menu_item(label="重新规划", callback=self._on_replan_clicked)
             dpg.add_menu_item(label="重置视角", callback=self._on_reset_view)
             with dpg.menu(label="视角预设"):
@@ -247,29 +258,37 @@ class _StudioWorkspace:
         with dpg.window(label="InspectStudio · Studio", tag="studio_main"):
             with dpg.group(horizontal=True):
                 with dpg.child_window(
-                    label="3D 场景", width=900, height=660, border=True
+                    label="3D 场景", width=830, height=700, border=True
                 ):
-                    dpg.add_text("工件 / 标志点 / Tracker / 轨迹 / URDF 机械臂（左键拖拽旋转 · 滚轮缩放）")
-                    dpg.add_image("studio_scene_tex", width=870, height=580)
+                    dpg.add_text(
+                        "工件 / 标志点 / Tracker / 末端 Scanner / 轨迹 / URDF 机械臂"
+                        "（左键拖拽旋转 · 滚轮缩放）",
+                        wrap=800,
+                    )
+                    dpg.add_image("studio_scene_tex", width=810, height=506)
                     with dpg.group(horizontal=True):
                         dpg.add_button(label="◀ 上一站", callback=lambda: self._apply({"kind": "station", "value": -1}))
                         dpg.add_button(label="下一站 ▶", callback=lambda: self._apply({"kind": "station", "value": 1}))
                         dpg.add_button(label="播放 / 暂停", callback=self._toggle_playback)
+                    with dpg.group(horizontal=True):
                         dpg.add_button(label="等轴视角", callback=lambda: self._preset("iso"))
                         dpg.add_button(label="顶视", callback=lambda: self._preset("top"))
                         dpg.add_button(label="正视", callback=lambda: self._preset("front"))
+                        dpg.add_button(label="导入零件…", callback=self._on_import_part)
+                # The scene tree is always on screen, mirroring the permanent
+                # workcell panel of an industrial cell viewer.
+                self._build_tree_panel(width=330, height=700)
                 with dpg.child_window(
-                    label="控制面板", width=540, height=660, border=True
+                    label="控制面板", width=540, height=700, border=True
                 ):
                     with dpg.tab_bar(tag="studio_tabs"):
                         self._build_planning_tab()
                         self._build_view_tab()
-                        self._build_tree_tab()
                         self._build_urdf_tab()
                         self._build_kinematics_tab()
                         self._build_diagnostic_tab()
             dpg.add_separator()
-            dpg.add_text("状态：初始化", tag="studio_status", wrap=1420)
+            dpg.add_text("状态：初始化", tag="studio_status", wrap=1700)
 
         self._build_preview_windows()
         # Optional deep link used by automation and kiosk setups, e.g.
@@ -323,11 +342,16 @@ class _StudioWorkspace:
             )
             dpg.add_button(label="重新规划并应用", callback=self._on_replan_clicked, width=200)
 
-    def _build_tree_tab(self) -> None:
-        """Hierarchical scene tree mirroring InspectPlanner's SceneTree."""
+    def _build_tree_panel(self, width: int = 330, height: int = 700) -> None:
+        """Permanent scene-tree panel (not a tab) with the workpiece importer."""
         dpg = self.dpg
-        with dpg.tab(label="场景树", tag="tab_tree"):
-            dpg.add_text("场景对象 · 勾选控制可见性 · 点击选中高亮")
+        with dpg.child_window(
+            label="场景树", tag="tree_panel", width=width, height=height, border=True
+        ):
+            dpg.add_text("场景树 · 始终可见", tag="tree_panel_title")
+            dpg.add_text("勾选切换可见性 · 点击选中高亮", wrap=width - 24)
+            dpg.add_button(label="导入零件…", callback=self._on_import_part, width=width - 24)
+            dpg.add_text("零件：未导入", tag="part_path_text", wrap=width - 24)
             dpg.add_separator()
             groups = (
                 ("机械臂 (Robot Arm)", (
@@ -343,6 +367,7 @@ class _StudioWorkspace:
                 )),
                 ("传感器 (Sensors)", (
                     ("sensor_tracker", "Tracker 双目"),
+                    ("sensor_scanner", "末端 3D Scanner"),
                     ("sensor_stations", "测量站点 (Stations)"),
                 )),
                 ("轨迹 (Trajectory)", (
@@ -372,8 +397,25 @@ class _StudioWorkspace:
                                 callback=lambda n=node_id: self._on_tree_select(n),
                             )
             dpg.add_separator()
-            dpg.add_text("选中：未选择", tag="tree_selected_text", wrap=480)
-            dpg.add_text("可见性勾选会同步到「视图」页签图层", wrap=480)
+            dpg.add_text("选中：未选择", tag="tree_selected_text", wrap=width - 24)
+            dpg.add_text(
+                "支持 STL / OBJ / PLY / STEP / IGES", wrap=width - 24
+            )
+
+        with dpg.file_dialog(
+            directory_selector=False,
+            show=False,
+            callback=self._on_part_selected,
+            tag="part_dialog",
+            width=760,
+            height=480,
+        ):
+            if hasattr(dpg, "add_file_extension"):
+                for extension in _PART_EXTENSIONS:
+                    dpg.add_file_extension(extension, color=(120, 200, 255, 255))
+                    dpg.add_file_extension(
+                        extension.upper(), color=(120, 200, 255, 255)
+                    )
 
     def _on_tree_select(self, node_id: str) -> None:
         self._apply({"kind": "select", "name": node_id})
@@ -526,11 +568,12 @@ class _StudioWorkspace:
             "scanner_camera": "Scanner · 相机",
             "scanner_pointcloud": "Scanner · 视场点云",
         }
+        # Keep the previews clear of the permanent tree panel and the ribbon.
         positions = {
-            "tracker_left": [1520, 40],
-            "tracker_right": [2200, 40],
-            "scanner_camera": [1520, 600],
-            "scanner_pointcloud": [2200, 600],
+            "tracker_left": [1740, 40],
+            "tracker_right": [2460, 40],
+            "scanner_camera": [1740, 600],
+            "scanner_pointcloud": [2460, 600],
         }
         for name in studio_state.VIEW_NAMES:
             with dpg.window(
@@ -623,7 +666,41 @@ class _StudioWorkspace:
             self._scene_dirty = True
         self._drag_pos = (x, y)
 
-    def render_scene(self) -> np.ndarray:
+    def _add_material(
+        self,
+        name: str,
+        geometry: Any,
+        colour: Sequence[float],
+        shader: str = "defaultLit",
+        *,
+        highlight: bool = False,
+        line_width: float = 3.0,
+        matte: bool = False,
+    ) -> None:
+        material = self.rendering.MaterialRecord()
+        material.shader = shader
+        # Every solid mesh in this scene is painted with vertex colours (the
+        # planner's own renderer relies on them). Adding a material base colour
+        # on top double-multiplies and can wash dark props out to white.
+        if shader == "unlitLine":
+            material.line_width = line_width
+        elif shader == "unlit":
+            material.point_size = float(visualizer.POINT_SIZE_PX)
+        elif not matte:
+            material.base_metallic = 0.35
+            material.base_roughness = 0.32
+            material.base_clearcoat = 0.25
+            material.base_clearcoat_roughness = 0.2
+        else:
+            material.base_metallic = 0.0
+            material.base_roughness = 0.95
+            material.base_clearcoat = 0.0
+        if highlight:
+            material.base_emissive = [0.34, 0.20, 0.06, 1.0]
+        self.scene.add_geometry(name, geometry, material)
+
+    def _populate_scene(self) -> None:
+        """Fills the current Open3D scene with every visible 3D object."""
         self.scene.clear_geometry()
         # The teaching model owns the displayed arm pose: it uses the standard
         # URDF frame order so every visual link stays attached when a joint
@@ -641,31 +718,54 @@ class _StudioWorkspace:
         )
         highlight = studio_state.selected_layer(self.state)
         for name, geometry, shader in layers:
+            # An imported CAD part replaces the stand-in box from the frozen
+            # planning payload; showing both would be a duplicate workpiece.
+            if name == "workpiece" and self._imported_mesh is not None:
+                continue
             group = _layer_group(name)
             if group and not self.state.layers.get(group, True):
                 continue
-            material = self.rendering.MaterialRecord()
-            material.shader = shader or "defaultLit"
-            if shader == "unlitLine":
-                material.line_width = 3.0
-            elif shader == "unlit":
-                material.point_size = float(visualizer.POINT_SIZE_PX)
-            if highlight and group == highlight and shader == "defaultLit":
-                material.base_emissive = [0.30, 0.34, 0.40, 1.0]
-            self.scene.add_geometry(name, geometry, material)
+            self._add_material(
+                name,
+                geometry,
+                (0.8, 0.8, 0.8),
+                shader or "defaultLit",
+                highlight=bool(highlight and group == highlight and shader == "defaultLit"),
+            )
         if self._urdf is not None and self.state.layers.get("arm", True):
-            arm_highlight = highlight == "arm"
             for name, geometry, colour in urdf_visual.build_link_meshes(self.o3d, self._urdf, frames):
-                material = self.rendering.MaterialRecord()
-                material.shader = "defaultLit"
-                material.base_color = [float(colour[0]), float(colour[1]), float(colour[2]), 1.0]
-                material.base_metallic = 0.35
-                material.base_roughness = 0.32
-                material.base_clearcoat = 0.25
-                material.base_clearcoat_roughness = 0.2
-                if arm_highlight:
-                    material.base_emissive = [0.34, 0.18, 0.04, 1.0]
-                self.scene.add_geometry(name, geometry, material)
+                self._add_material(
+                    name, geometry, colour, highlight=(highlight == "arm")
+                )
+        if self._imported_mesh is not None and self.state.layers.get("workpiece", True):
+            self._add_material(
+                "__imported_part__",
+                self._imported_mesh,
+                (0.82, 0.84, 0.88),
+                highlight=(highlight == "workpiece"),
+            )
+        # Fixed Tracker bodies at the recorded camera poses.
+        cameras = list((source.get("scene_dataset") or {}).get("cameras") or [])
+        if cameras and self.state.layers.get("tracker", True):
+            for name, geometry, colour in scene_props.build_tracker_props(self.o3d, cameras):
+                self._add_material(
+                    name, geometry, colour, highlight=(highlight == "tracker")
+                )
+        # Scanner rides on the last URDF link frame, so it follows the joints.
+        if frames and self.state.layers.get("scanner", True):
+            focus = self._scene_focus()
+            for name, geometry, colour, shader in scene_props.build_scanner_prop(
+                self.o3d, frames[-1], focus=focus
+            ):
+                self._add_material(
+                    name,
+                    geometry,
+                    colour,
+                    shader,
+                    highlight=(highlight == "scanner" and shader == "defaultLit"),
+                    line_width=2.0,
+                    matte=(shader == "defaultLit"),
+                )
         self.scene.set_background([0.09, 0.11, 0.15, 1.0])
         self.scene.set_lighting(
             self.rendering.Open3DScene.LightingProfile.SOFT_SHADOWS,
@@ -674,22 +774,88 @@ class _StudioWorkspace:
         # Sparse custom grid replaces Open3D's dense ground plane (heavy moiré).
         self.scene.show_ground_plane(False, self.rendering.Scene.GroundPlane.XY)
         if self.state.layers.get("grid", True):
-            grid_material = self.rendering.MaterialRecord()
-            grid_material.shader = "unlitLine"
-            grid_material.line_width = 1.0
-            self.scene.add_geometry("__grid__", _grid_lineset(self.o3d), grid_material)
-        eye = _CENTER + self._distance * np.array(
+            self._add_material(
+                "__grid__", _grid_lineset(self.o3d), (0.17, 0.20, 0.26),
+                "unlitLine", line_width=1.0,
+            )
+
+    def _scene_focus(self) -> np.ndarray:
+        """Workpiece centre used to aim the tool-mounted scanner."""
+        if self._imported_bounds is not None:
+            low, high = self._imported_bounds
+            return (np.asarray(low) + np.asarray(high)) / 2.0
+        workpiece = (self.payload.get("scene_dataset") or {}).get("workpiece") or {}
+        vertices = np.asarray(workpiece.get("vertices") or [], dtype=float).reshape(-1, 3)
+        if len(vertices):
+            return np.mean(vertices, axis=0)
+        return np.array([280.0, -180.0, 100.0])
+
+    def _set_scene_camera(self) -> None:
+        eye = self._center + self._distance * np.array(
             [
                 math.cos(self._yaw) * math.cos(self._pitch),
                 math.sin(self._yaw) * math.cos(self._pitch),
                 math.sin(self._pitch),
             ]
         )
-        self.renderer.setup_camera(50.0, _CENTER, eye, [0.0, 0.0, 1.0], 1.0, 20000.0)
-        image = self.renderer.render_to_image()
-        rgb = np.asarray(image)[:, :, :3].copy()
+        self.renderer.setup_camera(
+            50.0, self._center, eye, [0.0, 0.0, 1.0], 1.0, 20000.0
+        )
+
+    @staticmethod
+    def _blank_frame(rgb: Any) -> bool:
+        """Detects the Vulkan/Filament all-black frame that used to stick."""
+        array = np.asarray(rgb)
+        if array.ndim < 3 or array.size == 0:
+            return True
+        return float(np.mean(array[:, :, :3])) < 1.5
+
+    def _safe_render(self) -> np.ndarray:
+        """Renders, detects a black frame and rebuilds the renderer once.
+
+        The offscreen Filament context can be left in a bad state after a GPU
+        hiccup; previously that produced a permanently black 3D canvas with no
+        exception.  A one-shot rebuild plus a last-good-frame fallback keeps
+        the viewer usable without ever raising into the DPG render loop.
+        """
+        try:
+            rgb = np.asarray(self.renderer.render_to_image())[:, :, :3].copy()
+        except Exception:  # pragma: no cover - renderer failure is environmental
+            rgb = None
+        if rgb is not None and not self._blank_frame(rgb):
+            self._last_good_scene = rgb
+            return rgb
+        try:
+            self.renderer = self.rendering.OffscreenRenderer(_SCENE_W, _SCENE_H)
+            self.scene = self.renderer.scene
+            self._populate_scene()
+            self._set_scene_camera()
+            retry = np.asarray(self.renderer.render_to_image())[:, :, :3].copy()
+            if not self._blank_frame(retry):
+                self._renderer_rebuilds += 1
+                self._last_good_scene = retry
+                return retry
+        except Exception:  # pragma: no cover - second failure keeps cached frame
+            pass
+        if self._last_good_scene is not None:
+            return self._last_good_scene
+        return np.zeros((_SCENE_H, _SCENE_W, 3), dtype=np.uint8)
+
+    def render_scene(self) -> np.ndarray:
+        self._populate_scene()
+        self._set_scene_camera()
+        rgb = self._safe_render()
         self.dpg.set_value("studio_scene_tex", _texture_data(rgb))
         return rgb
+
+    def _queue_previews(self) -> None:
+        """Requests a camera-preview refresh from the main render loop.
+
+        DPG callbacks must never touch the GPU renderer: teardown flushes
+        queued callbacks on an unadopted thread.  Deferring here keeps every
+        ``render_to_image`` call inside :meth:`pump`.
+        """
+        self._previews_dirty = True
 
     def _render_camera_frame(
         self,
@@ -705,10 +871,19 @@ class _StudioWorkspace:
         eye = np.asarray(pose.get("position_mm", [0.0, 0.0, 0.0]), dtype=float).reshape(3)
         forward = -rotation[:, 2]
         up = rotation[:, 1]
-        self.renderer.setup_camera(
-            float(fov_deg), eye + forward * 1000.0, eye, up, _NEAR_MM, _FAR_MM
-        )
-        rgb = np.asarray(self.renderer.render_to_image())[:, :, :3].copy()
+        try:
+            self.renderer.setup_camera(
+                float(fov_deg), eye + forward * 1000.0, eye, up, _NEAR_MM, _FAR_MM
+            )
+            rendered = np.asarray(self.renderer.render_to_image())[:, :, :3].copy()
+            if self._blank_frame(rendered):
+                # A bad camera frame must not poison the shared renderer; force
+                # the main canvas to rebuild on the next pump iteration.
+                self._scene_dirty = True
+                raise RuntimeError("blank camera frame")
+        except Exception:  # pragma: no cover - environmental renderer failure
+            rendered = np.zeros((_SCENE_H, _SCENE_W, 3), dtype=np.uint8)
+        rgb = rendered
         from PIL import Image
 
         resample = getattr(getattr(Image, "Resampling", Image), "LANCZOS")
@@ -862,6 +1037,7 @@ class _StudioWorkspace:
             f"覆盖率 {coverage} | 档位 {self.state.fidelity} | "
             f"站点 {self.state.station_index + 1}/{self.state.station_count} | "
             f"URDF {self.state.urdf_link_count or '—'} links | "
+            f"零件 {Path(self.state.part_path).name or '—'} | "
             f"{'参数待应用' if self.state.dirty_parameters else '已同步'}",
         )
         dpg.set_value(
@@ -902,11 +1078,13 @@ class _StudioWorkspace:
         ):
             self._scene_dirty = True
             if kind in ("station", "tree_visibility"):
-                self.refresh_previews()
+                self._queue_previews()
         if kind in kinematics_kinds:
             # A slider drag already shows the new value; do not fight the user
             # by writing the slider back while it is being dragged.
             self._sync_kinematics(sync_sliders=(kind != "joint"))
+            # The tool-mounted scanner and its preview follow every joint.
+            self._queue_previews()
         if kind in ("layer", "tree_visibility"):
             self._sync_tree_checks()
         if kind == "view":
@@ -915,7 +1093,7 @@ class _StudioWorkspace:
             self.view_windows[name] = enabled
             self.dpg.configure_item(f"win_{name}", show=enabled)
             if enabled:
-                self.refresh_previews()
+                self._queue_previews()
         if kind == "detections":
             for name in ("tracker_left", "tracker_right"):
                 self._paint_preview(name)
@@ -940,7 +1118,7 @@ class _StudioWorkspace:
         change, replan, camera drag); playback repaints the CPU previews only.
         """
         studio_state.apply_action(self.state, {"kind": "station", "value": 1})
-        self.refresh_previews()
+        self._queue_previews()
         self._refresh_labels()
 
     def pump(self) -> None:
@@ -956,13 +1134,20 @@ class _StudioWorkspace:
         # renders happen here in the main loop, never in a DPG event callback
         # that might be flushed during teardown.
         self._pump_drag()
+        pending = getattr(self, "_pending_part_path", None)
+        if pending:
+            self._pending_part_path = None
+            self._load_part(pending)
         if getattr(self, "_kin_demo", False):
             self._kin_demo_step()
         if getattr(self, "_scene_dirty", False):
             self._scene_dirty = False
             self.render_scene()
+        if getattr(self, "_previews_dirty", False):
+            self._previews_dirty = False
+            self.refresh_previews()
 
-        if not self._playing:
+        if not getattr(self, "_playing", False):
             return
         now = time.monotonic()
         interval = 1.0 / max(0.5, min(8.0, float(self.state.playback_speed)))
@@ -1002,7 +1187,66 @@ class _StudioWorkspace:
         studio_state.apply_action(self.state, {"kind": "confirm"})
         self.state.last_action = "replan:applied"
         self._scene_dirty = True
-        self.refresh_previews()
+        self._queue_previews()
+        self._refresh_labels()
+
+    def _on_import_part(self) -> None:
+        self.dpg.show_item("part_dialog")
+
+    def _on_part_selected(self, _sender: Any, app_data: Any) -> None:
+        # File dialogs run on DPG's callbacks: only stash the path, the actual
+        # B-rep triangulation and GPU work happen in pump().
+        if isinstance(app_data, dict):
+            directory = str(app_data.get("file_path", ""))
+            name = str(app_data.get("file_name", ""))
+            if directory and name:
+                self._pending_part_path = os.path.join(directory, name)
+        elif app_data:
+            self._pending_part_path = str(app_data)
+
+    def _load_part(self, path: str) -> None:
+        """Imports a workpiece using the project's exact B-rep/mesh loader."""
+        try:
+            data = scene_builder.SceneBuilder().load_mesh(path)
+            mesh = visualizer._make_mesh(
+                self.o3d, data.vertices, data.triangles, (0.82, 0.84, 0.88)
+            )
+        except Exception as exc:
+            self.state.last_action = f"part:failed:{type(exc).__name__}"
+            self.dpg.set_value("part_path_text", f"导入失败：{type(exc).__name__}")
+            self._refresh_labels()
+            return
+        vertices = np.asarray(data.vertices, dtype=float).reshape(-1, 3)
+        low, high = vertices.min(axis=0), vertices.max(axis=0)
+        self._imported_mesh = mesh
+        self._imported_bounds = (low, high)
+        # The frozen heatmap samples the stand-in box, not the imported CAD
+        # part; leaving it on would paint a false rectangle over the part.
+        self.state.layers["heatmap"] = False
+        # Frame the whole workcell, not just the part: the arm, the fixed
+        # Tracker heads and the imported workpiece must all stay in view.
+        points = [low, high]
+        for frame in self._current_frames():
+            points.append(np.asarray(frame, dtype=float)[:3, 3])
+        # Tracker heads sit 2 m up; including them would push the camera back
+        # so far that the workpiece and the arm become unreadable. Their
+        # stands are still in frame at this working distance.
+        bounds = np.vstack(points)
+        self._center, self._distance = scene_props.fit_camera_to_bounds(
+            bounds.min(axis=0), bounds.max(axis=0),
+            minimum_mm=1200.0, maximum_mm=2400.0,
+        )
+        studio_state.apply_action(
+            self.state,
+            {"kind": "part", "value": path, "triangles": len(data.triangles)},
+        )
+        self.dpg.set_value(
+            "part_path_text",
+            f"{os.path.basename(path)} · {len(data.triangles)} 三角面",
+        )
+        self._scene_dirty = True
+        self._queue_previews()
+        self._sync_tree_checks()
         self._refresh_labels()
 
     def _on_import_urdf(self) -> None:
@@ -1046,6 +1290,7 @@ class _StudioWorkspace:
             {"kind": "urdf", "value": path, "link_count": len(robot.links)},
         )
         self._scene_dirty = True
+        self._queue_previews()
         self._refresh_labels()
         self._sync_kinematics()
 
@@ -1222,6 +1467,8 @@ def _layer_group(name: str) -> str:
         return "obstacles"
     if name.startswith("tracker"):
         return "tracker"
+    if name.startswith("scanner"):
+        return "scanner"
     if name.startswith("marker"):
         return "markers"
     if name.startswith("heatmap"):
@@ -1240,6 +1487,7 @@ def run_studio(
     on_replan: Optional[Callable[[Dict[str, Any]], Optional[Dict[str, Any]]]] = None,
     urdf_path: str = "",
     initial_views: Sequence[str] = (),
+    part_path: str = "",
 ) -> Dict[str, Any]:
     """Opens the ribbon workspace and blocks until the viewport is closed."""
     available, reason = studio_available()
@@ -1251,12 +1499,26 @@ def run_studio(
     workspace: Optional[_StudioWorkspace] = None
     try:
         workspace = _StudioWorkspace(payload, on_replan, urdf_path, initial_views)
+        if part_path:
+            # Called from the main flow (not a DPG event callback), so the
+            # B-rep triangulation and GPU upload happen on the render thread.
+            workspace._load_part(str(part_path))
         dpg.create_viewport(
             title="InspectStudio Studio", width=2920, height=1200, resizable=True
         )
         dpg.setup_dearpygui()
         dpg.show_viewport()
         workspace.refresh()
+        # Optional PNG dump of the actual 3D canvas, useful for headless CI
+        # verification when the desktop framebuffer cannot be captured.
+        snapshot = os.environ.get("INSPECT_STUDIO_SNAPSHOT", "").strip()
+        if snapshot:
+            try:
+                from PIL import Image
+
+                Image.fromarray(workspace.render_scene()).save(snapshot)
+            except Exception:
+                pass
         # Drive the GUI with our own render loop instead of start_dearpygui().
         # Playback advances in workspace.pump() using a wall-clock interval, so
         # no set_frame_callback is ever queued. DPG 2.x flushes queued frame

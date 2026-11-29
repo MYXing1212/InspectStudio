@@ -1,0 +1,217 @@
+"""T10: permanent scene tree, sensor props, CAD import and black-frame recovery."""
+
+import sys
+import types
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from sim import scene_props, studio_gui, studio_state  # noqa: E402
+
+
+# ---------------------------------------------------------------------------
+# 3D sensor props
+# ---------------------------------------------------------------------------
+def test_tracker_props_cover_every_camera_and_reach_the_floor():
+    o3d = pytest.importorskip("open3d")
+    cameras = [
+        {
+            "id": "CAM_L",
+            "position_mm": [0.0, 1800.0, 2100.0],
+            "quaternion_wxyz": [1.0, 0.0, 0.0, 0.0],
+            "baseline_mm": 120.0,
+        },
+        {
+            "id": "CAM_R",
+            "position_mm": [0.0, -1800.0, 2100.0],
+            "quaternion_wxyz": [1.0, 0.0, 0.0, 0.0],
+        },
+    ]
+    props = scene_props.build_tracker_props(o3d, cameras)
+    names = [item[0] for item in props]
+    assert "tracker_body_0" in names and "tracker_body_1" in names
+    assert "tracker_lens_0_l" in names and "tracker_lens_1_r" in names
+    assert "tracker_stand_0" in names and "tracker_base_1" in names
+    for _name, mesh, _colour in props:
+        assert len(mesh.vertices) > 0
+    # The stand spans from the floor to the camera head.
+    stand = next(mesh for name, mesh, _ in props if name == "tracker_stand_0")
+    points = np.asarray(stand.vertices)
+    assert points[:, 2].min() == pytest.approx(0.0, abs=1e-6)
+    assert points[:, 2].max() == pytest.approx(2100.0, abs=1e-3)
+
+
+def test_scanner_prop_follows_the_tool_frame():
+    o3d = pytest.importorskip("open3d")
+    frame = np.eye(4)
+    frame[:3, 3] = [300.0, -200.0, 900.0]
+    props = scene_props.build_scanner_prop(o3d, frame, focus=[320.0, -130.0, 60.0])
+    names = {item[0] for item in props}
+    assert {"scanner_mount", "scanner_body", "scanner_lens_proj", "scanner_fov"} <= names
+    body = next(mesh for name, mesh, _, _ in props if name == "scanner_body")
+    centre = np.asarray(body.get_center())
+    assert centre[0] == pytest.approx(300.0, abs=1e-3)
+    assert centre[1] == pytest.approx(-200.0, abs=1e-3)
+    assert centre[2] == pytest.approx(1000.0, abs=1e-3)
+    fov = next(mesh for name, mesh, _, _ in props if name == "scanner_fov")
+    assert len(fov.lines) == 4
+
+    rotated = np.array(frame, copy=True)
+    rotated[:3, 3] = [10.0, 20.0, 30.0]
+    moved = scene_props.build_scanner_prop(o3d, rotated, focus=[320.0, -130.0, 60.0])
+    moved_body = next(mesh for name, mesh, _, _ in moved if name == "scanner_body")
+    assert np.asarray(moved_body.get_center())[0] == pytest.approx(10.0, abs=1e-3)
+
+
+def test_fit_camera_frames_an_imported_part():
+    centre, distance = scene_props.fit_camera_to_bounds(
+        [-50.0, -100.0, 0.0], [450.0, 200.0, 200.0]
+    )
+    assert centre == pytest.approx([200.0, 50.0, 100.0])
+    assert 600.0 <= distance <= 3200.0
+    assert distance > 250.0  # comfortably outside the part's bounding sphere
+
+
+# ---------------------------------------------------------------------------
+# Black-frame detection and recovery
+# ---------------------------------------------------------------------------
+def test_blank_frame_detects_black_and_keeps_real_images():
+    assert studio_gui._StudioWorkspace._blank_frame(np.zeros((4, 4, 3), np.uint8))
+    assert studio_gui._StudioWorkspace._blank_frame(np.array([]))
+    bright = np.full((4, 4, 3), 90, dtype=np.uint8)
+    assert not studio_gui._StudioWorkspace._blank_frame(bright)
+
+
+class _FakeScene:
+    def clear_geometry(self):
+        pass
+
+    def add_geometry(self, *_args, **_kwargs):
+        pass
+
+    def set_background(self, *_args):
+        pass
+
+    def set_lighting(self, *_args):
+        pass
+
+    def show_ground_plane(self, *_args):
+        pass
+
+
+class _FakeRenderer:
+    def __init__(self, frames):
+        # Keep the shared list: rebuilding the renderer must see the frames
+        # already consumed by the first (black) render.
+        self.frames = frames
+        self.scene = _FakeScene()
+
+    def render_to_image(self):
+        frame = self.frames.pop(0) if len(self.frames) > 1 else self.frames[0]
+        return frame
+
+
+def _render_workspace(frames):
+    ws = object.__new__(studio_gui._StudioWorkspace)
+    ws.scene = _FakeScene()
+    ws.rendering = types.SimpleNamespace(
+        OffscreenRenderer=lambda _w, _h: _FakeRenderer(frames)
+    )
+    ws.renderer = ws.rendering.OffscreenRenderer(960, 600)
+    ws._populate_scene = lambda: None
+    ws._set_scene_camera = lambda: None
+    ws._last_good_scene = None
+    ws._renderer_rebuilds = 0
+    return ws
+
+
+def test_safe_render_rebuilds_after_a_black_frame():
+    black = np.zeros((2, 2, 3), np.uint8)
+    good = np.full((2, 2, 3), 80, np.uint8)
+    ws = _render_workspace([black, good])
+    rgb = ws._safe_render()
+    assert not ws._blank_frame(rgb)
+    assert ws._renderer_rebuilds == 1
+    assert np.array_equal(ws._last_good_scene, good)
+
+
+def test_safe_render_falls_back_to_last_good_frame():
+    black = np.zeros((2, 2, 3), np.uint8)
+    good = np.full((2, 2, 3), 70, np.uint8)
+    ws = _render_workspace([black, black])
+    ws._last_good_scene = good
+    assert np.array_equal(ws._safe_render(), good)
+
+
+# ---------------------------------------------------------------------------
+# Workpiece import through the paused pump
+# ---------------------------------------------------------------------------
+def _tiny_stl(path: Path) -> None:
+    path.write_text(
+        """solid part
+facet normal 0 0 1
+ outer loop
+  vertex 0 0 0
+  vertex 10 0 0
+  vertex 0 10 0
+ endloop
+endfacet
+endsolid part
+""",
+        encoding="ascii",
+    )
+
+
+def test_part_dialog_callback_only_defers_and_pump_imports(tmp_path):
+    o3d = pytest.importorskip("open3d")
+    part = tmp_path / "part.stl"
+    _tiny_stl(part)
+    ws = object.__new__(studio_gui._StudioWorkspace)
+    ws.dpg = types.SimpleNamespace(
+        show_item=lambda tag: None,
+        set_value=lambda tag, value: None,
+    )
+    ws.state = studio_state.StudioState()
+    ws.o3d = o3d
+    ws.payload = {}
+    ws._pending_part_path = None
+    ws._imported_mesh = None
+    ws._imported_bounds = None
+    ws._center = np.array([250.0, -150.0, 350.0])
+    ws._distance = 1650.0
+    ws._scene_dirty = False
+    ws._playing = False
+    ws._previews_dirty = False
+    views = []
+    ws._queue_previews = lambda: views.append(True)
+    ws._refresh_labels = lambda: None
+    # The GPU work is covered by the render tests above; here we only care
+    # that the deferred import happened inside pump().
+    ws.render_scene = lambda: np.zeros((2, 2, 3), np.uint8)
+    ws.refresh_previews = lambda: None
+    ws._current_frames = lambda: []
+    ws._sync_tree_checks = lambda: None
+
+    ws._on_part_selected(None, {"file_path": str(tmp_path), "file_name": "part.stl"})
+    assert ws._pending_part_path == str(part)
+    assert ws._imported_mesh is None, "the callback must not triangulate inline"
+
+    ws.pump()
+    assert ws._imported_mesh is not None
+    assert len(ws._imported_mesh.vertices) == 3
+    assert ws.state.part_path == str(part)
+    assert ws.state.part_triangles == 1
+    assert views, "pump must queue the camera previews after an import"
+    assert ws.state.layers["heatmap"] is False, "stale box heatmap must be hidden"
+    assert ws._center == pytest.approx([(10 - 0) / 2, (10 - 0) / 2, 0.0])
+
+
+def test_scene_tree_is_permanent_and_scanner_is_a_layer():
+    assert "场景树" not in studio_state.RIBBON_TABS
+    assert "scanner" in studio_state.StudioState().layers
+    assert ("sensor_scanner", "末端 3D Scanner", "scanner") in studio_state.SCENE_TREE
+    assert studio_gui._layer_group("scanner_body") == "scanner"
+    assert studio_gui._layer_group("tracker_body_0") == "tracker"
