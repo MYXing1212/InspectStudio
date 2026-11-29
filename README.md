@@ -1,16 +1,26 @@
 # InspectStudio — 结构光三维测量路径规划软件
 
-> 阶段状态：**T01（构建骨架）与 T02（核心数据模型 / 场景构建 / 确定性后端）已完成**；T03–T05 的业务逻辑尚未实现。
+> 阶段状态：**T01–T12 已完成**（构建骨架、内核、评估、规划、CLI、成像、Ribbon 工作台、运动学、3D 场景、审查整改、能力补齐）。T13+ 的分阶段项见 `docs/requirements/01-工业级需求细化与差距分析.md` §4。
 > 仓库策略：单仓 monorepo，需求/设计/代码/配置同仓（决策 D10）。
 > 技术路线：C++17 算法内核 + pybind11 绑定（`inspect_core`），Python 只做配置、CLI、Agent 契约与 Open3D 可视化（决策 D8）。
+> 需求细化：`docs/requirements/00` 为冻结基线（15 项决策），`docs/requirements/01` 为工业级验收矩阵与实现差距分析。
 
 ## 1. 目标与范围
 
 以仿真为先：对「机械臂（可带外部轴）搭载结构光传感器 + 球笼标志点 + 固定式双目 Tracker」的测量单元，输入待测特征/待扫区域后，规划出无碰撞、每个检测位 Tracker 均可稳定定位、且测量结果满足全部检测需求的机械臂轨迹，并为规则/RL 策略与 Agent 工具契约预留可插拔接口。
 
-**T01 交付**：可构建、可安装、可导入的构建链，4 份字段齐全的配置骨架，以及接口契约文档。
-**T02 交付**：公共类型/枚举/错误码、Scene 聚合体、三类检测目标归一化（确定性采样）、配置加载与两层校验、CPU 后端 + CUDA 调度/对拍框架、Python 侧 URDF/STEP/IGES/STL 场景构建器。
-**不包含**：T03 传感器/覆盖/可见性算法、T04 碰撞/规划/完整绑定、T05 CLI/可视化/报告。
+**已交付能力一览**（按任务，详见 §4 目录结构与各测试文件）：
+
+| 阶段 | 交付 |
+|---|---|
+| T01–T02 | 构建链、配置骨架、公共类型、三类检测目标归一化、配置两层校验、CPU 后端 + CUDA 调度框架、URDF/STEP/IGES/STL 场景构建 |
+| T03–T04 | 两种结构光覆盖评估、固定式双目可见性前置剪枝、6 轴 + 可插拔外部轴 FK/IK、自研 BVH 碰撞、三层轨迹规划（L1/L2/L3 + RRT-Connect）、完整 pybind11 绑定 |
+| T05 | CLI（run/validate/schema）、Open3D 可视化、JSON/Markdown 报告、Agent 工具契约（仅 schema） |
+| T06 | 成像正向模型：辐射链、多频相位展开、真实表面求交、确定性噪声、高光拒点，低/中/高三档 fail-closed |
+| T07–T11 | Ribbon 工作台、四路相机预览（RGB/灰度/深度/点云）、标准 URDF 工业造型、运动学示教、3D 道具与零件导入、黑屏防护、审查整改（QA verdict=pass） |
+| T12 | 三类检测目标命令行可达（`--target-spec`）、外部轴配置接线（`robot.json.external_axes` → 链 + Scene）、工业级需求细化矩阵 |
+
+**分阶段项**（对应冻结决策，当前不做非缺陷）：工件侧承载外部轴（D1）、CUDA kernel 实体（D9）、RL 策略实体（D6）、轨迹动力学时间律（Q9）。判定依据与晋级条件见 `docs/requirements/01-工业级需求细化与差距分析.md` §4。
 
 ## 2. 环境准备
 
@@ -20,7 +30,7 @@
 | 编译器 | VS2022 Community + BuildTools；MSVC 工具集 14.29.30133 / 14.44.35207 可用 |
 | CMake / Ninja | **无需系统安装**，由 pip wheel 提供（架构 §1.3 首选方案） |
 | Git | 任意现代版本（已验证 2.55.0） |
-| 可选 GPU | RTX 4070 Ti SUPER / CUDA 12.8；T01 只保留 `USE_CUDA` 开关，无 kernel 实体 |
+| 可选 GPU | RTX 4070 Ti SUPER / CUDA 12.8；当前保留 `USE_CUDA` 调度开关，无 kernel 实体（D9，见需求细化 §4） |
 
 > `cl.exe` 不在 PATH：CMake 通常能自动发现 MSVC；若报找不到编译器，先运行 `vcvars64.bat` 再构建。
 
@@ -52,7 +62,7 @@ python -m pip install cmake ninja scikit-build-core pybind11
 python -m pip install -e .
 ```
 
-CUDA 分支（T01 只有条件分支、无 kernel 实体，默认 OFF）：
+CUDA 分支（当前只有条件分支/调度框架、无 kernel 实体，默认 OFF；D9 分阶段项）：
 
 ```bash
 SKBUILD_CMAKE_ARGS="-DUSE_CUDA=ON" python -m pip install -e .
@@ -161,6 +171,8 @@ python -m inspect_studio run \
 - `python -m inspect_studio` 与 `inspect-studio`（`pyproject.toml` 声明的入口点）等价；`python -m inspect_studio.cli` 亦可。
 - **stdout 只输出一份 JSON**（成功为报告、失败为结构化错误），可 `| jq`；人读日志与规划摘要行都走 stderr。
 - 常用参数：`--fidelity low|mid|high`（档位切换）、`--backend cpu|cuda`、`--sensor area_structured_light|multi_line_structured_light`、`--target-coverage 0.95`、`--set robot.collision.safety_margin_mm=8`（点路径覆盖，`ROOT` 取 `cell|robot|sensors|fidelity`）、`--headless`（不弹窗，仅导出）、`--screenshot PATH`、`--visualize`。
+
+- **三类待测输入（`--target-spec PATH`，T12）**：默认不指定时仍走参考 3×3 靶标（保证 golden SHA256 不变）。指定 JSON spec 后由 C++ `TargetNormalizer` 的三个适配器驱动，格式见 `python/inspect_studio/target_spec.py` 顶部文档与 `tests/test_t12_capability_integration.py`；`source_kind` 取 `cad_face` / `point_cloud_region` / `parametric_feature`，可在一个 spec 中混用多个目标。规格细化见 `docs/requirements/01` §2.2。
 - 档位阈值（含可见点数下限 `tracker_n_min`）**只走配置**：`--set fidelity.levels.mid.tracker_n_min=99` 由内核 `make_fidelity_profile_json` 的档位解析生效，优先级为 `fidelity.json` 档位值 > `simulation_assumptions` 回退 > 内置默认；CLI 不再提供覆盖同一字段的开关，避免出现两条优先级不明的路径。
 - `--out DIR` 产出：`report.json`、`trajectory.json`、`coverage.json`、`uncovered_points.json`、`timing.json`、`summary.md`、`scene.png`。除 `timing.json`（墙钟耗时归因，标注 `deterministic=false`）外，同一配置两次运行**逐字节相同**。
 - 其他子命令：`python -m inspect_studio validate`（只做配置校验并打印溯源摘要）、`python -m inspect_studio schema`（打印 Agent 工具 schema，仅契约不实现）。
@@ -227,7 +239,7 @@ python -c "import inspect_studio; print(inspect_studio.__version__)"
 
 **占位约定**：未知数值用 `null`；未知枚举/字符串用 `"TODO_CONFIRM"`；可插拔列表默认 `[]`；可加 `_notes` 说明。必须运行前回填，禁止在代码中写死具体型号。逐字段含义、类型、必填性与回填流程见 `docs/design/02-接口契约与配置规范.md`。
 
-## 7. T01 验收步骤
+## 7. 验收步骤（T01–T12 累计）
 
 在 `E:/Hexagon/InspectStudio` 下依次执行：
 
@@ -252,7 +264,9 @@ python -c "import inspect_studio; print(inspect_studio.__version__)"
 
 ## 8. 已知限制
 
-- `inspect_core` 暴露 T02 的数据模型/配置/后端契约、T03 传感器/覆盖/可见性、T04-1 碰撞与 T04-2a 规划层。
+- `inspect_core` 暴露 T02 数据模型/配置/后端契约、T03 传感器/覆盖/可见性、T04-1 碰撞与 T04-2b/2c 三层规划、T06 成像谓词；上层 T05–T12 的 CLI/报告/Agent 契约/Ribbon 工作台/运动学/场景/能力补齐随 Python 交付。
+- **工件侧承载外部轴**（转台载工件）当前不支持：`robot.json.external_axes` 中 `carried_object=true` 会在装配阶段抛 `CONFIG_INVALID`（不静默忽略）。仅支持轴载机械臂（D1 分阶段项，见 `docs/requirements/01` §4）。
+- **CUDA kernel 实体**、**RL 策略实体**、**轨迹速度/加速度时间律**均为已冻结的分阶段项（D9/D6/Q9），当前为空壳/占位——判定与晋级条件见 `docs/requirements/01` §4。
 - 配置中的待确认参数仍未回填（`null` / `"TODO_CONFIRM"`）：CLI 不做静默兜底，而是把它们逐条列在报告的 `config.unresolved_fields` 里；内核当前实际消费的是各配置文件中**显式标注**的 `simulation_assumptions` 仿真假设块，报告用 `value_sources` 记录每个回退值的来源。实机迁移前必须用标定结果回填正式字段。
 - 可视化在无 GPU/无显示器环境下走 Open3D 离屏渲染；若离屏渲染不可用，会降级为 PLY 导出并把原因写进 `visualization.reason`（不假装成功）。交互式窗口仅在显式 `--visualize` 且未加 `--headless` 时尝试。
 - `USE_CUDA=ON` 只切换调度框架编译宏，不含任何 CUDA kernel 实体（P1）；无 GPU 时 `--verify-cuda` 优雅跳过。

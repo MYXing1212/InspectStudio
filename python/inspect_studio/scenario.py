@@ -67,6 +67,7 @@ __all__ = [
     "build_kinematics",
     "build_scenario",
     "build_sensor",
+    "build_targets",
     "candidate_joint_angles",
     "probe_kernel_params",
 ]
@@ -147,13 +148,95 @@ def build_fidelity_profile(
 # ---------------------------------------------------------------------------
 # Robot / kinematics
 # ---------------------------------------------------------------------------
+def _external_axes(config: LoadedConfig) -> List[core.ExternalAxisSpec]:
+    """Builds :class:`ExternalAxisSpec` objects from ``robot.json``.
+
+    The shipped configuration declares ``external_axes: []`` (D1: first release
+    ships none), in which case this returns an empty list and the chain is
+    byte-for-byte identical to the pre-wiring reference scenario. When entries
+    are present, they use the frozen element schema at
+    ``robot._notes._external_axes_element_schema``: ``id`` (string), ``kind``
+    (``linear`` / ``rotational``), ``limit_min`` / ``limit_max`` (numbers),
+    ``enabled`` (bool) and ``carried_object`` (bool).
+
+    An axis that carries the *workpiece* is rejected here, at assembly time,
+    with the same ``CONFIG_INVALID`` code the T04-2c planner would raise. Failing
+    early keeps the scene and the chain consistent and gives a precise field
+    path instead of a downstream error.
+    """
+    raw = config.documents["robot"].get("external_axes") or []
+    if not isinstance(raw, list) or not raw:
+        return []
+
+    axes: List[core.ExternalAxisSpec] = []
+    for index, item in enumerate(raw):
+        field_path = f"robot.external_axes[{index}]"
+        if not isinstance(item, Mapping):
+            raise ConfigError(
+                f"{field_path} must be an object",
+                field=field_path,
+                violations=[{"field": field_path, "message": "expected an object"}],
+            )
+        axis_id = str(item.get("id") or f"external_axis_{index}")
+        kind_raw = str(item.get("kind") or "").strip().lower()
+        if kind_raw in ("rotational", "rotary", "rotation"):
+            kind = core.AxisKind.ROTATIONAL
+        elif kind_raw in ("linear", "prismatic", "translation"):
+            kind = core.AxisKind.LINEAR
+        else:
+            raise ConfigError(
+                f"{field_path}.kind must be linear or rotational, got {kind_raw!r}",
+                field=f"{field_path}.kind",
+                violations=[
+                    {"field": f"{field_path}.kind", "message": "unsupported axis kind"}
+                ],
+            )
+        low = item.get("limit_min")
+        high = item.get("limit_max")
+        if low is None or high is None:
+            raise ConfigError(
+                f"{field_path} is missing limit_min/limit_max",
+                field=field_path,
+                violations=[
+                    {"field": field_path, "message": "numeric limits are required"}
+                ],
+            )
+
+        axis = core.ExternalAxisSpec()
+        axis.id = axis_id
+        axis.kind = kind
+        axis.limit_min = float(low)
+        axis.limit_max = float(high)
+        axis.enabled = bool(item.get("enabled", False))
+        axis.carried_object = bool(item.get("carried_object", False))
+
+        if axis.carried_object:
+            # T04-2c only supports axes carrying the manipulator (design 03 §6.1).
+            raise ConfigError(
+                f"{field_path}.carried_object=true is not supported: workpiece-side "
+                "axes require transforming the target point set, which this build "
+                "does not implement (fail loud, never silently ignore)",
+                field=f"{field_path}.carried_object",
+                violations=[
+                    {
+                        "field": f"{field_path}.carried_object",
+                        "message": "only axes carrying the manipulator are supported",
+                    }
+                ],
+            )
+        axes.append(axis)
+    return axes
+
+
 def build_kinematics(config: LoadedConfig) -> core.KinematicChain:
-    """Builds the 6-axis chain from ``robot.json``.
+    """Builds the chain from ``robot.json``, including configured external axes.
 
     ``KinematicChain.from_simulation_config`` reads the formal ``dh_parameters``
     / ``joints`` fields and falls back to ``simulation_assumptions`` only for the
     values that are still placeholders, which is exactly the behaviour the T03
-    and T04 kernels already rely on.
+    and T04 kernels already rely on. Configured external axes (``external_axes``)
+    are appended to the chain so the CLI path matches what the T04-2c tests build
+    by hand; the shipped empty list leaves the reference scenario unchanged.
 
     Args:
         config: The loaded configuration.
@@ -175,6 +258,8 @@ def build_kinematics(config: LoadedConfig) -> core.KinematicChain:
                 }
             ],
         )
+    for axis in _external_axes(config):
+        chain.add_external_axis(axis)
     return chain
 
 
@@ -457,16 +542,36 @@ def _tracker_cameras(config: LoadedConfig) -> Tuple[List[Dict[str, Any]], str]:
     return cameras, source
 
 
-def build_targets(config: LoadedConfig) -> Tuple[List[core.DetectionTarget], Dict[str, Any]]:
-    """Builds the reference detection target (a 3x3 grid on the top face).
+def build_targets(
+    config: LoadedConfig, spec_path: Optional[str] = None
+) -> Tuple[List[core.DetectionTarget], Dict[str, Any]]:
+    """Builds detection targets, from a spec when given, else the reference grid.
+
+    With ``spec_path=None`` (the CLI default) this builds the historic 3x3
+    reference target on the workpiece top face, keeping every golden trajectory
+    SHA256 valid. With a spec path it delegates to
+    :func:`inspect_studio.target_spec.build_targets_from_spec`, which drives the
+    three C++ ``TargetNormalizer`` adapters (D5) so CAD faces, point-cloud ROIs
+    and parametric features become reachable from a shell command.
 
     Args:
         config: The loaded configuration.
+        spec_path: Optional path to a detection-target JSON spec.
 
     Returns:
         ``(targets, dataset)``; the dataset holds the point ids and positions
         for the report and the coverage heat-map.
     """
+    if spec_path:
+        # Lazy import keeps the reference path free of any extra module load.
+        from .target_spec import build_targets_from_spec, load_target_spec
+
+        document = load_target_spec(spec_path)
+        spec_targets, target_datasets = build_targets_from_spec(
+            document, config.seed()
+        )
+        return spec_targets, target_datasets
+
     positions: List[List[float]] = []
     normals: List[List[float]] = []
     weights: List[float] = []
@@ -503,7 +608,7 @@ def build_targets(config: LoadedConfig) -> Tuple[List[core.DetectionTarget], Dic
         "normals": normals,
         "coverage_threshold": 1.0,
     }
-    return [target], dataset
+    return [target], [dataset]
 
 
 def _obstacles(config: LoadedConfig) -> Tuple[List[core.Mesh], List[Dict[str, Any]]]:
@@ -669,6 +774,7 @@ def build_scenario(
     *,
     profile: Optional[core.FidelityProfile] = None,
     profile_payload: Optional[Mapping[str, Any]] = None,
+    target_spec_path: Optional[str] = None,
 ) -> Scenario:
     """Assembles the full reference scenario from a loaded configuration.
 
@@ -687,6 +793,8 @@ def build_scenario(
             a ``--set fidelity.levels.<tier>.<field>=…`` override does **not**
             need this: it changes the configuration, so
             :func:`build_fidelity_profile` already returns the resolved payload.
+        target_spec_path: Optional detection-target spec; ``None`` keeps the
+            reference 3x3 target and all frozen golden hashes.
 
     Returns:
         A fully populated :class:`Scenario`.
@@ -731,15 +839,19 @@ def build_scenario(
     scene.obstacles = obstacles
     scene.ball_cage_markers = markers
     scene.active_fidelity = resolved_profile
+    # Keep the scene's axis list in lockstep with the kinematics chain: the
+    # planner consumes both, and a divergence would let visibility/collision
+    # see a different workcell from the one IK solved against.
+    scene.axes = _external_axes(config)
 
-    targets, target_dataset = build_targets(config)
+    targets, target_datasets = build_targets(config, target_spec_path)
 
     dataset: Dict[str, Any] = {
         "workpiece": workpiece_dataset,
         "obstacles": obstacle_datasets,
         "markers": marker_dataset,
         "cameras": cameras,
-        "targets": [target_dataset],
+        "targets": list(target_datasets),
         "link_radii_mm": config.link_radii_mm(),
         "link_frames": [],
         "plate_top_z_mm": PLATE_TOP_Z_MM,

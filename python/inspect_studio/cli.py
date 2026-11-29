@@ -324,6 +324,15 @@ def build_parser() -> argparse.ArgumentParser:
         help="global coverage acceptance threshold in (0, 1] (default: 1.0)",
     )
     run.add_argument(
+        "--target-spec",
+        dest="target_spec",
+        default=None,
+        metavar="PATH",
+        help="JSON file describing detection targets via the three D5 adapters "
+        "(cad_face / point_cloud_region / parametric_feature). Omit to use the "
+        "reference 3x3 grid.",
+    )
+    run.add_argument(
         "--out",
         default=None,
         metavar="DIR",
@@ -815,7 +824,11 @@ def _plan_core(args: argparse.Namespace, config: LoadedConfig) -> Dict[str, Any]
     # so the report cannot describe a different profile from the one below.
     profile, profile_payload = build_fidelity_profile(config, config.fidelity_level)
     scenario = build_scenario(
-        config, args.sensor, profile=profile, profile_payload=profile_payload
+        config,
+        args.sensor,
+        profile=profile,
+        profile_payload=profile_payload,
+        target_spec_path=getattr(args, "target_spec", None),
     )
 
     # 1. Tracker visibility hard pruning, before any coverage work.
