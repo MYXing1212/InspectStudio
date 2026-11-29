@@ -18,9 +18,11 @@
 #include "inspect/GeometryPrimitives.h"
 #include "inspect/KinematicChain.h"
 #include "inspect/Planner.h"
+#include "inspect/RlPolicy.h"
 #include "inspect/Scene.h"
 #include "inspect/SensorModel.h"
 #include "inspect/TrackerVisibilityChecker.h"
+#include "inspect/TimeParameterization.h"
 #include "inspect/Trajectory.h"
 #include "inspect/Types.h"
 #include "inspect/WorkpieceAxisTransform.h"
@@ -1512,6 +1514,28 @@ PYBIND11_MODULE(inspect_core, m) {
         return value.ToJson().dump();
       });
 
+  // --- T14 time parameterisation: side channel, like last_timing below. ---
+  // MotionTiming is NOT a field of Trajectory and never appears in
+  // Trajectory.to_json() (byte stability). Waypoint/Trajectory deliberately
+  // have no py::dynamic_attr(), so timing cannot be attached to a waypoint.
+  py::enum_<TimeLawMethod>(m, "TimeLawMethod")
+      .value("off", TimeLawMethod::kOff)
+      .value("trapezoidal", TimeLawMethod::kTrapezoidal)
+      .value("scurve", TimeLawMethod::kScurve);
+  py::class_<MotionTiming>(m, "MotionTiming")
+      .def(py::init<>())
+      .def_readwrite("method", &MotionTiming::method)
+      .def_readwrite("status", &MotionTiming::status)
+      .def_readwrite("skip_reason", &MotionTiming::skipReason)
+      .def_readwrite("source", &MotionTiming::source)
+      .def("to_json", [](const MotionTiming& value) { return value.ToJson().dump(); });
+  m.def("compute_time_law", &ComputeTimeLaw, py::arg("trajectory"), py::arg("method"),
+        py::arg("velocity_max_rad_s"), py::arg("acceleration_max_rad_s2"),
+        py::arg("jerk_max_rad_s3"),
+        "Time parameterisation computed from an existing trajectory. "
+        "This is a side channel: MotionTiming is NOT a field of Trajectory and "
+        "never appears in Trajectory.to_json() (byte stability).");
+
   py::class_<TrajectorySegment>(m, "TrajectorySegment")
       .def(py::init<>())
       .def_readwrite("start_waypoint", &TrajectorySegment::startWaypoint)
@@ -1659,6 +1683,29 @@ PYBIND11_MODULE(inspect_core, m) {
       .def("trace_json", &RuleBasedPolicy::traceJson)
       .def("trace_size", &RuleBasedPolicy::traceSize)
       .def("reset_trace", &RuleBasedPolicy::resetTrace);
+
+  py::class_<RlTransitionRecord>(m, "RlTransitionRecord")
+      .def(py::init<>())
+      .def_readwrite("state", &RlTransitionRecord::state)
+      .def_readwrite("action", &RlTransitionRecord::action)
+      .def_readwrite("reward", &RlTransitionRecord::reward)
+      .def_readwrite("next_state", &RlTransitionRecord::nextState)
+      .def("serialize", &RlTransitionRecord::Serialize)
+      .def("to_json", [](const RlTransitionRecord& value) {
+        return value.Serialize().dump();
+      });
+
+  py::class_<RlPolicy, PlannerPolicy>(m, "RlPolicy")
+      .def(py::init<>())
+      .def(py::init<const std::string&>(), py::arg("weights_json"))
+      .def("trace_json", &RlPolicy::traceJson)
+      .def("trace_size", &RlPolicy::traceSize)
+      .def("reset_trace", &RlPolicy::resetTrace)
+      .def("transitions_json", &RlPolicy::transitionsJson)
+      .def("clear_transitions", &RlPolicy::clearTransitions)
+      .def("weights_json", &RlPolicy::weightsJson)
+      .def_static("feature_vector_from_json", &RlPolicy::FeatureVectorFromJson,
+           py::arg("state_json"), py::arg("candidate_index") = 0);
 
   py::class_<Planner>(m, "Planner")
       .def(py::init<const Scene&>(), py::arg("scene"), py::keep_alive<1, 2>())

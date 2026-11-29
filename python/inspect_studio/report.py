@@ -38,6 +38,7 @@ __all__ = [
     "ARTIFACT_COVERAGE",
     "ARTIFACT_REPORT",
     "ARTIFACT_SUMMARY",
+    "ARTIFACT_MOTION_TIMING",
     "ARTIFACT_TIMING",
     "ARTIFACT_TRAJECTORY",
     "ARTIFACT_UNCOVERED",
@@ -58,6 +59,7 @@ ARTIFACT_TRAJECTORY = "trajectory.json"
 ARTIFACT_COVERAGE = "coverage.json"
 ARTIFACT_UNCOVERED = "uncovered_points.json"
 ARTIFACT_TIMING = "timing.json"
+ARTIFACT_MOTION_TIMING = "motion_timing.json"
 ARTIFACT_SUMMARY = "summary.md"
 
 #: Artefacts whose bytes are guaranteed stable for identical inputs.
@@ -67,7 +69,11 @@ DETERMINISTIC_ARTIFACTS: Tuple[str, ...] = (
     ARTIFACT_COVERAGE,
     ARTIFACT_UNCOVERED,
     ARTIFACT_SUMMARY,
+    ARTIFACT_MOTION_TIMING,
 )
+#: The report's own list must stay byte-identical on the default off path, so
+#: the optional artefact is filtered out of that list until it is produced.
+OPTIONAL_DETERMINISTIC_ARTIFACTS: Tuple[str, ...] = (ARTIFACT_MOTION_TIMING,)
 
 
 def dumps(payload: Any) -> str:
@@ -129,6 +135,8 @@ class PlanningOutcome:
     cuda_verification: Optional[Dict[str, Any]] = None
     visualization: Optional[Dict[str, Any]] = None
     backend_probe_skipped: Optional[str] = None
+    #: T14 independent time-law payload; None means the default off path.
+    motion_timing: Optional[Dict[str, Any]] = None
 
 
 # ---------------------------------------------------------------------------
@@ -279,7 +287,10 @@ def build_report(outcome: PlanningOutcome) -> Dict[str, Any]:
         "collision": _collision_summary(outcome.trajectory),
         "warnings": list(outcome.trajectory.warnings),
         "reproducibility": {
-            "deterministic_artifacts": list(DETERMINISTIC_ARTIFACTS),
+            "deterministic_artifacts": [
+                name for name in DETERMINISTIC_ARTIFACTS
+                if name not in OPTIONAL_DETERMINISTIC_ARTIFACTS
+            ],
             "non_deterministic_artifacts": [ARTIFACT_TIMING],
             "note": "identical configuration + seed produce byte-identical "
             "artefacts; timing.json is a wall-clock diagnostic and is excluded",
@@ -291,6 +302,18 @@ def build_report(outcome: PlanningOutcome) -> Dict[str, Any]:
         report["cuda_verification_skipped"] = outcome.backend_probe_skipped
     if outcome.visualization is not None:
         report["visualization"] = dict(outcome.visualization)
+    if outcome.motion_timing is not None:
+        report["motion_timing"] = dict(outcome.motion_timing)
+        report["reproducibility"]["deterministic_artifacts"] = list(DETERMINISTIC_ARTIFACTS)
+        if outcome.motion_timing.get("status") == "skipped":
+            report["warnings"].append(
+                "motion_timing_skipped: " + str(outcome.motion_timing.get("skip_reason") or "unknown")
+            )
+        if outcome.motion_timing.get("source") == "simulation_assumption":
+            report["warnings"].append(
+                "motion_timing: motion limits come from simulation_assumptions, "
+                "not from measured robot parameters"
+            )
     return report
 
 
@@ -631,6 +654,7 @@ def artifact_paths(out_dir: str | Path) -> Dict[str, Path]:
         "uncovered_points": directory / ARTIFACT_UNCOVERED,
         "timing": directory / ARTIFACT_TIMING,
         "summary": directory / ARTIFACT_SUMMARY,
+        "motion_timing": directory / ARTIFACT_MOTION_TIMING,
     }
 
 
@@ -714,6 +738,10 @@ def write_artifacts(
     )
     write_text_lf(paths["timing"], dumps(build_timing_payload(outcome)))
     write_text_lf(paths["summary"], render_markdown(payload))
+    if outcome.motion_timing is not None:
+        write_text_lf(paths["motion_timing"], dumps(outcome.motion_timing))
+    else:
+        paths.pop("motion_timing", None)
 
     for name, content in (extra_files or {}).items():
         target = directory / name

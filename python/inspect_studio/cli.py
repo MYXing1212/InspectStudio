@@ -65,6 +65,7 @@ from .report import (
     write_artifacts,
 )
 from .object_axis_plan import has_object_axes, plan_object_axes
+from .policies import collect_transitions, make_policy
 from .scenario import (
     Scenario,
     build_fidelity_profile,
@@ -332,6 +333,37 @@ def build_parser() -> argparse.ArgumentParser:
         help="JSON file describing detection targets via the three D5 adapters "
         "(cad_face / point_cloud_region / parametric_feature). Omit to use the "
         "reference 3x3 grid.",
+    )
+    run.add_argument(
+        "--policy",
+        choices=["rule", "rl"],
+        default="rule",
+        help="station-selection policy (default: rule; rl uses linear Q weights)",
+    )
+    run.add_argument(
+        "--policy-weights",
+        dest="policy_weights",
+        default=None,
+        metavar="PATH",
+        help="JSON weights for --policy rl (default: rule-equivalent baseline)",
+    )
+    run.add_argument(
+        "--record-transitions",
+        dest="record_transitions",
+        action="store_true",
+        help="with --policy rl, export transitions.json for offline training",
+    )
+    run.add_argument(
+        "--time-law",
+        choices=["off", "trapezoidal", "scurve"],
+        default="off",
+        help="offline time-law estimate (default: off; no report key)",
+    )
+    run.add_argument(
+        "--time-law-assume",
+        dest="time_law_assume",
+        action="store_true",
+        help="with --time-law, use explicit simulation assumptions for null limits",
     )
     run.add_argument(
         "--out",
@@ -899,11 +931,11 @@ def _plan_core(
         core.CollisionMode, _FIDELITY_COLLISION_MODE[config.fidelity_level]
     )
     planner.set_settings(settings)
+    policy = make_policy(args)
 
-    trajectory = planner.plan(
-        scenario.targets, visible_poses, scenario.scene, core.RuleBasedPolicy()
-    )
+    trajectory = planner.plan(scenario.targets, visible_poses, scenario.scene, policy)
     return {
+        "policies": [policy],
         "scenario": scenario,
         "filter_report": filter_report,
         "visible_indices": visible_indices,
@@ -1013,6 +1045,36 @@ def _studio_replan(
     return planned
 
 
+_TIME_LAW_METHODS = {
+    "trapezoidal": core.TimeLawMethod.trapezoidal,
+    "scurve": core.TimeLawMethod.scurve,
+}
+
+
+def _build_motion_timing(
+    args: argparse.Namespace, config: LoadedConfig, trajectory: Any
+) -> Optional[Dict[str, Any]]:
+    """Side-channel timing estimate; null limits skip instead of guessing."""
+    name = getattr(args, "time_law", "off") or "off"
+    if name == "off":
+        return None
+    assume = bool(getattr(args, "time_law_assume", False))
+    velocity, acceleration, jerk = config.motion_limits(assume=assume)
+    source, missing = config.motion_limits_status(assume=assume)
+    if velocity is None or acceleration is None or (name == "scurve" and jerk is None):
+        timing = core.MotionTiming()
+        timing.method = name
+        timing.status = "skipped"
+        timing.skip_reason = missing or "motion limits unavailable"
+        return json.loads(timing.to_json())
+    payload = core.compute_time_law(
+        trajectory, _TIME_LAW_METHODS[name], velocity, acceleration, jerk or []
+    )
+    result = json.loads(payload.to_json())
+    result["source"] = source
+    return result
+
+
 def _command_run(args: argparse.Namespace) -> int:
     """``run``: the complete closed loop."""
     config = _load(args)
@@ -1033,6 +1095,7 @@ def _command_run(args: argparse.Namespace) -> int:
     trajectory = planned["trajectory"]
     timing = planned["timing"]
     marker_visibility = planned["marker_visibility"]
+    motion_timing = _build_motion_timing(args, config, trajectory)
 
     verification, probe_skipped = (None, None)
     if args.verify_cuda:
@@ -1062,12 +1125,19 @@ def _command_run(args: argparse.Namespace) -> int:
         cuda_verification=verification,
         visualization=visualization,
         backend_probe_skipped=probe_skipped,
+        motion_timing=motion_timing,
     )
     report = build_report(outcome)
 
+    extra_files: Dict[str, bytes] = {}
+    if getattr(args, "record_transitions", False):
+        transitions = collect_transitions(planned.get("policies", []))
+        if transitions is not None:
+            extra_files["transitions.json"] = dumps(transitions).encode("utf-8")
+
     written: Dict[str, Path] = {}
     if out_dir is not None:
-        written = write_artifacts(outcome, out_dir, report=report)
+        written = write_artifacts(outcome, out_dir, report=report, extra_files=extra_files)
 
     coverage_value = float(coverage.global_coverage)
     blocked = sum(1 for segment in trajectory.segments if not segment.collision_free)

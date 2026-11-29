@@ -51,6 +51,8 @@ pybind11_add_module(inspect_core
         cpp/src/GeometryPrimitives.cpp
         cpp/src/CollisionChecker.cpp
         cpp/src/Planner.cpp
+        cpp/src/RlPolicy.cpp
+        cpp/src/TimeParameterization.cpp
         cpp/src/WorkpieceAxisTransform.cpp)
 
 target_include_directories(inspect_core PRIVATE

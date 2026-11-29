@@ -159,8 +159,13 @@ struct PlannerState {
   DoubleVec coverageGap;          // 每个目标的未覆盖比例（1 - coverage）
   Pose currentPose;               // 当前传感器位姿
   VecXd currentQ;                 // 当前关节角
-  VisibilityResult visibility;    // 当前可见性结论（由评估层提供，策略不可改）
-  bool collisionFree = true;      // 当前站点配置是否无碰
+  // DEFAULT PLACEHOLDER (T14): not filled with a real verdict; policies MUST
+  // NOT rely on this as truth. See docs/design/08 §A.5 and
+  // docs/decisions/OPEN-DECISIONS.md V-2.
+  VisibilityResult visibility;
+  // DEFAULT PLACEHOLDER (T14): station geometry is validated later (L3).
+  // Policies MUST NOT rely on this as truth. See docs/design/08 §A.5.
+  bool collisionFree = true;
   double travelSoFarMm = 0.0;
   double budgetLeft = std::numeric_limits<double>::infinity();
   int stepIndex = 0;
@@ -219,6 +224,8 @@ struct PlannerContext {
   double globalCoverage = 0.0;
   double coveredGain = 0.0;
   double totalGain = 0.0;
+  // DEFAULT PLACEHOLDER (T14): no budget in T04-2a; policies MUST NOT rely on
+  // this as truth. See docs/design/08 §A.5.
   double budgetMm = -1.0;            // < 0 = 不限
   int stepIndex = 0;
   bool collisionFree = true;

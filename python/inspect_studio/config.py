@@ -35,6 +35,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import math
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -947,6 +948,67 @@ class LoadedConfig:
             )
         block = self.documents[section].get("simulation_assumptions", {})
         return copy.deepcopy(block) if isinstance(block, Mapping) else {}
+
+    def _resolve_motion_limits(self, assume: bool = False):
+        """Shared resolution for :meth:`motion_limits` / :meth:`motion_limits_status`.
+
+        ``null`` is a legal placeholder (design/08 v1.1 §B.3): it makes the
+        corresponding list ``None``, never a guessed number. Explicitly invalid
+        values (<= 0 / non-finite) always fail loudly with the joint index.
+        """
+        fields = ("velocity_max_rad_s", "acceleration_max_rad_s2", "jerk_max_rad_s3")
+        joints = self.documents["robot"].get("joints", [])
+        assumed = self.simulation_assumptions("robot").get("motion_limits", {})
+        if not isinstance(assumed, Mapping):
+            assumed = {}
+        values: Dict[str, List[float]] = {field: [] for field in fields}
+        missing: Dict[str, List[int]] = {field: [] for field in fields}
+        illegal: List[Dict[str, Any]] = []
+        source = "config"
+        for index in range(self.dof()):
+            joint = joints[index] if isinstance(joints, list) and index < len(joints) else {}
+            for field in fields:
+                raw = joint.get(field) if isinstance(joint, Mapping) else None
+                if raw is None and assume:
+                    fallback = assumed.get(field)
+                    if isinstance(fallback, list) and index < len(fallback):
+                        raw = fallback[index]
+                        if raw is not None:
+                            source = "simulation_assumption"
+                path = f"robot.joints[{index}].{field}"
+                if raw is None:
+                    missing[field].append(index)
+                    continue
+                if isinstance(raw, bool) or not isinstance(raw, (int, float)) or \
+                        not math.isfinite(float(raw)) or float(raw) <= 0.0:
+                    illegal.append({"field": path, "joint_index": index,
+                                    "message": "motion limit must be finite and positive"})
+                    continue
+                values[field].append(float(raw))
+        if illegal:
+            raise ConfigError(
+                "robot motion limit is invalid for the requested time law",
+                field="robot.joints", violations=illegal,
+            )
+        reason_parts = [
+            f"{field} missing at joints {indices}"
+            for field, indices in missing.items() if indices
+        ]
+        skip_reason = "; ".join(reason_parts)
+        if reason_parts and source != "simulation_assumption":
+            source = "none"
+        result = tuple(
+            None if missing[field] else values[field] for field in fields
+        )
+        return (*result, source, skip_reason)
+
+    def motion_limits(self, assume: bool = False):
+        """Returns ``(velocity|None, acceleration|None, jerk|None)``."""
+        return self._resolve_motion_limits(assume)[:3]
+
+    def motion_limits_status(self, assume: bool = False) -> Tuple[str, str]:
+        """Returns ``(source, skip_reason)`` for the same resolution."""
+        return self._resolve_motion_limits(assume)[3:]
 
     def sensors_json(self) -> str:
         """The ``sensors.json`` text handed to ``inspect_core``."""

@@ -272,6 +272,34 @@ void ConfigLoader::ValidateRobot(const nlohmann::json& robot) {
       Fail(file, base,
            "joint limit reversed: q_min_rad must be strictly < q_max_rad");
     }
+    // T14: null is a legitimate placeholder (IsOptionalPlaceholder), but any
+    // explicit motion limit must be finite and strictly positive.
+    for (const char* limit : {"velocity_max_rad_s", "acceleration_max_rad_s2",
+                              "jerk_max_rad_s3"}) {
+      const nlohmann::json* value = FindPath(robot, base + "." + limit);
+      if (value != nullptr && !value->is_null() &&
+          (!IsNumber(value) || value->get<double>() <= 0.0)) {
+        Fail(file, base + "." + limit, "motion limit must be finite and positive");
+      }
+    }
+  }
+  const nlohmann::json* assumptions =
+      FindPath(robot, "simulation_assumptions.motion_limits");
+  if (assumptions != nullptr && assumptions->is_object()) {
+    for (const char* limit : {"velocity_max_rad_s", "acceleration_max_rad_s2",
+                              "jerk_max_rad_s3"}) {
+      const nlohmann::json* values = FindPath(*assumptions, limit);
+      if (values == nullptr || !values->is_array()) continue;
+      if (values->size() != 6) Fail(file, std::string("simulation_assumptions.motion_limits.") + limit,
+                                    "motion limits must declare exactly 6 joints");
+      for (std::size_t i = 0; i < values->size(); ++i) {
+        if (!IsNumber(&(*values)[i]) || (*values)[i].get<double>() <= 0.0) {
+          Fail(file, "simulation_assumptions.motion_limits." + std::string(limit) + "." +
+                         std::to_string(i),
+               "motion limit must be finite and positive");
+        }
+      }
+    }
   }
 
   const nlohmann::json* quaternion =

@@ -1,13 +1,13 @@
 # InspectStudio — 结构光三维测量路径规划软件
 
-> 阶段状态：**T01–T13 已完成**（构建骨架、内核、评估、规划、CLI、成像、Ribbon 工作台、运动学、3D 场景、审查整改、能力补齐、工件侧转台 + CUDA kernel 实体）。剩余分阶段项（RL 策略实体、轨迹动力学时间律）见 `docs/requirements/01-工业级需求细化与差距分析.md` §4。
+> 阶段状态：**T01–T14 已完成**（构建骨架、内核、评估、规划、CLI、成像、Ribbon 工作台、运动学、3D 场景、审查整改、能力补齐、工件侧转台 + CUDA kernel 实体、RL 策略实体 + 轨迹时间律独立产物）。
 > 仓库策略：单仓 monorepo，需求/设计/代码/配置同仓（决策 D10）。
 > 技术路线：C++17 算法内核 + pybind11 绑定（`inspect_core`），Python 只做配置、CLI、Agent 契约与 Open3D 可视化（决策 D8）。
 > 需求细化：`docs/requirements/00` 为冻结基线（15 项决策），`docs/requirements/01` 为工业级验收矩阵与实现差距分析。
 
 ## 1. 目标与范围
 
-以仿真为先：对「机械臂（可带外部轴）搭载结构光传感器 + 球笼标志点 + 固定式双目 Tracker」的测量单元，输入待测特征/待扫区域后，规划出无碰撞、每个检测位 Tracker 均可稳定定位、且测量结果满足全部检测需求的机械臂轨迹，并为规则/RL 策略与 Agent 工具契约预留可插拔接口。
+以仿真为先：对「机械臂（可带外部轴）搭载结构光传感器 + 球笼标志点 + 固定式双目 Tracker」的测量单元，输入待测特征/待扫区域后，规划出无碰撞、每个检测位 Tracker 均可稳定定位、且测量结果满足全部检测需求的机械臂轨迹。规则/RL 双策略已可注入（`--policy {rule,rl}`）；Agent 工具契约保持预留不变。
 
 **已交付能力一览**（按任务，详见 §4 目录结构与各测试文件）：
 
@@ -21,7 +21,7 @@
 | T12 | 三类检测目标命令行可达（`--target-spec`）、外部轴配置接线（`robot.json.external_axes` → 链 + Scene）、工业级需求细化矩阵 |
 | T13 | 工件侧转台/导轨（`T_world_object` 变换链 + 显式 opt-in + Python 分片编排，工件轴不进运动链、Planner 零改动）；自研 CUDA kernel 实体（元素级判定、sm_89、三 kernel CPU/CUDA 逐字节对拍 9/9 通过、`--verify-cuda consistent=true`） |
 
-**分阶段项**（对应冻结决策，当前不做非缺陷）：RL 策略实体（D6）、轨迹动力学时间律（Q9）。判定依据与晋级条件见 `docs/requirements/01-工业级需求细化与差距分析.md` §4。工件侧转台与 CUDA kernel 已于 T13 实现并验证。
+**分阶段项**：工件侧转台、CUDA kernel 已于 T13 实现并验证；RL 策略实体（D6）、轨迹动力学时间律（Q9）已于 T14 实现并验证，四项分阶段能力至此全部落地。全量回归 0 failed / golden 四件套不变。判定依据见 `docs/requirements/01-工业级需求细化与差距分析.md` §4；V-1/V-2 仍为内部工程风险项，留在 `docs/decisions/OPEN-DECISIONS.md`。
 
 ## 2. 环境准备
 
@@ -274,7 +274,8 @@ python -c "import inspect_studio; print(inspect_studio.__version__)"
 
 - `inspect_core` 暴露 T02 数据模型/配置/后端契约、T03 传感器/覆盖/可见性、T04-1 碰撞与 T04-2b/2c 三层规划、T06 成像谓词、T13 工件轴变换 helper；上层 T05–T13 的 CLI/报告/Agent 契约/Ribbon 工作台/运动学/场景/能力补齐随 Python 交付。
 - **工件侧承载外部轴**（转台载工件）于 T13 实现：需在 `robot.json.external_axes` 提供 `mount_pose`（+可选 `object_mount`/`grid_step`/`grid_max`）显式 opt-in；无 mount 的 `carried_object=true` 仍抛 `CONFIG_INVALID`（不静默忽略）。工件轴不进运动链，采用 Python 分片编排（每轴角独立评估+规划后合并），Planner 与双运动学约定零改动。详见 `docs/design/07` 与 ADR-001。
-- **CUDA kernel 实体**于 T13 实现：三枚举元素级 kernel（自研、sm_89、动态 cudart），CPU/CUDA 逐字节对拍 9/9 通过、`--verify-cuda consistent=true`；默认 CPU-only 构建（cuda=OFF）。**RL 策略实体**、**轨迹速度/加速度时间律**仍为已冻结分阶段项（D6/Q9），判定与晋级条件见 `docs/requirements/01` §4。
+- **CUDA kernel 实体**于 T13 实现：三枚举元素级 kernel（自研、sm_89、动态 cudart），CPU/CUDA 逐字节对拍 9/9 通过、`--verify-cuda consistent=true`；默认 CPU-only 构建（cuda=OFF）。
+- **RL 策略实体**与**轨迹速度/加速度时间律**于 T14 实现并验证（D6/Q9）：C++ `RlPolicy` 规则/RL 双策略可注入，identity baseline 与规则策略逐位等价；时间律为独立产物（梯形 + 退化三角形 + 七段 S 曲线），不进 Trajectory 13 键。新增 CLI 参数：`--policy {rule,rl}`、`--policy-weights`、`--record-transitions`、`--time-law {off,trapezoidal,scurve}`、`--time-law-assume`。轨迹上限为 `null` 时不猜数，仅显式 `--time-law-assume` 才读仿真假设；详见 `docs/design/08` 与 `docs/requirements/01` §4。
 - 配置中的待确认参数仍未回填（`null` / `"TODO_CONFIRM"`）：CLI 不做静默兜底，而是把它们逐条列在报告的 `config.unresolved_fields` 里；内核当前实际消费的是各配置文件中**显式标注**的 `simulation_assumptions` 仿真假设块，报告用 `value_sources` 记录每个回退值的来源。实机迁移前必须用标定结果回填正式字段。
 - 可视化在无 GPU/无显示器环境下走 Open3D 离屏渲染；若离屏渲染不可用，会降级为 PLY 导出并把原因写进 `visualization.reason`（不假装成功）。交互式窗口仅在显式 `--visualize` 且未加 `--headless` 时尝试。
 - `USE_CUDA=ON` 编译自研 CUDA kernel 实体（三枚举元素级判定）；CUDA 为 opt-in 加速后端，默认 CPU-only 构建完整正确，无 GPU/无 kernel 时 `--verify-cuda` 优雅跳过（不静默降级）。

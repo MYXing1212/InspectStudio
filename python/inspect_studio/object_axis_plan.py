@@ -16,6 +16,7 @@ import inspect_core as core
 
 from .config import ConfigError
 from .object_axis_merge import merge_coverage, merge_trajectories
+from .policies import make_policy
 
 __all__ = [
     "axis_grid",
@@ -182,6 +183,7 @@ def plan_object_axes(ctx: Mapping[str, Any]) -> Dict[str, Any]:
     evaluator = _evaluator_for(scenario, backend)
     sensor = _sensor_for(scenario)
     segments: List[Dict[str, Any]] = []
+    policies: List[Any] = []
 
     for theta in axis_grid(scenario.object_axis_meta):
         transform = core.workpiece_object_transform(scenario.scene.axes, list(theta))
@@ -207,9 +209,9 @@ def plan_object_axes(ctx: Mapping[str, Any]) -> Dict[str, Any]:
         )
         planner.set_safety_margin_mm(config.safety_margin_mm())
         planner.set_settings(_planner_settings(config, args, _FIDELITY_COLLISION_MODE))
-        trajectory_k = planner.plan(
-            targets_k, visible_poses, scene_k, core.RuleBasedPolicy()
-        )
+        policy = make_policy(args)
+        policies.append(policy)
+        trajectory_k = planner.plan(targets_k, visible_poses, scene_k, policy)
         for waypoint in trajectory_k.waypoints:
             waypoint.external_axis_values = list(theta)
         segments.append(
@@ -237,6 +239,7 @@ def plan_object_axes(ctx: Mapping[str, Any]) -> Dict[str, Any]:
         set(index for segment in segments for index in segment["visible_indices"])
     )
     return {
+        "policies": policies,
         "scenario": scenario,
         "filter_report": _merged_filter_report(segments, scenario.candidate_poses),
         "visible_indices": visible_indices,
