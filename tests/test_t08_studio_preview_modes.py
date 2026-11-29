@@ -74,41 +74,24 @@ def test_detection_overlay_can_be_switched_off_without_changing_frame():
     assert not np.array_equal(ws.dpg.values["tex_tracker_left"], with_overlay)
 
 
-class _TickDpg(_FakeDpg):
-    """Fake DPG that records queued frame callbacks."""
-
-    def __init__(self):
-        super().__init__()
-        self.queued = []
-        self.frame = 0
-
-    def get_frame_count(self):
-        return self.frame
-
-    def set_frame_callback(self, frame, callback):
-        self.queued.append((frame, callback))
-
-
-def test_dispose_stops_playback_and_queued_tick_chain_is_inert():
+def test_pump_throttles_and_stops_after_dispose():
+    """Playback is pumped from the render loop, never queued as a DPG callback."""
     ws = _workspace()
-    tick_dpg = _TickDpg()
-    ws.dpg = tick_dpg
+    steps = {"n": 0}
+    ws._playback_step = lambda: steps.__setitem__("n", steps["n"] + 1)
+    ws.state.playback_speed = 8.0
     ws._playing = True
-    ws.state.playback_speed = 1.0
+    ws._last_playback_tick = 0.0
 
-    # Pre-dispose: a tick advances a station and re-queues itself.
-    ws._playback_step = lambda: None  # keep the test focused on scheduling
-    ws._schedule_tick()
-    assert tick_dpg.queued, "a live tick must re-queue itself"
-    first_frame, first_cb = tick_dpg.queued[-1]
-    assert first_frame > tick_dpg.frame
+    ws.pump()
+    assert steps["n"] == 1, "first pump advances immediately"
+    ws.pump()  # same instant -> throttled
+    assert steps["n"] == 1, "a second pump within the interval is throttled"
 
-    # A queued callback captured before teardown must become inert after dispose.
     ws.dispose()
     assert ws._playing is False
-    before = len(tick_dpg.queued)
-    first_cb()
-    assert len(tick_dpg.queued) == before, "disposed tick must not re-queue"
+    ws.pump()
+    assert steps["n"] == 1, "a disposed workspace must not advance"
 
 
 def test_playback_step_never_renders_3d_scene():
@@ -152,8 +135,12 @@ def test_run_studio_disposes_before_destroy_context(monkeypatch):
         def show_viewport(self):
             pass
 
-        def start_dearpygui(self):
-            raise RuntimeError("viewport closed")
+        def is_dearpygui_running(self):
+            events.append("loop")
+            return False  # render loop exits on the first check
+
+        def render_dearpygui_frame(self):
+            events.append("frame")
 
         def destroy_context(self):
             events.append("destroy")
@@ -172,6 +159,9 @@ def test_run_studio_disposes_before_destroy_context(monkeypatch):
         def refresh(self):
             pass
 
+        def pump(self):
+            pass
+
         def dispose(self):
             events.append("dispose")
 
@@ -181,6 +171,6 @@ def test_run_studio_disposes_before_destroy_context(monkeypatch):
     monkeypatch.setattr(studio_gui, "_StudioWorkspace", FakeWorkspace)
 
     result = studio_gui.run_studio({})
-    assert result["status"] == "degraded"
-    assert events == ["create", "dispose", "destroy"]
+    assert result["status"] == "rendered"
+    assert events == ["create", "loop", "dispose", "destroy"]
 

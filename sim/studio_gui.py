@@ -16,6 +16,7 @@ from __future__ import annotations
 import math
 import os
 import sys
+import time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
@@ -100,6 +101,7 @@ class _StudioWorkspace:
         self._pitch = 0.42
         self._distance = 1650.0
         self._playing = False
+        self._last_playback_tick = 0.0
         self.view_windows: Dict[str, bool] = {}
         self.texture_tags: Dict[str, str] = {}
         self.frames: Dict[str, camera_sim.ViewFrame] = {}
@@ -762,45 +764,46 @@ class _StudioWorkspace:
 
     def _toggle_playback(self) -> None:
         self._playing = not self._playing
+        self._last_playback_tick = 0.0  # advance on the very next pump
         self.state.last_action = f"playback:{'on' if self._playing else 'off'}"
         self._refresh_labels()
-        if self._playing:
-            self._schedule_tick()
 
     def _playback_step(self) -> None:
         """Advance one station during playback without touching the 3D GPU scene.
 
-        ``set_frame_callback`` callbacks cannot be cancelled in DearPyGui 2.x:
-        on viewport teardown DPG flushes any queued tick itself, and a queued
-        tick that calls :meth:`render_scene` drives Open3D's Filament/Vulkan
-        backend while it is being destroyed. That raises a native C++
-        precondition (``getState: ... This thread has not been adopted``) and
-        aborts the process before Python can intercept it.
+        Playback is driven from :meth:`pump` inside the manual render loop, so
+        no DearPyGui ``set_frame_callback`` is ever queued. DPG 2.x cannot
+        cancel a queued frame callback and flushes it during viewport teardown;
+        a tick running there would touch an unadopted thread and abort the
+        process. Driving playback from our own loop removes that queue entirely.
 
-        Playback therefore only advances the station index and repaints the
-        CPU-rendered preview windows; the 3D scene is refreshed on explicit
-        user actions (parameter change, replan, camera drag), which cannot run
-        during teardown. This keeps playback functional and teardown clean.
+        The 3D scene is refreshed only on explicit user actions (parameter
+        change, replan, camera drag); playback repaints the CPU previews only.
         """
         studio_state.apply_action(self.state, {"kind": "station", "value": 1})
         self.refresh_previews()
         self._refresh_labels()
 
-    def _schedule_tick(self) -> None:
+    def pump(self) -> None:
+        """Called once per frame by the manual render loop.
+
+        Uses a wall-clock interval instead of queued DPG frame callbacks, so
+        teardown has no pending callback to flush. The first tick fires
+        immediately after playback is enabled; subsequent ticks are spaced by
+        ``1 / playback_speed`` seconds (min 4 fps to avoid flooding the CPU
+        preview renderer).
+        """
         if not self._playing:
             return
+        now = time.monotonic()
+        interval = 1.0 / max(0.5, min(8.0, float(self.state.playback_speed)))
+        if self._last_playback_tick and (now - self._last_playback_tick) < interval:
+            return
+        self._last_playback_tick = now
         self._playback_step()
-        frame = self.dpg.get_frame_count() + max(4, int(24 / self.state.playback_speed))
-        self.dpg.set_frame_callback(frame, lambda: self._schedule_tick())
 
     def dispose(self) -> None:
-        """Stop playback before the DPG context is destroyed.
-
-        Clearing the flag makes any ``_schedule_tick`` that DPG flushes during
-        teardown a no-op. Playback itself never touches the 3D GPU scene (see
-        :meth:`_playback_step`), so a flushed tick cannot hit the Open3D
-        backend either.
-        """
+        """Stop playback. Safe to call before dropping the DPG context."""
         self._playing = False
 
     def _on_replan_clicked(self) -> None:
@@ -920,7 +923,14 @@ def run_studio(
         dpg.setup_dearpygui()
         dpg.show_viewport()
         workspace.refresh()
-        dpg.start_dearpygui()
+        # Drive the GUI with our own render loop instead of start_dearpygui().
+        # Playback advances in workspace.pump() using a wall-clock interval, so
+        # no set_frame_callback is ever queued. DPG 2.x flushes queued frame
+        # callbacks during viewport teardown and a tick firing there touches an
+        # unadopted thread -> native abort (getState "thread not adopted").
+        while dpg.is_dearpygui_running():
+            workspace.pump()
+            dpg.render_dearpygui_frame()
         return workspace.snapshot()
     except Exception as exc:  # pragma: no cover - depends on display driver
         import traceback
