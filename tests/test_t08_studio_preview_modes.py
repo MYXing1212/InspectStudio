@@ -94,6 +94,34 @@ def test_pump_throttles_and_stops_after_dispose():
     assert steps["n"] == 1, "a disposed workspace must not advance"
 
 
+def test_drag_callback_only_defers_and_pump_renders():
+    """A DPG drag callback must not touch DPG/GPU; the render loop must."""
+    ws = _workspace()
+    renders = {"n": 0}
+    ws.render_scene = lambda: renders.__setitem__("n", renders["n"] + 1)
+
+    # Fake DPG reports a mouse position for the deferred pump.
+    ws.dpg.get_mouse_pos = lambda local=False: (200.0, 150.0)
+    ws._drag_pos = None
+    ws._playing = False
+    ws._yaw, ws._pitch = -0.85, 0.42
+
+    # The event callback itself only records a request -- no render, no DPG call.
+    ws._on_scene_drag(None, None, None)
+    assert renders["n"] == 0, "drag callback must not render inline"
+    assert ws._drag_mouse is not None, "drag callback must defer its work"
+
+    # The main loop resolves it: first press records the anchor, no render yet.
+    ws.pump()
+    assert renders["n"] == 0, "first drag pump only records the anchor"
+
+    # A second drag move now changes the camera and requests a render.
+    ws.dpg.get_mouse_pos = lambda local=False: (260.0, 180.0)
+    ws._on_scene_drag(None, None, None)
+    ws.pump()
+    assert renders["n"] == 1, "pump must perform the deferred GPU render"
+
+
 def test_playback_step_never_renders_3d_scene():
     """A playback tick must not drive the Open3D GPU scene.
 

@@ -102,6 +102,8 @@ class _StudioWorkspace:
         self._distance = 1650.0
         self._playing = False
         self._last_playback_tick = 0.0
+        self._scene_dirty = False          # 3D GPU re-render deferred to pump()
+        self._drag_mouse: Optional[Tuple[float, float]] = None
         self.view_windows: Dict[str, bool] = {}
         self.texture_tags: Dict[str, str] = {}
         self.frames: Dict[str, camera_sim.ViewFrame] = {}
@@ -310,7 +312,7 @@ class _StudioWorkspace:
             node_id,
         )
         self.dpg.set_value("tree_selected_text", f"选中：{label}")
-        self.render_scene()
+        self._scene_dirty = True  # re-render on the next pump, not in a DPG callback
 
     def _build_view_tab(self) -> None:
         dpg = self.dpg
@@ -448,7 +450,7 @@ class _StudioWorkspace:
             self._pitch = max(-1.4, min(1.4, float(pitch)))
         if distance is not None:
             self._distance = max(600.0, min(3200.0, float(distance)))
-        self.render_scene()
+        self._scene_dirty = True
 
     def _on_reset_view(self) -> None:
         self._preset("iso")
@@ -461,17 +463,14 @@ class _StudioWorkspace:
         }
         self._yaw, self._pitch, self._distance = presets.get(name, presets["iso"])
         self.state.last_action = f"view:{name}"
-        self.render_scene()
+        self._scene_dirty = True
 
     def _on_scene_drag(self, _sender: Any, _app_data: Any, _user: Any) -> None:
-        dpg = self.dpg
-        x, y = [float(value) for value in dpg.get_mouse_pos(local=False)]
-        if self._drag_pos is not None:
-            dx, dy = x - self._drag_pos[0], y - self._drag_pos[1]
-            self._yaw -= dx * 0.006
-            self._pitch = max(-1.4, min(1.4, self._pitch + dy * 0.006))
-            self.render_scene()
-        self._drag_pos = (x, y)
+        # Defer both the DPG mouse query and the GPU re-render to pump().
+        # A drag callback that runs during viewport teardown must not touch
+        # DPG or Open3D -- otherwise it raises the native "thread not adopted"
+        # assertion and aborts the process. Here we only stash a request.
+        self._drag_mouse = ("drag",)
 
     def _on_scene_wheel(self, _sender: Any, app_data: Any, _user: Any) -> None:
         try:
@@ -479,7 +478,21 @@ class _StudioWorkspace:
         except (TypeError, ValueError):
             return
         self._distance = max(600.0, min(3200.0, self._distance - delta * 80.0))
-        self.render_scene()
+        self._scene_dirty = True  # re-render on the next pump, not in the callback
+
+    def _pump_drag(self) -> None:
+        """Resolve a deferred drag request from the main render loop."""
+        request = getattr(self, "_drag_mouse", None)
+        self._drag_mouse = None
+        if not request:
+            return
+        x, y = [float(value) for value in self.dpg.get_mouse_pos(local=False)]
+        if self._drag_pos is not None:
+            dx, dy = x - self._drag_pos[0], y - self._drag_pos[1]
+            self._yaw -= dx * 0.006
+            self._pitch = max(-1.4, min(1.4, self._pitch + dy * 0.006))
+            self._scene_dirty = True
+        self._drag_pos = (x, y)
 
     def render_scene(self) -> np.ndarray:
         self.scene.clear_geometry()
@@ -745,7 +758,7 @@ class _StudioWorkspace:
         description = studio_state.apply_action(self.state, action)
         kind = action.get("kind")
         if kind in ("layer", "station", "fidelity", "sensor", "tree_visibility"):
-            self.render_scene()
+            self._scene_dirty = True
             if kind in ("station", "tree_visibility"):
                 self.refresh_previews()
         if kind in ("layer", "tree_visibility"):
@@ -793,6 +806,14 @@ class _StudioWorkspace:
         ``1 / playback_speed`` seconds (min 4 fps to avoid flooding the CPU
         preview renderer).
         """
+        # Resolve deferred camera interaction first. All DPG queries and GPU
+        # renders happen here in the main loop, never in a DPG event callback
+        # that might be flushed during teardown.
+        self._pump_drag()
+        if getattr(self, "_scene_dirty", False):
+            self._scene_dirty = False
+            self.render_scene()
+
         if not self._playing:
             return
         now = time.monotonic()
@@ -831,7 +852,7 @@ class _StudioWorkspace:
         self._replans += 1
         studio_state.apply_action(self.state, {"kind": "confirm"})
         self.state.last_action = "replan:applied"
-        self.render_scene()
+        self._scene_dirty = True
         self.refresh_previews()
         self._refresh_labels()
 
@@ -862,7 +883,7 @@ class _StudioWorkspace:
             self.state,
             {"kind": "urdf", "value": path, "link_count": len(robot.links)},
         )
-        self.render_scene()
+        self._scene_dirty = True
         self._refresh_labels()
 
     def _show_help(self) -> None:
