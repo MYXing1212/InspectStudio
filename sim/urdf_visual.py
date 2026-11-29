@@ -23,10 +23,42 @@ __all__ = [
     "UrdfJoint",
     "parse_urdf_visual",
     "build_link_meshes",
+    "clear_mesh_cache",
     "demo_urdf_text",
 ]
 
 _MM_PER_M = 1000.0
+
+#: Disk-backed triangle meshes are expensive to re-read on every GUI frame.
+#: Keyed by ``(o3d identity, absolute path)`` with an mtime guard so an edited
+#: mesh is picked up.  Values are the *untransformed* source geometry; callers
+#: clone before applying per-frame transforms so poses never accumulate.
+_MESH_CACHE: Dict[Tuple[int, str], Tuple[float, Any]] = {}
+
+
+def clear_mesh_cache() -> None:
+    """Drops cached URDF mesh geometry (used on renderer rebuild and in tests)."""
+    _MESH_CACHE.clear()
+
+
+def _cached_mesh(o3d: Any, path: str, scale: Sequence[float]) -> Any:
+    """Returns a fresh, scaled copy of a disk mesh, reusing a cached source."""
+    absolute = os.path.abspath(path)
+    try:
+        mtime = float(os.path.getmtime(absolute))
+    except OSError:  # pragma: no cover - unreadable file falls through to read
+        mtime = -1.0
+    key = (id(o3d), absolute)
+    entry = _MESH_CACHE.get(key)
+    if entry is not None and entry[0] == mtime:
+        base = entry[1]
+    else:
+        base = o3d.io.read_triangle_mesh(path)
+        _MESH_CACHE[key] = (mtime, base)
+    clone = getattr(base, "clone", None)
+    geometry = clone() if callable(clone) else base
+    geometry.scale([max(1e-6, float(v)) for v in scale], [0.0, 0.0, 0.0])
+    return geometry
 
 
 @dataclass
@@ -257,9 +289,7 @@ def build_link_meshes(
                 path = _resolve_mesh_path(visual.params["filename"], robot.source)
                 if path is None:
                     continue
-                geometry = o3d.io.read_triangle_mesh(path)
-                scale = [max(1e-6, float(v)) for v in visual.params["scale"]]
-                geometry.scale(scale, [0.0, 0.0, 0.0])
+                geometry = _cached_mesh(o3d, path, visual.params["scale"])
             if geometry is None or len(geometry.vertices) == 0:
                 continue
             geometry.compute_vertex_normals()

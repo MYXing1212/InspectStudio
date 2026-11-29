@@ -278,8 +278,13 @@ def apply_action(state: StudioState, action: Mapping[str, Any]) -> str:
         state.part_triangles = int(action.get("triangles", 0))
         description = f"part:{state.part_path}:{state.part_triangles}"
     elif kind == "joint_limits":
+        # A URDF may declare any number of movable joints, not just six.  The
+        # limits are the authoritative DOF source: rebuild both vectors to
+        # match the parsed joint count, preserving angles by index where the
+        # previous configuration was longer and zero-filling new axes.  A
+        # length guard here used to silently lock every non-6-axis robot.
         limits = action.get("value") or []
-        if len(limits) != len(state.joint_limits):
+        if not limits:
             return "ignored:joint_limits"
         parsed: List[Tuple[float, float]] = []
         for pair in limits:
@@ -287,12 +292,13 @@ def apply_action(state: StudioState, action: Mapping[str, Any]) -> str:
             if not (low < high):
                 return "ignored:joint_limits"
             parsed.append((low, high))
+        previous = list(getattr(state, "joint_angles", []))
         state.joint_limits = parsed
         state.joint_angles = [
-            _clamp(value, *pair)
-            for value, pair in zip(state.joint_angles, parsed)
+            _clamp(previous[index], *pair) if index < len(previous) else 0.0
+            for index, pair in enumerate(parsed)
         ]
-        description = "joint_limits:updated"
+        description = f"joint_limits:updated:{len(parsed)}"
     elif kind == "joint":
         index = int(action.get("index", -1))
         if not (0 <= index < len(state.joint_angles)):

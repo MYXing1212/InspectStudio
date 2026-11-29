@@ -10,11 +10,15 @@ mock-only tests miss while keeping CI display-free.
 from __future__ import annotations
 
 import json
+import sys
+from pathlib import Path
 
 import pytest
 
-from sim import interactive as I
-from sim import visualizer as V
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from sim import interactive as I  # noqa: E402
+from sim import visualizer as V  # noqa: E402
 
 pytestmark = pytest.mark.filterwarnings("ignore::DeprecationWarning")
 

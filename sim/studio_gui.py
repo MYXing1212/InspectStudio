@@ -53,6 +53,26 @@ _CENTER = np.array([250.0, -150.0, 350.0])
 _PART_EXTENSIONS = (".stl", ".obj", ".ply", ".step", ".stp", ".iges", ".igs")
 _NEAR_MM, _FAR_MM = 10.0, 20000.0
 
+#: Ordered CJK font fallback chain.  DearPyGui's default font has no Chinese
+#: glyphs; without an explicit font the whole ribbon renders as tofu boxes.
+_CJK_FONT_CANDIDATES = (
+    "msyh.ttc",     # Microsoft YaHei (Windows 10/11)
+    "msyhbd.ttc",   # Microsoft YaHei bold
+    "simhei.ttf",   # SimHei
+    "simsun.ttc",   # SimSun
+    "Deng.ttf",     # DengXian
+)
+
+
+def _resolve_cjk_font() -> Optional[str]:
+    """First existing CJK font from the fallback chain, or None if absent."""
+    fonts_dir = Path(os.environ.get("WINDIR", "C:/Windows")) / "Fonts"
+    for name in _CJK_FONT_CANDIDATES:
+        candidate = fonts_dir / name
+        if candidate.is_file():
+            return str(candidate)
+    return None
+
 
 def studio_available() -> Tuple[bool, Optional[str]]:
     try:
@@ -128,6 +148,10 @@ class _StudioWorkspace:
         self._pending_part_path: Optional[str] = None
         self._imported_mesh: Optional[Any] = None
         self._imported_bounds: Optional[Tuple[np.ndarray, np.ndarray]] = None
+        self._imported_geometry: Optional[Dict[str, Any]] = None  # vertices/triangles for previews
+        self._scene_signature_cache: Optional[Tuple[Any, ...]] = None
+        self._joint_slider_rows = 0   # requested teach-pendant slider count
+        self._joint_slider_rows_built = -1  # rows currently built in DPG
         self._last_good_scene: Optional[np.ndarray] = None
         self._renderer_rebuilds = 0
         self._center = _CENTER.copy()
@@ -207,16 +231,25 @@ class _StudioWorkspace:
     def _build_ui(self) -> None:
         dpg = self.dpg
         # Chinese labels need an explicit CJK font: DearPyGui's default font
-        # has no glyphs for them and silently renders '?' instead.  The size
-        # is deliberately generous -- at 18 px the ribbon and slider readouts
-        # are unreadable on a scaled desktop.  Override with
-        # INSPECT_STUDIO_FONT_SIZE if the display needs a different size.
-        font_path = str(Path(os.environ.get("WINDIR", "C:/Windows")) / "Fonts" / "msyh.ttc")
+        # has no glyphs for them and silently renders '?' / tofu boxes.  Walk
+        # a fallback chain and warn loudly if none is available so a missing
+        # font is never a silent degradation.  The size is deliberately
+        # generous -- at 18 px the ribbon and slider readouts are unreadable
+        # on a scaled desktop.  Override with INSPECT_STUDIO_FONT_SIZE.
+        font_path = _resolve_cjk_font()
         font_size = int(os.environ.get("INSPECT_STUDIO_FONT_SIZE", "26"))
-        if Path(font_path).is_file():
+        if font_path:
             with dpg.font_registry():
                 dpg.add_font(font_path, font_size, tag="studio_cjk_font")
             dpg.bind_font("studio_cjk_font")
+        else:  # pragma: no cover - depends on host fonts
+            print(
+                "[InspectStudio] WARNING: no CJK font found (tried "
+                + ", ".join(_CJK_FONT_CANDIDATES)
+                + "); Chinese labels may render as boxes. Install a CJK font "
+                + "or set WINDIR to a Fonts directory containing one.",
+                file=sys.stderr,
+            )
         self._bind_theme()
         with dpg.texture_registry(show=False):
             blank = _texture_data(
@@ -267,8 +300,8 @@ class _StudioWorkspace:
                     )
                     dpg.add_image("studio_scene_tex", width=810, height=506)
                     with dpg.group(horizontal=True):
-                        dpg.add_button(label="◀ 上一站", callback=lambda: self._apply({"kind": "station", "value": -1}))
-                        dpg.add_button(label="下一站 ▶", callback=lambda: self._apply({"kind": "station", "value": 1}))
+                        dpg.add_button(label="上一站", callback=lambda: self._apply({"kind": "station", "value": -1}))
+                        dpg.add_button(label="下一站", callback=lambda: self._apply({"kind": "station", "value": 1}))
                         dpg.add_button(label="播放 / 暂停", callback=self._toggle_playback)
                     with dpg.group(horizontal=True):
                         dpg.add_button(label="等轴视角", callback=lambda: self._preset("iso"))
@@ -491,6 +524,67 @@ class _StudioWorkspace:
             if hasattr(dpg, "add_file_extension"):
                 dpg.add_file_extension(".urdf", color=(120, 190, 255, 255))
 
+    def _joint_dof(self) -> int:
+        """Number of teachable axes for the currently loaded robot."""
+        kin = getattr(self, "_robot_kin", None)
+        if kin is not None:
+            return int(kin.dof)
+        return len(self.state.joint_angles) or 6
+
+    def _add_joint_slider_rows(self, parent: Optional[str] = None) -> None:
+        """Renders one slider/readout row per movable axis."""
+        dpg = self.dpg
+        group = dpg.group
+        for index in range(self._joint_dof()):
+            kwargs: Dict[str, Any] = {
+                "horizontal": True,
+                "tag": f"kin_joint_row_{index}",
+            }
+            if parent is not None:
+                kwargs["parent"] = parent
+            with group(**kwargs):
+                dpg.add_text(f"J{index + 1}")
+                dpg.add_slider_float(
+                    tag=f"kin_joint_{index}",
+                    min_value=-180.0,
+                    max_value=180.0,
+                    default_value=math.degrees(
+                        float(self.state.joint_angles[index])
+                    ) if index < len(self.state.joint_angles) else 0.0,
+                    width=276,
+                    format="%.1f",
+                    callback=lambda _s, value, idx=index: self._apply(
+                        {
+                            "kind": "joint",
+                            "index": idx,
+                            "value": math.radians(float(value)),
+                        }
+                    ),
+                )
+                dpg.add_text("0.0°", tag=f"kin_angle_{index}")
+        self._joint_slider_rows = self._joint_dof()
+        self._joint_slider_rows_built = self._joint_dof()
+
+    def _rebuild_joint_sliders(self) -> None:
+        """Rebuilds the teach sliders after a URDF changes the robot's DOF.
+
+        Deletes the previous tagged rows and re-creates exactly one row per
+        movable axis.  No DPG query or GPU work happens here beyond item
+        construction, so it is safe to call from the deferred UI path.
+        """
+        dpg = self.dpg
+        delete = getattr(dpg, "delete_item", None)
+        exists = getattr(dpg, "does_item_exist", None)
+        for index in range(int(getattr(self, "_joint_slider_rows_built", 0))):
+            tag = f"kin_joint_row_{index}"
+            if delete is not None and (exists is None or exists(tag)):
+                delete(tag)
+        if hasattr(dpg, "add_slider_float"):
+            self._add_joint_slider_rows(parent="kin_sliders_container")
+        else:  # pragma: no cover - minimal fake without a widget tree
+            self._joint_slider_rows = self._joint_dof()
+            self._joint_slider_rows_built = self._joint_dof()
+
     def _build_kinematics_tab(self) -> None:
         """Industrial-style teach pendant: live joints, TCP readout and IK."""
         dpg = self.dpg
@@ -502,25 +596,11 @@ class _StudioWorkspace:
             dpg.add_text("IK：—", tag="kin_ik_status", wrap=500)
             dpg.add_separator()
             dpg.add_text("关节轴", tag="kin_joint_header")
-            for index in range(6):
-                with dpg.group(horizontal=True):
-                    dpg.add_text(f"J{index + 1}")
-                    dpg.add_slider_float(
-                        tag=f"kin_joint_{index}",
-                        min_value=-180.0,
-                        max_value=180.0,
-                        default_value=0.0,
-                        width=276,
-                        format="%.1f",
-                        callback=lambda _s, value, idx=index: self._apply(
-                            {
-                                "kind": "joint",
-                                "index": idx,
-                                "value": math.radians(float(value)),
-                            }
-                        ),
-                    )
-                    dpg.add_text("0.0°", tag=f"kin_angle_{index}")
+            # R2: the slider count follows the loaded robot's DOF. A stable
+            # container tag lets _rebuild_joint_sliders replace the rows when
+            # a URDF with a different axis count is imported.
+            with dpg.group(tag="kin_sliders_container"):
+                self._add_joint_slider_rows()
             dpg.add_separator()
             with dpg.group(horizontal=True):
                 dpg.add_button(label="回零", callback=self._on_joint_home, width=112)
@@ -551,12 +631,14 @@ class _StudioWorkspace:
         coverage = (self.payload.get("coverage_payload") or {}).get("global_coverage", "—")
         trajectory = self.payload.get("trajectory_payload") or {}
         with dpg.tab(label="诊断", tag="tab_diagnostic"):
-            dpg.add_text(f"覆盖率：{coverage}")
+            dpg.add_text(f"覆盖率：{coverage}", tag="diag_coverage")
             dpg.add_text(
                 f"测量站点：{trajectory.get('measurement_station_count', '—')}",
                 tag="diag_stations",
             )
-            dpg.add_text(f"轨迹有效：{trajectory.get('valid', '—')}")
+            dpg.add_text(
+                f"轨迹有效：{trajectory.get('valid', '—')}", tag="diag_trajectory"
+            )
             dpg.add_text("重规划次数：0", tag="diag_replans")
             dpg.add_text("最近操作：—", tag="diag_action")
 
@@ -699,8 +781,53 @@ class _StudioWorkspace:
             material.base_emissive = [0.34, 0.20, 0.06, 1.0]
         self.scene.add_geometry(name, geometry, material)
 
+    def _scene_signature(self) -> Tuple[Any, ...]:
+        """Identity of everything ``_populate_scene`` draws.
+
+        A stable signature lets ``render_scene`` skip the expensive
+        ``_build_layers`` / ``build_link_meshes`` work on frames where nothing
+        changed (e.g. a pure camera drag).  The black-frame rebuild path clears
+        the cached signature so a fresh renderer always gets fresh geometry.
+        """
+        layers = frozenset(
+            name for name, enabled in self.state.layers.items() if enabled
+        )
+        imported = self._imported_mesh
+        imported_id = id(imported) if imported is not None else 0
+        if self._imported_bounds is not None:
+            low, high = self._imported_bounds
+            bounds_key: Tuple[Any, ...] = (
+                tuple(float(v) for v in np.asarray(low).reshape(-1)),
+                tuple(float(v) for v in np.asarray(high).reshape(-1)),
+            )
+        else:
+            bounds_key = ()
+        urdf_source = (
+            getattr(self, "_urdf", None).source
+            if getattr(self, "_urdf", None) is not None else ""
+        )
+        return (
+            id(self.payload),
+            tuple(float(v) for v in self.state.joint_angles),
+            layers,
+            self.state.station_index,
+            getattr(self.state, "selected", ""),
+            imported_id,
+            bounds_key,
+            urdf_source,
+        )
+
     def _populate_scene(self) -> None:
-        """Fills the current Open3D scene with every visible 3D object."""
+        """Fills the current Open3D scene with every visible 3D object.
+
+        Geometry is rebuilt only when the scene signature changes, so a
+        100-frame camera drag does not re-tessellate the whole workcell every
+        frame.  Clearing ``_scene_signature_cache`` (done by the black-frame
+        rebuild path) always forces a fresh rebuild since a tuple != None.
+        """
+        signature = self._scene_signature()
+        if signature == getattr(self, "_scene_signature_cache", None):
+            return
         self.scene.clear_geometry()
         # The teaching model owns the displayed arm pose: it uses the standard
         # URDF frame order so every visual link stays attached when a joint
@@ -778,6 +905,7 @@ class _StudioWorkspace:
                 "__grid__", _grid_lineset(self.o3d), (0.17, 0.20, 0.26),
                 "unlitLine", line_width=1.0,
             )
+        self._scene_signature_cache = signature
 
     def _scene_focus(self) -> np.ndarray:
         """Workpiece centre used to aim the tool-mounted scanner."""
@@ -828,11 +956,17 @@ class _StudioWorkspace:
         try:
             self.renderer = self.rendering.OffscreenRenderer(_SCENE_W, _SCENE_H)
             self.scene = self.renderer.scene
+            # QA-A4: count the rebuild itself, not only a successful retry.
+            # A rebuild that still renders black is still a rebuild and must
+            # be visible to diagnostics/telemetry.
+            self._renderer_rebuilds += 1
+            # A new renderer owns a new, empty scene: drop the geometry cache
+            # and rebuild unconditionally so we never paint stale geometry.
+            self._scene_signature_cache = None
             self._populate_scene()
             self._set_scene_camera()
             retry = np.asarray(self.renderer.render_to_image())[:, :, :3].copy()
             if not self._blank_frame(retry):
-                self._renderer_rebuilds += 1
                 self._last_good_scene = retry
                 return retry
         except Exception:  # pragma: no cover - second failure keeps cached frame
@@ -949,15 +1083,37 @@ class _StudioWorkspace:
             station_index + 1
         ) * 7919
 
+    def _preview_workpiece(self) -> Dict[str, Any]:
+        """Workpiece geometry consumed by the CPU depth/pointcloud rasteriser.
+
+        R1: once a CAD part is imported it replaces the frozen stand-in box in
+        the 3D scene, so the tracker/scanner previews must rasterise the same
+        imported triangles instead of the placeholder's.  The dict keeps the
+        ``{vertices, triangles, ...}`` contract of ``depth_from_geometry`` and
+        ``scanner_pointcloud``.
+        """
+        dataset = self.payload.get("scene_dataset") or {}
+        workpiece = dict(dataset.get("workpiece") or {})
+        imported = getattr(self, "_imported_geometry", None)
+        if imported is not None:
+            # Consumers (depth_from_geometry / scanner_pointcloud) use the
+            # ``workpiece.get("vertices") or []`` idiom, which raises on a
+            # numpy array's ambiguous truth value. Keep the JSON-like list
+            # contract of the frozen payload's workpiece.
+            workpiece["vertices"] = np.asarray(imported["vertices"]).tolist()
+            workpiece["triangles"] = np.asarray(imported["triangles"]).tolist()
+        return workpiece
+
     def refresh_previews(self) -> None:
         dataset = self.payload.get("scene_dataset") or {}
         markers = dataset.get("markers") or dataset.get("ball_cage") or {}
         cameras = list(dataset.get("cameras") or [])
-        workpiece = dataset.get("workpiece") or {}
+        workpiece = self._preview_workpiece()
         visibility = self.payload.get("marker_visibility") or {}
         visible_ids = list(visibility.get("visible_ids") or [])
-        vertices = np.asarray(workpiece.get("vertices") or [], dtype=float).reshape(-1, 3)
-        focus = np.mean(vertices, axis=0) if len(vertices) else np.array([280.0, -180.0, 100.0])
+        # R1: aim every camera at the same focus the 3D scene uses (imported
+        # part bounds when present), not the placeholder's local mean.
+        focus = self._scene_focus()
         frames = self._current_frames()
         tool = sensor_views.station_camera_pose(frames[-1]) if frames else {
             "position_mm": [280.0, -180.0, 900.0],
@@ -1032,18 +1188,27 @@ class _StudioWorkspace:
     def _refresh_labels(self) -> None:
         dpg = self.dpg
         coverage = (self.payload.get("coverage_payload") or {}).get("global_coverage", "—")
+        trajectory = self.payload.get("trajectory_payload") or {}
+        # A-13: no measurement stations yet -> show an em dash, not "0/0".
+        station = (
+            f"{self.state.station_index + 1}/{self.state.station_count}"
+            if self.state.station_count > 0 and self.state.station_index >= 0
+            else "—"
+        )
         dpg.set_value(
             "studio_status",
             f"覆盖率 {coverage} | 档位 {self.state.fidelity} | "
-            f"站点 {self.state.station_index + 1}/{self.state.station_count} | "
+            f"站点 {station} | "
             f"URDF {self.state.urdf_link_count or '—'} links | "
             f"零件 {Path(self.state.part_path).name or '—'} | "
             f"{'参数待应用' if self.state.dirty_parameters else '已同步'}",
         )
-        dpg.set_value(
-            "diag_stations",
-            f"测量站点：{self.state.station_index + 1}/{self.state.station_count}",
-        )
+        # A-05: recompute coverage/trajectory validity from the (possibly
+        # re-planned) payload instead of leaving static construction-time
+        # text behind.
+        dpg.set_value("diag_coverage", f"覆盖率：{coverage}")
+        dpg.set_value("diag_stations", f"测量站点：{station}")
+        dpg.set_value("diag_trajectory", f"轨迹有效：{trajectory.get('valid', '—')}")
         dpg.set_value("diag_replans", f"重规划次数：{self._replans}")
         dpg.set_value("diag_action", f"最近操作：{self.state.last_action}")
         dpg.set_value("urdf_path_text", self.state.urdf_path or "未加载")
@@ -1118,6 +1283,11 @@ class _StudioWorkspace:
         change, replan, camera drag); playback repaints the CPU previews only.
         """
         studio_state.apply_action(self.state, {"kind": "station", "value": 1})
+        if getattr(self, "_robot_kin", None) is None:
+            # A-06: without a URDF teaching model, the 3D arm skeleton is the
+            # fallback and follows the station frame. Mark it dirty so the
+            # next pump repaints it (with a URDF, joints own the pose already).
+            self._scene_dirty = True
         self._queue_previews()
         self._refresh_labels()
 
@@ -1180,6 +1350,10 @@ class _StudioWorkspace:
         if new_level in studio_state.FIDELITY_LEVELS:
             self.state.fidelity = str(new_level)
         self.payload.update(replacement)
+        # A replan mutates the payload in place, so its ``id`` (part of the
+        # scene signature) is unchanged. Invalidate explicitly to avoid
+        # serving stale geometry from the cache.
+        self._scene_signature_cache = None
         stations = len(replacement.get("station_link_frames") or [])
         self.state.station_count = stations
         self.state.station_index = 0 if stations else -1
@@ -1217,9 +1391,15 @@ class _StudioWorkspace:
             self._refresh_labels()
             return
         vertices = np.asarray(data.vertices, dtype=float).reshape(-1, 3)
+        triangles = np.asarray(data.triangles, dtype=int).reshape(-1, 3)
         low, high = vertices.min(axis=0), vertices.max(axis=0)
         self._imported_mesh = mesh
         self._imported_bounds = (low, high)
+        # R1: keep the rasterisable geometry so all four previews (tracker L/R,
+        # scanner camera, scanner pointcloud) align on the imported part too.
+        self._imported_geometry = {"vertices": vertices, "triangles": triangles}
+        # The imported part replaces the stand-in workpiece in every preview.
+        self._scene_signature_cache = None
         # The frozen heatmap samples the stand-in box, not the imported CAD
         # part; leaving it on would paint a false rectangle over the part.
         self.state.layers["heatmap"] = False
@@ -1289,6 +1469,11 @@ class _StudioWorkspace:
             self.state,
             {"kind": "urdf", "value": path, "link_count": len(robot.links)},
         )
+        # R2: a URDF may have a different DOF than the initial six axes, so
+        # rebuild the teach sliders to match the new joint vector length.
+        self._rebuild_joint_sliders()
+        # A new kinematic topology invalidates cached scene geometry.
+        self._scene_signature_cache = None
         self._scene_dirty = True
         self._queue_previews()
         self._refresh_labels()
@@ -1307,7 +1492,8 @@ class _StudioWorkspace:
         def present(tag: str) -> bool:
             return has_item is None or bool(has_item(tag))
 
-        for index, value in enumerate(q[:6]):
+        # R2: mirror every axis, not just the first six (non-6-DOF URDFs).
+        for index, value in enumerate(q):
             if present(f"kin_angle_{index}"):
                 dpg.set_value(f"kin_angle_{index}", f"{math.degrees(float(value)):.1f}°")
             if sync_sliders and present(f"kin_joint_{index}"):
@@ -1503,8 +1689,11 @@ def run_studio(
             # Called from the main flow (not a DPG event callback), so the
             # B-rep triangulation and GPU upload happen on the render thread.
             workspace._load_part(str(part_path))
+        # A-14: the right preview column starts at x=2460 and is 660 px wide
+        # (right edge 3120); a 2920 px viewport clipped it. Keep the default
+        # viewport wider than the widest docked preview window.
         dpg.create_viewport(
-            title="InspectStudio Studio", width=2920, height=1200, resizable=True
+            title="InspectStudio Studio", width=3200, height=1200, resizable=True
         )
         dpg.setup_dearpygui()
         dpg.show_viewport()

@@ -61,7 +61,6 @@ def test_joint_actions_respect_limits_and_request_a_3d_render():
     ws = _workspace()
     ws._scene_dirty = False
     ws._apply({"kind": "joint", "index": 1, "value": 99.0})
-    assert ws.state.joint_angles[1] <= 99.0
     assert ws.state.joint_angles[1] <= math.pi
     assert ws._scene_dirty
 

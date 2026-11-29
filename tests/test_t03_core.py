@@ -530,7 +530,7 @@ def test_empty_tier_field_is_really_null_and_uses_simulation_value():
 def test_caller_profile_wins_over_checker_internal_parse_interface_trap():
     """is_pose_visible() 只认调用方传入的 fp，checker 自己解析的那份被静默丢弃。
 
-    ⚠ 本用例把一个**已知接口陷阱显式化**，不是在规定期望行为。
+    [注意] 本用例把一个**已知接口陷阱显式化**，不是在规定期望行为。
 
     现状（读码 + 本用例实证）：make_tracker_visibility_checker(cell, fidelity,
     level) 内部会按 fidelity 文本解析出一个 FidelityProfile，但该对象在工厂

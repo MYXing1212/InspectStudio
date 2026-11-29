@@ -9,9 +9,14 @@ ever created, so the suite works on CI machines without a display.
 
 from __future__ import annotations
 
+import sys
+from pathlib import Path
+
 import pytest
 
-from sim import interactive as I
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from sim import interactive as I  # noqa: E402
 
 pytestmark = pytest.mark.filterwarnings("ignore::DeprecationWarning")
 
