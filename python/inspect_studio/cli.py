@@ -991,6 +991,45 @@ def _station_joint_angles(trajectory: Any) -> List[List[float]]:
     ]
 
 
+def _flange_to_sensor_payload(config: LoadedConfig) -> Dict[str, Any]:
+    """The flange→sensor rigid transform the kernel's FK applies to the tool.
+
+    The Studio composes it onto the URDF tool frame so the scanner preview,
+    the measurement-volume lines and the coverage overlay all sit on the same
+    sensor frame the planner evaluates.  Formal robot fields win; the
+    explicitly-labelled simulation assumptions are the fallback.  When neither
+    is usable the identity is returned and the Studio draws the sensor on the
+    flange itself (the historical behaviour).
+    """
+
+    def _pick(section: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
+        t = section.get("translation_mm") or {}
+        r = section.get("rotation_quat") or {}
+        xyz = [t.get("x"), t.get("y"), t.get("z")]
+        q = [r.get("qw"), r.get("qx"), r.get("qy"), r.get("qz")]
+        if any(value is None or isinstance(value, bool) for value in xyz + q):
+            return None
+        return {
+            "translation_mm": [float(value) for value in xyz],
+            "quaternion_wxyz": [float(value) for value in q],
+        }
+
+    robot = config.documents["robot"]
+    formal = _pick(robot.get("flange_to_sensor") or {})
+    if formal is not None:
+        return formal
+    assumptions = config.simulation_assumptions("robot").get(
+        "flange_to_sensor", {}
+    )
+    assumed = _pick(assumptions or {})
+    if assumed is not None:
+        return assumed
+    return {
+        "translation_mm": [0.0, 0.0, 0.0],
+        "quaternion_wxyz": [1.0, 0.0, 0.0, 0.0],
+    }
+
+
 def _replan_payload(args: argparse.Namespace, level: str) -> Optional[Dict[str, Any]]:
     """Replans at ``level`` and returns a viewer payload, or ``None`` on failure.
 
@@ -1025,6 +1064,9 @@ def _replan_payload(args: argparse.Namespace, level: str) -> Optional[Dict[str, 
         # just used (T19).
         "sensors_json": config.sensors_json(),
         "fidelity_json": config.fidelity_json(),
+        # The flange→sensor offset the kernel's FK already applied to
+        # ``link_frames``; the Studio needs it for its own URDF FK path.
+        "flange_to_sensor": _flange_to_sensor_payload(config),
     }
 
 
@@ -1075,6 +1117,7 @@ def _studio_payload(
         "parameters": parameters,
         "sensors_json": config.sensors_json(),
         "fidelity_json": config.fidelity_json(),
+        "flange_to_sensor": _flange_to_sensor_payload(config),
     }
 
 

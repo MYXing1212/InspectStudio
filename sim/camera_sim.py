@@ -326,6 +326,8 @@ def depth_image_from_points(
     fov_deg: float,
     width: int,
     height: int,
+    fov_width_deg: Optional[float] = None,
+    fov_height_deg: Optional[float] = None,
 ) -> np.ndarray:
     """Rasterises the nearest depth of sampled points into an image buffer."""
     pts = np.asarray(points, dtype=float).reshape(-1, 3)
@@ -338,6 +340,8 @@ def depth_image_from_points(
         pose.get("position_mm", [0.0, 0.0, 0.0]),
         pose.get("quaternion_wxyz", [1.0, 0.0, 0.0, 0.0]),
         fov_deg, width, height,
+        fov_width_deg=fov_width_deg,
+        fov_height_deg=fov_height_deg,
     )
     inside = (depth > 0) & (u >= 0) & (u < width) & (v >= 0) & (v < height)
     if not np.any(inside):
@@ -400,8 +404,13 @@ def depth_from_geometry(
             w0 = sign * e1 / abs(area)
             w1 = sign * e2 / abs(area)
             w2 = sign * e0 / abs(area)
-            interpolated = (
-                w0 * depth[ids[0]] + w1 * depth[ids[1]] + w2 * depth[ids[2]]
+            # Perspective-correct depth: interpolate the *inverse* depth and
+            # take the reciprocal, the same way the GPU does.  Linear depth in
+            # screen space over-estimates the middle of a large triangle and
+            # made the CPU depth buffer disagree with the rendered pixels.
+            inv_depth = 1.0 / np.maximum(depth[ids], 1e-6)
+            interpolated = 1.0 / np.maximum(
+                w0 * inv_depth[0] + w1 * inv_depth[1] + w2 * inv_depth[2], 1e-9
             )
             block = nearest[y0 : y1 + 1, x0 : x1 + 1]
             np.minimum(block, np.where(inside, interpolated, np.inf), out=block)

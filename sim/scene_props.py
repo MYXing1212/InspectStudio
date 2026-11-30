@@ -31,10 +31,13 @@ __all__ = [
     "COLOR_CAGE_MARKER",
     "build_tracker_props",
     "build_scanner_prop",
+    "build_turntable_prop",
     "ball_cage_lattice",
     "cage_kwargs_from_dataset",
+    "cage_marker_world_positions",
     "pose_to_matrix",
     "camera_frustum_lines",
+    "measurement_volume_lines",
 ]
 
 COLOR_TRACKER_BODY: Tuple[float, float, float] = (0.24, 0.16, 0.34)
@@ -171,6 +174,130 @@ def camera_frustum_lines(
     points = np.vstack([np.tile(origin, (4, 1)), ends])
     segments = np.array([[index, index + 4] for index in range(4)], dtype=int)
     return points, segments
+
+
+def measurement_volume_lines(
+    transform: np.ndarray,
+    fov_width_deg: float,
+    fov_height_deg: float,
+    near_mm: float,
+    far_mm: float,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Rectangular measurement volume along local +Z (sensor convention).
+
+    Returns ``(points, segments)`` with 8 points -- the near and far rectangle
+    corners -- and 12 segments: the 4 corner rays plus the 4 edges of each
+    end-cap rectangle.  This is the exact prism the kernel's
+    ``AreaStructuredLightSensor`` tests a surface against (FOV pyramid
+    truncated by the depth of field), drawn where the planner will measure.
+    """
+    near = float(near_mm)
+    far = float(far_mm)
+    if not (0.0 < near < far):
+        near, far = 60.0, max(120.0, float(far_mm))
+    half_w_near = near * math.tan(math.radians(float(fov_width_deg)) * 0.5)
+    half_h_near = near * math.tan(math.radians(float(fov_height_deg)) * 0.5)
+    half_w_far = far * math.tan(math.radians(float(fov_width_deg)) * 0.5)
+    half_h_far = far * math.tan(math.radians(float(fov_height_deg)) * 0.5)
+
+    def _quad(half_w: float, half_h: float, depth: float) -> np.ndarray:
+        return np.array(
+            [
+                [-half_w, -half_h, depth],
+                [half_w, -half_h, depth],
+                [half_w, half_h, depth],
+                [-half_w, half_h, depth],
+            ],
+            dtype=float,
+        )
+
+    near_corners = _quad(half_w_near, half_h_near, near)
+    far_corners = _quad(half_w_far, half_h_far, far)
+    rotation = np.asarray(transform, dtype=float)[:3, :3]
+    origin = np.asarray(transform, dtype=float)[:3, 3]
+    points = np.vstack(
+        [
+            (rotation @ near_corners.T).T + origin,
+            (rotation @ far_corners.T).T + origin,
+        ]
+    )
+    segments = np.vstack(
+        [
+            np.array([[index, index + 4] for index in range(4)], dtype=int),
+            np.array([[index, (index + 1) % 4] for index in range(4)], dtype=int),
+            np.array(
+                [[4 + index, 4 + (index + 1) % 4] for index in range(4)], dtype=int
+            ),
+        ]
+    )
+    return points, segments
+
+
+def build_turntable_prop(
+    o3d: Any,
+    pivot: Sequence[float],
+    radius: float = 240.0,
+) -> List[Tuple[str, Any, Tuple[float, float, float], str]]:
+    """A workpiece turntable: tabletop disc, pedestal and a centring cross.
+
+    ``pivot`` is the world ``(x, y)`` the rotation axis passes through; the
+    table sits on the floor (z = 0).  The cross marks the axis so an operator
+    can see exactly where the part spins before touching the slider.
+    """
+    px, py = float(pivot[0]), float(pivot[1])
+    r = float(radius)
+    top = o3d.geometry.TriangleMesh.create_cylinder(radius=r, height=16.0, resolution=48)
+    top.translate(np.array([px, py, 8.0]))
+    pedestal = o3d.geometry.TriangleMesh.create_cylinder(
+        radius=0.55 * r, height=60.0, resolution=36
+    )
+    pedestal.translate(np.array([px, py, -30.0]))
+    cross_points = np.array(
+        [
+            [px - r, py, 17.0], [px + r, py, 17.0],
+            [px, py - r, 17.0], [px, py + r, 17.0],
+        ],
+        dtype=float,
+    )
+    cross = o3d.geometry.LineSet()
+    cross.points = o3d.utility.Vector3dVector(cross_points)
+    cross.lines = o3d.utility.Vector2iVector([[0, 1], [2, 3]])
+    colour: Tuple[float, float, float] = (0.36, 0.40, 0.46)
+    cross.paint_uniform_color(list(colour))
+    return [
+        ("turntable_top", _tint(top, colour), colour, "defaultLit"),
+        ("turntable_base", _tint(pedestal, colour), colour, "defaultLit"),
+        ("turntable_cross", cross, colour, "unlitLine"),
+    ]
+
+
+def cage_marker_world_positions(
+    tool_frame: Sequence[Sequence[float]],
+    radius: float | None = None,
+    count: int | None = None,
+    centre_local: Sequence[float] = _CAGE_CENTRE_LOCAL,
+) -> List[List[float]]:
+    """World centres of the target balls shown on the tool-mounted cage.
+
+    Mirrors exactly the beads :func:`build_scanner_prop` places in the 3D
+    scene (same lattice, same farthest-point pick, same frame transform), so
+    the Tracker previews project the same markers the operator sees on the
+    arm -- not a second, drifting copy of them.
+    """
+    cage_radius = float(radius) if radius and radius > 0 else DEFAULT_CAGE_RADIUS_MM
+    bead_count = int(count) if count and count > 0 else DEFAULT_CAGE_MARKER_COUNT
+    frame = np.asarray(tool_frame, dtype=float).reshape(4, 4)
+    lattice = ball_cage_lattice(cage_radius)
+    nodes = lattice[0]
+    directions = nodes / float(cage_radius)
+    chosen = _farthest_point_indices(directions, np.arange(len(nodes)), bead_count)
+    centre = np.asarray(centre_local, dtype=float).reshape(3)
+    world: List[List[float]] = []
+    for index in chosen:
+        local = nodes[index] + centre
+        point = frame[:3, :3] @ local + frame[:3, 3]
+        world.append([float(value) for value in point])
+    return world
 
 
 def build_tracker_props(
@@ -527,13 +654,28 @@ def build_scanner_prop(
     cage_radius_mm: float | None = None,
     marker_count: int | None = None,
     marker_radius_mm: float | None = None,
+    sensor_frame: Sequence[Sequence[float]] | None = None,
+    fov_width_deg: float | None = None,
+    fov_height_deg: float | None = None,
+    near_mm: float | None = None,
+    far_mm: float | None = None,
 ) -> List[Tuple[str, Any, Tuple[float, float, float], str]]:
     """Creates a structured-light scanner mounted at the robot's tool flange.
 
     ``tool_frame`` is the last URDF link frame (4x4, mm).  The scanner hangs
     90 mm along local +Z from the flange, so it stays attached for every joint
-    angle.  A translucent-looking frustum line set shows the measurement
-    volume; the returned shader tells the caller to draw it as an unlit line.
+    angle.  A translucent line set shows the exact measurement volume the
+    planner evaluates -- a rectangular FOV pyramid truncated by the depth of
+    field (12 segments: 4 corner rays and the near/far end caps).
+
+    ``sensor_frame`` is the exact sensor frame the planner uses (the flange
+    frame composed with ``flange_to_sensor``); when given, the measurement
+    volume is drawn there and *follows every joint rigidly* instead of being
+    re-aimed.  ``fov_width_deg`` / ``fov_height_deg`` / ``near_mm`` /
+    ``far_mm`` describe the rectangular measurement volume; without them the
+    volume falls back to a 1.6-aspect pyramid from ``fov_deg`` over
+    60..480 mm.  ``focus`` keeps the legacy re-aim behaviour for callers that
+    still want the cone pointed at a world point.
 
     A carbon-fibre ball cage (see :func:`ball_cage_lattice`) is mounted on the
     same tool frame, with 360° target balls seated on its nodes -- the same
@@ -606,20 +748,35 @@ def build_scanner_prop(
             "defaultUnlit",
         ))
 
-    # Aim the frustum at the workpiece centre when one is supplied; otherwise
-    # point along the tool's local -Z.
-    if focus is not None:
+    # The measurement volume, in +Z sensor convention (the axis the kernel
+    # measures along).  The exact sensor frame wins when supplied: the volume
+    # then follows every joint rigidly instead of being re-aimed at the part.
+    if sensor_frame is not None:
+        volume_transform = np.asarray(sensor_frame, dtype=float).reshape(4, 4)
+    elif focus is not None:
         from sim.sensor_views import look_at_camera_pose
 
         flange_pose = sensor_views.station_camera_pose(frame, offset_mm=(0.0, 0.0, 100.0))
         pose = look_at_camera_pose(flange_pose["position_mm"], focus)
-        frustum_transform = pose_to_matrix(pose)
+        # The camera pose looks along local -Z; flip it so the volume's +Z
+        # points at ``focus``.
+        volume_transform = pose_to_matrix(pose) @ np.diag([-1.0, 1.0, -1.0, 1.0])
     else:
-        frustum_transform = np.array(frame, dtype=float, copy=True)
-        frustum_transform[:3, :3] = frustum_transform[:3, :3] @ np.array(
-            [[-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, -1.0]]
-        )
-    points, segments = camera_frustum_lines(frustum_transform, fov_deg=fov_deg)
+        volume_transform = np.array(frame, dtype=float, copy=True)
+    width_fov = float(fov_width_deg) if fov_width_deg else float(fov_deg)
+    height_fov = (
+        float(fov_height_deg)
+        if fov_height_deg
+        else 2.0
+        * math.degrees(math.atan(math.tan(math.radians(float(fov_deg)) * 0.5) * 1.6))
+    )
+    points, segments = measurement_volume_lines(
+        volume_transform,
+        fov_width_deg=width_fov,
+        fov_height_deg=height_fov,
+        near_mm=float(near_mm) if near_mm else 60.0,
+        far_mm=float(far_mm) if far_mm else 480.0,
+    )
     fov = o3d.geometry.LineSet()
     fov.points = o3d.utility.Vector3dVector(points)
     fov.lines = o3d.utility.Vector2iVector(segments)

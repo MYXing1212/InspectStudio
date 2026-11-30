@@ -51,9 +51,16 @@ __all__ = ["run_studio", "studio_available"]
 _SCENE_W, _SCENE_H = 1440, 900
 _PREVIEW_W, _PREVIEW_H = 640, 400
 #: Minimum wall-clock spacing between two coverage evaluations while the arm
-#: moves. One evaluation is ~10 ms for a 5 k-vertex part, so 50 ms keeps a
-#: joint drag interactive while the highlight still follows the pose.
-_SCAN_MIN_INTERVAL_S = 0.05
+#: moves. One evaluation is ~10 ms for a 5 k-vertex part; with the in-place
+#: colour swap (no full scene rebuild per evaluation) 40 ms keeps a joint drag
+#: interactive while the highlight follows the pose almost instantly.
+_SCAN_MIN_INTERVAL_S = 0.04
+#: Minimum spacing between two 3D canvas repaints during an interaction.
+#: A repaint re-renders the 1440x900 scene and uploads a 5.2 M-float texture;
+#: capping it at ~30 Hz leaves the rest of the frame budget to the camera
+#: previews and the coverage evaluation, which is what removes the drag
+#: stutter instead of dropping frames.
+_SCENE_MIN_REPAINT_S = 0.033
 #: How long the tool must hold still before the exact (depth-buffer) occlusion
 #: pass is allowed to run. That pass costs ~100 ms, so running it on the frame
 #: right after a pose change would make a slow drag alternate 10 ms and 110 ms
@@ -331,6 +338,7 @@ class _StudioWorkspace:
         self._last_kin_demo_tick = 0.0
         self._scene_dirty = False          # 3D GPU re-render deferred to pump()
         self._previews_dirty = False       # camera previews also run in pump()
+        self._turntable_geometry_stale = False  # overlay probes need the new angle
         self._pending_part_path: Optional[str] = None
         self._imported_mesh: Optional[Any] = None
         self._imported_bounds: Optional[Tuple[np.ndarray, np.ndarray]] = None
@@ -340,6 +348,16 @@ class _StudioWorkspace:
         self._joint_slider_rows_built = -1  # rows currently built in DPG
         self._last_good_scene: Optional[np.ndarray] = None
         self._renderer_rebuilds = 0
+        # --- pose-only updates -------------------------------------------------
+        # The arm links and the scanner props are uploaded once and then moved
+        # with ``set_geometry_transform`` instead of being rebuilt. ``_pose_*``
+        # holds the transform table captured when the scene was populated; a
+        # pose change is a matrix per object, not a new tessellation.
+        self._pose_bindings: List[Tuple[str, int]] = []
+        self._pose_ref_frames: Optional[List[np.ndarray]] = None
+        self._pose_ref_inverse: Optional[List[np.ndarray]] = None
+        self._pose_moved = 0
+        self._render_retries = 0
         self._center = _CENTER.copy()
         self._drag_mouse: Optional[Tuple[float, float]] = None
         self.view_windows: Dict[str, bool] = {}
@@ -1213,6 +1231,7 @@ class _StudioWorkspace:
                 ("path", "轨迹"),
                 ("stations", "测量站点"),
                 ("grid", "地面网格"),
+                ("turntable", "工件转台"),
             ):
                 dpg.add_checkbox(
                     label=text,
@@ -1369,6 +1388,58 @@ class _StudioWorkspace:
             with dpg.group(horizontal=True):
                 dpg.add_button(label="演示运动", tag="btn_kin_demo", callback=self._toggle_kin_demo, width=112)
                 dpg.add_text("关节按正弦轨迹循环", tag="kin_demo_hint")
+            dpg.add_separator()
+            dpg.add_text("外部轴 · 工件转台")
+            turntable_w = max(170, min(420, self._geometry().panel_w - 200))
+            with dpg.group(horizontal=True):
+                dpg.add_checkbox(
+                    label="启用转台",
+                    tag="kin_turntable_enabled",
+                    default_value=bool(getattr(self.state, "turntable_enabled", False)),
+                    callback=lambda _s, v: self._apply(
+                        {"kind": "turntable_toggle", "value": v}
+                    ),
+                )
+                dpg.add_text("0.0°", tag="kin_turntable_angle")
+            dpg.add_slider_float(
+                tag="kin_turntable",
+                min_value=-studio_state.TURNTABLE_LIMIT_DEG,
+                max_value=studio_state.TURNTABLE_LIMIT_DEG,
+                default_value=float(getattr(self.state, "turntable_angle_deg", 0.0)),
+                width=turntable_w,
+                format="%.0f°",
+                callback=lambda _s, v: self._apply({"kind": "turntable", "value": float(v)}),
+            )
+            with dpg.group(horizontal=True):
+                dpg.add_button(
+                    label="-90°",
+                    width=100,
+                    callback=lambda: self._apply(
+                        {
+                            "kind": "turntable",
+                            "value": float(
+                                getattr(self.state, "turntable_angle_deg", 0.0) - 90.0
+                            ),
+                        }
+                    ),
+                )
+                dpg.add_button(
+                    label="+90°",
+                    width=100,
+                    callback=lambda: self._apply(
+                        {
+                            "kind": "turntable",
+                            "value": float(
+                                getattr(self.state, "turntable_angle_deg", 0.0) + 90.0
+                            ),
+                        }
+                    ),
+                )
+                dpg.add_button(
+                    label="转台回零",
+                    width=112,
+                    callback=lambda: self._apply({"kind": "turntable", "value": 0.0}),
+                )
             with dpg.group(horizontal=True):
                 # Empty combo boxes are indistinguishable from a broken widget,
                 # so an empty list shows a placeholder and the buttons are
@@ -1577,6 +1648,107 @@ class _StudioWorkspace:
         if 0 <= index < len(frames):
             return list(frames[index])
         return list(source.get("link_frames") or [])
+
+    def _using_urdf_kinematics(self) -> bool:
+        """True when ``_current_frames`` derives from the URDF teaching model.
+
+        The two frame sources disagree about the last frame: the URDF FK ends
+        at the flange (``tool0``) while the frozen payload's ``link_frames``
+        come from the kernel chain and already carry the ``flange_to_sensor``
+        tool transform.  The sensor-frame helper below needs to know which
+        convention it is composing.
+        """
+        kin = getattr(self, "_robot_kin", None)
+        return kin is not None and len(self.state.joint_angles) == kin.dof
+
+    def _flange_to_sensor_matrix(self) -> np.ndarray:
+        """4x4 flange→sensor transform from the payload (identity fallback)."""
+        data = self.payload.get("flange_to_sensor") or {}
+        matrix = np.eye(4, dtype=float)
+        translation = data.get("translation_mm") or [0.0, 0.0, 0.0]
+        quaternion = data.get("quaternion_wxyz") or [1.0, 0.0, 0.0, 0.0]
+        try:
+            matrix[:3, :3] = sensor_views.quaternion_to_matrix(quaternion)
+            matrix[:3, 3] = [float(value) for value in translation[:3]]
+        except (TypeError, ValueError, IndexError):  # malformed payload block
+            return np.eye(4, dtype=float)
+        return matrix
+
+    def _sensor_frame(self) -> Optional[np.ndarray]:
+        """World frame of the sensor the planner measures in, or ``None``.
+
+        This is the frame the kernel's ``is_measurable`` evaluates against and
+        the one the measurement-volume lines, the scanner previews and the
+        coverage overlay must all share.  The URDF path ends at the flange, so
+        ``flange_to_sensor`` is composed here; the payload path already carries
+        it on the last link frame.
+        """
+        try:
+            frames = self._current_frames()
+        except Exception:  # pragma: no cover - partially built workspace
+            return None
+        if not frames:
+            return None
+        matrix = np.asarray(frames[-1], dtype=float)
+        if matrix.shape != (4, 4) or not np.all(np.isfinite(matrix)):
+            return None
+        if self._using_urdf_kinematics():
+            matrix = matrix @ self._flange_to_sensor_matrix()
+        return matrix
+
+    def _raw_surface(self) -> Tuple[List[Any], List[Any]]:
+        """The workpiece source geometry, *before* the turntable rotation.
+
+        Kept separate from :meth:`_scan_surface` because the pivot itself is
+        computed from the un-rotated part -- rotating around a pivot derived
+        from the rotated part would feed back on itself.
+        """
+        geometry = getattr(self, "_imported_geometry", None)
+        if geometry is not None:
+            return geometry["vertices"], geometry["triangles"]
+        workpiece = (self.payload.get("scene_dataset") or {}).get("workpiece") or {}
+        return (
+            list(workpiece.get("vertices") or []),
+            list(workpiece.get("triangles") or []),
+        )
+
+    def _turntable_pivot(self) -> Tuple[float, float]:
+        """``(x, y)`` the workpiece turntable rotates about (on the floor)."""
+        vertices, _triangles = self._raw_surface()
+        points = np.asarray(vertices, dtype=float).reshape(-1, 3)
+        if len(points):
+            return float(np.mean(points[:, 0])), float(np.mean(points[:, 1]))
+        return float(_CENTER[0]), float(_CENTER[1])
+
+    def _turntable_transform(self) -> np.ndarray:
+        """4x4 world rotation of the workpiece around the turntable axis."""
+        state = getattr(self, "state", None)
+        if state is None or not getattr(state, "turntable_enabled", False):
+            return np.eye(4, dtype=float)
+        angle = math.radians(float(getattr(state, "turntable_angle_deg", 0.0)))
+        if abs(angle) < 1e-9:
+            return np.eye(4, dtype=float)
+        px, py = self._turntable_pivot()
+        cosine, sine = math.cos(angle), math.sin(angle)
+        matrix = np.eye(4, dtype=float)
+        matrix[:3, :3] = np.array(
+            [[cosine, -sine, 0.0], [sine, cosine, 0.0], [0.0, 0.0, 1.0]],
+            dtype=float,
+        )
+        matrix[:3, 3] = np.array(
+            [px - cosine * px + sine * py, py - sine * px - cosine * py, 0.0],
+            dtype=float,
+        )
+        return matrix
+
+    def _rotate_surface_points(self, vertices: Any) -> List[List[float]]:
+        """Applies the turntable rotation to raw world-space vertices."""
+        transform = self._turntable_transform()
+        if np.allclose(transform, np.eye(4), atol=1e-12):
+            return [list(np.asarray(row, dtype=float).reshape(3)) for row in vertices]
+        points = np.asarray(vertices, dtype=float).reshape(-1, 3)
+        rotated = points @ transform[:3, :3].T + transform[:3, 3]
+        return [list(row) for row in rotated]
 
     def _on_reset_view(self) -> None:
         self._preset("iso")
@@ -1833,12 +2005,18 @@ class _StudioWorkspace:
         )
 
     def _scene_signature(self) -> Tuple[Any, ...]:
-        """Identity of everything ``_populate_scene`` draws.
+        """Identity of everything ``_populate_scene`` has to *rebuild*.
 
         A stable signature lets ``render_scene`` skip the expensive
         ``_build_layers`` / ``build_link_meshes`` work on frames where nothing
         changed (e.g. a pure camera drag). The renderer and its scene live for
         the whole GUI session; a black frame never touches the cache.
+
+        The joint vector is deliberately absent when a URDF is loaded: the arm
+        then moves by transform (see :meth:`_update_pose_transforms`), so a
+        pose change must *not* invalidate any geometry. Without a URDF the arm
+        is a line skeleton built from those frames, and that does have to be
+        rebuilt when they move.
         """
         layers = frozenset(
             name for name, enabled in self.state.layers.items() if enabled
@@ -1854,18 +2032,23 @@ class _StudioWorkspace:
         else:
             bounds_key = ()
         urdf_source = (
-            getattr(self, "_urdf", None).source
+            getattr(self._urdf, "source", "")
             if getattr(self, "_urdf", None) is not None else ""
         )
+        pose_key: Tuple[Any, ...] = ()
+        if getattr(self, "_urdf", None) is None:
+            pose_key = tuple(float(v) for v in self.state.joint_angles)
         return (
             id(self.payload),
-            tuple(float(v) for v in self.state.joint_angles),
+            pose_key,
             layers,
             self.state.station_index,
             getattr(self.state, "selected", ""),
             imported_id,
             bounds_key,
             urdf_source,
+            bool(getattr(self.state, "turntable_enabled", False)),
+            float(getattr(self.state, "turntable_angle_deg", 0.0)),
         )
 
     def _populate_scene(self) -> None:
@@ -1899,10 +2082,24 @@ class _StudioWorkspace:
         )
         highlight = studio_state.selected_layer(self.state)
         scan_mesh = getattr(self, "_scan_mesh", None) if self._scan_active() else None
+        # The turntable rotates the workpiece in place; the fresh meshes from
+        # ``_build_layers`` are rebuilt every populate, so transforming them
+        # here cannot accumulate across frames.
+        turntable = self._turntable_transform()
+        turntable_active = not np.allclose(turntable, np.eye(4), atol=1e-12)
+        bindings: List[Tuple[str, int]] = []
         for name, geometry, shader in layers:
             # An imported CAD part replaces the stand-in box from the frozen
             # planning payload; showing both would be a duplicate workpiece.
             if name == "workpiece" and self._imported_mesh is not None:
+                continue
+            if name == "arm_skeleton" and self._urdf is not None:
+                # The URDF meshes *are* the arm. This line skeleton is the
+                # no-URDF fallback, and keeping it would be worse than
+                # redundant: a pose change no longer rebuilds the layers, so
+                # the line would stay behind at the old pose while the meshes
+                # moved -- exactly the "joints not connected" look this scene
+                # is supposed to have fixed.
                 continue
             group = _layer_group(name)
             if group and not self.state.layers.get(group, True):
@@ -1910,8 +2107,12 @@ class _StudioWorkspace:
             if name == "workpiece" and scan_mesh is not None:
                 # Same shape, per-vertex coverage colours instead of the flat
                 # light grey. The scan layer is an either/or replacement: two
-                # co-planar copies would z-fight.
+                # co-planar copies would z-fight.  The scan mesh is built from
+                # the overlay's display mesh, which already carries the
+                # turntable rotation -- do not transform it twice.
                 geometry = scan_mesh
+            elif name == "workpiece" and turntable_active:
+                geometry.transform(turntable)
             self._add_material(
                 name,
                 geometry,
@@ -1923,14 +2124,33 @@ class _StudioWorkspace:
                 matte=(shader or "defaultLit") == "defaultLit",
             )
         if self._urdf is not None and self.state.layers.get("arm", True):
+            # Name -> link index, so a pose change can move each primitive with
+            # its own link frame. Built from the URDF rather than parsed out of
+            # the ``urdf:<link>:<part>`` string: link names are user data.
+            owner_of = {
+                f"urdf:{link.name}:{part}": index
+                for index, link in enumerate(self._urdf.links)
+                for part in range(len(link.visuals))
+            }
             for name, geometry, _colour in urdf_visual.build_link_meshes(self.o3d, self._urdf, frames):
                 self._add_material(
                     name, geometry, highlight=(highlight == "arm")
                 )
+                owner = owner_of.get(name)
+                if owner is not None:
+                    bindings.append((name, owner))
         if self._imported_mesh is not None and self.state.layers.get("workpiece", True):
+            imported = self._imported_mesh
+            if scan_mesh is None and turntable_active:
+                # The cached import must stay pristine across rebuilds, so the
+                # rotation goes onto a copy rather than the shared mesh.
+                import copy
+
+                imported = copy.deepcopy(self._imported_mesh)
+                imported.transform(turntable)
             self._add_material(
                 "__imported_part__",
-                scan_mesh if scan_mesh is not None else self._imported_mesh,
+                scan_mesh if scan_mesh is not None else imported,
                 highlight=(highlight == "workpiece"),
                 matte=True,
             )
@@ -1947,12 +2167,30 @@ class _StudioWorkspace:
                     matte=True,
                 )
         # Scanner rides on the last URDF link frame, so it follows the joints.
+        # The measurement volume is drawn on the *sensor* frame (flange
+        # composed with flange_to_sensor) with the sensor's real rectangular
+        # FOV and depth of field -- it rotates rigidly with the wrist instead
+        # of being re-aimed at the workpiece centre on every pose change.
         if frames and self.state.layers.get("scanner", True):
-            focus = self._scene_focus()
             dataset = source.get("scene_dataset") or {}
             cage_kwargs = scene_props.cage_kwargs_from_dataset(dataset)
+            overlay = getattr(self, "_scan", None)
+            view_geometry = None
+            if overlay is not None:
+                view_geometry = overlay.sensor_view_geometry()
+            scanner_kwargs: Dict[str, Any] = {
+                "sensor_frame": self._sensor_frame(),
+                "focus": None,
+            }
+            if view_geometry is not None:
+                scanner_kwargs.update(
+                    fov_width_deg=view_geometry.fov_width_deg,
+                    fov_height_deg=view_geometry.fov_height_deg,
+                    near_mm=view_geometry.dof_min_mm,
+                    far_mm=view_geometry.dof_max_mm,
+                )
             for name, geometry, _colour, shader in scene_props.build_scanner_prop(
-                self.o3d, frames[-1], focus=focus, **cage_kwargs
+                self.o3d, frames[-1], **scanner_kwargs, **cage_kwargs
             ):
                 self._add_material(
                     name,
@@ -1960,6 +2198,28 @@ class _StudioWorkspace:
                     shader,
                     highlight=(highlight == "scanner" and shader == "defaultLit"),
                     line_width=2.0,
+                    matte=(shader == "defaultLit"),
+                )
+                # The whole assembly rides on the tool frame: body, lenses, the
+                # field-of-view cone, the carbon cage and its marker beads.
+                bindings.append((name, len(frames) - 1))
+        # Workpiece turntable: drawn when the operator switches the external
+        # axis on, so the rotation the part performs is visible as machinery
+        # rather than a part that teleports around the floor.
+        if (
+            self.state.layers.get("turntable", True)
+            and getattr(self.state, "turntable_enabled", False)
+            and frames
+        ):
+            pivot = self._turntable_pivot()
+            for name, geometry, _colour, shader in scene_props.build_turntable_prop(
+                self.o3d, pivot
+            ):
+                self._add_material(
+                    name,
+                    geometry,
+                    shader,
+                    line_width=1.5,
                     matte=(shader == "defaultLit"),
                 )
         self.scene.set_background([0.09, 0.11, 0.15, 1.0])
@@ -1974,7 +2234,94 @@ class _StudioWorkspace:
                 "__grid__", _grid_lineset(self.o3d),
                 "unlitLine", line_width=1.0,
             )
+        # Capture the transform table the geometry was built with. From here on
+        # a pose change is ``frame_now @ inv(frame_built)`` per object -- no
+        # tessellation, no material creation, no scene clearing.
+        self._pose_bindings = bindings
+        try:
+            self._pose_ref_frames = [np.asarray(f, dtype=float).copy() for f in frames] or None
+            self._pose_ref_inverse = (
+                [np.linalg.inv(f) for f in self._pose_ref_frames]
+                if self._pose_ref_frames else None
+            )
+            self._pose_ref_source = self._pose_frame_source()
+        except np.linalg.LinAlgError:  # pragma: no cover - degenerate chain
+            # Without a usable inverse the next pose change rebuilds instead of
+            # moving the links (correct, just slower).
+            self._pose_ref_frames = None
+            self._pose_ref_inverse = None
+            self._pose_ref_source = ""
+        if os.environ.get("INSPECT_STUDIO_SCENE_DEBUG", "").strip():
+            # A rebuild during a joint drag is the stutter this path exists to
+            # avoid: one line per rebuild makes that visible in a log.
+            print(
+                f"[scene] rebuild: {len(getattr(self, '_added_props', {}) or {})} objects",
+                file=sys.stderr,
+            )
         self._scene_signature_cache = signature
+
+    def _pose_frame_source(self) -> str:
+        """Which frame provider :meth:`_current_frames` is using right now.
+
+        The teaching model (standard URDF order) and the planner payload (the
+        frozen ``R(q) @ T_origin`` contract) are different conventions, so
+        mixing them in one delta would tear the arm apart. The name is stored
+        with the transform table and checked before it is reused.
+        """
+        kin = getattr(self, "_robot_kin", None)
+        if kin is not None and len(self.state.joint_angles) == kin.dof:
+            return "kinematics"
+        return "payload"
+
+    def _update_pose_transforms(self) -> int:
+        """Moves the arm and the scanner to the current joint pose. Returns the
+        number of objects moved.
+
+        A pose change used to run all of :meth:`_populate_scene`: clear the
+        scene, re-tessellate ~30 URDF primitives plus the ball cage, and create
+        a fresh material for every object -- measured at ~29 ms per frame on
+        this machine. Worse than the cost, the churn made Filament drop frames:
+        a 200-frame drag rendered 50 all-black frames at 900x600 and one in
+        sixty at 1440x900, which is what the operator sees as "the screen goes
+        black while I drag a joint".
+
+        Nothing is rebuilt here. The geometry was uploaded at a known pose
+        (``_pose_ref_frames``), so each object only needs the rigid delta
+        ``frame_now @ inv(frame_built)``. Measured cost: 0.16 ms for all 57
+        objects, and no black frames in a 60-frame drag.
+        """
+        scene = getattr(self, "scene", None)
+        setter = getattr(scene, "set_geometry_transform", None)
+        reference = getattr(self, "_pose_ref_frames", None)
+        inverse = getattr(self, "_pose_ref_inverse", None)
+        bindings = getattr(self, "_pose_bindings", None) or []
+        if setter is None or reference is None or inverse is None or not bindings:
+            return 0
+        frames = self._current_frames()
+        if not frames:
+            return 0
+        if len(frames) != len(reference) or self._pose_frame_source() != getattr(
+            self, "_pose_ref_source", ""
+        ):
+            # A different chain (new URDF, a station with another DOF) or a
+            # different frame convention invalidates the transform table:
+            # rebuild once instead of moving links with a table that no longer
+            # describes them.
+            self._scene_signature_cache = None
+            return 0
+        moved = 0
+        for name, index in bindings:
+            delta = np.asarray(frames[index], dtype=float) @ inverse[index]
+            try:
+                setter(name, delta)
+            except Exception:
+                # A bound name that is gone from the scene means the cache no
+                # longer describes the scene; drop it so the next frame rebuilds.
+                self._scene_signature_cache = None
+                return moved
+            moved += 1
+        self._pose_moved = moved
+        return moved
 
     def _scene_focus(self) -> np.ndarray:
         """Workpiece centre used to aim the tool-mounted scanner."""
@@ -1991,15 +2338,14 @@ class _StudioWorkspace:
     # Live scan-coverage overlay (T19)
     # ------------------------------------------------------------------
     def _scan_surface(self) -> Tuple[List[Any], List[Any]]:
-        """The workpiece currently on screen, as raw ``(vertices, triangles)``."""
-        geometry = getattr(self, "_imported_geometry", None)
-        if geometry is not None:
-            return geometry["vertices"], geometry["triangles"]
-        workpiece = (self.payload.get("scene_dataset") or {}).get("workpiece") or {}
-        return (
-            list(workpiece.get("vertices") or []),
-            list(workpiece.get("triangles") or []),
-        )
+        """The workpiece currently on screen, as ``(vertices, triangles)``.
+
+        The turntable rotation is applied here, at the source, so every
+        consumer -- the coverage overlay, the preview rasterisers and the
+        pivot computation -- sees the part exactly where the 3D scene draws it.
+        """
+        vertices, triangles = self._raw_surface()
+        return self._rotate_surface_points(vertices), triangles
 
     def _sync_scan_geometry(self) -> None:
         """Rebuilds the probe set after an import / replan / layer reset."""
@@ -2043,17 +2389,14 @@ class _StudioWorkspace:
         return f"{result.percent:.1f}%"
 
     def _scan_tool_frame(self) -> Optional[np.ndarray]:
-        """World frame of the tool the scanner is mounted on, or ``None``."""
-        try:
-            frames = self._current_frames()
-        except Exception:  # pragma: no cover - partially built workspace
-            return None
-        if not frames:
-            return None
-        matrix = np.asarray(frames[-1], dtype=float)
-        if matrix.shape != (4, 4) or not np.all(np.isfinite(matrix)):
-            return None
-        return matrix
+        """World frame the scanner measures in (sensor frame), or ``None``.
+
+        Kept under the historical name for the tests and callers; the value
+        is the exact sensor frame the planner evaluates -- the URDF flange
+        frame composed with ``flange_to_sensor``, or the payload's last link
+        frame which already carries that transform.
+        """
+        return self._sensor_frame()
 
     def _scan_trace(self, reason: str, overlay: Any) -> None:
         """One-shot stderr note for why the overlay is idle.
@@ -2163,10 +2506,42 @@ class _StudioWorkspace:
             # Open3D and take the whole viewport down.
             return
         mesh.vertex_colors = self.o3d.utility.Vector3dVector(colors)
-        # A refined pass does not change the pose, so the scene signature stays
-        # the same and ``_populate_scene`` would skip re-uploading the mesh.
-        self._scene_signature_cache = None
         self._scene_dirty = True
+        # When nothing else changed, swap the recoloured mesh into the live
+        # scene *in place*. Forcing ``_populate_scene`` here re-tessellated the
+        # arm, cage and part on every coverage evaluation (~25/s during a
+        # drag) -- that full rebuild was the dominant stutter source.
+        try:
+            signature_stale = (
+                getattr(self, "_scene_signature_cache", None)
+                != self._scene_signature()
+            )
+        except Exception:  # partially built workspace (tests)
+            signature_stale = True
+        if not signature_stale and self._scan_active():
+            slot = (
+                "__imported_part__" if self._imported_mesh is not None else "workpiece"
+            )
+            if slot == "__imported_part__":
+                visible = self.state.layers.get("workpiece", True)
+            else:
+                group = _layer_group(slot)
+                visible = bool(group) and self.state.layers.get(group, True)
+            if visible:
+                scene = getattr(self, "scene", None)
+                if scene is not None:
+                    try:
+                        scene.remove_geometry(slot)
+                    except Exception:  # pragma: no cover - first paint
+                        pass
+                self._add_material(
+                    slot,
+                    mesh,
+                    highlight=(
+                        studio_state.selected_layer(self.state) == "workpiece"
+                    ),
+                    matte=True,
+                )
 
     def _reset_scan_overlay(self) -> None:
         """Rebuilds the kernel objects after a fidelity/sensor change."""
@@ -2206,6 +2581,22 @@ class _StudioWorkspace:
             return True
         return float(np.mean(array[:, :, :3])) < 1.5
 
+    def _grab_frame(self) -> Optional[np.ndarray]:
+        """Returns the current frame as ``H x W x 3``, or ``None`` on failure."""
+        try:
+            raw = self.renderer.render_to_image()
+        except Exception:  # pragma: no cover - environmental renderer failure
+            return None
+        if raw is None:
+            return None
+        try:
+            array = np.asarray(raw)
+        except Exception:  # pragma: no cover - malformed renderer output
+            return None
+        if array.ndim < 3 or array.size == 0:
+            return None
+        return array[:, :, :3].copy()
+
     def _safe_render(self) -> np.ndarray:
         """Render the current scene. The renderer is never replaced at runtime.
 
@@ -2217,34 +2608,38 @@ class _StudioWorkspace:
         from unlitBackground to defaultLit). So there is deliberately no
         rebuild path at all, not even on an exception.
 
-        A black frame is a legitimate result (empty view, extreme pitch,
-        transient GPU state): prefer the last-good frame when one exists to
-        avoid flicker, otherwise return the frame as-is. A render exception
-        falls back the same way, with an all-black array as the last resort.
-        ``_renderer_rebuilds`` stays at 0 for diagnostic visibility.
+        An all-black frame is sometimes a legitimate result (empty view,
+        extreme pitch) but far more often it is a lost frame: Filament returns
+        an empty image while it is still digesting a scene that changed. A
+        single re-render recovers it every time it was measured (2/2 at
+        1440x900, and it is what turns the intermittent black canvas into a
+        canvas that never goes black). Only if the retry is black too does the
+        last-good frame get used, so a genuine empty view still updates.
+
+        ``_renderer_rebuilds`` stays at 0 for diagnostic visibility;
+        ``_render_retries`` counts how often the retry was needed.
         """
-        try:
-            raw = self.renderer.render_to_image()
-        except Exception:  # pragma: no cover - environmental renderer failure
-            raw = None
-        rgb: Optional[np.ndarray] = None
-        if raw is not None:
-            try:
-                array = np.asarray(raw)
-                rgb = array[:, :, :3].copy() if array.ndim >= 3 else None
-            except Exception:  # pragma: no cover - malformed renderer output
-                rgb = None
-        if rgb is not None and not self._blank_frame(rgb):
-            self._last_good_scene = rgb
-            return rgb
+        fallback: Optional[np.ndarray] = None
+        for attempt in range(2):
+            rgb = self._grab_frame()
+            if rgb is not None:
+                fallback = rgb
+                if not self._blank_frame(rgb):
+                    self._last_good_scene = rgb
+                    return rgb
+            if attempt == 0:
+                self._render_retries = getattr(self, "_render_retries", 0) + 1
         if self._last_good_scene is not None:
             return self._last_good_scene
-        if rgb is not None:
-            return rgb  # a black frame is a legitimate render result
+        if fallback is not None:
+            return fallback  # a black frame is a legitimate render result
         return np.zeros((_SCENE_H, _SCENE_W, 3), dtype=np.uint8)
 
     def render_scene(self) -> np.ndarray:
         self._populate_scene()
+        # Rebuilds happen only on a structural change; a joint move lands here
+        # as a handful of matrix updates on geometry that is already uploaded.
+        self._update_pose_transforms()
         self._set_scene_camera()
         rgb = self._safe_render()
         self.dpg.set_value("studio_scene_tex", _texture_data(rgb))
@@ -2255,9 +2650,17 @@ class _StudioWorkspace:
 
         DPG callbacks must never touch the GPU renderer: teardown flushes
         queued callbacks on an unadopted thread.  Deferring here keeps every
-        ``render_to_image`` call inside :meth:`pump`.
+        ``render_to_image`` call inside :meth:`pump`.  The queue is a set so a
+        burst of pose events coalesces into one slice per open window.
         """
         self._previews_dirty = True
+        pending = getattr(self, "_previews_pending", None)
+        if pending is None:
+            pending = self._previews_pending = set()
+        view_windows = getattr(self, "view_windows", {}) or {}
+        for name in studio_state.VIEW_NAMES:
+            if view_windows.get(name):
+                pending.add(name)
 
     def _render_camera_frame(
         self,
@@ -2295,7 +2698,10 @@ class _StudioWorkspace:
                 self._scene_dirty = True
                 raise RuntimeError("blank camera frame")
         except Exception:  # pragma: no cover - environmental renderer failure
-            rendered = np.zeros((_SCENE_H, _SCENE_W, 3), dtype=np.uint8)
+            # Returning None keeps the *previous* frame on screen.  A black
+            # fallback here is what produced the intermittent black previews:
+            # any GPU hiccup painted pure black until the next pose change.
+            return None
         finally:
             self._restore_props(hidden)
         rgb = rendered
@@ -2362,6 +2768,11 @@ class _StudioWorkspace:
                 scene.add_geometry(name, entry[0], entry[1])
             except Exception:  # pragma: no cover - depends on Open3D build
                 continue
+        # A re-added entity starts with an identity transform, so anything that
+        # had been moved to the current pose is now back at the pose it was
+        # built in. Re-apply the table before the next render sees it, or a
+        # hidden-then-restored scanner would snap back to the build pose.
+        self._update_pose_transforms()
 
     def _paint_preview(self, name: str) -> None:
         frame = self.frames.get(name)
@@ -2399,6 +2810,13 @@ class _StudioWorkspace:
                 f" | 检测 {len(self.detections.get(side) or [])}"
                 f" | 匹配 {len(self.detections.get('matched') or [])}"
             )
+        elif name == "scanner_camera":
+            distance = self._median_work_distance(frame.depth_mm)
+            if distance is not None:
+                detail = f" | 工作距 {distance:.0f} mm"
+            result = getattr(self, "_scan_result", None)
+            if result is not None and result.available:
+                detail += f" | 覆盖率 {result.percent:.1f}%"
         zoom_text = f" | 缩放 {zoom:.1f}x" if zoomed else ""
         self.dpg.set_value(
             f"hud_{name}",
@@ -2440,24 +2858,137 @@ class _StudioWorkspace:
             # contract of the frozen payload's workpiece.
             workpiece["vertices"] = np.asarray(imported["vertices"]).tolist()
             workpiece["triangles"] = np.asarray(imported["triangles"]).tolist()
+        # The turntable moves the part; the previews must rasterise the moved
+        # copy, exactly like the 3D scene and the coverage overlay.
+        workpiece["vertices"] = self._rotate_surface_points(
+            workpiece.get("vertices") or []
+        )
         return workpiece
 
-    def refresh_previews(self) -> None:
+    @staticmethod
+    def _sensor_camera_flip(matrix: np.ndarray) -> np.ndarray:
+        """Turns a sensor frame (+Z measures) into a camera pose (-Z looks)."""
+        flipped = np.array(matrix, dtype=float, copy=True)
+        flipped[:3, :3] = flipped[:3, :3] @ np.array(
+            [[-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, -1.0]]
+        )
+        return flipped
+
+    @staticmethod
+    def _draw_measurement_window(
+        rgb: np.ndarray,
+        fov_width_deg: float,
+        fov_height_deg: float,
+        render_fov_deg: float,
+    ) -> np.ndarray:
+        """Draws the true rectangular measurement window onto the scanner feed.
+
+        The Open3D render covers a *vertical* field of view at least as large
+        as the sensor's rectangle, so the feed shows everything the sensor
+        could see -- the frame marks exactly which pixels are inside its
+        measurement window (the kernel's ``|u-cx| <= cx`` rectangle).
+        """
+        image = np.asarray(rgb).copy()
+        height, width = image.shape[:2]
+        fy = 0.5 * float(height) / math.tan(math.radians(float(render_fov_deg)) * 0.5)
+        u0 = 0.5 * width - fy * math.tan(math.radians(float(fov_width_deg)) * 0.5)
+        u1 = 0.5 * width + fy * math.tan(math.radians(float(fov_width_deg)) * 0.5)
+        v0 = 0.5 * height - fy * math.tan(math.radians(float(fov_height_deg)) * 0.5)
+        v1 = 0.5 * height + fy * math.tan(math.radians(float(fov_height_deg)) * 0.5)
+        x0, x1 = max(0.0, u0), min(width - 1.0, u1)
+        y0, y1 = max(0.0, v0), min(height - 1.0, v1)
+        if x1 <= x0 or y1 <= y0:
+            return image
+        try:
+            from PIL import Image, ImageDraw
+
+            pil = Image.fromarray(image)
+            draw = ImageDraw.Draw(pil)
+            draw.rectangle([x0, y0, x1, y1], outline=(255, 176, 64), width=1)
+            draw.line([(0.5 * width, y0), (0.5 * width, y1)], fill=(255, 176, 64))
+            draw.line([(x0, 0.5 * height), (x1, 0.5 * height)], fill=(255, 176, 64))
+            image = np.asarray(pil)
+        except ImportError:  # pragma: no cover - PIL is a declared dependency
+            pass
+        return image
+
+    @staticmethod
+    def _median_work_distance(depth_mm: Optional[np.ndarray]) -> Optional[float]:
+        """Median depth of the centre region: the sensor's current stand-off."""
+        if depth_mm is None:
+            return None
+        depth = np.asarray(depth_mm, dtype=np.float32)
+        height, width = depth.shape[:2]
+        cy0, cy1 = int(0.4 * height), int(0.6 * height)
+        cx0, cx1 = int(0.4 * width), int(0.6 * width)
+        region = depth[cy0:cy1, cx0:cx1]
+        values = region[np.isfinite(region) & (region > 1.0)]
+        if len(values) == 0:
+            return None
+        return float(np.median(values))
+
+    def _scanner_view_geometry(self) -> Optional[scan_coverage.SensorGeometry]:
+        overlay = getattr(self, "_scan", None)
+        if overlay is None:
+            return None
+        return overlay.sensor_view_geometry()
+
+    def _preview_markers(self, frames: Sequence[Any]) -> Tuple[Dict[str, Any], Optional[List[str]]]:
+        """Ball-cage markers for the Tracker previews, following the joints.
+
+        In manual teaching mode (URDF kinematics active) the markers are the
+        visual cage beads -- the same lattice the 3D scene draws on the arm --
+        so the Tracker feeds show the exact balls the operator sees move; the
+        geometric detection decides visibility.  In station mode the markers
+        are the planner's own cage markers placed on the recorded station
+        sensor frame, coloured by the plan's visibility verdict.
+        """
         dataset = self.payload.get("scene_dataset") or {}
-        markers = dataset.get("markers") or dataset.get("ball_cage") or {}
+        if self._using_urdf_kinematics():
+            cage_kwargs = scene_props.cage_kwargs_from_dataset(dataset)
+            positions = scene_props.cage_marker_world_positions(frames[-1], **cage_kwargs)
+            radius = float(
+                cage_kwargs.get("marker_radius_mm")
+                or scene_props.DEFAULT_CAGE_MARKER_RADIUS_MM
+            )
+            return (
+                {
+                    "ids": [f"m{index}" for index in range(len(positions))],
+                    "positions": positions,
+                    "diameter_mm": 2.0 * radius,
+                },
+                None,
+            )
+        stored = dict(dataset.get("markers") or dataset.get("ball_cage") or {})
+        ids = list(stored.get("ids") or [])
+        local = np.asarray(stored.get("positions") or [], dtype=float).reshape(-1, 3)
+        if frames and len(local):
+            frame = np.asarray(frames[-1], dtype=float).reshape(4, 4)
+            world = (local @ frame[:3, :3].T + frame[:3, 3]).tolist()
+        else:
+            world = local.tolist()
+        visibility = self.payload.get("marker_visibility") or {}
+        return (
+            {
+                "ids": ids,
+                "positions": world,
+                "diameter_mm": float(stored.get("diameter_mm") or 8.0),
+            },
+            list(visibility.get("visible_ids") or []),
+        )
+
+    def _preview_context(self) -> Dict[str, Any]:
+        """Everything the four previews need for one pose snapshot."""
+        dataset = self.payload.get("scene_dataset") or {}
         cameras = list(dataset.get("cameras") or [])
         workpiece = self._preview_workpiece()
-        visibility = self.payload.get("marker_visibility") or {}
-        visible_ids = list(visibility.get("visible_ids") or [])
-        # R1: aim every camera at the same focus the 3D scene uses (imported
-        # part bounds when present), not the placeholder's local mean.
-        focus = self._scene_focus()
         frames = self._current_frames()
-        tool = sensor_views.station_camera_pose(frames[-1]) if frames else {
-            "position_mm": [280.0, -180.0, 900.0],
-            "quaternion_wxyz": [1.0, 0.0, 0.0, 0.0],
-        }
-        scanner_pose = sensor_views.look_at_camera_pose(tool["position_mm"], focus)
+        markers, planner_visible = self._preview_markers(frames)
+        # The Tracker heads are *fixed*: use the recorded camera pose verbatim
+        # so the preview matches the visibility the planner evaluated.  The
+        # look_at re-aim fallback only serves hand-built payloads that carry no
+        # orientation (unit tests), never a real station.
+        focus = self._scene_focus()
         cameras_2d: List[Dict[str, Any]] = []
         for index in range(2):
             source = cameras[index] if index < len(cameras) else {
@@ -2466,55 +2997,149 @@ class _StudioWorkspace:
                 "fov_deg": 60.0,
             }
             camera = dict(source)
-            aimed = sensor_views.look_at_camera_pose(
-                camera.get("position_mm", [0.0, 0.0, 1200.0]), focus
+            quaternion = camera.get("quaternion_wxyz")
+            finite_quat = (
+                quaternion is not None
+                and len(quaternion) == 4
+                and all(math.isfinite(float(value)) for value in quaternion)
             )
-            camera["quaternion_wxyz"] = aimed["quaternion_wxyz"]
+            if not finite_quat:
+                aimed = sensor_views.look_at_camera_pose(
+                    camera.get("position_mm", [0.0, 0.0, 1200.0]), focus
+                )
+                camera["quaternion_wxyz"] = aimed["quaternion_wxyz"]
             camera["fov_deg"] = float(camera.get("fov_deg") or 60.0)
             cameras_2d.append(camera)
         self.detections = camera_sim.stereo_detections(
-            cameras_2d, markers, visible_ids, _PREVIEW_W, _PREVIEW_H
+            cameras_2d, markers, planner_visible, _PREVIEW_W, _PREVIEW_H
         )
+        # The scanner measures along the sensor frame's +Z.  The camera
+        # convention looks along -Z, so the pose for the renderer is the
+        # sensor frame flipped -- it therefore follows every joint of the
+        # wrist exactly, instead of being re-aimed at the workpiece centre.
+        sensor_frame = self._sensor_frame()
+        view_geometry = self._scanner_view_geometry()
+        if view_geometry is not None:
+            fov_w, fov_h = view_geometry.fov_width_deg, view_geometry.fov_height_deg
+            dof_min, dof_max = view_geometry.dof_min_mm, view_geometry.dof_max_mm
+            aspect = float(_PREVIEW_W) / float(_PREVIEW_H)
+            render_fov = max(
+                fov_h,
+                2.0 * math.degrees(math.atan(math.tan(math.radians(fov_w) * 0.5) / aspect)),
+            )
+        else:
+            fov_w = fov_h = None
+            dof_min, dof_max = 350.0, 650.0
+            render_fov = 55.0
+        if sensor_frame is not None:
+            scanner_pose = sensor_views.station_camera_pose(
+                self._sensor_camera_flip(sensor_frame)
+            )
+        elif frames:
+            tool = sensor_views.station_camera_pose(frames[-1])
+            scanner_pose = sensor_views.look_at_camera_pose(tool["position_mm"], focus)
+        else:
+            scanner_pose = {
+                "position_mm": [280.0, -180.0, 900.0],
+                "quaternion_wxyz": [1.0, 0.0, 0.0, 0.0],
+            }
+        return {
+            "cameras_2d": cameras_2d,
+            "markers": markers,
+            "workpiece": workpiece,
+            "scanner_pose": scanner_pose,
+            "render_fov": render_fov,
+            "fov_w": fov_w,
+            "fov_h": fov_h,
+            "dof_min": dof_min,
+            "dof_max": dof_max,
+        }
+
+    def _render_preview_view(self, name: str, context: Dict[str, Any]) -> None:
+        """Renders exactly one preview window from a pose snapshot."""
+        cameras_2d = context["cameras_2d"]
+        markers = context["markers"]
+        workpiece = context["workpiece"]
+        scanner_pose = context["scanner_pose"]
+        render_fov = context["render_fov"]
+        fov_w, fov_h = context["fov_w"], context["fov_h"]
+        if name in ("tracker_left", "tracker_right"):
+            camera = cameras_2d[0 if name == "tracker_left" else 1]
+            rendered = self._render_camera_frame(
+                camera, camera["fov_deg"],
+                geometry={"workpiece": workpiece, "markers": markers},
+                hide_prefix="tracker_",
+            )
+            if rendered is None:
+                return  # keep the previous frame; never paint black
+            rgb, depth = rendered
+            rgb = camera_sim.lens_effects(
+                rgb, self._seed_for(str(camera.get("id", name)), self.state.station_index)
+            )
+            self.frames[name] = camera_sim.ViewFrame(
+                rgb, pose=camera, fov_deg=camera["fov_deg"], depth_mm=depth, label=name
+            )
+        elif name == "scanner_camera":
+            rendered = self._render_camera_frame(
+                scanner_pose, render_fov,
+                geometry={"workpiece": workpiece, "markers": markers}, fringe=True,
+                hide_prefix="scanner_",
+            )
+            if rendered is None:
+                return
+            rgb, depth = rendered
+            if fov_w is not None and fov_h is not None:
+                rgb = self._draw_measurement_window(rgb, fov_w, fov_h, render_fov)
+            rgb = camera_sim.lens_effects(
+                rgb, self._seed_for(name, self.state.station_index)
+            )
+            self.frames[name] = camera_sim.ViewFrame(
+                rgb, pose=scanner_pose, fov_deg=render_fov, depth_mm=depth, label=name
+            )
+        else:
+            points, colours = sensor_views.scanner_pointcloud(
+                scanner_pose,
+                workpiece,
+                fov_deg=render_fov,
+                depth_min_mm=context["dof_min"],
+                depth_max_mm=context["dof_max"],
+                fov_width_deg=fov_w,
+                fov_height_deg=fov_h,
+            )
+            rgb = sensor_views.render_pointcloud_image(
+                points, colours, _PREVIEW_W, _PREVIEW_H, pose=scanner_pose,
+                fov_deg=render_fov, fov_width_deg=fov_w, fov_height_deg=fov_h,
+            )
+            depth = camera_sim.depth_image_from_points(
+                points, scanner_pose, render_fov, _PREVIEW_W, _PREVIEW_H,
+                fov_width_deg=fov_w, fov_height_deg=fov_h,
+            )
+            self.frames[name] = camera_sim.ViewFrame(
+                rgb, pose=scanner_pose, fov_deg=render_fov, depth_mm=depth, label=name
+            )
+        self._paint_preview(name)
+
+    def refresh_previews(self) -> None:
+        """Repaints the open preview windows for the current pose.
+
+        Time-sliced while a pose is changing: one full-scene camera render per
+        pump tick (the offscreen renderer always draws at 1440x900), so four
+        previews cost four frames instead of one 4x-long frame.  The operator
+        keeps ~15 fps per window during a drag and a full refresh when idle --
+        the trade that removes the drag stutter.
+        """
+        view_windows = getattr(self, "view_windows", {}) or {}
+        pending = getattr(self, "_previews_pending", None)
+        if pending:
+            name = pending.pop()
+            if view_windows.get(name):
+                self._render_preview_view(name, self._preview_context())
+            return
+        context = self._preview_context()
         for name in studio_state.VIEW_NAMES:
-            if not self.view_windows.get(name):
+            if not view_windows.get(name):
                 continue
-            if name in ("tracker_left", "tracker_right"):
-                camera = cameras_2d[0 if name == "tracker_left" else 1]
-                rgb, depth = self._render_camera_frame(
-                    camera, camera["fov_deg"],
-                    geometry={"workpiece": workpiece, "markers": markers},
-                    hide_prefix="tracker_",
-                )
-                rgb = camera_sim.lens_effects(
-                    rgb, self._seed_for(str(camera.get("id", name)), self.state.station_index)
-                )
-                self.frames[name] = camera_sim.ViewFrame(
-                    rgb, pose=camera, fov_deg=camera["fov_deg"], depth_mm=depth, label=name
-                )
-            elif name == "scanner_camera":
-                rgb, depth = self._render_camera_frame(
-                    scanner_pose, 55.0,
-                    geometry={"workpiece": workpiece, "markers": markers}, fringe=True,
-                    hide_prefix="scanner_",
-                )
-                rgb = camera_sim.lens_effects(
-                    rgb, self._seed_for(name, self.state.station_index)
-                )
-                self.frames[name] = camera_sim.ViewFrame(
-                    rgb, pose=scanner_pose, fov_deg=55.0, depth_mm=depth, label=name
-                )
-            else:
-                points, colours = sensor_views.scanner_pointcloud(scanner_pose, workpiece)
-                rgb = sensor_views.render_pointcloud_image(
-                    points, colours, _PREVIEW_W, _PREVIEW_H, pose=scanner_pose, fov_deg=55.0
-                )
-                depth = camera_sim.depth_image_from_points(
-                    points, scanner_pose, 55.0, _PREVIEW_W, _PREVIEW_H
-                )
-                self.frames[name] = camera_sim.ViewFrame(
-                    rgb, pose=scanner_pose, fov_deg=55.0, depth_mm=depth, label=name
-                )
-            self._paint_preview(name)
+            self._render_preview_view(name, context)
 
     def refresh(self) -> None:
         self.state.last_action = "init"
@@ -2546,10 +3171,15 @@ class _StudioWorkspace:
             if self.state.station_count > 0 and self.state.station_index >= 0
             else "—"
         )
+        turntable = (
+            f"转台 {float(getattr(self.state, 'turntable_angle_deg', 0.0)):.0f}° | "
+            if getattr(self.state, "turntable_enabled", False)
+            else ""
+        )
         dpg.set_value(
             "studio_status",
             f"覆盖率 {coverage} | 档位 {_display_label(_FIDELITY_LABELS, self.state.fidelity)} | "
-            f"站点 {station} | "
+            f"站点 {station} | {turntable}"
             f"URDF {self.state.urdf_link_count or '—'} links | "
             f"零件 {Path(self.state.part_path).name or '—'} | "
             f"{'参数待应用' if self.state.dirty_parameters else '已同步'} | "
@@ -2712,6 +3342,15 @@ class _StudioWorkspace:
             self._sync_kinematics(sync_sliders=(kind != "joint"))
             # The tool-mounted scanner and its preview follows every joint.
             self._queue_previews()
+        if kind in ("turntable", "turntable_toggle"):
+            self._scene_dirty = True
+            self._sync_kinematics(sync_sliders=False)
+            # The rotated part changes the overlay's probe geometry, the scan
+            # mesh and every camera preview in one move.  The probe rebuild is
+            # deferred to pump() so a slider drag never re-tessellates on the
+            # DPG callback thread.
+            self._turntable_geometry_stale = True
+            self._queue_previews()
         if kind in ("layer", "tree_visibility", "tree_group"):
             self._sync_tree_checks()
         if kind == "view":
@@ -2739,6 +3378,15 @@ class _StudioWorkspace:
             "tree_visibility": "图层已更新",
             "tree_group": "整组可见性已更新",
             "view": "预览窗口已更新",
+            "turntable": (
+                f"转台 {self.state.turntable_angle_deg:.0f}° · 工件已旋转"
+                if getattr(self.state, "turntable_enabled", False)
+                else "转台未启用"
+            ),
+            "turntable_toggle": (
+                "转台已启用" if getattr(self.state, "turntable_enabled", False)
+                else "转台已关闭"
+            ),
             "station": f"站点 {self.state.station_index + 1}/{self.state.station_count}"
             if self.state.station_count > 0 else "无测量站点",
             "fidelity": "保真度已修改（待应用）",
@@ -2839,15 +3487,27 @@ class _StudioWorkspace:
             self._load_part(pending)
         if getattr(self, "_kin_demo", False):
             self._kin_demo_step()
+        if getattr(self, "_turntable_geometry_stale", False):
+            # Turntable moved: hand the overlay the rotated workpiece before
+            # the coverage evaluation below samples it.
+            self._turntable_geometry_stale = False
+            self._sync_scan_geometry()
         # Scan coverage before the paint: the painter only uploads the colours
         # this call writes, and it must not do the kernel evaluation itself.
         self._update_scan_overlay()
+        # The 3D canvas repaints at most ~30 fps while a pose changes; the
+        # flag stays set and the freshest pose is painted on the next tick.
         if getattr(self, "_scene_dirty", False):
-            self._scene_dirty = False
-            self.render_scene()
+            stamp = time.perf_counter()
+            if (stamp - getattr(self, "_last_scene_paint", 0.0)) >= _SCENE_MIN_REPAINT_S:
+                self._scene_dirty = False
+                self._last_scene_paint = stamp
+                self.render_scene()
         if getattr(self, "_previews_dirty", False):
-            self._previews_dirty = False
             self.refresh_previews()
+            # One camera render per tick: more pending slices keep the flag
+            # armed for the next frame, an empty queue settles it.
+            self._previews_dirty = bool(getattr(self, "_previews_pending", None))
 
         if not getattr(self, "_playing", False):
             return
@@ -3062,6 +3722,21 @@ class _StudioWorkspace:
         if present("kin_ik_status"):
             dpg.set_value(
                 "kin_ik_status", f"IK：{getattr(self.state, 'ik_status', '') or '—'}"
+            )
+        if present("kin_turntable_angle"):
+            dpg.set_value(
+                "kin_turntable_angle",
+                f"{float(getattr(self.state, 'turntable_angle_deg', 0.0)):.1f}°",
+            )
+        if present("kin_turntable_enabled"):
+            dpg.set_value(
+                "kin_turntable_enabled",
+                bool(getattr(self.state, "turntable_enabled", False)),
+            )
+        if present("kin_turntable"):
+            dpg.set_value(
+                "kin_turntable",
+                float(getattr(self.state, "turntable_angle_deg", 0.0)),
             )
         if kin is not None and len(q) == kin.dof:
             pose = kin.tcp_pose(q)

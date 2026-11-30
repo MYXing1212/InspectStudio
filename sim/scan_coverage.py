@@ -431,8 +431,12 @@ def rasterise_depth(
             w0 = sign * e1 / abs(area)
             w1 = sign * e2 / abs(area)
             w2 = sign * e0 / abs(area)
+            # Perspective-correct (1/z) interpolation so the occlusion buffer
+            # agrees with the projected geometry across large triangles.
+            corners = np.array([depth[ids[0]], depth[ids[1]], depth[ids[2]]])
+            inv_depth = 1.0 / np.maximum(corners, 1e-6)
             interpolated = (
-                w0 * depth[ids[0]] + w1 * depth[ids[1]] + w2 * depth[ids[2]]
+                1.0 / np.maximum(w0 * inv_depth[0] + w1 * inv_depth[1] + w2 * inv_depth[2], 1e-9)
             ).astype(np.float32)
             block = nearest[y0 : y1 + 1, x0 : x1 + 1]
             np.minimum(block, np.where(inside, interpolated, np.inf), out=block)
@@ -801,6 +805,22 @@ class ScanOverlay:
         if self.probes.mode == "subdivided":
             return self.probes.refined_vertices, self.probes.sub_triangles
         return self._vertices, self._triangles
+
+    def sensor_view_geometry(self) -> Optional[SensorGeometry]:
+        """Rectangular FOV / working distance / DOF for the preview views.
+
+        The same derivation the overlay's projection uses, exposed so the
+        scanner camera and point-cloud previews draw the true measurement
+        window instead of a hard-coded 55° cone.  Returns ``None`` when the
+        kernel sensor cannot be built (head-less or mis-configured).
+        """
+        if not self._build_kernel_objects():
+            return None
+        try:
+            params = self._sensor.params()
+        except Exception:  # pragma: no cover - kernel build dependent
+            return None
+        return sensor_geometry(params)
 
     @property
     def error(self) -> str:

@@ -1,5 +1,6 @@
 """T10: permanent scene tree, sensor props, CAD import and black-frame recovery."""
 
+import math
 import sys
 import types
 from pathlib import Path
@@ -57,13 +58,65 @@ def test_scanner_prop_follows_the_tool_frame():
     assert centre[1] == pytest.approx(-200.0, abs=1e-3)
     assert centre[2] == pytest.approx(1000.0, abs=1e-3)
     fov = next(mesh for name, mesh, _, _ in props if name == "scanner_fov")
-    assert len(fov.lines) == 4
+    # 4 corner rays + near cap + far cap = 12 segments (T22 measurement volume).
+    assert len(fov.lines) == 12
 
     rotated = np.array(frame, copy=True)
     rotated[:3, 3] = [10.0, 20.0, 30.0]
     moved = scene_props.build_scanner_prop(o3d, rotated, focus=[320.0, -130.0, 60.0])
     moved_body = next(mesh for name, mesh, _, _ in moved if name == "scanner_body")
     assert np.asarray(moved_body.get_center())[0] == pytest.approx(10.0, abs=1e-3)
+
+
+def test_scanner_measurement_volume_rides_the_sensor_frame_rigidly():
+    """The volume must follow the wrist pose, not re-aim at the workpiece.
+
+    The operator's core ask: rotate the wrist and the drawn measurement
+    volume rotates with it.  The exact sensor frame wins over any focus
+    re-aim, and the rectangular FOV/DOF numbers shape the prism.
+    """
+    o3d = pytest.importorskip("open3d")
+    frame = np.eye(4)
+    frame[:3, 3] = [300.0, -200.0, 900.0]
+    sensor = np.array(frame, copy=True)
+    sensor[:3, :3] = np.array(
+        [[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]]
+    )
+    sensor[:3, 3] = [300.0, -200.0, 1020.0]
+    props = scene_props.build_scanner_prop(
+        o3d, frame, sensor_frame=sensor,
+        fov_width_deg=38.26, fov_height_deg=21.94, near_mm=350.0, far_mm=650.0,
+    )
+    volume = next(mesh for name, mesh, _, _ in props if name == "scanner_fov")
+    points = np.asarray(volume.points)
+    assert len(points) == 8
+    assert len(volume.lines) == 12
+    # The near cap sits 350 mm along the sensor's +Z, centred on its origin.
+    near_cap = points[:4]
+    assert np.allclose(near_cap[:, 2], 1020.0 + 350.0, atol=1e-9)
+    assert np.allclose(near_cap.mean(axis=0)[:2], [300.0, -200.0], atol=1e-9)
+    # The far cap spans the full rectangular FOV at the far DOF bound.  The
+    # sensor frame's local X maps to world +Y here (its rotation is +90° about
+    # Z), so the world X span equals the *height* FOV and vice versa.
+    far_cap = points[4:]
+    half_w = 650.0 * math.tan(math.radians(38.26) * 0.5)
+    half_h = 650.0 * math.tan(math.radians(21.94) * 0.5)
+    assert np.allclose(np.abs(far_cap[:, 0] - 300.0).max(), half_h, atol=1e-6)
+    assert np.allclose(np.abs(far_cap[:, 1] + 200.0).max(), half_w, atol=1e-6)
+
+
+def test_measurement_volume_lines_shape_and_dof_truncation():
+    points, segments = scene_props.measurement_volume_lines(
+        np.eye(4), 38.26, 21.94, 350.0, 650.0
+    )
+    assert points.shape == (8, 3)
+    assert segments.shape == (12, 2)
+    # Near plane width is smaller than the far plane width (a true pyramid).
+    near_width = float(np.abs(points[:4, 0]).max() * 2.0)
+    far_width = float(np.abs(points[4:, 0]).max() * 2.0)
+    assert near_width < far_width
+    assert np.allclose(points[:4, 2], 350.0)
+    assert np.allclose(points[4:, 2], 650.0)
 
 
 def test_fit_camera_frames_an_imported_part():

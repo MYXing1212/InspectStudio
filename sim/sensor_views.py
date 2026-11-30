@@ -116,6 +116,31 @@ def look_at_camera_pose(
     }
 
 
+def _projection_intrinsics(
+    fov_deg: float,
+    width: int,
+    height: int,
+    fov_width_deg: Optional[float] = None,
+    fov_height_deg: Optional[float] = None,
+) -> Tuple[float, float, float, float]:
+    """Returns ``(fx, fy, cx, cy)`` for the pinhole projection.
+
+    With only ``fov_deg`` the pixels are square and the field of view is
+    *vertical* -- the same semantics as :func:`sim.camera_sim.camera_intrinsics`
+    and Open3D's ``setup_camera``, so every preview projection agrees with the
+    rendered pixels.  Passing ``fov_width_deg`` / ``fov_height_deg`` switches
+    to the rectangular (non-square-pixel) projection of a structured-light
+    sensor whose horizontal and vertical fields differ.
+    """
+    if fov_width_deg is not None and fov_height_deg is not None:
+        fx = 0.5 * float(width) / math.tan(math.radians(float(fov_width_deg)) * 0.5)
+        fy = 0.5 * float(height) / math.tan(math.radians(float(fov_height_deg)) * 0.5)
+    else:
+        fy = 0.5 * float(height) / math.tan(math.radians(float(fov_deg)) * 0.5)
+        fx = fy
+    return fx, fy, 0.5 * float(width), 0.5 * float(height)
+
+
 def project_points(
     points: Sequence[Sequence[float]],
     origin: Sequence[float],
@@ -123,22 +148,29 @@ def project_points(
     fov_deg: float,
     width: int,
     height: int,
+    fov_width_deg: Optional[float] = None,
+    fov_height_deg: Optional[float] = None,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Projects world points into an image; returns ``(u, v, depth)`` arrays.
 
     The camera looks along its local ``-Z`` axis.  ``depth <= 0`` marks points
     behind the camera; their pixel coordinates are still finite but callers
-    must filter them before drawing.
+    must filter them before drawing.  ``fov_deg`` is the *vertical* field of
+    view (matching the Open3D renderer); the optional
+    ``fov_width_deg`` / ``fov_height_deg`` pair overrides it with a rectangular
+    sensor field of view.
     """
     pts = np.asarray(points, dtype=float).reshape(-1, 3)
     origin_array = np.asarray(origin, dtype=float).reshape(3)
     rotation = quaternion_to_matrix(quat_wxyz)
     camera = (pts - origin_array) @ rotation  # rows: world -> camera axes
     depth = -camera[:, 2]
-    focal = 0.5 * float(width) / math.tan(math.radians(float(fov_deg)) * 0.5)
+    fx, fy, cx, cy = _projection_intrinsics(
+        fov_deg, width, height, fov_width_deg, fov_height_deg
+    )
     safe = np.where(np.abs(depth) > 1e-9, depth, 1e-9)
-    u = 0.5 * width + focal * camera[:, 0] / safe
-    v = 0.5 * height - focal * camera[:, 1] / safe
+    u = cx + fx * camera[:, 0] / safe
+    v = cy - fy * camera[:, 1] / safe
     return u, v, depth
 
 
@@ -187,7 +219,9 @@ def render_tracker_image(
         height,
     )
     visible = set(visible_ids or ids)
-    focal = 0.5 * width / math.tan(math.radians(float(camera.get("fov_deg") or 60.0)) * 0.5)
+    focal = _projection_intrinsics(
+        float(camera.get("fov_deg") or 60.0), width, height
+    )[1]
     drawn = 0
     for index in range(len(ids)):
         if depth[index] <= 0:
@@ -223,6 +257,8 @@ def render_scanner_image(
     width: int = 640,
     height: int = 400,
     fov_deg: float = 60.0,
+    fov_width_deg: Optional[float] = None,
+    fov_height_deg: Optional[float] = None,
 ) -> np.ndarray:
     """Renders a deterministic fringe-pattern view of the workpiece."""
     image = _blank_image(width, height)
@@ -238,6 +274,8 @@ def render_scanner_image(
         fov_deg,
         width,
         height,
+        fov_width_deg=fov_width_deg,
+        fov_height_deg=fov_height_deg,
     )
     ordered: List[Tuple[float, int]] = []
     for index, triangle in enumerate(triangles):
@@ -287,8 +325,17 @@ def scanner_pointcloud(
     depth_min_mm: float = 350.0,
     depth_max_mm: float = 650.0,
     seed: int = 42,
+    fov_width_deg: Optional[float] = None,
+    fov_height_deg: Optional[float] = None,
 ) -> Tuple[np.ndarray, np.ndarray]:
-    """Deterministically samples workpiece triangles inside the scanner FOV."""
+    """Deterministically samples workpiece triangles inside the scanner FOV.
+
+    The scanner measures along its local ``-Z`` axis (camera convention).  A
+    point is kept when it falls inside the depth-of-field band
+    ``(depth_min_mm, depth_max_mm)`` *and* inside the field of view: the
+    rectangular ``fov_width_deg`` / ``fov_height_deg`` pair when given, or the
+    square-pixel cone of ``fov_deg`` otherwise.
+    """
     vertices = np.asarray(workpiece.get("vertices") or [], dtype=float).reshape(-1, 3)
     triangles = np.asarray(workpiece.get("triangles") or [], dtype=int).reshape(-1, 3)
     if vertices.size == 0 or triangles.size == 0:
@@ -317,10 +364,16 @@ def scanner_pointcloud(
     rotation = quaternion_to_matrix(pose.get("quaternion_wxyz", [1.0, 0.0, 0.0, 0.0]))
     camera = (points - origin) @ rotation
     depth = -camera[:, 2]
-    half_angle = math.tan(math.radians(float(fov_deg)) * 0.5)
-    lateral = np.maximum(np.abs(camera[:, 0]), np.abs(camera[:, 1]))
     keep = (depth > float(depth_min_mm)) & (depth < float(depth_max_mm))
-    keep &= lateral <= half_angle * np.maximum(depth, 1e-6)
+    if fov_width_deg is not None and fov_height_deg is not None:
+        half_w = math.tan(math.radians(float(fov_width_deg)) * 0.5)
+        half_h = math.tan(math.radians(float(fov_height_deg)) * 0.5)
+        keep &= np.abs(camera[:, 0]) <= half_w * np.maximum(depth, 1e-6)
+        keep &= np.abs(camera[:, 1]) <= half_h * np.maximum(depth, 1e-6)
+    else:
+        half_angle = math.tan(math.radians(float(fov_deg)) * 0.5)
+        lateral = np.maximum(np.abs(camera[:, 0]), np.abs(camera[:, 1]))
+        keep &= lateral <= half_angle * np.maximum(depth, 1e-6)
     points, depth = points[keep], depth[keep]
     colours = np.zeros((len(points), 3), dtype=np.float32)
     if len(points):
@@ -338,6 +391,8 @@ def render_pointcloud_image(
     height: int = 400,
     pose: Optional[Mapping[str, Any]] = None,
     fov_deg: float = 60.0,
+    fov_width_deg: Optional[float] = None,
+    fov_height_deg: Optional[float] = None,
 ) -> np.ndarray:
     """Renders the sampled points as a depth-coloured 2D preview image."""
     image = _blank_image(width, height)
@@ -353,6 +408,8 @@ def render_pointcloud_image(
         fov_deg,
         width,
         height,
+        fov_width_deg=fov_width_deg,
+        fov_height_deg=fov_height_deg,
     )
     inside = (
         (depth > 0)

@@ -21,6 +21,7 @@ __all__ = [
     "VIEW_NAMES",
     "SCENE_TREE",
     "TREE_GROUPS",
+    "TURNTABLE_LIMIT_DEG",
     "StudioState",
     "apply_action",
     "selected_layer",
@@ -41,6 +42,8 @@ SCENE_TREE: Tuple[Tuple[str, str, str], ...] = (
     ("scene_markers", "球笼标志点 (Markers)", "markers"),
     ("scene_heatmap", "覆盖率热力图 (Heatmap)", "heatmap"),
     ("scene_obstacles", "障碍物 (Obstacles)", "obstacles"),
+    ("root_external", "外部轴 (External Axes)", ""),
+    ("external_turntable", "工件转台 (Turntable)", "turntable"),
     ("root_sensors", "传感器 (Sensors)", ""),
     ("sensor_tracker", "Tracker 双目", "tracker"),
     ("sensor_scanner", "末端 3D Scanner", "scanner"),
@@ -112,7 +115,11 @@ _LAYER_NAMES: Tuple[str, ...] = (
     "path",
     "stations",
     "grid",
+    "turntable",
 )
+
+#: Turntable slider range, in degrees (a full revolution each way).
+TURNTABLE_LIMIT_DEG = 180.0
 
 
 @dataclass
@@ -159,6 +166,10 @@ class StudioState:
     )
     ik_status: str = ""
     kinematics_mode: str = "manual"
+    # Workpiece-side external axis (GUI simulation only; the frozen planner
+    # config keeps ``external_axes: []`` until a real axis is calibrated).
+    turntable_enabled: bool = False
+    turntable_angle_deg: float = 0.0
 
     def to_dict(self) -> Dict[str, Any]:
         """JSON-friendly snapshot used by CLI reports and tests."""
@@ -190,6 +201,8 @@ class StudioState:
             "tcp_pose": {key: list(value) for key, value in self.tcp_pose.items()},
             "ik_status": self.ik_status,
             "kinematics_mode": self.kinematics_mode,
+            "turntable_enabled": self.turntable_enabled,
+            "turntable_angle_deg": self.turntable_angle_deg,
         }
 
 
@@ -214,7 +227,8 @@ def apply_action(state: StudioState, action: Mapping[str, Any]) -> str:
     ``occlusion``, ``urdf``, ``view_mode``, ``detections``, ``select``,
     ``tree_visibility``, ``tree_group``, ``joint_limits``, ``joint``,
     ``joint_vector``, ``joint_home``, ``teach_save``, ``teach_recall``,
-    ``teach_clear``, ``ik``, ``part``, ``confirm``.
+    ``teach_clear``, ``ik``, ``part``, ``turntable``, ``turntable_toggle``,
+    ``confirm``.
     Unknown actions are reported as
     ``ignored:<kind>`` rather than mutating state silently.
     """
@@ -385,6 +399,17 @@ def apply_action(state: StudioState, action: Mapping[str, Any]) -> str:
         state.kinematics_mode = "manual"
         state.ik_status = "已回零"
         description = "joint_home"
+    elif kind == "turntable":
+        state.turntable_enabled = True
+        state.turntable_angle_deg = _clamp(
+            action.get("value", 0.0), -TURNTABLE_LIMIT_DEG, TURNTABLE_LIMIT_DEG
+        )
+        description = f"turntable:{state.turntable_angle_deg:.2f}"
+    elif kind == "turntable_toggle":
+        state.turntable_enabled = bool(
+            action.get("value", not state.turntable_enabled)
+        )
+        description = f"turntable:{'on' if state.turntable_enabled else 'off'}"
     elif kind == "teach_save":
         point = [float(value) for value in state.joint_angles]
         if point in state.teach_points:
