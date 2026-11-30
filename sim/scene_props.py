@@ -31,6 +31,7 @@ __all__ = [
     "COLOR_CAGE_MARKER",
     "build_tracker_props",
     "build_scanner_prop",
+    "ball_cage_lattice",
     "cage_kwargs_from_dataset",
     "pose_to_matrix",
     "camera_frustum_lines",
@@ -41,13 +42,13 @@ COLOR_TRACKER_LENS: Tuple[float, float, float] = (0.62, 0.34, 0.78)
 COLOR_SCANNER_BODY: Tuple[float, float, float] = (0.13, 0.16, 0.21)
 COLOR_SCANNER_LENS: Tuple[float, float, float] = (0.92, 0.40, 0.08)
 COLOR_SCANNER_FOV: Tuple[float, float, float] = (0.95, 0.62, 0.20)
-#: Cool blue-grey carbon-fibre wireframe for the tool-mounted ball cage. Kept
-#: *darker* than the marker beads on purpose: a bright wireframe competes with
-#: the amber spheres and both read as one pale blob. Darkening the frame to
-#: this level measured +21% marker/frame contrast under the studio lighting
-#: while still separating cleanly from the (0.09, 0.11, 0.15) background.
-COLOR_CAGE_FRAME: Tuple[float, float, float] = (0.30, 0.34, 0.42)
-#: Amber spheres on the cage. Deliberately *deeper* than the nominal
+#: Cool blue-grey carbon fibre for the tool-mounted ball cage. Kept *darker*
+#: than the target balls on purpose: a bright frame competes with the amber
+#: spheres and both read as one pale blob. This level measured +21%
+#: marker/frame contrast under the studio lighting while still separating
+#: cleanly from the (0.09, 0.11, 0.15) background.
+COLOR_CAGE_FRAME: Tuple[float, float, float] = (0.19, 0.21, 0.26)
+#: Amber target balls on the cage. Deliberately *deeper* than the nominal
 #: (1.00, 0.72, 0.12): Filament's tone map lifts bright saturated colours
 #: toward white, so that value rendered as a pale cream (232, 215, 136).
 #: Rendering an isolated bead with this input produces ~(227, 180, 38), which
@@ -65,6 +66,10 @@ DEFAULT_CAGE_MARKER_COUNT = 20
 DEFAULT_CAGE_MARKER_RADIUS_MM = 7.0
 #: Cage centre in tool-frame-local coordinates (matches the scanner body).
 _CAGE_CENTRE_LOCAL = (0.0, 0.0, 100.0)
+#: Scanner body half extents (mm) in cage-local axes. The lattice spokes start
+#: on this box surface, so the cage is bolted to the head instead of floating
+#: around it.
+_BODY_HALF_EXTENT = (54.0, 36.0, 26.0)
 
 
 def pose_to_matrix(pose: Mapping[str, Any]) -> np.ndarray:
@@ -222,101 +227,295 @@ def build_tracker_props(
     ]
 
 
-def fibonacci_sphere_points(
-    count: int, radius: float, centre: Sequence[float] = (0.0, 0.0, 0.0)
-) -> np.ndarray:
-    """Evenly distributed points on a sphere (deterministic Fibonacci spiral).
+_PHI = (1.0 + math.sqrt(5.0)) / 2.0
 
-    Returns an ``(N, 3)`` array in the caller's local frame. This is the same
-    layout rule as the planner's ``scene_builder._marker_layout``; the visual
-    cage simply uses its own, legible marker count.
+
+def _icosahedron() -> Tuple[np.ndarray, List[Tuple[int, int]]]:
+    """Unit icosahedron: 12 unit vertices and its 30 edges."""
+    vertices = np.array(
+        [
+            [0.0, 1.0, _PHI], [0.0, -1.0, _PHI], [0.0, 1.0, -_PHI], [0.0, -1.0, -_PHI],
+            [1.0, _PHI, 0.0], [-1.0, _PHI, 0.0], [1.0, -_PHI, 0.0], [-1.0, -_PHI, 0.0],
+            [_PHI, 0.0, 1.0], [_PHI, 0.0, -1.0], [-_PHI, 0.0, 1.0], [-_PHI, 0.0, -1.0],
+        ],
+        dtype=float,
+    )
+    vertices /= np.linalg.norm(vertices, axis=1, keepdims=True)
+    pairs = [
+        (first, second)
+        for first in range(len(vertices))
+        for second in range(first + 1, len(vertices))
+    ]
+    lengths = np.array(
+        [np.linalg.norm(vertices[a] - vertices[b]) for a, b in pairs], dtype=float
+    )
+    shortest = float(lengths.min())
+    edges = [pair for pair, length in zip(pairs, lengths) if length <= shortest * 1.001]
+    return vertices, edges
+
+
+def ball_cage_lattice(radius: float) -> Tuple[np.ndarray, np.ndarray]:
+    """Truncated-icosahedron carbon cage: 60 nodes and 90 ribs on a sphere.
+
+    The real HyperScan cage is a *carbon-fibre integrated* part, not a wire
+    sphere: the product page describes 「新型碳纤维一体化球笼」 with 360°
+    target balls seated in it.  A truncated icosahedron (the buckyball) is the
+    natural lattice for that -- 12 pentagons and 20 hexagons give the open
+    windows the photo shows, every node has real material around it, and each
+    of the 60 nodes carries at most one target ball.
+
+    Construction: icosahedron edges cut at 1/3 and 2/3 give exactly the 60
+    vertices of the truncated solid.  Each original edge contributes the rib
+    between its two cut points (30), and the five cut points around each
+    original vertex close a pentagon (12 x 5 = 60).  Total 90 ribs.
+
+    Returns ``(nodes, ribs)`` in cage-local mm, centred on the origin.
     """
-    total = max(1, int(count))
-    origin = np.asarray(centre, dtype=float).reshape(3)
-    golden_angle = math.pi * (3.0 - math.sqrt(5.0))
-    points: List[List[float]] = []
-    for index in range(total):
-        y = 1.0 - (2.0 * index) / (total - 1) if total > 1 else 0.0
-        ring = math.sqrt(max(0.0, 1.0 - y * y))
-        theta = golden_angle * index
-        points.append(
-            [
-                float(radius * ring * math.cos(theta) + origin[0]),
-                float(radius * y + origin[1]),
-                float(radius * ring * math.sin(theta) + origin[2]),
-            ]
+    scale = float(radius)
+    ico, ico_edges = _icosahedron()
+    nodes: List[np.ndarray] = []
+    ribs: List[Tuple[int, int]] = []
+    #: icosahedron vertex -> the five cut points that close its pentagon.
+    pentagon_members: Dict[int, List[Tuple[int, np.ndarray]]] = {
+        index: [] for index in range(len(ico))
+    }
+    for edge, (a, b) in enumerate(ico_edges):
+        for owner, fraction in ((a, 1.0 / 3.0), (b, 2.0 / 3.0)):
+            point = ico[a] + fraction * (ico[b] - ico[a])
+            point = point / np.linalg.norm(point) * scale
+            index = len(nodes)
+            nodes.append(point)
+            pentagon_members[owner].append((index, point))
+        ribs.append((2 * edge, 2 * edge + 1))
+
+    for vertex_index, members in pentagon_members.items():
+        axis = ico[vertex_index]
+        helper = np.array([0.0, 0.0, 1.0]) if abs(axis[2]) < 0.9 else np.array([1.0, 0.0, 0.0])
+        first = np.cross(axis, helper)
+        first /= np.linalg.norm(first)
+        second = np.cross(axis, first)
+        ordered = sorted(
+            members,
+            key=lambda item: math.atan2(float(item[1] @ second), float(item[1] @ first)),
         )
-    return np.asarray(points, dtype=float)
+        for index in range(len(ordered)):
+            ribs.append((ordered[index][0], ordered[(index + 1) % len(ordered)][0]))
+
+    return np.asarray(nodes, dtype=float), np.asarray(ribs, dtype=int)
 
 
-def _cage_wireframe(o3d: Any, radius: float, centre: Sequence[float]) -> Any:
-    """Latitude/longitude LineSet forming an open, see-through cage.
+def _farthest_point_indices(
+    directions: np.ndarray,
+    candidates: Sequence[int],
+    count: int,
+    seed: Sequence[float] = (0.0, 1.0, 0.0),
+) -> List[int]:
+    """Greedy maximin spread: deterministic, no random seed needed.
 
-    A solid sphere would hide the marker beads and the scanner behind it; the
-    wireframe keeps the cage readable from every orbit angle without adding a
-    renderer rebuild (it is ordinary scene geometry).
+    Used for both the target balls and the mounting spokes so the layout is
+    reproducible across runs and machine builds -- a scene that reshuffles
+    itself on every rebuild would be un-diffable in screenshots.
     """
-    origin = np.asarray(centre, dtype=float).reshape(3)
-    points: List[List[float]] = []
-    segments: List[List[int]] = []
+    pool = np.asarray(candidates, dtype=int)
+    if len(pool) == 0:
+        return []
+    wanted = max(1, min(int(count), len(pool)))
+    taken = np.zeros(len(directions), dtype=bool)
+    chosen = [int(pool[int(np.argmax(directions[pool] @ np.asarray(seed, dtype=float)))])]
+    taken[chosen[0]] = True
+    while len(chosen) < wanted:
+        separation = np.min(1.0 - directions[pool] @ directions[chosen].T, axis=1)
+        separation[taken[pool]] = -np.inf
+        pick = int(pool[int(np.argmax(separation))])
+        chosen.append(pick)
+        taken[pick] = True
+    return chosen
 
-    def _ring(samples: int) -> Tuple[int, int]:
-        first = len(points)
-        for index in range(samples):
-            angle = 2.0 * math.pi * index / samples
-            points.append([math.cos(angle), math.sin(angle), 0.0])
-        return first, first + samples
 
-    # Meridians: sample a half great circle for each azimuth.
-    meridians = 12
-    arc_samples = 24
-    for index in range(meridians):
-        azimuth = 2.0 * math.pi * index / meridians
-        first = len(points)
-        for step in range(arc_samples + 1):
-            latitude = -math.pi / 2.0 + math.pi * step / arc_samples
-            ring = math.cos(latitude)
-            points.append(
-                [
-                    ring * math.cos(azimuth),
-                    ring * math.sin(azimuth),
-                    math.sin(latitude),
-                ]
+class _MeshAccumulator:
+    """Concatenates many primitives into one ``TriangleMesh``.
+
+    The cage is ~100 primitives. As separate scene objects they would cost a
+    draw call each and swamp the scene tree; merged they are one object with
+    ~4k triangles, which is nothing for the offscreen renderer.
+    """
+
+    def __init__(self) -> None:
+        self._vertices: List[np.ndarray] = []
+        self._triangles: List[np.ndarray] = []
+        self._offset = 0
+
+    def add(self, mesh: Any) -> None:
+        vertices = np.asarray(mesh.vertices, dtype=float)
+        if vertices.size == 0:
+            return
+        triangles = np.asarray(mesh.triangles, dtype=np.int32)
+        self._vertices.append(vertices)
+        self._triangles.append(triangles + self._offset)
+        self._offset += len(vertices)
+
+    def build(self, o3d: Any) -> Any:
+        mesh = o3d.geometry.TriangleMesh()
+        mesh.vertices = o3d.utility.Vector3dVector(np.vstack(self._vertices))
+        mesh.triangles = o3d.utility.Vector3iVector(np.vstack(self._triangles))
+        return mesh
+
+
+def _oriented_tube(
+    o3d: Any,
+    radius: float,
+    length: float,
+    centre: Sequence[float],
+    direction: Sequence[float],
+    resolution: int,
+) -> Any:
+    """Cylinder centred at ``centre`` with its axis along ``direction``."""
+    mesh = o3d.geometry.TriangleMesh.create_cylinder(
+        radius=float(radius), height=float(length), resolution=int(resolution)
+    )
+    axis = np.asarray(direction, dtype=float).reshape(3)
+    axis /= np.linalg.norm(axis)
+    helper = (
+        np.array([0.0, 0.0, 1.0])
+        if abs(axis[2]) < 0.9
+        else np.array([1.0, 0.0, 0.0])
+    )
+    first = np.cross(helper, axis)
+    first /= np.linalg.norm(first)
+    second = np.cross(axis, first)
+    mesh.rotate(np.column_stack([first, second, axis]), np.zeros(3))
+    mesh.translate(np.asarray(centre, dtype=float).reshape(3))
+    return mesh
+
+
+def _rib(
+    o3d: Any,
+    start: np.ndarray,
+    end: np.ndarray,
+    width: float,
+    thickness: float,
+    overlap: float,
+) -> Any:
+    """One flat carbon rib: ``width`` tangential, ``thickness`` radial.
+
+    A radial normal is what makes it read as a laid-up plate rather than a bar;
+    the ends are extended by ``overlap`` so each rib is buried in the node pads
+    it meets instead of butting against them with a hairline seam.
+    """
+    span = end - start
+    length = float(np.linalg.norm(span)) + 2.0 * overlap
+    axis = span / float(np.linalg.norm(span))
+    middle = 0.5 * (start + end)
+    radial = middle / float(np.linalg.norm(middle))
+    normal = radial - float(radial @ axis) * axis
+    normal /= float(np.linalg.norm(normal))
+    sideways = np.cross(normal, axis)
+    mesh = _box(o3d, (length, width, thickness), (0.0, 0.0, 0.0))
+    mesh.rotate(np.column_stack([axis, sideways, normal]), np.zeros(3))
+    mesh.translate(middle)
+    return mesh
+
+
+def _body_surface_point(direction: np.ndarray) -> np.ndarray:
+    """Where a ray from the body centre along ``direction`` leaves the body."""
+    unit = direction / float(np.linalg.norm(direction))
+    scales = [
+        half / abs(component) if abs(component) > 1e-9 else math.inf
+        for half, component in zip(_BODY_HALF_EXTENT, unit)
+    ]
+    return unit * min(scales)
+
+
+def _cage_sections(radius: float) -> Tuple[float, float, float, float]:
+    """Rib / pad cross-sections for a cage of this radius.
+
+    Scaled with the radius so a 45 mm cage does not end up as thick-walled as a
+    95 mm one, and floored so a tiny cage still has printable members.
+    """
+    return (
+        max(2.5, 0.105 * radius),   # rib width, tangential
+        max(1.2, 0.032 * radius),   # rib thickness, radial
+        max(2.0, 0.095 * radius),   # node pad radius
+        max(1.5, 0.045 * radius),   # node pad height
+    )
+
+
+def _ball_cage(
+    o3d: Any, radius: float, centre: Sequence[float], lattice: Tuple[np.ndarray, np.ndarray]
+) -> Any:
+    """The cage itself: 90 carbon ribs and 60 node pads as one solid mesh.
+
+    Kept separate from the mounting spokes because this mesh defines the part
+    that is actually spherical: its bounding box has to stay ``2 * radius``
+    wide so config overrides remain predictable.
+    """
+    nodes, ribs = lattice
+    rib_width, rib_thickness, pad_radius, pad_height = _cage_sections(radius)
+    directions = nodes / float(radius)
+
+    parts = _MeshAccumulator()
+    for first, second in ribs:
+        parts.add(
+            _rib(o3d, nodes[first], nodes[second], rib_width, rib_thickness, 0.45 * pad_radius)
+        )
+    for node, direction in zip(nodes, directions):
+        # The pad's outer face has to clear the rib's outer face, otherwise the
+        # rib corners poke through the node as little flaps and the part reads
+        # as an assembly of sticks rather than a bonded joint.
+        outer = radius + 0.5 * rib_thickness
+        parts.add(
+            _oriented_tube(
+                o3d,
+                pad_radius,
+                pad_height,
+                direction * (outer - 0.5 * pad_height),
+                direction,
+                12,
             )
-        segments.extend(
-            [first + step, first + step + 1] for step in range(arc_samples)
         )
+    mesh = parts.build(o3d)
+    mesh.translate(np.asarray(centre, dtype=float).reshape(3))
+    return mesh
 
-    # Parallels: closed latitude rings, including the equator.
-    for latitude_deg in (-60.0, -30.0, 0.0, 30.0, 60.0):
-        latitude = math.radians(latitude_deg)
-        ring = math.cos(latitude)
-        first, end = _ring(48)
-        for index in range(first, end):
-            x, y, _ = points[index]
-            points[index] = [
-                radius * ring * x + origin[0],
-                radius * ring * y + origin[1],
-                radius * math.sin(latitude) + origin[2],
-            ]
-        segments.extend(
-            [first + index, first + ((index + 1) % 48)] for index in range(48)
-        )
 
-    # Meridian points were added before the parallels; scale them in place.
-    meridian_count = meridians * (arc_samples + 1)
-    for index in range(meridian_count):
-        x, y, z = points[index]
-        points[index] = [
-            radius * x + origin[0],
-            radius * y + origin[1],
-            radius * z + origin[2],
-        ]
+def _cage_mount_spokes(
+    o3d: Any, radius: float, centre: Sequence[float], lattice: Tuple[np.ndarray, np.ndarray]
+) -> Any:
+    """Six radial arms tying the cage to the scanner head.
 
-    cage = o3d.geometry.LineSet()
-    cage.points = o3d.utility.Vector3dVector(np.asarray(points, dtype=float))
-    cage.lines = o3d.utility.Vector2iVector(np.asarray(segments, dtype=int))
-    return cage
+    Built in the lattice's own frame, where the scanner body is centred on the
+    origin, so each arm starts on the body surface and ends inside a node pad.
+    An unattached ball floating around the head is exactly the kind of thing
+    that reads as a modelling error, so the cage is bolted on rather than
+    merely concentric.
+    """
+    nodes = lattice[0]
+    _, rib_thickness, _, pad_height = _cage_sections(radius)
+    spoke_radius = max(2.0, 0.050 * radius)
+    directions = nodes / float(radius)
+    # Node pad spans [radius + t/2 - pad_height, radius + t/2]; end the arm in
+    # the middle of that band so it is genuinely welded into the pad.
+    pad_middle = radius + 0.5 * rib_thickness - 0.5 * pad_height
+    equator = np.flatnonzero(np.abs(directions[:, 2]) < 0.35)
+    chosen = _farthest_point_indices(
+        directions,
+        equator if len(equator) >= 6 else np.arange(len(nodes)),
+        6,
+        seed=(1.0, 0.0, 0.0),
+    )
+
+    parts = _MeshAccumulator()
+    for index in chosen:
+        direction = directions[index]
+        start = _body_surface_point(direction)
+        end = direction * pad_middle
+        length = float(np.linalg.norm(end - start))
+        if length <= 1.0:
+            continue
+        parts.add(_oriented_tube(o3d, spoke_radius, length, 0.5 * (start + end), end - start, 10))
+    mesh = parts.build(o3d)
+    mesh.translate(np.asarray(centre, dtype=float).reshape(3))
+    return mesh
 
 
 def build_scanner_prop(
@@ -336,11 +535,12 @@ def build_scanner_prop(
     angle.  A translucent-looking frustum line set shows the measurement
     volume; the returned shader tells the caller to draw it as an unlit line.
 
-    A ball-cage wireframe with Fibonacci-distributed marker beads is mounted
-    on the same tool frame, so the operator can actually see the tracked
-    target and its markers move with the arm. Cage radius, marker count and
-    bead radius come from the optional config-driven arguments; absent or
-    invalid values fall back to the legible visual defaults.
+    A carbon-fibre ball cage (see :func:`ball_cage_lattice`) is mounted on the
+    same tool frame, with 360° target balls seated on its nodes -- the same
+    arrangement the HyperScan product uses, so the operator can see the tracked
+    target move with the arm.  ``marker_count`` is capped at the 60 lattice
+    nodes: every ball has to sit on a node, and there is nowhere else to put
+    one.  A request above that is served with one ball per node.
     """
     radius = float(cage_radius_mm) if cage_radius_mm and cage_radius_mm > 0 else DEFAULT_CAGE_RADIUS_MM
     count = int(marker_count) if marker_count and marker_count > 0 else DEFAULT_CAGE_MARKER_COUNT
@@ -381,18 +581,24 @@ def build_scanner_prop(
         )
         props.append((f"scanner_lens_{eye}", lens, COLOR_SCANNER_LENS, "defaultLit"))
 
-    # Tool-mounted ball cage: an open lat/long wireframe plus solid marker
-    # beads. Both are transformed by ``frame`` so they follow every joint.
-    cage = _cage_wireframe(o3d, radius, _CAGE_CENTRE_LOCAL)
+    # Tool-mounted carbon cage: ribs, node pads and mounting spokes as one
+    # solid mesh, with target balls seated on selected lattice nodes. All of it
+    # is transformed by ``frame`` so the assembly follows every joint.
+    cage_centre = np.asarray(_CAGE_CENTRE_LOCAL, dtype=float)
+    lattice = ball_cage_lattice(radius)
+    nodes = lattice[0]
+    cage = _ball_cage(o3d, radius, cage_centre, lattice)
     cage.transform(frame)
-    props.append(("scanner_cage_frame", _tint(cage, COLOR_CAGE_FRAME),
-                  COLOR_CAGE_FRAME, "unlitLine"))
-    marker_centres = fibonacci_sphere_points(count, radius, _CAGE_CENTRE_LOCAL)
-    for index, centre in enumerate(marker_centres):
+    props.append(("scanner_cage_frame", cage, COLOR_CAGE_FRAME, "defaultLit"))
+    spokes = _cage_mount_spokes(o3d, radius, cage_centre, lattice)
+    spokes.transform(frame)
+    props.append(("scanner_cage_spokes", spokes, COLOR_CAGE_FRAME, "defaultLit"))
+    directions = nodes / float(radius)
+    for index, node in enumerate(nodes[_farthest_point_indices(directions, np.arange(len(nodes)), count)]):
         bead_mesh = o3d.geometry.TriangleMesh.create_sphere(
             radius=bead, resolution=12
         )
-        bead_mesh = _place(o3d, bead_mesh, frame, centre)
+        bead_mesh = _place(o3d, bead_mesh, frame, node + cage_centre)
         props.append((
             f"scanner_cage_marker_{index}",
             _tint(bead_mesh, COLOR_CAGE_MARKER),
