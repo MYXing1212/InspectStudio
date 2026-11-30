@@ -1,6 +1,6 @@
 # InspectStudio — 结构光三维测量路径规划软件
 
-> 阶段状态：**T01–T20 已完成**（构建骨架、内核、评估、规划、CLI、成像、Ribbon 工作台、运动学、3D 场景、审查整改、能力补齐、工件侧转台 + CUDA kernel 实体、RL 策略 + 轨迹时间律、T15 崩溃修复与双击启动脚本、T17 界面/交互全面整改、T18 三层健壮性审查整改、T19 可扫描区域实时高亮、T20 机械臂视觉几何修复）。全量回归 **714 passed / 6 skipped**（6 skip 为 CPU-only 构建下的 CUDA 对拍）。
+> 阶段状态：**T01–T20 已完成**（构建骨架、内核、评估、规划、CLI、成像、Ribbon 工作台、运动学、3D 场景、审查整改、能力补齐、工件侧转台 + CUDA kernel 实体、RL 策略 + 轨迹时间律、T15 崩溃修复与双击启动脚本、T17 界面/交互全面整改、T18 三层健壮性审查整改、T19 可扫描区域实时高亮、T20 机械臂视觉几何修复）。全量回归 **715 passed / 6 skipped**（6 skip 为 CPU-only 构建下的 CUDA 对拍）。
 > 仓库策略：单仓 monorepo，需求/设计/代码/配置同仓（决策 D10）。
 > 技术路线：C++17 算法内核 + pybind11 绑定（`inspect_core`），Python 只做配置、CLI、Agent 契约与 Open3D 可视化（决策 D8）。
 > 需求细化：`docs/requirements/00` 为冻结基线（15 项决策），`docs/requirements/01` 为工业级验收矩阵与实现差距分析。

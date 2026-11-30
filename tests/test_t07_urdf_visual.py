@@ -231,3 +231,59 @@ def test_the_gripper_fingers_straddle_the_tool_axis_symmetrically():
     assert centres[0][0] == pytest.approx(-centres[1][0], abs=1e-9)
     # Fingers sit at the far end of the tool, above the flange -- not beside it.
     assert centres[0][2] == pytest.approx(112.0, abs=1e-6)
+
+
+def test_no_arm_part_floats_away_from_the_assembly():
+    """Every solid must touch another solid in every pose.
+
+    Objective form of the user-reported symptom ("many joints are not
+    connected"): a primitive anchored at the wrong corner, or a frame applied
+    twice, moves a part away from its neighbours and leaves it touching nothing.
+    AABB overlap with 1 mm of slack catches that while tolerating housings that
+    merely butt against each other.
+    """
+    o3d = pytest.importorskip("open3d")
+    from sim import robot_kinematics
+
+    robot = urdf_visual.parse_urdf_visual(str(DEMO))
+    kinematics = robot_kinematics.RobotKinematics(robot)
+    poses = {
+        "zero": [0.0] * 6,
+        "folded": [58.791, 36.125, 97.994, -103.021, 163.208, 139.031],
+        "stretched": [0.0, 45.0, -60.0, 0.0, 40.0, 0.0],
+    }
+    slack = 1.0
+    nominal_steps = [400.0, 300.0, 100.0, 250.0, 0.0, 220.0]
+    for label, joints in poses.items():
+        frames = kinematics.link_frames([np.radians(value) for value in joints])
+        boxes = []
+        for tag, geometry, _colour in urdf_visual.build_link_meshes(o3d, robot, frames):
+            box = geometry.get_axis_aligned_bounding_box()
+            boxes.append(
+                (
+                    tag,
+                    np.asarray(box.get_min_bound(), dtype=float),
+                    np.asarray(box.get_max_bound(), dtype=float),
+                )
+            )
+        assert len(boxes) > 20, "the demo arm must actually produce geometry"
+        orphans = []
+        for index, (tag, low, high) in enumerate(boxes):
+            attached = False
+            for other in range(len(boxes)):
+                if other == index:
+                    continue
+                _, other_low, other_high = boxes[other]
+                if np.all(low <= other_high + slack) and np.all(other_low <= high + slack):
+                    attached = True
+                    break
+            if not attached:
+                orphans.append(tag)
+        assert orphans == [], f"parts floating free in pose {label}: {orphans}"
+        # A rigid chain keeps consecutive link origins at a fixed distance; a
+        # joint that translated its child would show up here first.
+        steps = [
+            float(np.linalg.norm(frames[k][:3, 3] - frames[k - 1][:3, 3]))
+            for k in range(1, len(frames))
+        ]
+        assert steps == pytest.approx(nominal_steps, abs=1e-6), f"pose {label}: {steps}"
