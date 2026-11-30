@@ -351,7 +351,9 @@ bool RayHitDistance(const Vec3& origin, const Vec3& direction, double maxT,
                     const Mesh& mesh, double* hitT) {
   bool found = false;
   double best = maxT;
+  const std::size_t vertexCount = mesh.vertices.size();
   for (const std::array<int, 3>& triangle : mesh.triangles) {
+    if (!detail::TriangleInRange(triangle, vertexCount)) continue;
     const Vec3& a = mesh.vertices[triangle[0]];
     const Vec3& b = mesh.vertices[triangle[1]];
     const Vec3& c = mesh.vertices[triangle[2]];
@@ -463,6 +465,15 @@ AreaSensorParams AreaSensorParams::FromConfig(
   INSPECT_CHECK(params.gridCols >= 2 && params.gridRows >= 2,
                 ErrorCode::kConfigInvalid,
                 "area sensor footprint grid must be at least 2x2");
+  // Same failure mode as the multi-line sensor: a zero frame makes the derived
+  // half-width zero and the |x|/|y| FOV gates reject everything, while a NaN
+  // makes them accept everything. Neither is a usable configuration.
+  INSPECT_CHECK(std::isfinite(params.frameWidthMm) && params.frameWidthMm > 0.0,
+                ErrorCode::kConfigInvalid,
+                "area sensor frame_width_mm must be finite and positive");
+  INSPECT_CHECK(std::isfinite(params.frameHeightMm) && params.frameHeightMm > 0.0,
+                ErrorCode::kConfigInvalid,
+                "area sensor frame_height_mm must be finite and positive");
   return params;
 }
 
@@ -510,6 +521,20 @@ MultiLineSensorParams MultiLineSensorParams::FromConfig(
                 "multi-line sensor stripe_width_mm must be positive");
   INSPECT_CHECK(params.dofMaxMm > params.dofMinMm, ErrorCode::kConfigInvalid,
                 "multi-line sensor dof_max_mm must exceed dof_min_mm");
+  // A zero/negative frame size made `farStationMm` zero and the derived
+  // half-height infinite (or 0/0 NaN); `abs(p.y) > NaN` is always false, so the
+  // |y| gate silently accepted every out-of-FOV point instead of rejecting the
+  // bad configuration.
+  INSPECT_CHECK(std::isfinite(params.frameWidthMm) && params.frameWidthMm > 0.0,
+                ErrorCode::kConfigInvalid,
+                "multi-line sensor frame_width_mm must be finite and positive");
+  INSPECT_CHECK(std::isfinite(params.frameHeightMm) && params.frameHeightMm > 0.0,
+                ErrorCode::kConfigInvalid,
+                "multi-line sensor frame_height_mm must be finite and positive");
+  INSPECT_CHECK(std::isfinite(params.workingDistanceMm) &&
+                    params.workingDistanceMm > 0.0,
+                ErrorCode::kConfigInvalid,
+                "multi-line sensor working_distance_mm must be finite and positive");
   return params;
 }
 

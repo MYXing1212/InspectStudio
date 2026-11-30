@@ -54,15 +54,14 @@ Isometry3d ComposeUrdfOrigin(const Vec3& translation, const Vec3& rpy) {
 
 Vec3 OrientationError(const Isometry3d& target, const Isometry3d& current) {
   const Eigen::Matrix3d delta = target.linear() * current.linear().transpose();
-  Eigen::AngleAxisd angleAxis(delta);
-  double angle = angleAxis.angle();
-  Vec3 axis = angleAxis.axis();
+  const Eigen::AngleAxisd angleAxis(delta);
+  // `AngleAxisd::angle()` is already normalised to [0, pi] with the axis
+  // hemisphere chosen for the shortest rotation, so the former
+  // "if (angle > pi) { angle -= 2pi; axis = -axis; }" branch was unreachable
+  // and only suggested a wrap-around that never happened.
+  const Vec3 axis = angleAxis.axis();
   if (!axis.allFinite()) return Vec3::Zero();
-  if (angle > kPi) {
-    angle -= 2.0 * kPi;
-    axis = -axis;
-  }
-  return axis * angle;
+  return axis * angleAxis.angle();
 }
 
 }  // namespace

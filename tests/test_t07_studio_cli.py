@@ -8,6 +8,7 @@ from types import SimpleNamespace
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from inspect_studio import cli  # noqa: E402
+from inspect_studio.config import default_config_dir, load_config  # noqa: E402
 
 
 def _args(*extra):
@@ -48,8 +49,9 @@ def test_studio_payload_mirrors_the_interactive_contract():
     )
     coverage = SimpleNamespace(to_json=lambda: json.dumps({"global_coverage": 1.0}))
     args = _args("--sensor", "multi_line_structured_light")
+    config = load_config(default_config_dir())
     payload = cli._studio_payload(
-        args, scenario, trajectory, coverage, {"visible_ids": ["m0"]}, "high"
+        args, config, scenario, trajectory, coverage, {"visible_ids": ["m0"]}, "high"
     )
     assert payload["fidelity_level"] == "high"
     assert payload["sensor"] == "multi_line_structured_light"
@@ -57,6 +59,40 @@ def test_studio_payload_mirrors_the_interactive_contract():
     assert len(payload["station_link_frames"]) == 1
     assert payload["marker_visibility"] == {"visible_ids": ["m0"]}
     assert payload["coverage_payload"]["global_coverage"] == 1.0
+
+
+def test_studio_payload_carries_the_parameters_the_first_plan_used():
+    """The ribbon must start from the real plan parameters, not invented ones.
+
+    Otherwise the first F5 replan sends the widget defaults back and silently
+    overwrites `--target-coverage` and `robot.collision.safety_margin_mm`.
+    """
+    frame = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]]
+
+    class Scenario:
+        dataset = {"markers": {"ids": []}, "workpiece": {"vertices": []}}
+
+        def link_frames(self, _joint_angles):
+            return [frame]
+
+    trajectory = SimpleNamespace(
+        waypoints=[SimpleNamespace(q=[0.0] * 6, is_measurement=True)],
+        to_json=lambda: json.dumps({"measurement_station_count": 1}),
+    )
+    coverage = SimpleNamespace(to_json=lambda: json.dumps({"global_coverage": 1.0}))
+    config = load_config(default_config_dir())
+    args = _args("--target-coverage", "0.85")
+
+    payload = cli._studio_payload(
+        args, config, Scenario(), trajectory, coverage, {}, "mid"
+    )
+    parameters = payload["parameters"]
+
+    assert parameters["target_coverage"] == 0.85
+    assert parameters["safety_margin_mm"] == config.safety_margin_mm()
+    assert parameters["sensor"] == "area_structured_light"
+    assert isinstance(parameters["tracker_n_min"], int)
+    assert isinstance(parameters["occlusion"], bool)
 
 
 def test_studio_replan_translates_ribbon_parameters(monkeypatch):

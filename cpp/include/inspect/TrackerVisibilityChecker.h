@@ -15,6 +15,8 @@
 #include "inspect/Scene.h"
 #include "inspect/Types.h"
 
+#include <algorithm>
+#include <cmath>
 #include <memory>
 #include <string>
 #include <vector>
@@ -108,8 +110,17 @@ class TrackerVisibilityChecker {
   void setNoncoplanarityThreshold(double value) noexcept {
     noncoplanarityOverride_ = value;
   }
+  /// Dropout probability, clamped to [0, 1].
+  ///
+  /// Non-finite input is *not* merely clamped: `Clamp()` reduces NaN to its
+  /// upper bound (`std::min` compares with `<`, so NaN "fails" and the max is
+  /// used), which would turn NaN dropout into probability 1.0 and claim every
+  /// marker is perfectly visible. Falling back to full dropout keeps the
+  /// failure conservative (markers lost) instead of optimistic.
   void setMarkerDropoutProbability(double probability) noexcept {
-    markerDropoutProbability_ = probability;
+    markerDropoutProbability_ =
+        std::isfinite(probability) ? std::min(1.0, std::max(0.0, probability))
+                                   : 1.0;
   }
 
   std::string backendName() const noexcept {

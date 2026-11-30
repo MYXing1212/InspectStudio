@@ -337,10 +337,18 @@ def arrange_workspace(
         return Arrangement("none", client_w, available_h, {}, top)
 
     width, height = preview_size
+    # Smallest workspace that still renders usably. A strip that leaves less
+    # than this makes compute_geometry() silently grow its own window past the
+    # height it was handed, and the main window then overlaps the strip (the
+    # status bar and hint line were covered at 2560x1080).
+    min_app_h = MIN_BODY_H + STATUS_HEIGHT + MENU_ALLOWANCE
 
     # 1. A single strip under the workspace: best on a wide display.
     strip_w, strip_h = strip_size(len(wanted), preview_size)
-    if strip_w <= client_w - 2 * SCREEN_MARGIN:
+    if (
+        strip_w <= client_w - 2 * SCREEN_MARGIN
+        and available_h - strip_h >= min_app_h
+    ):
         app_h = available_h - strip_h
         left = max(SCREEN_MARGIN, (client_w - strip_w) // 2 + GAP)
         origin = (float(left), float(top + app_h + GAP))
@@ -351,7 +359,11 @@ def arrange_workspace(
     # 2. A 2x2 wall to the right of the workspace.
     wall_w, wall_h = wall_size(len(wanted), preview_size)
     app_w = client_w - wall_w - 2 * GAP
-    if app_w >= MIN_DOCKED_APP_W:
+    if (
+        app_w >= MIN_DOCKED_APP_W
+        and wall_h <= available_h - 2 * GAP
+        and available_h >= min_app_h
+    ):
         origin = (
             float(app_w + 2 * GAP),
             float(top + max(GAP, (available_h - wall_h) // 2)),
@@ -360,16 +372,26 @@ def arrange_workspace(
             "right", app_w, available_h, preview_grid(wanted, origin, preview_size), top
         )
 
-    # 3. Overlay on the right edge; the workspace keeps its full size.
-    origin = (
-        float(max(SCREEN_MARGIN, client_w - wall_w - SCREEN_MARGIN)),
-        float(top + max(SCREEN_MARGIN, (available_h - wall_h) // 2)),
-    )
-    grid = preview_grid(wanted, origin, preview_size)
-    clamped = {
-        name: fit_preview_on_screen(position, preview_size, (client_w, client_h))
-        for name, position in grid.items()
-    }
+    # 3. Overlay on the right edge; the workspace keeps its full size. Move the
+    #    whole wall into view first so the 2x2 layout survives (clamping each
+    #    window independently collapsed the two rows onto each other), and fall
+    #    back to per-window clamping only when the wall is larger than the screen.
+    origin_x = max(SCREEN_MARGIN, client_w - wall_w - SCREEN_MARGIN)
+    origin_y = top + max(SCREEN_MARGIN, (available_h - wall_h) // 2)
+    grid = preview_grid(wanted, (origin_x, origin_y), preview_size)
+    if wall_w <= client_w - 2 * SCREEN_MARGIN and wall_h <= client_h - 2 * SCREEN_MARGIN:
+        clamped = {
+            name: (
+                float(min(max(0.0, position[0]), client_w - width)),
+                float(min(max(0.0, position[1]), client_h - height)),
+            )
+            for name, position in grid.items()
+        }
+    else:
+        clamped = {
+            name: fit_preview_on_screen(position, preview_size, (client_w, client_h))
+            for name, position in grid.items()
+        }
     return Arrangement("float", client_w, available_h, clamped, top)
 
 
@@ -417,10 +439,3 @@ def plan_viewport(
         height,
         arrange_workspace(width, height, names, preview_size, reserve_top),
     )
-
-
-def open_preview_names(
-    views: Dict[str, bool], order: Sequence[str] = PREVIEW_ORDER
-) -> List[str]:
-    """Open preview names in wall order (stable, so the grid never reshuffles)."""
-    return [name for name in order if views.get(name)]

@@ -49,6 +49,9 @@ class RlPolicy final : public PlannerPolicy {
   PlannerAction decide(const PlannerState& s) override;
   double reward(const PlannerState& s, const PlannerAction& a,
                 const PlannerState& sNext) override;
+  /// Re-seeds the epsilon-greedy RNG so consecutive plan() runs on identical
+  /// input produce identical station sequences.
+  void ResetEpisode() override { rng_.seed(h_.seed); }
 
   const nlohmann::json& trace() const noexcept { return trace_; }
   std::string traceJson() const { return trace_.dump(); }

@@ -699,7 +699,13 @@ def test_teach_pendant_sliders_and_ik_fields_are_legible():
     for index in range(len(ws.state.joint_angles)):
         assert ws.dpg.kwargs[f"kin_joint_{index}"]["format"] == ""
     # Six IK rows, each a full-width labelled field (three-per-row got
-    # squeezed to ~30 px and clipped every value).
+    # squeezed to ~30 px and clipped every value). The field shrinks below the
+    # design width on a narrow panel, but never below a readable minimum, and
+    # label + gap + field always fits inside the control column.
+    label_w, field_w = ws._row_widths()
+    geo = ws._geometry()
+    assert label_w + 6 + field_w <= int(geo.panel_w) - 56
+    assert field_w >= 120
     for tag in (
         "kin_ik_x",
         "kin_ik_y",
@@ -708,7 +714,7 @@ def test_teach_pendant_sliders_and_ik_fields_are_legible():
         "kin_ik_pitch",
         "kin_ik_yaw",
     ):
-        assert ws.dpg.kwargs[tag]["width"] == studio_gui._FIELD_W
+        assert ws.dpg.kwargs[tag]["width"] == field_w
 
 
 def test_disabled_controls_are_greyed_out_not_just_clickless():
@@ -759,3 +765,55 @@ def test_double_click_resets_the_camera_only_over_the_3d_view():
     ws._on_scene_double_click()
     ws.pump()
     assert calls == ["reset"]
+
+
+# ---------------------------------------------------------------------------
+# Overlap guards (second audit)
+# ---------------------------------------------------------------------------
+def test_a_short_wide_client_never_overlaps_the_strip_and_the_workspace():
+    """2560x1080 with four previews used to overlap by 27 px.
+
+    The strip branch took ``available_h - strip_h`` and handed it straight to
+    ``compute_geometry``, which raises its own height to the 596 px minimum --
+    so the main window grew past the strip and covered the status bar.
+    """
+    client_w, client_h = 2406, 1015
+    arrangement = studio_layout.arrange_workspace(
+        client_w, client_h, list(studio_layout.PREVIEW_ORDER), reserve_top=34
+    )
+    geometry = studio_layout.compute_geometry(arrangement.app_w, arrangement.app_h)
+
+    assert geometry.window_h <= arrangement.app_h
+    if arrangement.mode == "bottom":
+        strip_top = min(pos[1] for pos in arrangement.previews.values())
+        assert arrangement.app_top + geometry.window_h <= strip_top
+
+
+def test_a_wall_taller_than_the_client_falls_back_to_float():
+    """The right-hand wall used to run off the bottom of a short client."""
+    arrangement = studio_layout.arrange_workspace(
+        2220, 700, list(studio_layout.PREVIEW_ORDER)
+    )
+
+    assert arrangement.mode == "float"
+    for _name, (x, y) in arrangement.previews.items():
+        assert x >= 0.0
+        assert y >= 0.0
+
+
+def test_float_wall_keeps_its_rows_apart_when_it_fits_on_screen():
+    """Per-window clamping collapsed row 2 onto row 1 when the wall fit.
+
+    Clamping is only needed when the wall is larger than the screen; otherwise
+    the whole wall is shifted into view and the 2x2 layout survives.
+    """
+    arrangement = studio_layout.arrange_workspace(
+        1600, 1000, list(studio_layout.PREVIEW_ORDER)
+    )
+
+    assert arrangement.mode == "float"
+    sizes = studio_layout.PREVIEW_WINDOW
+    first_x, first_y = arrangement.previews[studio_layout.PREVIEW_ORDER[0]]
+    third_x, third_y = arrangement.previews[studio_layout.PREVIEW_ORDER[2]]
+    assert third_y - first_y == sizes[1] + studio_layout.GAP
+    assert third_x == first_x

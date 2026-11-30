@@ -28,7 +28,7 @@ __all__ = [
 
 def load_transitions(path: str | Path) -> List[Dict[str, Any]]:
     """Reads a transitions artefact; malformed records are rejected loudly."""
-    payload = json.loads(Path(path).read_text(encoding="utf-8"))
+    payload = json.loads(Path(path).read_text(encoding="utf-8-sig"))
     if not isinstance(payload, list):
         raise ValueError("transitions file must contain a JSON array")
     for record in payload:

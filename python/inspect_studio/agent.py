@@ -189,8 +189,8 @@ TOOL_SCHEMAS: Dict[str, Dict[str, Any]] = {
         "summary": "设置本轮规划的检测目标集合（三类输入统一归一化）。",
         "description": (
             "替换下一轮 run_plan 使用的检测目标。目标来源三选一：CAD 选面元数据"
-            "（cad_faces）、点云区域（point_cloud_regions）、参数化特征"
-            "（parametric_features）。调用只登记目标，不触发规划；目标归一化与"
+            "（cad_face）、点云区域（point_cloud_region）、参数化特征"
+            "（parametric_feature）。调用只登记目标，不触发规划；目标归一化与"
             "确定性采样由内核在 run_plan 时完成。"
         ),
         "side_effects": False,
@@ -204,7 +204,7 @@ TOOL_SCHEMAS: Dict[str, Dict[str, Any]] = {
                 "source_kind": {
                     "type": "string",
                     "description": "目标来源类型，决定 targets 的元素结构。",
-                    "enum": ["cad_faces", "point_cloud_regions", "parametric_features"],
+                    "enum": ["cad_face", "point_cloud_region", "parametric_feature"],
                 },
                 "targets": {
                     "type": "array",
@@ -234,12 +234,12 @@ TOOL_SCHEMAS: Dict[str, Dict[str, Any]] = {
                             },
                             "feature_ids": {
                                 "type": "array",
-                                "description": "source_kind=cad_faces 时生效：选面 ID 列表。",
+                                "description": "source_kind=cad_face 时生效：选面 ID 列表。",
                                 "items": {"type": "string"},
                             },
                             "positions_mm": {
                                 "type": "array",
-                                "description": "source_kind=point_cloud_regions 时生效：点坐标。",
+                                "description": "source_kind=point_cloud_region 时生效：点坐标。",
                                 "items": _VEC3_MM,
                             },
                             "normals": {

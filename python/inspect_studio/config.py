@@ -1044,7 +1044,10 @@ def _read_document(path: Path, root: str) -> Dict[str, Any]:
             field=root,
             violations=[{"field": root, "message": f"file not found: {path.name}"}],
         )
-    text = path.read_text(encoding="utf-8")
+    # utf-8-sig strips a BOM that Notepad/Excel add on save; without it
+    # json.loads fails with "line 1 column 1" and the operator has no way to
+    # tell the file is fine except for its encoding.
+    text = path.read_text(encoding="utf-8-sig")
     try:
         parsed = json.loads(text)
     except json.JSONDecodeError as exc:

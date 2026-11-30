@@ -724,7 +724,11 @@ std::vector<DoubleVec> Planner::ExternalAxisGrid() const {
                                          ? static_cast<std::size_t>(pointCount)
                                          : std::size_t{0};
     values.reserve(reserveCount);
-    for (std::size_t k = 0; k <= reserveCount; ++k) {
+    // `pointCount` is the exact number of grid points (floor + 1), so the loop
+    // bound is `<` -- the old `<=` relied on the in-body break to swallow one
+    // extra iteration, which would emit an out-of-range point the day that
+    // guard is relaxed.
+    for (std::size_t k = 0; k < reserveCount; ++k) {
       const double value =
           axis.limitMin + static_cast<double>(k) * step;
       // Floating-point guard, not a limit clamp: stop before emitting a point
@@ -779,7 +783,23 @@ std::vector<Planner::Station> Planner::BuildStationCandidates(
     // Cartesian product over the axis grids; axis 0 varies slowest so the
     // enumeration order is reproducible (no hash iteration anywhere).
     std::size_t combinations = 1;
-    for (const DoubleVec& values : grid) combinations *= values.size();
+    for (const DoubleVec& values : grid) {
+      const std::size_t size = values.size();
+      if (size != 0 &&
+          combinations > std::numeric_limits<std::size_t>::max() / size) {
+        // Wrapping silently enumerated only a prefix of the (pose, axis) space
+        // and dropped the rest without an `external_axis_infeasible` warning.
+        throw InspectError(
+            ErrorCode::kConfigInvalid,
+            "external axis grid produces more combinations than size_t can "
+            "enumerate; reduce grid points per axis",
+            nlohmann::json{
+                {"field", "planner.external_axis_grid_max_per_axis"},
+                {"axes", grid.size()},
+                {"max_per_axis", settings_.externalAxisGridMaxPerAxis}});
+      }
+      combinations *= size;
+    }
     std::vector<std::size_t> index(grid.size(), 0);
     int feasible = 0;
     for (std::size_t c = 0; c < combinations; ++c) {
@@ -852,8 +872,18 @@ Planner::SamplePlan Planner::PlanSamples(const ExtendedConfig& a,
     span = std::max(span, std::abs(b.q[index] - a.q[index]));
   }
   plan.jointSpanRad = span;
-  int steps = static_cast<int>(std::ceil(span / settings_.jointSampleStepRad));
-  int requested = steps;
+  // `requestedSteps` must keep the *true* request so the truncation diagnostic
+  // can say "you asked for 180000, the cap is 20000". Only a value the int
+  // cannot represent is clamped: `ceil(span / step)` with a tiny step is ~1e10
+  // and `static_cast<int>` of that is UB (x86-64 yields INT_MIN), which then
+  // collapsed the segment to a single sample -- the exact opposite of the cap.
+  const double jointSteps = std::ceil(span / settings_.jointSampleStepRad);
+  const double kMaxRepresentableSteps =
+      static_cast<double>(std::numeric_limits<int>::max());
+  int requested = jointSteps >= kMaxRepresentableSteps
+                      ? std::numeric_limits<int>::max()
+                      : static_cast<int>(jointSteps);
+  if (requested < 1) requested = 1;
   // Axis coordinates are normalised by their OWN step: a 90 deg table move at a
   // 15 deg step needs 6 extra samples, it is not squeezed into the joint count
   // (design 03 §6.3 item 3).
@@ -863,7 +893,10 @@ Planner::SamplePlan Planner::PlanSamples(const ExtendedConfig& a,
   for (std::size_t i = 0; i < count; ++i) {
     const double step = ExternalAxisStep(enabled[i]);
     const double delta = std::abs(b.axisValues[i] - a.axisValues[i]);
-    const int axisSteps = static_cast<int>(std::ceil(delta / step));
+    const double rawAxisSteps = std::ceil(delta / step);
+    const int axisSteps = rawAxisSteps >= kMaxRepresentableSteps
+                              ? std::numeric_limits<int>::max()
+                              : static_cast<int>(rawAxisSteps);
     if (axisSteps > requested) {
       requested = axisSteps;
       plan.axisIndex = static_cast<int>(i);
@@ -1309,7 +1342,12 @@ bool Planner::StraightLineCollisionFree(const VecXd& qA, const VecXd& qB,
     const Eigen::Index index = static_cast<Eigen::Index>(i);
     span = std::max(span, std::abs(qB[index] - qA[index]));
   }
-  int steps = static_cast<int>(std::ceil(span / settings_.jointSampleStepRad));
+  // Same double-domain clamp as PlanSamples: casting an out-of-range step
+  // count to int is UB and used to collapse the check to one sample.
+  const double rawSteps = std::ceil(span / settings_.jointSampleStepRad);
+  int steps = rawSteps >= static_cast<double>(kMaxSamplesPerSegment)
+                  ? kMaxSamplesPerSegment
+                  : static_cast<int>(rawSteps);
   steps = std::max(1, steps);
   // Same cap as the segment-level sampler, applied to the same formula. This
   // function is the RRT edge check and, through `ValidateJointPath`, the
@@ -2007,6 +2045,11 @@ Trajectory Planner::plan(const std::vector<DetectionTarget>& targets,
                          PlannerPolicy& policy) {
   // Reset attribution counters for this run only (design 03 §3 item 8).
   timing_ = PlanTiming{};
+  // A policy may hold sampling state (RlPolicy's epsilon-greedy RNG). Without
+  // this hook that state carried over between plan() calls, so the same input
+  // and the same policy produced a different station set the second time --
+  // breaking the "same input, same output" contract the golden gate relies on.
+  policy.ResetEpisode();
 
   // --- Preconditions ------------------------------------------------------
   if (!kinematicsSet_ || chain_.dof() == 0) {

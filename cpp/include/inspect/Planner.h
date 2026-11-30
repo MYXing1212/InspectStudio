@@ -241,6 +241,13 @@ class PlannerPolicy {
   virtual PlannerAction decide(const PlannerState& s) = 0;
   virtual double reward(const PlannerState& s, const PlannerAction& a,
                         const PlannerState& sNext) = 0;
+
+  /// Called once at the start of every plan() run.
+  ///
+  /// Stateless policies keep the empty default. A policy that samples (the RL
+  /// epsilon-greedy draw) must reset its RNG here, otherwise two plan() calls
+  /// on identical input disagree and the determinism contract is broken.
+  virtual void ResetEpisode() {}
 };
 
 /// P0 规则策略（design 03 §3）：decide 返回边际增益最大的候选，即 T03 贪心

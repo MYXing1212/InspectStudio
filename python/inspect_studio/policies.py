@@ -33,7 +33,22 @@ def make_policy(args: Any) -> Any:
             f"unknown planner policy {name!r}; expected rule or rl", field="--policy"
         )
     path = getattr(args, "policy_weights", None)
-    text = Path(path).read_text(encoding="utf-8") if path else "{}"
+    if path:
+        try:
+            text = Path(path).read_text(encoding="utf-8-sig")
+        except OSError as exc:
+            # A typo'd or unreadable path is a configuration problem, not an
+            # internal failure: it must land on CONFIG_INVALID / exit 2 rather
+            # than bubbling up to the catch-all INTERNAL handler.
+            raise ConfigError(
+                f"--policy-weights cannot be read: {exc.strerror or exc}",
+                field="--policy-weights",
+                violations=[
+                    {"field": "--policy-weights", "message": f"unreadable path: {path}"}
+                ],
+            ) from exc
+    else:
+        text = "{}"
     try:
         weights = json.loads(text)
     except json.JSONDecodeError as exc:

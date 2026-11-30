@@ -209,7 +209,11 @@ def merge_trajectories(segments: Sequence[Any], coverage: Any) -> Any:
     for position, item in enumerate(segments):
         trajectory = _trajectory(item)
         theta = list(item.get("theta", ())) if isinstance(item, Mapping) else []
-        for waypoint in trajectory.waypoints:
+        # ``def_readwrite`` builds a fresh list (and fresh Waypoint wrappers) on
+        # every attribute access, so ``waypoint is trajectory.waypoints[0]``
+        # was always False and the cross-segment hop distance silently never
+        # entered total_travel_mm. Compare the index instead.
+        for waypoint_index, waypoint in enumerate(trajectory.waypoints):
             copy = core.Waypoint()
             copy.q = list(waypoint.q)
             copy.sensor_pose = waypoint.sensor_pose
@@ -219,7 +223,7 @@ def merge_trajectories(segments: Sequence[Any], coverage: Any) -> Any:
             copy.coverage_gain = waypoint.coverage_gain
             copy.travel_from_prev_mm = waypoint.travel_from_prev_mm
             copy.external_axis_values = list(theta)
-            if position and waypoints and waypoint is trajectory.waypoints[0]:
+            if position and waypoints and waypoint_index == 0:
                 previous = waypoints[-1].sensor_pose.position
                 current = waypoint.sensor_pose.position
                 distance = float(

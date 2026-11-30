@@ -102,6 +102,8 @@ def test_home_and_teach_points_round_trip():
     assert ws.state.joint_angles == [0.0] * 6
     ws.dpg.set_value("kin_teach_combo", "P1 · 6, 11, 17°")
     ws._on_teach_recall()
+    # Reading the combo needs DPG, so the callback only queues; pump drains it.
+    ws._pump_commands()
     assert ws.state.joint_angles == [0.1, 0.2, 0.3, 0.4, 0.5, 0.6]
 
     ws._on_teach_clear()
@@ -125,6 +127,7 @@ def test_ik_button_solves_and_applies_a_reachable_target():
         ws.dpg.set_value(tag, math.degrees(value))
 
     ws._on_ik_solve()
+    ws._pump_commands()
     assert "收敛" in ws.state.ik_status
     assert ws._robot_kin.within_limits(ws.state.joint_angles)
     solved = ws._robot_kin.forward_kinematics(ws.state.joint_angles)
@@ -135,6 +138,7 @@ def test_ik_without_urdf_reports_a_clear_status():
     ws = _workspace()
     ws._robot_kin = None
     ws._on_ik_solve()
+    ws._pump_commands()
     assert "未加载 URDF" in ws.state.ik_status
     assert "未加载 URDF" in ws.dpg.values["kin_ik_status"]
 

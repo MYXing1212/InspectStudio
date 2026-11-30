@@ -271,7 +271,12 @@ VisibilityResult TrackerVisibilityChecker::isPoseVisible(
   // Two-stage count: (a) in-FOV + unoccluded per camera, (b) at least
   // requiredCameras cameras for the same physical marker (fixed stereo).
   std::vector<int> seenCount(markerCount, 0);
-  DoubleVec markerProbability(markerCount, 0.0);
+  // Product over cameras. 0.0 used to double as the "not initialised" sentinel,
+  // so a camera whose ray probability was exactly 0 (dropout clamped to 1)
+  // reset the joint probability to the *next* camera's value instead of
+  // driving the product to zero. Track initialisation separately.
+  DoubleVec markerProbability(markerCount, 1.0);
+  std::vector<char> probabilitySeen(markerCount, 0);
   bool anyGeometricVisibility = false;
   for (std::size_t c = 0; c < cameraCount; ++c) {
     const Isometry3d inverse = frames[c].worldTransform.inverse();
@@ -288,10 +293,12 @@ VisibilityResult TrackerVisibilityChecker::isPoseVisible(
       anyGeometricVisibility = true;
       ++seenCount[m];
       const double probability = rayProbabilities[index];
-      markerProbability[m] =
-          markerProbability[m] == 0.0
-              ? probability
-              : markerProbability[m] * probability;
+      if (probabilitySeen[m] == 0) {
+        markerProbability[m] = probability;
+        probabilitySeen[m] = 1;
+      } else {
+        markerProbability[m] *= probability;
+      }
     }
   }
 

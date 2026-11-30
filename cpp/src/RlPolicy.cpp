@@ -137,7 +137,13 @@ PlannerAction RlPolicy::decide(const PlannerState& s) {
   if (chosen == n) {
     double best = -std::numeric_limits<double>::infinity();
     for (std::size_t i = 0; i < n; ++i) {
-      if (!(s.candidateGains[i] > 0.0)) continue;  // Planner.cpp:389
+      // `remainingCandidateIndices` and `candidateGains` are independent
+      // readwrite bindings, so a Python-built PlannerState can be shorter than
+      // the index list. `reward()` already guards this; `decide()` did not and
+      // read past the vector.
+      const double gain =
+          i < s.candidateGains.size() ? s.candidateGains[i] : 0.0;
+      if (!(gain > 0.0)) continue;  // Planner.cpp:389
       const double score = Score(s, i);
       if (score > best + 1e-12) { best = score; chosen = i; }  // Planner.cpp:396
     }

@@ -184,6 +184,50 @@ def _carried_axis_error(field_path: str) -> ConfigError:
     )
 
 
+def _axis_limits(low: Any, high: Any, field_path: str) -> Tuple[float, float]:
+    """Validates one external axis range: numeric, finite, and ordered.
+
+    A NaN limit used to slip through ``float()`` (every comparison against NaN
+    is false), and an inverted range produced an empty grid that only surfaced
+    much later as "no coverage reports to merge" with no hint at the real
+    field. Both are rejected here, at the source.
+    """
+    values: List[float] = []
+    for name, raw in (("limit_min", low), ("limit_max", high)):
+        if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+            raise ConfigError(
+                f"{field_path}.{name} must be numeric",
+                field=f"{field_path}.{name}",
+                violations=[
+                    {"field": f"{field_path}.{name}", "message": "numeric value required"}
+                ],
+            )
+        value = float(raw)
+        if not math.isfinite(value):
+            raise ConfigError(
+                f"{field_path}.{name} must be finite",
+                field=f"{field_path}.{name}",
+                violations=[
+                    {"field": f"{field_path}.{name}", "message": "finite value required"}
+                ],
+            )
+        values.append(value)
+    if values[0] >= values[1]:
+        raise ConfigError(
+            f"{field_path}.limit_min must be smaller than limit_max "
+            f"(got {values[0]} >= {values[1]})",
+            field=field_path,
+            violations=[
+                {
+                    "field": field_path,
+                    "reason": "inverted_limits",
+                    "message": "limit_min must be < limit_max",
+                }
+            ],
+        )
+    return values[0], values[1]
+
+
 def _axis_pose(value: Any, field_path: str) -> core.Pose:
     """Parses a w-first rigid pose, failing with the original carried-axis error."""
     try:
@@ -266,12 +310,13 @@ def _external_axes(
                     {"field": field_path, "message": "numeric limits are required"}
                 ],
             )
+        limit_min, limit_max = _axis_limits(low, high, field_path)
 
         axis = core.ExternalAxisSpec()
         axis.id = axis_id
         axis.kind = kind
-        axis.limit_min = float(low)
-        axis.limit_max = float(high)
+        axis.limit_min = limit_min
+        axis.limit_max = limit_max
         axis.enabled = bool(item.get("enabled", False))
         axis.carried_object = bool(item.get("carried_object", False))
 
@@ -589,6 +634,66 @@ def _ball_cage_markers(config: LoadedConfig) -> Tuple[core.MarkerSet, Dict[str, 
     return markers, dataset, source
 
 
+def _quaternion_component(
+    rotation: Mapping[str, Any], key: str, default: float, field_path: str
+) -> float:
+    """Reads one wxyz component, treating an explicit ``0.0`` as a real value.
+
+    ``mapping.get(key, default) or default`` silently rewrites a legal zero
+    component into the identity default. A 180 degree rotation has ``qw == 0``
+    (the shipped ``cell.json`` tracker cameras are exactly that), so the
+    truthiness shortcut turned ``[0, 0, 1, 0]`` into the non-unit
+    ``[1, 0, 1, 0]`` and swung every tracker camera by 90 degrees. Absence must
+    be tested with ``is None``; anything else non-numeric fails loud.
+    """
+    value = rotation.get(key)
+    if value is None:
+        return float(default)
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ConfigError(
+            f"{field_path}.{key} must be numeric",
+            field=f"{field_path}.{key}",
+            violations=[
+                {"field": f"{field_path}.{key}", "message": "numeric value required"}
+            ],
+        )
+    component = float(value)
+    if not math.isfinite(component):
+        raise ConfigError(
+            f"{field_path}.{key} must be finite",
+            field=f"{field_path}.{key}",
+            violations=[
+                {"field": f"{field_path}.{key}", "message": "finite value required"}
+            ],
+        )
+    return component
+
+
+def _positive_fov(camera: Mapping[str, Any], field_path: str) -> float:
+    """Reads ``fov_deg`` without letting ``0`` fall through to the default."""
+    value = camera.get("fov_deg")
+    if value is None:
+        return 60.0
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ConfigError(
+            f"{field_path}.fov_deg must be numeric",
+            field=f"{field_path}.fov_deg",
+            violations=[
+                {"field": f"{field_path}.fov_deg", "message": "numeric value required"}
+            ],
+        )
+    fov = float(value)
+    if not math.isfinite(fov) or fov <= 0.0 or fov >= 180.0:
+        raise ConfigError(
+            f"{field_path}.fov_deg must be finite and inside (0, 180)",
+            field=f"{field_path}.fov_deg",
+            violations=[
+                {"field": f"{field_path}.fov_deg", "message": "0 < fov_deg < 180"}
+            ],
+        )
+    return fov
+
+
 def _tracker_cameras(config: LoadedConfig) -> Tuple[List[Dict[str, Any]], str]:
     """Returns the Tracker camera poses used for visualization.
 
@@ -623,6 +728,7 @@ def _tracker_cameras(config: LoadedConfig) -> Tuple[List[Dict[str, Any]], str]:
     for index, camera in enumerate(source_list if isinstance(source_list, list) else []):
         if not isinstance(camera, Mapping):
             continue
+        field_path = f"{source}[{index}]"
         extrinsic = camera.get("extrinsic", {}) or {}
         translation = extrinsic.get("translation_mm", {}) or {}
         rotation = extrinsic.get("rotation_quat", {}) or {}
@@ -632,17 +738,17 @@ def _tracker_cameras(config: LoadedConfig) -> Tuple[List[Dict[str, Any]], str]:
             float(translation.get("z", 0.0) or 0.0),
         ]
         quaternion = [
-            float(rotation.get("qw", 1.0) or 1.0),
-            float(rotation.get("qx", 0.0) or 0.0),
-            float(rotation.get("qy", 0.0) or 0.0),
-            float(rotation.get("qz", 0.0) or 0.0),
+            _quaternion_component(rotation, "qw", 1.0, field_path),
+            _quaternion_component(rotation, "qx", 0.0, field_path),
+            _quaternion_component(rotation, "qy", 0.0, field_path),
+            _quaternion_component(rotation, "qz", 0.0, field_path),
         ]
         cameras.append(
             {
                 "id": str(camera.get("id") or f"camera_{index}"),
                 "position_mm": position,
                 "quaternion_wxyz": quaternion,
-                "fov_deg": float(camera.get("fov_deg") or 60.0),
+                "fov_deg": _positive_fov(camera, field_path),
                 "attached_to_arm": bool(camera.get("attached_to_arm", False)),
             }
         )

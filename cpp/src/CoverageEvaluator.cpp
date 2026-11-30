@@ -36,6 +36,25 @@ std::vector<FlatSample> FlattenTargets(
   std::vector<FlatSample> samples;
   for (std::size_t t = 0; t < targets.size(); ++t) {
     const DetectionTarget& target = targets[t];
+    // The four sample arrays are documented to be parallel. A Python caller can
+    // set them independently through the bindings, so a short `normals` used to
+    // be read out of bounds here while the planner (which only reads `weights`)
+    // stayed fine. Check the lengths only: zero weights are legal and are
+    // handled downstream, so full `ValidateError()` would be too strict.
+    const std::size_t sampleCount = target.samples.size();
+    if (target.samples.normals.size() != sampleCount ||
+        target.samples.weights.size() != sampleCount ||
+        target.samples.ids.size() != sampleCount) {
+      throw InspectError(
+          ErrorCode::kConfigInvalid,
+          "detection target sample arrays must have identical lengths",
+          nlohmann::json{{"target_index", t},
+                         {"target_id", target.id},
+                         {"positions", sampleCount},
+                         {"normals", target.samples.normals.size()},
+                         {"weights", target.samples.weights.size()},
+                         {"ids", target.samples.ids.size()}});
+    }
     for (std::size_t p = 0; p < target.samples.size(); ++p) {
       FlatSample sample;
       sample.targetIndex = t;

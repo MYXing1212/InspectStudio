@@ -351,6 +351,15 @@ def apply_action(state: StudioState, action: Mapping[str, Any]) -> str:
             _clamp(previous[index], *pair) if index < len(previous) else 0.0
             for index, pair in enumerate(parsed)
         ]
+        # A different DOF invalidates every recorded teach point: replaying a
+        # 6-vector into a 7-axis model was accepted by teach_recall and then
+        # broke every later joint_vector action (length guard rejects it and the
+        # arm silently reverted to the payload frames).
+        stale = [point for point in state.teach_points if len(point) != len(parsed)]
+        if stale:
+            state.teach_points = [
+                point for point in state.teach_points if len(point) == len(parsed)
+            ]
         description = f"joint_limits:updated:{len(parsed)}"
     elif kind == "joint":
         index = int(action.get("index", -1))

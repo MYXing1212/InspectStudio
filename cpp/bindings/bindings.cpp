@@ -244,10 +244,42 @@ KinematicChain ChainFromParsedUrdfJson(const std::string& text) {
   return KinematicChain::FromParsedUrdf(ConfigLoader::ParseJson(text, "urdf"));
 }
 
+/// Rejects a 4x4 that is not a rigid transform before it becomes a Pose.
+///
+/// Eigen's matrix->quaternion conversion on a degenerate linear block (all
+/// zeros, a reflection, a scale) produces NaN or a non-rotation. A NaN pose
+/// compares false against every collision margin, so a "valid" call could
+/// report a collision-free trajectory that is physically meaningless.
+void RequireRigidTransform(const Eigen::Matrix4d& matrix) {
+  const auto reject = [](const char* message) {
+    throw InspectError(ErrorCode::kConfigInvalid, message,
+                       nlohmann::json{{"field", "transform"},
+                                      {"requirement", "rigid 4x4 isometry"}});
+  };
+  if (!matrix.allFinite()) reject("transform matrix must be finite");
+  const Eigen::Matrix3d linear = matrix.topLeftCorner<3, 3>();
+  const Eigen::Matrix3d gram = linear.transpose() * linear;
+  if (!gram.isApprox(Eigen::Matrix3d::Identity(), 1e-6)) {
+    reject("transform rotation block must be orthonormal (no scale/shear)");
+  }
+  if (linear.determinant() < 0.0) {
+    reject("transform rotation block must not be a reflection");
+  }
+  for (int column = 0; column < 3; ++column) {
+    if (std::abs(matrix(3, column)) > 1e-12) {
+      reject("transform bottom row must be [0, 0, 0, 1]");
+    }
+  }
+  if (std::abs(matrix(3, 3) - 1.0) > 1e-12) {
+    reject("transform bottom row must be [0, 0, 0, 1]");
+  }
+}
+
 /// Builds a Pose from a plain 4x4 numpy matrix. pybind11's Eigen caster does
 /// not expose Eigen::Isometry3d to Python by default, so the T03 verification
 /// surface provides this explicit bridge.
 Pose PoseFromMatrix4(const Eigen::Matrix4d& matrix) {
+  RequireRigidTransform(matrix);
   Isometry3d transform = Isometry3d::Identity();
   transform.matrix() = matrix;
   return Pose::FromIsometry(transform);

@@ -405,7 +405,13 @@ def test_tracker_n_min_flag_is_gone():
     result = run_cli("run", "--tracker-n-min", "99")
     assert result.returncode == EXIT_CONFIG
     assert "unrecognized arguments" in result.stderr
-    assert result.stdout.strip() == ""
+    # The module contract says a failed invocation writes exactly one structured
+    # error document to stdout; argparse used to exit(2) straight past that,
+    # leaving callers with an empty body. It is now routed through the envelope.
+    payload = parse(result)
+    assert payload["status"] == "error"
+    assert payload["code"] == "CONFIG_INVALID"
+    assert "unrecognized arguments" in payload["message"]
 
 
 def test_parameter_error_is_distinguishable_from_infeasibility():

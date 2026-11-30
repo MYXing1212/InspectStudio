@@ -1,6 +1,6 @@
 # InspectStudio — 结构光三维测量路径规划软件
 
-> 阶段状态：**T01–T15 / T17 已完成**（构建骨架、内核、评估、规划、CLI、成像、Ribbon 工作台、运动学、3D 场景、审查整改、能力补齐、工件侧转台 + CUDA kernel 实体、RL 策略 + 轨迹时间律、T15 崩溃修复与双击启动脚本、T17 界面/交互全面整改）。全量回归 **659 passed / 6 skipped**（6 skip 为 CPU-only 构建下的 CUDA 对拍）。
+> 阶段状态：**T01–T18 已完成**（构建骨架、内核、评估、规划、CLI、成像、Ribbon 工作台、运动学、3D 场景、审查整改、能力补齐、工件侧转台 + CUDA kernel 实体、RL 策略 + 轨迹时间律、T15 崩溃修复与双击启动脚本、T17 界面/交互全面整改、T18 三层健壮性审查整改）。全量回归 **692 passed / 6 skipped**（6 skip 为 CPU-only 构建下的 CUDA 对拍）。
 > 仓库策略：单仓 monorepo，需求/设计/代码/配置同仓（决策 D10）。
 > 技术路线：C++17 算法内核 + pybind11 绑定（`inspect_core`），Python 只做配置、CLI、Agent 契约与 Open3D 可视化（决策 D8）。
 > 需求细化：`docs/requirements/00` 为冻结基线（15 项决策），`docs/requirements/01` 为工业级验收矩阵与实现差距分析。
@@ -21,6 +21,7 @@
 | T12 | 三类检测目标命令行可达（`--target-spec`）、外部轴配置接线（`robot.json.external_axes` → 链 + Scene）、工业级需求细化矩阵 |
 | T13 | 工件侧转台/导轨（`T_world_object` 变换链 + 显式 opt-in + Python 分片编排，工件轴不进运动链、Planner 零改动）；自研 CUDA kernel 实体（元素级判定、sm_89、三 kernel CPU/CUDA 逐字节对拍 9/9 通过、`--verify-cuda consistent=true`） |
 | T15 / T17 | T15：旋转期 Filament 崩溃根治（renderer 零重建 + 帧回退）、Windows 双击启动 bat；T17：界面/交互全面整改——纯函数自适应布局（`sim/studio_layout.py`）、菜单栏顶带让位、3D 画布裁剪填充、四路预览三种排布、中文枚举标签、示教滑块/IK 字段可读性、禁用态可见化、场景树单一数据源、传感器预览隐藏自身外壳、双击复位视角 |
+| T18 | **三层（GUI / Python 后端 / C++ 内核）健壮性审查整改**：配置层拒绝 NaN/Inf 与"0 被当缺省"（四元数 `qw=0`、`fov_deg`、轴限位）、BOM 容错、`--set` 不再跨次累积、argparse 错误也走 JSON 信封、跨分片行程不再静默丢弃、`PlanSamples`/`StraightLineCollisionFree` 的 double→int UB 消除、外部轴组合数溢出与 `reserveCount` 越界、CUDA 空 `primary` 维度错配、Tracker 概率哨兵与 `Clamp(NaN)` 导致"全可见"、三角索引越界、位姿矩阵合法性前置校验；GUI 侧把 IK/示教回读移入 `pump()` 命令队列、回收被 X 关掉的预览窗、站姿态回放写回关节角、模式/参数中文化、参数行随面板宽度自适应、预览平移 1:1 跟手 |
 
 **分阶段项**：工件侧转台、CUDA kernel 已于 T13 实现并验证；RL 策略实体（D6）、轨迹动力学时间律（Q9）已于 T14 实现并验证，四项分阶段能力至此全部落地。全量回归 0 failed / golden 四件套不变。判定依据见 `docs/requirements/01-工业级需求细化与差距分析.md` §4；V-1/V-2 仍为内部工程风险项，留在 `docs/decisions/OPEN-DECISIONS.md`。
 
@@ -157,6 +158,8 @@ InspectStudio/
 ├── tests/test_t09_studio_kinematics_ui.py        # T09：关节滑块 / TCP 读数 / 示教点 / 演示运动（11 条）
 ├── tests/test_t10_studio_scene_upgrade.py        # T10：传感器道具 / 零件导入 / 黑帧恢复 / 常驻树（8 条）
 ├── tests/test_t17_studio_layout.py               # T17：自适应布局 / 组开关 / 禁用态 / 传感器预览隐藏外壳（63 条）
+├── tests/test_t18_robustness.py                  # T18：配置/CLI/编排层健壮性（NaN、fov=0、BOM、跨分片行程等，18 条）
+├── tests/test_t18_gui_regressions.py             # T18：GUI 命令队列 / 窗口回收 / 站姿态回写 / 参数行自适应（10 条）
 ├── third_party/                                 # 离线构建所需绿灯头文件（Eigen / nlohmann-json）
 ├── CMakeLists.txt                               # C++17 + pybind11 + USE_CUDA + EIGEN_MPL2_ONLY
 ├── pyproject.toml                               # PEP 517, scikit-build-core
@@ -227,6 +230,7 @@ python -m inspect_studio run --config configs/cell.json \
 - 四个可单独关闭/重开的预览子窗口：Tracker 左目、Tracker 右目、Scanner 相机、Scanner 视场点云。画面由 Open3D **按相机真实位姿离屏渲染**，再叠加确定性镜头噪声/暗角；Tracker 画面叠加标志点识别结果（编号、检测状态）与双目匹配 HUD（`L/R CAM DET n/N MATCH m`、匹配编号），未匹配目标以橙色区分。
 - 每个预览子窗口都有 **RGB / 灰度 / 深度 / 点云** 模式下拉框；深度图由 `sim/camera_sim.py` 对同一工件三角形/球笼标志点做 CPU 光栅化得到（本机 Vulkan 驱动的 Open3D 深度缓冲不可用），点云模式由该深度图按相机内参反投影生成，四种模式都逐像素确定。
 - `--views` 可指定启动时打开的预览窗口；`--urdf` 可指定启动时加载的模型；`--part` 可指定启动时导入的被测零件。无桌面的 CI 环境可用 `INSPECT_STUDIO_SNAPSHOT=out.png` 在启动时导出实际 3D 渲染帧用于验证。依赖 `dearpygui==2.3.1`（MIT，绿灯），仅用于 UI 容器；算法内核不依赖它。
+- **健壮性整改**（T18）：`INSPECT_STUDIO_SNAPSHOT` 现在会打印成功/失败原因到 stderr，便于无头环境判定问题是渲染还是窗口捕获；被标题栏 X 关掉的预览窗与帮助窗会在下一帧被回收（勾选状态、视图页签、`--views` 入参三处同步）；切换 URDF 站点时回放会把 `station_joint_angles` 写回关节滑块，不再"播放了但机械臂不动"；IK / 示教回读改走命令队列在 `pump()` 内执行，事件回调里不再查询 DPG 状态；参数行宽度按面板宽度重算，日志里的"参数未应用"提示不再丢失具体失败原因。
 
 **退出码（"参数错误"与"不可行"严格区分）**
 
@@ -286,7 +290,9 @@ python -c "import inspect_studio; print(inspect_studio.__version__)"
 - **CUDA kernel 实体**于 T13 实现：三枚举元素级 kernel（自研、sm_89、动态 cudart），CPU/CUDA 逐字节对拍 9/9 通过、`--verify-cuda consistent=true`；默认 CPU-only 构建（cuda=OFF）。
 - **RL 策略实体**与**轨迹速度/加速度时间律**于 T14 实现并验证（D6/Q9）：C++ `RlPolicy` 规则/RL 双策略可注入，identity baseline 与规则策略逐位等价；时间律为独立产物（梯形 + 退化三角形 + 七段 S 曲线），不进 Trajectory 13 键。新增 CLI 参数：`--policy {rule,rl}`、`--policy-weights`、`--record-transitions`、`--time-law {off,trapezoidal,scurve}`、`--time-law-assume`。轨迹上限为 `null` 时不猜数，仅显式 `--time-law-assume` 才读仿真假设；详见 `docs/design/08` 与 `docs/requirements/01` §4。
 - 配置中的待确认参数仍未回填（`null` / `"TODO_CONFIRM"`）：CLI 不做静默兜底，而是把它们逐条列在报告的 `config.unresolved_fields` 里；内核当前实际消费的是各配置文件中**显式标注**的 `simulation_assumptions` 仿真假设块，报告用 `value_sources` 记录每个回退值的来源。实机迁移前必须用标定结果回填正式字段。
+- **数值合法性前置校验**（T18）：`cell.json` / `sensors.json` / `target-spec` 里的四元数分量、`fov_deg`、外部轴限位、传感器幅面与工作距离任一为非有限值（`NaN`/`Inf`）或取值退化（`fov_deg=0`、`limit_min >= limit_max`、幅面 ≤ 0）时直接抛 `CONFIG_INVALID` 并给出行路径。此前 `value or default` 会把合法的 `0.0`（例如 `qw=0.0` 的四元数）当成缺省改写，NaN 又能绕过所有 `<= 0` 比较门，两者都会让错误配置"看起来加载成功"。JSON 文件按 `utf-8-sig` 读取，Windows 记事本写入的 BOM 不再导致解析失败。
 - 可视化在无 GPU/无显示器环境下走 Open3D 离屏渲染；若离屏渲染不可用，会降级为 PLY 导出并把原因写进 `visualization.reason`（不假装成功）。交互式窗口仅在显式 `--visualize` 且未加 `--headless` 时尝试。
+- **本机桌面截图限制**：GPU 合成窗口（DearPyGui + Open3D 离屏纹理）无法被 `PrintWindow` / `BitBlt` 正确捕获，抓到的往往是纯白画面。核对界面内容请用 `INSPECT_STUDIO_SNAPSHOT=out.png`（启动时导出真实 3D 画布，成功/失败都会打印到 stderr），布局几何由 `sim/studio_layout.py` 的纯函数单测覆盖。
 - `USE_CUDA=ON` 编译自研 CUDA kernel 实体（三枚举元素级判定）；CUDA 为 opt-in 加速后端，默认 CPU-only 构建完整正确，无 GPU/无 kernel 时 `--verify-cuda` 优雅跳过（不静默降级）。
 - 工件 STEP/IGES 三角化依赖 OCP/OCCT（黄灯），须遵守下方第三方许可声明。
 - 碰撞检测（T04-1）为自研 BVH + capsule-vs-triangle 近似，**不引入 hpp-fcl/OMPL**（D14）：`configs/robot.json` 的 `collision.link_radii_mm` 为 `TODO_CONFIRM` 待标定占位值；`querySwept` 的连通域检查是粗筛（两端点球扫掠为精确包络，连杆体中部依赖旋转矢高修正），长步长仍需规划器用 `precise` 档逐帧复验。

@@ -276,16 +276,34 @@ def _add_config_arguments(parser: argparse.ArgumentParser) -> None:
         "--set",
         dest="overrides",
         action="append",
-        default=[],
+        default=None,
         metavar="ROOT.PATH=VALUE",
         help="override one parameter, e.g. --set cell.scene.candidate_pose_count=8 "
         "(repeatable; ROOT is one of cell|robot|sensors|fidelity)",
     )
 
 
+class _UsageError(Exception):
+    """Bad command-line usage, reported as ``CONFIG_INVALID`` instead of exiting."""
+
+
+class _JsonArgumentParser(argparse.ArgumentParser):
+    """ArgumentParser that routes usage errors into the JSON error envelope.
+
+    Stock ``argparse`` prints usage to stderr and calls ``sys.exit(2)``, which
+    bypasses this module's contract that stdout carries exactly one structured
+    error document. Raising instead lets ``main`` emit ``CONFIG_INVALID``.
+    ``--help`` / ``--version`` still exit normally, since those go through
+    ``exit()`` on purpose.
+    """
+
+    def error(self, message: str) -> None:  # pragma: no cover - argparse hook
+        raise _UsageError(message)
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Builds the argument parser for all subcommands."""
-    parser = argparse.ArgumentParser(
+    parser = _JsonArgumentParser(
         prog="inspect-studio",
         description="InspectStudio offline planner: config -> scene -> visibility "
         "-> coverage -> planning -> collision -> export.",
@@ -456,7 +474,7 @@ def _resolve_paths(args: argparse.Namespace) -> Tuple[Path, Dict[str, Path]]:
     """
     default_dir = default_config_dir()
     cell_path = Path(args.config) if args.config else default_dir / "cell.json"
-    directory = cell_path.parent if cell_path.parent != Path("") else Path(".")
+    directory = cell_path.parent
     paths: Dict[str, Path] = {"cell": cell_path}
     overrides = {
         "robot": args.robot,
@@ -474,7 +492,7 @@ def _load(args: argparse.Namespace) -> LoadedConfig:
     return load_config(
         directory,
         paths=paths,
-        overrides=tuple(args.overrides),
+        overrides=tuple(args.overrides or ()),
         fidelity_level=args.fidelity,
     )
 
@@ -684,6 +702,7 @@ def _render_visualization(
     marker_visibility: Mapping[str, Any],
     png_path: Optional[Path],
     fidelity_level: str = "mid",
+    config: Optional[LoadedConfig] = None,
 ) -> Dict[str, Any]:
     """Produces the visualization block for the report.
 
@@ -732,7 +751,8 @@ def _render_visualization(
             _log(f"studio workspace unavailable: {type(exc).__name__}: {exc}")
             return {"status": "unavailable", "reason": str(exc)}
         payload = _studio_payload(
-            args, scenario, trajectory, coverage, marker_visibility, fidelity_level
+            args, config, scenario, trajectory, coverage, marker_visibility,
+            fidelity_level
         )
         result = studio_gui.run_studio(
             payload,
@@ -956,6 +976,21 @@ def _station_link_frames(scenario: Scenario, trajectory: Any) -> List[Any]:
     return frames
 
 
+def _station_joint_angles(trajectory: Any) -> List[List[float]]:
+    """One joint vector per measurement station, aligned with the station frames.
+
+    The ribbon needs the joints, not only the link frames: with a URDF loaded
+    the 3D arm and the tool cameras are posed from ``joint_angles``, so station
+    playback that only moved ``station_index`` changed the status text and
+    nothing else.
+    """
+    return [
+        [float(value) for value in waypoint.q]
+        for waypoint in trajectory.waypoints
+        if getattr(waypoint, "is_measurement", True)
+    ]
+
+
 def _replan_payload(args: argparse.Namespace, level: str) -> Optional[Dict[str, Any]]:
     """Replans at ``level`` and returns a viewer payload, or ``None`` on failure.
 
@@ -967,7 +1002,7 @@ def _replan_payload(args: argparse.Namespace, level: str) -> Optional[Dict[str, 
     config = load_config(
         directory,
         paths=paths,
-        overrides=tuple(args.overrides),
+        overrides=tuple(args.overrides or ()),
         fidelity_level=level,
     )
     planned = _plan_core(args, config)
@@ -981,6 +1016,7 @@ def _replan_payload(args: argparse.Namespace, level: str) -> Optional[Dict[str, 
         "marker_visibility": planned["marker_visibility"],
         "link_frames": scenario.link_frames(first),
         "station_link_frames": _station_link_frames(scenario, trajectory),
+        "station_joint_angles": _station_joint_angles(trajectory),
         # CoverageReport has no fidelity field; the tier is named explicitly so
         # the viewer never falls back to a hard-coded default after a switch.
         "fidelity_level": config.fidelity_level,
@@ -999,6 +1035,7 @@ def _load_studio() -> Any:
 
 def _studio_payload(
     args: argparse.Namespace,
+    config: LoadedConfig,
     scenario: Any,
     trajectory: Any,
     coverage: Any,
@@ -1006,6 +1043,20 @@ def _studio_payload(
     fidelity_level: str,
 ) -> Dict[str, Any]:
     first = trajectory.waypoints[0].q if trajectory.waypoints else None
+    profile_payload = build_fidelity_profile(config, fidelity_level)[1]
+    sensor = getattr(args, "sensor", None) or "area_structured_light"
+    # The ribbon edits these four values and sends them back on replan. Without
+    # seeding the panel from the values the first plan actually ran with, the
+    # widgets showed invented defaults (1.00 / 5.0 / 4) and the first F5 wrote
+    # them into the planner, silently replacing `--target-coverage 0.85` and the
+    # configured safety margin.
+    parameters = {
+        "target_coverage": float(getattr(args, "target_coverage", 1.0)),
+        "safety_margin_mm": float(config.safety_margin_mm()),
+        "tracker_n_min": int(profile_payload.get("tracker_n_min") or 4),
+        "occlusion": bool(profile_payload.get("occlusion_enabled", True)),
+        "sensor": str(sensor),
+    }
     return {
         "scene_dataset": scenario.dataset,
         "coverage_payload": json.loads(coverage.to_json()),
@@ -1013,9 +1064,32 @@ def _studio_payload(
         "marker_visibility": dict(marker_visibility),
         "link_frames": scenario.link_frames(first),
         "station_link_frames": _station_link_frames(scenario, trajectory),
+        "station_joint_angles": _station_joint_angles(trajectory),
         "fidelity_level": fidelity_level,
-        "sensor": getattr(args, "sensor", None) or "area_structured_light",
+        "sensor": sensor,
+        "parameters": parameters,
     }
+
+
+def _default_fidelity_level(args: argparse.Namespace) -> str:
+    """Reads ``fidelity.default_level`` instead of assuming ``mid``.
+
+    A ribbon replan that carries no explicit tier must land on the same tier a
+    plain ``run`` would, otherwise a configuration whose default is ``high``
+    silently drops to ``mid`` after the first GUI replan.
+    """
+    try:
+        directory, paths = _resolve_paths(args)
+        return load_config(
+            directory,
+            paths=paths,
+            overrides=tuple(args.overrides or ()),
+            fidelity_level=None,
+        ).fidelity_level
+    except (CliError, ConfigError, OSError, ValueError, KeyError):
+        # The replan itself re-loads and reports the real failure; this is only
+        # a tier-name lookup, so a broken file must not fail twice.
+        return "mid"
 
 
 def _studio_replan(
@@ -1023,7 +1097,11 @@ def _studio_replan(
     params: Mapping[str, Any],
 ) -> Optional[Dict[str, Any]]:
     """Replans from ribbon parameters, rejecting the request on any error."""
-    level = str(params.get("fidelity") or getattr(args, "fidelity", None) or "mid")
+    level = str(
+        params.get("fidelity")
+        or getattr(args, "fidelity", None)
+        or _default_fidelity_level(args)
+    )
     studio_args = argparse.Namespace(**vars(args))
     studio_args.target_coverage = float(params.get("target_coverage", args.target_coverage))
     sensor = params.get("sensor")
@@ -1031,7 +1109,7 @@ def _studio_replan(
         studio_args.sensor = str(sensor)
     safety = float(params.get("safety_margin_mm", 5.0))
     n_min = int(params.get("tracker_n_min", 4))
-    base_overrides = [str(value) for value in getattr(args, "overrides", [])]
+    base_overrides = [str(value) for value in (getattr(args, "overrides", None) or [])]
     safety_override = f"robot.collision.safety_margin_mm={safety}"
     tracker_override = f"fidelity.levels.{level}.tracker_n_min={n_min}"
     studio_args.overrides = base_overrides + [safety_override, tracker_override]
@@ -1110,7 +1188,7 @@ def _command_run(args: argparse.Namespace) -> int:
 
     visualization = _render_visualization(
         args, scenario, trajectory, coverage, marker_visibility, png_path,
-        fidelity_level=config.fidelity_level,
+        fidelity_level=config.fidelity_level, config=config,
     )
 
     outcome = PlanningOutcome(
@@ -1207,7 +1285,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         The process exit code (see the module docstring).
     """
     parser = build_parser()
-    args = parser.parse_args(list(argv) if argv is not None else None)
+    try:
+        args = parser.parse_args(list(argv) if argv is not None else None)
+    except _UsageError as exc:
+        _log(f"invalid arguments: {exc}")
+        return _emit_error(
+            "CONFIG_INVALID",
+            f"invalid arguments: {exc}",
+            {"stage": "cli.parse_args"},
+        )
 
     try:
         if args.command == "run":

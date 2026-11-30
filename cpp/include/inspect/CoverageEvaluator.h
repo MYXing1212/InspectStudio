@@ -109,11 +109,27 @@ struct CoverageReport {
 /// semantics are identical in coverage and in visibility filtering.
 namespace detail {
 
+/// True when all three indices address real vertices.
+///
+/// `Mesh::Validate()` exists but nothing calls it on the ray paths, so a
+/// Python-built `Scene` with one vertex and `triangles = {{0, 1, 2}}` used to
+/// read past the array inside every ray query. These loops are hot, so the
+/// guard is a per-triangle compare rather than an up-front full scan.
+inline bool TriangleInRange(const std::array<int, 3>& triangle,
+                            std::size_t vertexCount) noexcept {
+  return triangle[0] >= 0 && triangle[1] >= 0 && triangle[2] >= 0 &&
+         static_cast<std::size_t>(triangle[0]) < vertexCount &&
+         static_cast<std::size_t>(triangle[1]) < vertexCount &&
+         static_cast<std::size_t>(triangle[2]) < vertexCount;
+}
+
 /// Möller-Trumbore ray/triangle intersection, bounded by `maxT`.
 inline bool RayHitsMesh(const Vec3& origin, const Vec3& direction, double maxT,
                         const Mesh& mesh) {
   if (mesh.IsEmpty()) return false;
+  const std::size_t vertexCount = mesh.vertices.size();
   for (const std::array<int, 3>& triangle : mesh.triangles) {
+    if (!TriangleInRange(triangle, vertexCount)) continue;
     const Vec3& a = mesh.vertices[triangle[0]];
     const Vec3& b = mesh.vertices[triangle[1]];
     const Vec3& c = mesh.vertices[triangle[2]];
@@ -146,8 +162,10 @@ inline bool RayHitSurface(const Vec3& origin, const Vec3& direction,
   double bestT = maxT;
   Vec3 bestPoint = Vec3::Zero();
   Vec3 bestNormal = Vec3::Zero();
+  const std::size_t vertexCount = mesh.vertices.size();
   const bool hasNormals = mesh.normals.size() == mesh.vertices.size();
   for (const std::array<int, 3>& triangle : mesh.triangles) {
+    if (!TriangleInRange(triangle, vertexCount)) continue;
     const Vec3& a = mesh.vertices[triangle[0]];
     const Vec3& b = mesh.vertices[triangle[1]];
     const Vec3& c = mesh.vertices[triangle[2]];

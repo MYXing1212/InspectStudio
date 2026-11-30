@@ -126,12 +126,21 @@ Result CudaBackend::run(ComputeKernel kernel, const KernelParams& params) {
   const double threshold = params.thresholds.empty()
                                ? std::numeric_limits<double>::infinity()
                                : params.thresholds.front();
+  // The CPU path treats `primary` as optional and pads missing entries with 0,
+  // while the CUDA bridge derives its launch size from `primary.size()`. With
+  // an empty (but legal) `primary` and non-empty `points` the two backends
+  // returned different array lengths and the parity probe failed. Pad here so
+  // both sides iterate over the same number of query points.
+  const DoubleVec primary =
+      params.primary.size() == params.points.size()
+          ? params.primary
+          : DoubleVec(params.points.size(), 0.0);
   Result result;
   result.backendName = name();
   result.ok = true;
   result.message = std::string("cuda kernel '") +
                    ComputeKernelToString(kernel) + "' completed";
-  RunInspectElementwise(kernel, params.primary, threshold, &result.flags,
+  RunInspectElementwise(kernel, primary, threshold, &result.flags,
                         &result.values);
   result.detailsJson = MakeKernelDetails(kernel, params.points.size(),
                                          params.seed, threshold);

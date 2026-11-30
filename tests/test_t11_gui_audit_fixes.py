@@ -256,7 +256,7 @@ def test_add_material_matte_uses_rough_non_metallic_shading():
     shader_by_name = {name: shader for name, _g, _c, shader in props}
     assert shader_by_name["scanner_body"] == "defaultLit"
     for name, geometry, _colour, shader in props:
-        ws._add_material(name, geometry, (0.5, 0.5, 0.5), shader,
+        ws._add_material(name, geometry, shader,
                          matte=(shader == "defaultLit"))
     body = ws.scene.items["scanner_body"]
     assert float(body.base_roughness) == pytest.approx(0.95, abs=0.02)
@@ -270,13 +270,13 @@ def test_add_material_default_unlit_sets_point_size_for_point_clouds():
     ws, o3d = _scene_workspace()
     cloud = o3d.geometry.PointCloud()
     cloud.points = o3d.utility.Vector3dVector(np.array([[0.0, 0.0, 0.0]]))
-    ws._add_material("__points__", cloud, (0.5, 0.5, 0.5), "defaultUnlit")
+    ws._add_material("__points__", cloud, "defaultUnlit")
     material = ws.scene.items["__points__"]
     assert float(material.point_size) == pytest.approx(
         float(visualizer.POINT_SIZE_PX), abs=1e-6
     ), "defaultUnlit point clouds must carry the project point size"
     # A lit mesh must NOT receive the project point size (it is a mesh shader).
-    ws._add_material("__mesh__", cloud, (0.5, 0.5, 0.5), "defaultLit", matte=True)
+    ws._add_material("__mesh__", cloud, "defaultLit", matte=True)
     assert float(ws.scene.items["__mesh__"].point_size) != pytest.approx(
         float(visualizer.POINT_SIZE_PX), abs=1e-6
     ), "only unlit point clouds should get the enlarged point size"

@@ -56,6 +56,8 @@ _TAB_TAGS = {
     "运动学": "tab_kinematics",
     "诊断": "tab_diagnostic",
 }
+#: Reverse map used by the once-per-frame tab poll in pump().
+_TAB_LABELS = {tag: label for label, tag in _TAB_TAGS.items()}
 _CENTER = np.array([250.0, -150.0, 350.0])
 #: Extensions accepted by the workpiece import dialog.
 _PART_EXTENSIONS = (".stl", ".obj", ".ply", ".step", ".stp", ".iges", ".igs")
@@ -80,6 +82,14 @@ _FIDELITY_LABELS: Dict[str, str] = {"low": "低", "mid": "中", "high": "高"}
 _SENSOR_LABELS: Dict[str, str] = {
     "area_structured_light": "面结构光",
     "multi_line_structured_light": "多线结构光",
+}
+#: Preview render modes. Shown in Chinese beside the fidelity/sensor combos; the
+#: state still stores the wire value so the payload and tests stay unchanged.
+_VIEW_MODE_LABELS: Dict[str, str] = {
+    "rgb": "彩色",
+    "gray": "灰度",
+    "depth": "深度",
+    "pointcloud": "点云",
 }
 #: Shown in the teach-point dropdown while the list is empty.
 _NO_TEACH_POINTS = "（尚无示教点）"
@@ -324,13 +334,30 @@ class _StudioWorkspace:
         # Keyboard shortcuts are queued here and dispatched from pump(): a key
         # handler must not open dialogs or re-plan on DPG's callback thread.
         self._pending_keys: List[str] = []
+        # Deferred widget-reading commands. A DPG callback must not query other
+        # widgets: the queue is drained inside pump() on the render thread.
+        self._pending_commands: List[str] = []
         self._help_open = False
         self._status_hint = "就绪"
 
         stations = len(self.payload.get("station_link_frames") or [])
+        # Seed the editable parameters from what the first plan actually ran with.
+        # Hard-coded defaults here (1.0 / 5.0 / 4) made the panel disagree with
+        # the payload: the operator saw "目标覆盖率 1.00 ... 已同步" after running
+        # with `--target-coverage 0.85`, and the first F5 sent 1.0 back to the
+        # planner, silently replacing the real threshold.
+        initial = dict(self.payload.get("parameters") or {})
         self.state = studio_state.StudioState(
             fidelity=str(self.payload.get("fidelity_level") or "mid"),
-            sensor=str(self.payload.get("sensor") or studio_state.SENSOR_TYPES[0]),
+            sensor=str(
+                initial.get("sensor")
+                or self.payload.get("sensor")
+                or studio_state.SENSOR_TYPES[0]
+            ),
+            target_coverage=float(initial.get("target_coverage", 1.0)),
+            safety_margin_mm=float(initial.get("safety_margin_mm", 5.0)),
+            tracker_n_min=int(initial.get("tracker_n_min", 4)),
+            occlusion=bool(initial.get("occlusion", True)),
             station_count=stations,
             station_index=0 if stations else -1,
             urdf_path=urdf_path,
@@ -360,6 +387,11 @@ class _StudioWorkspace:
                 self.view_windows[name] = True
                 self.dpg.configure_item(f"win_{name}", show=True)
                 self.dpg.set_value(f"chk_{name}", True)
+                # The menu checkbox is a second entry point to the same state.
+                # Leaving it unchecked made the first click look like a no-op
+                # (it only re-enabled what `--views` had already enabled).
+                if self._has_item(f"menu_view_{name}"):
+                    self.dpg.set_value(f"menu_view_{name}", True)
         if urdf_path:
             self._load_urdf(urdf_path)
 
@@ -808,9 +840,95 @@ class _StudioWorkspace:
             elif action == "play":
                 self._toggle_playback()
 
+    def _pump_active_tab(self) -> None:
+        """Keeps ``state.active_tab`` in step with the visible tab.
+
+        Tab items are created without a callback (the fake-DPG harness builds
+        them positionally), so the ribbon polls the tab bar once per frame in
+        pump(). Without this, ``to_dict()`` and the diagnostics panel reported
+        "规划" no matter which tab the operator was looking at.
+        """
+        get_value = getattr(self.dpg, "get_value", None)
+        if get_value is None:
+            return
+        try:
+            tag = get_value("studio_tabs")
+        except (TypeError, ValueError):
+            return
+        label = _TAB_LABELS.get(str(tag))
+        if label is not None and self.state.active_tab != label:
+            self.state.active_tab = label
+
+    def _pump_window_state(self) -> None:
+        """Reconciles state with windows closed via the title bar X.
+
+        The previews and the help window can be closed by the operator without
+        going through the ribbon. Nothing told the workspace, so it kept
+        reserving screen space for a hidden preview, ``_preview_at`` kept
+        swallowing scene drags in that rectangle, and F1 needed two presses
+        (the first one just cleared the stale "open" flag).
+        """
+        is_visible = getattr(self.dpg, "is_item_visible", None)
+        if is_visible is None:
+            return
+        try:
+            if getattr(self, "_help_open", False) and not is_visible("help_window"):
+                self._help_open = False
+        except (TypeError, ValueError):
+            pass
+        for name in list(getattr(self, "view_windows", {})):
+            if not self.view_windows.get(name):
+                continue
+            try:
+                visible = bool(is_visible(f"win_{name}"))
+            except (TypeError, ValueError):
+                continue
+            if visible:
+                continue
+            self.view_windows[name] = False
+            self.state.views[name] = False
+            self._layout_dirty = True
+            for tag in (f"chk_{name}", f"menu_view_{name}"):
+                if self._has_item(tag):
+                    self.dpg.set_value(tag, False)
+
+    def _pump_commands(self) -> None:
+        """Drains commands that need a DPG read into the render thread.
+
+        The IK target fields and the teach-point combo can only be read through
+        DPG. Doing that inside the button callback breaks the callback/pump
+        split: DPG may flush a queued callback during viewport teardown on a
+        thread we never adopted, and the native query then aborts the process.
+        """
+        pending = getattr(self, "_pending_commands", None)
+        if not pending:
+            return
+        commands = list(pending)
+        del pending[:]
+        for command in commands:
+            if command == "ik":
+                self._run_ik_solve()
+            elif command == "teach_recall":
+                self._run_teach_recall()
+
     # ------------------------------------------------------------------
     # Form helpers
     # ------------------------------------------------------------------
+    def _row_widths(self) -> Tuple[int, int]:
+        """Label/field widths that fit the control column.
+
+        The panel is ~354 px of usable width on a 1440 screen while the fixed
+        row was 176 + 6 + 220 = 418 px: the right end of every slider and the
+        spin buttons of every numeric input were clipped, on every resolution
+        below 2560 at 150% scaling. Descend from the design widths instead of
+        overflowing, and never go below a readable minimum.
+        """
+        geo = self._geometry()
+        available = max(240, int(geo.panel_w) - 56)  # scroll padding + spacing
+        label = min(_LABEL_W, int(available * 0.42))
+        field = max(120, min(_FIELD_W, available - label - 14))
+        return label, field
+
     def _form_row(self, label: str, adder: Callable[[int], Any]) -> Any:
         """One labelled control row: fixed-width label, then the widget.
 
@@ -820,12 +938,13 @@ class _StudioWorkspace:
         text column plus a fixed-width widget.
         """
         dpg = self.dpg
+        label_w, field_w = self._row_widths()
         with dpg.group(horizontal=True):
-            dpg.add_text(label, wrap=_LABEL_W)
+            dpg.add_text(label, wrap=label_w)
             spacer = getattr(dpg, "add_spacer", None)
             if spacer is not None:
                 spacer(width=6)
-            return adder(_FIELD_W)
+            return adder(field_w)
 
     def _build_planning_tab(self) -> None:
         dpg = self.dpg
@@ -1276,8 +1395,13 @@ class _StudioWorkspace:
             ):
                 with dpg.group(horizontal=True):
                     dpg.add_combo(
-                        items=list(camera_sim.VIEW_MODES),
-                        default_value=self.state.view_modes[name],
+                        items=[
+                            _display_label(_VIEW_MODE_LABELS, mode)
+                            for mode in camera_sim.VIEW_MODES
+                        ],
+                        default_value=_display_label(
+                            _VIEW_MODE_LABELS, self.state.view_modes[name]
+                        ),
                         width=104,
                         tag=f"mode_{name}",
                         callback=lambda _s, v, view: self._on_view_mode(view, v),
@@ -1300,7 +1424,7 @@ class _StudioWorkspace:
                         width=64,
                     )
                 dpg.add_image(f"tex_{name}", width=image_w, height=image_h)
-                dpg.add_text("模式：RGB", tag=f"hud_{name}", wrap=inner_w)
+                dpg.add_text("模式：彩色", tag=f"hud_{name}", wrap=inner_w)
             dpg.set_item_pos(
                 f"win_{name}", list(origins.get(name, tuple(_PREVIEW_POSITIONS[name])))
             )
@@ -1380,20 +1504,6 @@ class _StudioWorkspace:
         if 0 <= index < len(frames):
             return list(frames[index])
         return list(source.get("link_frames") or [])
-
-    def _set_camera(
-        self,
-        yaw: Optional[float] = None,
-        pitch: Optional[float] = None,
-        distance: Optional[float] = None,
-    ) -> None:
-        if yaw is not None:
-            self._yaw = float(yaw)
-        if pitch is not None:
-            self._pitch = max(-_PITCH_LIMIT, min(_PITCH_LIMIT, float(pitch)))
-        if distance is not None:
-            self._distance = max(600.0, min(3200.0, float(distance)))
-        self._scene_dirty = True
 
     def _on_reset_view(self) -> None:
         self._preset("iso")
@@ -1531,6 +1641,17 @@ class _StudioWorkspace:
             self._preview_transform = transforms
         return transforms.setdefault(name, {"zoom": 1.0, "pan_x": 0.0, "pan_y": 0.0})
 
+    def _preview_screen_scale(self) -> float:
+        """Preview-image pixels per screen pixel.
+
+        ``_render_camera_frame`` always produces a ``_PREVIEW_W``-wide image and
+        the window shows it inside ``window_w - 28`` px, so pan deltas measured
+        in screen space need this factor to translate 1:1.
+        """
+        window_w, _window_h = self._preview_size()
+        inner = max(1.0, float(window_w) - 28.0)
+        return float(_PREVIEW_W) / inner
+
     def _zoom_preview(self, name: str, delta: float) -> None:
         state = self._preview_state(name)
         factor = 1.1 if delta > 0 else 1.0 / 1.1
@@ -1545,10 +1666,14 @@ class _StudioWorkspace:
 
     def _pan_preview(self, name: str, dx: float, dy: float) -> None:
         state = self._preview_state(name)
+        # The image is rendered at _PREVIEW_W and shown inside a narrower
+        # window, so a raw screen delta moved the content by only ~0.74x of the
+        # cursor travel (the drag felt like it lagged the mouse).
+        scale = self._preview_screen_scale()
         pan_x, pan_y = preview_transform.clamp_preview_pan(
             state["zoom"],
-            float(state["pan_x"]) + dx,
-            float(state["pan_y"]) + dy,
+            float(state["pan_x"]) + dx * scale,
+            float(state["pan_y"]) + dy * scale,
             _PREVIEW_W,
             _PREVIEW_H,
         )
@@ -1564,13 +1689,20 @@ class _StudioWorkspace:
         self,
         name: str,
         geometry: Any,
-        colour: Sequence[float],
         shader: str = "defaultLit",
         *,
         highlight: bool = False,
         line_width: float = 3.0,
         matte: bool = False,
     ) -> None:
+        """Adds one geometry with the shading rules this scene relies on.
+
+        There is deliberately no colour argument: every solid mesh here is
+        painted with vertex colours by its builder (the planner's own renderer
+        relies on them), and a material base colour on top would double-multiply
+        and wash dark props out to white. Callers used to pass one anyway, which
+        suggested a control that did not exist.
+        """
         material = self.rendering.MaterialRecord()
         material.shader = shader
         # Every solid mesh in this scene is painted with vertex colours (the
@@ -1680,7 +1812,6 @@ class _StudioWorkspace:
             self._add_material(
                 name,
                 geometry,
-                (0.8, 0.8, 0.8),
                 shader or "defaultLit",
                 highlight=bool(highlight and group == highlight and shader == "defaultLit"),
                 # Matte: a glossy 0.8 grey box blows out to white under the key
@@ -1689,26 +1820,24 @@ class _StudioWorkspace:
                 matte=(shader or "defaultLit") == "defaultLit",
             )
         if self._urdf is not None and self.state.layers.get("arm", True):
-            for name, geometry, colour in urdf_visual.build_link_meshes(self.o3d, self._urdf, frames):
+            for name, geometry, _colour in urdf_visual.build_link_meshes(self.o3d, self._urdf, frames):
                 self._add_material(
-                    name, geometry, colour, highlight=(highlight == "arm")
+                    name, geometry, highlight=(highlight == "arm")
                 )
         if self._imported_mesh is not None and self.state.layers.get("workpiece", True):
             self._add_material(
                 "__imported_part__",
                 self._imported_mesh,
-                (0.82, 0.84, 0.88),
                 highlight=(highlight == "workpiece"),
                 matte=True,
             )
         # Fixed Tracker bodies at the recorded camera poses.
         cameras = list((source.get("scene_dataset") or {}).get("cameras") or [])
         if cameras and self.state.layers.get("tracker", True):
-            for name, geometry, colour in scene_props.build_tracker_props(self.o3d, cameras):
+            for name, geometry, _colour in scene_props.build_tracker_props(self.o3d, cameras):
                 self._add_material(
                     name,
                     geometry,
-                    colour,
                     highlight=(highlight == "tracker"),
                     # The stand columns are glossy tubes: lit specularly they
                     # read as two white bars running off the top of the view.
@@ -1719,13 +1848,12 @@ class _StudioWorkspace:
             focus = self._scene_focus()
             dataset = source.get("scene_dataset") or {}
             cage_kwargs = scene_props.cage_kwargs_from_dataset(dataset)
-            for name, geometry, colour, shader in scene_props.build_scanner_prop(
+            for name, geometry, _colour, shader in scene_props.build_scanner_prop(
                 self.o3d, frames[-1], focus=focus, **cage_kwargs
             ):
                 self._add_material(
                     name,
                     geometry,
-                    colour,
                     shader,
                     highlight=(highlight == "scanner" and shader == "defaultLit"),
                     line_width=2.0,
@@ -1740,7 +1868,7 @@ class _StudioWorkspace:
         self.scene.show_ground_plane(False, self.rendering.Scene.GroundPlane.XY)
         if self.state.layers.get("grid", True):
             self._add_material(
-                "__grid__", _grid_lineset(self.o3d), (0.17, 0.20, 0.26),
+                "__grid__", _grid_lineset(self.o3d),
                 "unlitLine", line_width=1.0,
             )
         self._scene_signature_cache = signature
@@ -1979,9 +2107,14 @@ class _StudioWorkspace:
                 f" | 匹配 {len(self.detections.get('matched') or [])}"
             )
         zoom_text = f" | 缩放 {zoom:.1f}x" if zoomed else ""
-        self.dpg.set_value(f"hud_{name}", f"模式 {mode.upper()}{detail}{zoom_text}")
+        self.dpg.set_value(
+            f"hud_{name}",
+            f"模式 {_display_label(_VIEW_MODE_LABELS, mode)}{detail}{zoom_text}",
+        )
 
     def _on_view_mode(self, name: str, mode: str) -> None:
+        # The combo holds the Chinese label; the state stores the wire value.
+        mode = _wire_value(_VIEW_MODE_LABELS, mode)
         description = studio_state.apply_action(
             self.state, {"kind": "view_mode", "name": name, "value": mode}
         )
@@ -2247,9 +2380,13 @@ class _StudioWorkspace:
                 )
 
     def _apply(self, action: Mapping[str, Any]) -> None:
-        description = studio_state.apply_action(self.state, action)
-        self._last_action_description = description
+        studio_state.apply_action(self.state, action)
         kind = action.get("kind")
+        if kind == "station":
+            # With a URDF loaded the arm is posed from joint_angles, not from the
+            # station link frames, so a station change has to write the station's
+            # joints back or the 3D arm simply does not move.
+            self._sync_station_pose()
         kinematics_kinds = (
             "joint_limits", "joint", "joint_vector", "joint_home",
             "teach_save", "teach_recall", "teach_clear", "ik",
@@ -2327,6 +2464,28 @@ class _StudioWorkspace:
         self._status_hint = "回放中" if self._playing else "回放已暂停"
         self._refresh_labels()
 
+    def _sync_station_pose(self) -> None:
+        """Writes the current station's joint vector into the teaching model.
+
+        No-op without a URDF: the arm skeleton then follows
+        ``station_link_frames`` directly. With a URDF the two representations
+        must agree, otherwise the sliders, the 3D arm and the tool previews all
+        keep showing the manual pose while the status bar claims station N.
+        """
+        kin = getattr(self, "_robot_kin", None)
+        if kin is None:
+            return
+        stations = self.payload.get("station_joint_angles") or []
+        index = self.state.station_index
+        if not (0 <= index < len(stations)):
+            return
+        joints = [float(value) for value in stations[index]]
+        if len(joints) != kin.dof:
+            return
+        self.state.joint_angles = joints
+        self._sync_kinematics(sync_sliders=True)
+        self._scene_dirty = True
+
     def _playback_step(self) -> None:
         """Advance one station during playback without touching the 3D GPU scene.
 
@@ -2339,7 +2498,7 @@ class _StudioWorkspace:
         The 3D scene is refreshed only on explicit user actions (parameter
         change, replan, camera drag); playback repaints the CPU previews only.
         """
-        studio_state.apply_action(self.state, {"kind": "station", "value": 1})
+        self._apply({"kind": "station", "value": 1})
         if getattr(self, "_robot_kin", None) is None:
             # A-06: without a URDF teaching model, the 3D arm skeleton is the
             # fallback and follows the station frame. Mark it dirty so the
@@ -2361,6 +2520,9 @@ class _StudioWorkspace:
         # renders happen here in the main loop, never in a DPG event callback
         # that might be flushed during teardown.
         self._pump_keys()
+        self._pump_commands()
+        self._pump_active_tab()
+        self._pump_window_state()
         self._pump_layout()
         self._pump_drag()
         self._pump_wheel()
@@ -2397,15 +2559,25 @@ class _StudioWorkspace:
             self._status_hint = "无规划回调（只读视图）"
             self._refresh_labels()
             return
+        failure = ""
         try:
             replacement = self.on_replan(self.state.to_dict())
         except Exception as exc:  # replan failures must not close the viewer
             replacement = None
-            self.state.last_action = f"replan:rejected:{type(exc).__name__}"
+            failure = f"{type(exc).__name__}: {exc}"
+            self.state.last_action = f"replan:rejected:{failure}"
         if replacement is None:
-            studio_state.apply_action(self.state, {"kind": "confirm"})
-            self.state.last_action = "replan:rejected（保留当前场景）"
-            self._status_hint = "重新规划被拒绝：保留当前场景"
+            if not failure:
+                failure = "回调返回空结果"
+                self.state.last_action = "replan:rejected:empty"
+            # Do NOT confirm. Confirming clears ``dirty_parameters`` and makes the
+            # status bar say "已同步", but nothing was applied -- the scene is
+            # still the previous plan. Keeping the dirty flag is the honest state
+            # and keeps the replan button meaningful.
+            self._status_hint = (
+                f"重新规划被拒绝：{failure}"
+                "（参数未应用，当前场景仍是上一次结果）"
+            )
             self._refresh_labels()
             return
         new_level = replacement.get("fidelity_level")
@@ -2651,11 +2823,15 @@ class _StudioWorkspace:
         self._apply({"kind": "teach_save"})
 
     def _on_teach_recall(self) -> None:
-        dpg = self.dpg
+        """Queues the recall. Reading the combo needs DPG, which belongs in pump."""
         if not list(getattr(self.state, "teach_points", [])):
             return  # nothing recorded: the button is greyed out for this reason
+        self._queue_command("teach_recall")
+
+    def _run_teach_recall(self) -> None:
+        """Applies the combo's teach point. Only called from pump()."""
         index = 0
-        get_value = getattr(dpg, "get_value", None)
+        get_value = getattr(self.dpg, "get_value", None)
         if get_value is not None:
             try:
                 label = get_value("kin_teach_combo")
@@ -2669,6 +2845,21 @@ class _StudioWorkspace:
         self._apply({"kind": "teach_clear"})
 
     def _on_ik_solve(self) -> None:
+        """Queues the solve; the six target fields are read from pump()."""
+        self._queue_command("ik")
+
+    def _queue_command(self, command: str) -> None:
+        """Appends to the deferred-command queue, creating it when absent.
+
+        ``getattr`` keeps partially initialised workspaces (unit tests build one
+        without running ``__init__``) working instead of raising AttributeError.
+        """
+        pending = getattr(self, "_pending_commands", None)
+        if pending is None:
+            pending = self._pending_commands = []
+        pending.append(command)
+
+    def _run_ik_solve(self) -> None:
         dpg = self.dpg
         kin = getattr(self, "_robot_kin", None)
         if kin is None:
@@ -2813,8 +3004,12 @@ def run_studio(
                 from PIL import Image
 
                 Image.fromarray(workspace.render_scene()).save(snapshot)
-            except Exception:
-                pass
+                print(f"[studio] snapshot written: {snapshot}", file=sys.stderr)
+            except Exception as exc:  # pragma: no cover - depends on driver
+                print(
+                    f"[studio] snapshot failed: {type(exc).__name__}: {exc}",
+                    file=sys.stderr,
+                )
         # Drive the GUI with our own render loop instead of start_dearpygui().
         # Playback advances in workspace.pump() using a wall-clock interval, so
         # no set_frame_callback is ever queued. DPG 2.x flushes queued frame

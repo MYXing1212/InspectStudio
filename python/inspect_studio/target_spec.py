@@ -44,6 +44,7 @@ into a silently empty target.
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Sequence
 
@@ -98,6 +99,12 @@ def _vec3(value: Any, field: str) -> List[float]:
                 violations=[{"field": field, "message": "numeric components required"}],
             )
         out.append(float(component))
+    if not all(math.isfinite(value) for value in out):
+        raise ConfigError(
+            f"{field} contains a non-finite component",
+            field=field,
+            violations=[{"field": field, "message": "finite components required"}],
+        )
     return out
 
 
@@ -119,6 +126,15 @@ def _number(value: Any, field: str, *, positive: bool = False) -> float:
             violations=[{"field": field, "message": "numeric value required"}],
         )
     number = float(value)
+    # ``nan <= 0`` is False, so a NaN used to pass the positivity gate and
+    # reach Tolerance/sample construction, where it poisoned every later
+    # coverage comparison. Reject non-finite values explicitly.
+    if not math.isfinite(number):
+        raise ConfigError(
+            f"{field} must be finite",
+            field=field,
+            violations=[{"field": field, "message": "finite value required"}],
+        )
     if positive and number <= 0.0:
         raise ConfigError(
             f"{field} must be positive",
@@ -178,7 +194,7 @@ def load_target_spec(path: str | Path) -> Dict[str, Any]:
             violations=[{"field": "target_spec.path", "message": "file not found"}],
         )
     try:
-        document = json.loads(spec_path.read_text(encoding="utf-8"))
+        document = json.loads(spec_path.read_text(encoding="utf-8-sig"))
     except (ValueError, OSError) as exc:
         raise ConfigError(
             f"cannot parse target spec {spec_path}: {exc}",

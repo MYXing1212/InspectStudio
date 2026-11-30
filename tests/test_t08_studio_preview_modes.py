@@ -52,15 +52,15 @@ def test_mode_combo_repaints_texture_and_hud():
     ws = _workspace()
     ws._paint_preview("tracker_left")
     rgb_texture = ws.dpg.values["tex_tracker_left"].copy()
-    assert ws.dpg.values["hud_tracker_left"] == "模式 RGB | 检测 1 | 匹配 0"
+    assert ws.dpg.values["hud_tracker_left"] == "模式 彩色 | 检测 1 | 匹配 0"
 
     ws._on_view_mode("tracker_left", "depth")
     assert ws.state.view_modes["tracker_left"] == "depth"
-    assert ws.dpg.values["hud_tracker_left"] == "模式 DEPTH | 检测 1 | 匹配 0"
+    assert ws.dpg.values["hud_tracker_left"] == "模式 深度 | 检测 1 | 匹配 0"
     assert not np.array_equal(ws.dpg.values["tex_tracker_left"], rgb_texture)
 
     ws._on_view_mode("tracker_left", "pointcloud")
-    assert ws.dpg.values["hud_tracker_left"] == "模式 POINTCLOUD | 检测 1 | 匹配 0"
+    assert ws.dpg.values["hud_tracker_left"] == "模式 点云 | 检测 1 | 匹配 0"
 
 
 def test_detection_overlay_can_be_switched_off_without_changing_frame():
@@ -70,7 +70,7 @@ def test_detection_overlay_can_be_switched_off_without_changing_frame():
     with_overlay = ws.dpg.values["tex_tracker_left"].copy()
     ws.state.show_detections = False
     ws._paint_preview("tracker_left")
-    assert ws.dpg.values["hud_tracker_left"] == "模式 RGB | 检测 1 | 匹配 0"
+    assert ws.dpg.values["hud_tracker_left"] == "模式 彩色 | 检测 1 | 匹配 0"
     assert not np.array_equal(ws.dpg.values["tex_tracker_left"], with_overlay)
 
 

@@ -688,7 +688,12 @@ Vec3 SampleGaussianOffset(const Mat3& covarianceMm2, const std::string& tag,
   const double scale = std::max({1.0, std::abs(c00), std::abs(c11),
                                  std::abs(c22)});
   const double tolerance = 1e-15 * scale;
+  // Off-diagonal terms need the finite check too: every comparison against NaN
+  // is false, so a NaN correlation used to slip past both the "diagonal only"
+  // guard below and the residual guards, and produced NaN samples that were
+  // then averaged into the diagnostics.
   if (!std::isfinite(c00) || !std::isfinite(c11) || !std::isfinite(c22) ||
+      !std::isfinite(c01) || !std::isfinite(c02) || !std::isfinite(c12) ||
       c00 < -tolerance || c11 < -tolerance || c22 < -tolerance) {
     return Vec3::Zero();
   }

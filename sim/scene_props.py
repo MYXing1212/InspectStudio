@@ -96,7 +96,20 @@ def _place(
 
 
 def _tint(geometry: Any, colour: Sequence[float]) -> Any:
-    """Paints vertex colours so Filament cannot fall back to plain white."""
+    """Paints vertex colours so Filament cannot fall back to plain white.
+
+    Open3D's ``create_box`` / ``create_cylinder`` / ``create_sphere`` return
+    meshes **without** normals. Filament's lit shader then logs "using a shader
+    with lighting but geometry has no normals" on every single frame (hundreds
+    of warnings per second) and shades the prop flat. Every primitive in this
+    module funnels through here, so computing the normals once at the choke
+    point fixes all props; ``LineSet`` has no ``compute_vertex_normals`` and is
+    skipped by the ``getattr`` guard.
+    """
+    compute = getattr(geometry, "compute_vertex_normals", None)
+    has_normals = getattr(geometry, "has_vertex_normals", None)
+    if callable(compute) and callable(has_normals) and not has_normals():
+        compute()
     try:
         geometry.paint_uniform_color([float(value) for value in colour[:3]])
     except (AttributeError, TypeError):  # LineSet keeps its segment colours

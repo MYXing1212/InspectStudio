@@ -214,8 +214,12 @@ def test_drag_pans_preview_and_never_orbits_from_slider_area():
     ws._on_scene_drag(None, None, None)
     ws.dpg.mouse = (1825.0, 112.0)
     ws._pump_drag()
-    assert ws._preview_transform["tracker_left"]["pan_x"] == pytest.approx(25.0)
-    assert ws._preview_transform["tracker_left"]["pan_y"] == pytest.approx(12.0)
+    # Screen deltas are converted to preview-image pixels, so the content moves
+    # exactly as far as the cursor: the raw 220 px control width used to make a
+    # 25 px drag move the image only ~18 px (0.74x, felt like lag).
+    scale = ws._preview_screen_scale()
+    assert ws._preview_transform["tracker_left"]["pan_x"] == pytest.approx(25.0 * scale)
+    assert ws._preview_transform["tracker_left"]["pan_y"] == pytest.approx(12.0 * scale)
     assert ws._yaw == -0.85 and ws._pitch == 0.42
 
     # A drag in the teach-pendant region must not change yaw/pitch at all.
@@ -239,7 +243,7 @@ def test_paint_preview_applies_transform_and_reports_zoom():
     ws.frames["tracker_left"] = camera_sim.ViewFrame(rgb)
     ws._paint_preview("tracker_left")
     original = ws.dpg.values["tex_tracker_left"].copy()
-    assert ws.dpg.values["hud_tracker_left"] == "模式 RGB"
+    assert ws.dpg.values["hud_tracker_left"] == "模式 彩色"
 
     ws._preview_transform["tracker_left"] = {"zoom": 2.0, "pan_x": 0.0, "pan_y": 0.0}
     ws._paint_preview("tracker_left")
@@ -249,4 +253,4 @@ def test_paint_preview_applies_transform_and_reports_zoom():
     ws._reset_preview("tracker_left")
     ws._paint_preview("tracker_left")
     assert np.array_equal(ws.dpg.values["tex_tracker_left"], original)
-    assert ws.dpg.values["hud_tracker_left"] == "模式 RGB"
+    assert ws.dpg.values["hud_tracker_left"] == "模式 彩色"
