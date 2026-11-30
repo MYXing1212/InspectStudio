@@ -29,9 +29,12 @@ __all__ = [
     "COLOR_SCANNER_FOV",
     "COLOR_CAGE_FRAME",
     "COLOR_CAGE_MARKER",
+    "COLOR_TRAJECTORY",
+    "COLOR_TRAJECTORY_IDLE",
     "build_tracker_props",
     "build_scanner_prop",
     "build_turntable_prop",
+    "build_trajectory_prop",
     "ball_cage_lattice",
     "cage_kwargs_from_dataset",
     "cage_marker_world_positions",
@@ -57,6 +60,10 @@ COLOR_CAGE_FRAME: Tuple[float, float, float] = (0.19, 0.21, 0.26)
 #: Rendering an isolated bead with this input produces ~(227, 180, 38), which
 #: restores the intended amber hue after tone mapping.
 COLOR_CAGE_MARKER: Tuple[float, float, float] = (0.80, 0.35, 0.00)
+#: Hand-built trajectory: cyan against the planner's amber path, so "what I
+#: taught" and "what the planner produced" never read as the same polyline.
+COLOR_TRAJECTORY: Tuple[float, float, float] = (0.00, 0.62, 0.90)
+COLOR_TRAJECTORY_IDLE: Tuple[float, float, float] = (0.00, 0.32, 0.48)
 
 #: Visual defaults. They are deliberately independent of the planner's
 #: visibility model: this cage is a *visual* aid attached to the tool frame.
@@ -786,6 +793,60 @@ def build_scanner_prop(
         (name, _tint(geometry, colour), colour, shader)
         for name, geometry, colour, shader in props
     ]
+
+
+def build_trajectory_prop(
+    o3d: Any,
+    book: Any,
+    *,
+    point_radius_mm: float = 8.0,
+) -> List[Tuple[str, Any, str]]:
+    """Draws the operator's hand-built trajectory groups.
+
+    ``book`` is duck-typed (``groups`` / ``active_group``) so this module stays
+    free of a ``sim.trajectory_model`` import: the props only need positions.
+
+    Every group is drawn, not just the active one.  Showing only the active
+    group made switching groups look like the other groups had been deleted;
+    the inactive ones are simply drawn in a dimmer cyan.  Each group is its own
+    pair of objects (``path_group_<i>_points`` / ``path_group_<i>_line``) so the
+    scene cache can rebuild them all at once when ``TrajectoryBook.revision``
+    changes -- and only then.
+
+    Points are unlit spheres: a lit 8 mm sphere under the studio key light
+    washes out to a pale grey blob, while the amber marker beads right next to
+    it read as amber.  Lines are ``unlitLine`` for the same reason.
+    """
+    groups = list(getattr(book, "groups", []) or [])
+    active = int(getattr(book, "active_group", 0))
+    props: List[Tuple[str, Any, str]] = []
+    for index, group in enumerate(groups):
+        colour = COLOR_TRAJECTORY if index == active else COLOR_TRAJECTORY_IDLE
+        points = [
+            np.asarray(point.position_mm(), dtype=float).reshape(3)
+            for point in list(getattr(group, "points", []) or [])
+        ]
+        if not points:
+            continue
+        spheres: Any = None
+        for centre in points:
+            sphere = o3d.geometry.TriangleMesh.create_sphere(
+                radius=float(point_radius_mm), resolution=10
+            )
+            sphere.translate(centre)
+            spheres = sphere if spheres is None else spheres + sphere
+        props.append(
+            (f"path_group_{index}_points", _tint(spheres, colour), "defaultUnlit")
+        )
+        if len(points) >= 2:
+            line = o3d.geometry.LineSet()
+            line.points = o3d.utility.Vector3dVector([list(row) for row in points])
+            line.lines = o3d.utility.Vector2iVector(
+                [[step, step + 1] for step in range(len(points) - 1)]
+            )
+            line.paint_uniform_color(list(colour))
+            props.append((f"path_group_{index}_line", line, "unlitLine"))
+    return props
 
 
 def cage_kwargs_from_dataset(dataset: Mapping[str, Any] | None) -> Dict[str, Any]:

@@ -37,6 +37,8 @@ from sim import (  # noqa: E402
     sensor_views,
     studio_layout,
     studio_state,
+    tool_gizmo,
+    trajectory_model,
     urdf_visual,
     visualizer,
 )
@@ -49,6 +51,10 @@ __all__ = ["run_studio", "studio_available"]
 #: reads as a blurry viewport. The texture upload cost stays manageable
 #: (5.2 M floats per repaint) because the scene only repaints on user actions.
 _SCENE_W, _SCENE_H = 1440, 900
+#: Vertical field of view handed to ``Renderer.setup_camera``. The gizmo's
+#: pinhole model reads the same constant, so a handle can never be drawn at a
+#: different scale than the geometry behind it.
+_SCENE_FOV_DEG = 50.0
 _PREVIEW_W, _PREVIEW_H = 640, 400
 #: Minimum wall-clock spacing between two coverage evaluations while the arm
 #: moves. One evaluation is ~10 ms for a 5 k-vertex part; with the in-place
@@ -111,6 +117,9 @@ _VIEW_MODE_LABELS: Dict[str, str] = {
 }
 #: Shown in the teach-point dropdown while the list is empty.
 _NO_TEACH_POINTS = "（尚无示教点）"
+#: Same idea for the trajectory-point list, and the labels of the gizmo modes.
+_NO_TRAJ_POINTS = "（尚无轨迹点）"
+_GIZMO_MODE_LABELS: Dict[str, str] = {"平移": "translate", "旋转": "rotate"}
 #: Kernel rejection codes -> what the operator reads in the diagnostics tab.
 #: The codes come from ``SensorModel::isMeasurable``; unknown ones fall back to
 #: the raw string so a new kernel reason never disappears from the panel.
@@ -200,6 +209,41 @@ def _scene_region_contains(x: float, y: float) -> bool:
     """Fallback test for the 3D interaction area."""
     left, top, right, bottom = _SCENE_REGION
     return left <= x <= right and top <= y <= bottom
+
+
+def _pixel_from_rect(
+    point: Tuple[float, float],
+    origin: Tuple[float, float],
+    size: Tuple[float, float],
+    uv: Sequence[float],
+    texture: Tuple[int, int],
+) -> Optional[Tuple[float, float]]:
+    """Viewport point -> render-buffer pixel, or ``None`` outside the image.
+
+    The 3D canvas is a DPG image of the 1440x900 render, drawn *cover-fit*: the
+    layout picks a uv sub-rectangle that crops the surplus axis instead of
+    stretching (see :func:`sim.studio_layout.fit_uv`).  So the mapping is the
+    widget-relative fraction pushed through that same uv window -- using the
+    widget size alone would put the gizmo's hit zones off by the crop margin
+    whenever the panel is not exactly 16:10.
+
+    Pure maths, no DPG: the caller supplies the widget rectangle from
+    ``get_item_rect_min`` / ``get_item_rect_size``, which is also why this can
+    be tested headlessly.
+    """
+    width, height = float(size[0]), float(size[1])
+    if width <= 1.0 or height <= 1.0:
+        return None
+    u = (float(point[0]) - float(origin[0])) / width
+    v = (float(point[1]) - float(origin[1])) / height
+    if not (0.0 <= u <= 1.0 and 0.0 <= v <= 1.0):
+        return None
+    left, top, right, bottom = (float(value) for value in uv)
+    return (
+        (left + u * (right - left)) * float(texture[0]),
+        (top + v * (bottom - top)) * float(texture[1]),
+    )
+
 
 #: Ordered CJK font fallback chain.  DearPyGui's default font has no Chinese
 #: glyphs; without an explicit font the whole ribbon renders as tofu boxes.
@@ -365,6 +409,14 @@ class _StudioWorkspace:
         self.frames: Dict[str, camera_sim.ViewFrame] = {}
         self.detections: Dict[str, Any] = {}
         self._drag_pos: Optional[Tuple[float, float]] = None
+        # --- tool-frame gizmo --------------------------------------------------
+        # One drag owns the manipulator for its whole lifetime: the grab frame,
+        # the axis and the pixel where the grab started. Storing the *start*
+        # pixel (not the previous one) is what makes the drag absolute -- a
+        # dropped frame can never accumulate into a drift.
+        self._gizmo_drag: Optional[Dict[str, Any]] = None
+        self._traj_player: Optional[trajectory_model.TrajectoryPlayer] = None
+        self._traj_last_tick = 0.0
         # Per-preview view transform lives in the workspace, never in
         # StudioState, so the CLI/JSON payload stays byte-for-byte unchanged.
         self._preview_transform: Dict[str, Dict[str, float]] = {
@@ -572,7 +624,7 @@ class _StudioWorkspace:
             )
             dpg.add_mouse_release_handler(
                 button=dpg.mvMouseButton_Left,
-                callback=lambda _s, _d, _u: setattr(self, "_drag_pos", None),
+                callback=lambda _s, _d, _u: self._on_mouse_release(),
             )
             dpg.add_mouse_wheel_handler(callback=self._on_scene_wheel)
             # Double-click resets the camera, but only inside the 3D area: the
@@ -818,6 +870,27 @@ class _StudioWorkspace:
                 pos=[0, int(arrangement.app_top)],
             )
         self._docked = arrangement.docked
+        if os.environ.get("INSPECT_STUDIO_SCENE_DEBUG", "").strip():
+            # Where DearPyGui thinks the 3D image lives, in the same coordinate
+            # space the mouse reports. The gizmo hit test depends on it: if this
+            # is parent-relative instead of viewport-absolute, every grab lands
+            # offset by the panel origin and the manipulator looks dead.
+            rect = ""
+            get_min = getattr(self.dpg, "get_item_rect_min", None)
+            get_size = getattr(self.dpg, "get_item_rect_size", None)
+            if get_min is not None and get_size is not None:
+                try:
+                    origin = get_min("scene_image")
+                    size = get_size("scene_image")
+                    rect = (
+                        f" rect=({origin[0]:.0f},{origin[1]:.0f})"
+                        f"+{size[0]:.0f}x{size[1]:.0f}"
+                        f" centre=({origin[0] + size[0] / 2:.0f},"
+                        f"{origin[1] + size[1] / 2:.0f})"
+                    )
+                except Exception as exc:  # pragma: no cover - DPG build dependent
+                    rect = f" rect=unavailable:{type(exc).__name__}"
+            print(f"[layout] canvas{rect}", file=sys.stderr)
         if os.environ.get("INSPECT_STUDIO_LAYOUT_TRACE", "").strip():
             print(
                 f"[layout] client={self._viewport_client()} mode={arrangement.mode} "
@@ -1389,6 +1462,8 @@ class _StudioWorkspace:
                 dpg.add_button(label="演示运动", tag="btn_kin_demo", callback=self._toggle_kin_demo, width=112)
                 dpg.add_text("关节按正弦轨迹循环", tag="kin_demo_hint")
             dpg.add_separator()
+            self._build_gizmo_rows()
+            dpg.add_separator()
             dpg.add_text("外部轴 · 工件转台")
             turntable_w = max(170, min(420, self._geometry().panel_w - 200))
             with dpg.group(horizontal=True):
@@ -1481,6 +1556,232 @@ class _StudioWorkspace:
                 )
             dpg.add_button(label="IK 求解并应用", callback=self._on_ik_solve, width=220)
             dpg.add_text("提示：先加载 URDF，再拖动关节滑块观察 3D 实时联动。", wrap=self._wrap())
+
+    def _build_gizmo_rows(self) -> None:
+        """Tool-frame gizmo plus the hand-built trajectory editor.
+
+        Lives on the kinematics tab because that is where the operator already
+        thinks about "how the wrist is posed": the gizmo is the Cartesian way
+        to say the same thing, and a trajectory point is a captured pose.  The
+        point list is a dropdown (not a table) so it fits the 470 px panel; it
+        is also the insertion anchor, which is why selecting a row does *not*
+        move the arm by itself.
+        """
+        dpg = self.dpg
+        dpg.add_text("工具 Gizmo · 拖动 3D Scanner 测量坐标系")
+        with dpg.group(horizontal=True):
+            dpg.add_checkbox(
+                label="显示 Gizmo",
+                tag="kin_gizmo_enabled",
+                default_value=bool(getattr(self.state, "gizmo_enabled", True)),
+                callback=lambda _s, v: self._apply(
+                    {"kind": "gizmo_toggle", "value": bool(v)}
+                ),
+            )
+            dpg.add_combo(
+                tag="kin_gizmo_mode",
+                items=list(_GIZMO_MODE_LABELS),
+                width=118,
+                callback=self._on_gizmo_mode,
+            )
+        dpg.add_text(
+            "拖动箭头平移 / 拖动圆环旋转 · 自动 IK 反算关节角",
+            tag="kin_gizmo_hint",
+            wrap=self._wrap(),
+        )
+        dpg.add_text("轨迹：—", tag="kin_traj_status", wrap=self._wrap())
+        with dpg.group(horizontal=True):
+            dpg.add_combo(
+                tag="kin_traj_group", items=["轨迹组 1"], width=160,
+                callback=self._on_traj_group_select,
+            )
+            dpg.add_button(label="新建组", width=80, callback=self._on_traj_group_new)
+            dpg.add_button(label="删除组", width=80, callback=self._on_traj_group_remove)
+        with dpg.group(horizontal=True):
+            dpg.add_button(
+                label="添加轨迹点", tag="btn_traj_add",
+                width=124, callback=self._on_traj_add,
+            )
+            dpg.add_button(
+                label="插入轨迹点", tag="btn_traj_insert",
+                width=124, callback=self._on_traj_insert,
+            )
+        dpg.add_combo(
+            tag="kin_traj_points", items=[_NO_TRAJ_POINTS], width=252,
+            callback=self._on_traj_point_select,
+        )
+        with dpg.group(horizontal=True):
+            dpg.add_button(label="回该点", width=80, callback=self._on_traj_recall)
+            dpg.add_button(label="删除点", width=80, callback=self._on_traj_remove)
+            dpg.add_button(label="清空本组", width=96, callback=self._on_traj_clear)
+        with dpg.group(horizontal=True):
+            dpg.add_button(
+                label="回放轨迹", tag="btn_traj_play",
+                width=124, callback=self._on_traj_play,
+            )
+            dpg.add_text("—", tag="kin_traj_play_hint")
+
+    # -- gizmo / trajectory callbacks -----------------------------------
+    def _on_gizmo_mode(self, _sender: Any, value: Any) -> None:
+        mode = _GIZMO_MODE_LABELS.get(str(value), "")
+        if mode:
+            self._apply({"kind": "gizmo_mode", "value": mode})
+
+    def _traj_tool_pose(self) -> List[float]:
+        """Tool (sensor) frame as 16 row-major floats for a trajectory point."""
+        frame = self._sensor_frame()
+        if frame is None:
+            frame = np.eye(4, dtype=float)
+        return [float(value) for value in np.asarray(frame, dtype=float).reshape(-1)]
+
+    def _on_traj_add(self) -> None:
+        self._apply(
+            {
+                "kind": "traj_add",
+                "q": list(self.state.joint_angles),
+                "tool_pose": self._traj_tool_pose(),
+            }
+        )
+
+    def _on_traj_insert(self) -> None:
+        self._apply(
+            {
+                "kind": "traj_insert",
+                "q": list(self.state.joint_angles),
+                "tool_pose": self._traj_tool_pose(),
+            }
+        )
+
+    def _on_traj_point_select(self, _sender: Any, value: Any) -> None:
+        try:
+            index = int(str(value).split(" ", 1)[0].lstrip("P")) - 1
+        except (TypeError, ValueError):
+            return
+        self._apply({"kind": "traj_point", "index": index})
+
+    def _on_traj_recall(self) -> None:
+        self._apply({"kind": "traj_recall"})
+
+    def _on_traj_remove(self) -> None:
+        self._apply({"kind": "traj_remove"})
+
+    def _on_traj_clear(self) -> None:
+        self._apply({"kind": "traj_clear"})
+
+    def _on_traj_group_new(self) -> None:
+        self._apply({"kind": "traj_group_new"})
+
+    def _on_traj_group_select(self, _sender: Any, value: Any) -> None:
+        book = getattr(self.state, "trajectory", None)
+        if book is None:
+            return
+        for index, group in enumerate(book.groups):
+            if group.name == str(value):
+                self._apply({"kind": "traj_group_select", "index": index})
+                return
+
+    def _on_traj_group_remove(self) -> None:
+        self._apply({"kind": "traj_group_remove"})
+
+    def _on_traj_play(self) -> None:
+        """Starts (or stops) joint-space playback of the active group."""
+        if getattr(self, "_traj_player", None) is not None:
+            self._traj_player = None
+            self._status_hint = "轨迹回放已停止"
+            self._refresh_labels()
+            return
+        points = list(self.state.trajectory.group().points)
+        if len(points) < 2:
+            self._status_hint = "至少两个轨迹点才能回放"
+            self._refresh_labels()
+            return
+        self._traj_player = trajectory_model.TrajectoryPlayer(
+            points, float(self.state.playback_speed)
+        )
+        self._traj_last_tick = 0.0  # advance on the very next pump
+        self._status_hint = "轨迹回放中"
+        self._refresh_labels()
+
+    def _pump_trajectory(self) -> None:
+        """Advances trajectory playback from the main render loop.
+
+        Joint space, like the station playback: one joint vector per frame is
+        always a legal configuration, so a replayed point sequence can never
+        leave the workspace or flip the wrist branch.
+        """
+        player = getattr(self, "_traj_player", None)
+        if player is None:
+            return
+        now = time.monotonic()
+        last = getattr(self, "_traj_last_tick", 0.0)
+        if last and (now - last) < 0.016:
+            return
+        dt = 0.016 if not last else min(0.1, now - last)
+        self._traj_last_tick = now
+        pose = player.tick(dt)
+        if pose is None:
+            self._traj_player = None
+            self._status_hint = "轨迹回放完成"
+            self._refresh_labels()
+            return
+        self._apply({"kind": "joint_vector", "value": list(pose), "mode": "traj"})
+        if player.finished:
+            self._traj_player = None
+            self._status_hint = "轨迹回放完成"
+
+    def _sync_trajectory_panel(self) -> None:
+        """Mirrors the trajectory model into the panel (lists, counts, greying)."""
+        dpg = self.dpg
+        exists = getattr(dpg, "does_item_exist", None)
+        configure = getattr(dpg, "configure_item", None)
+        book = getattr(self.state, "trajectory", None)
+        if book is None:
+            return
+
+        def present(tag: str) -> bool:
+            return exists is None or bool(exists(tag))
+
+        if configure is not None and present("kin_traj_group"):
+            names = [group.name for group in book.groups]
+            # Rebuilding the item list on every frame of a drag is pure churn
+            # (this method runs from _refresh_labels, which a gizmo drag calls
+            # continuously); only reconfigure when the names really changed.
+            if tuple(names) != getattr(self, "_traj_group_items", None):
+                self._traj_group_items = tuple(names)
+                configure("kin_traj_group", items=names)
+            if names:
+                dpg.set_value(
+                    "kin_traj_group", names[min(book.active_group, len(names) - 1)]
+                )
+        group = book.group()
+        points = list(group.points)
+        if configure is not None and present("kin_traj_points"):
+            labels = [
+                f"P{index + 1} · " + ", ".join(f"{value:.1f}" for value in point.position_mm())
+                for index, point in enumerate(points)
+            ]
+            if tuple(labels) != getattr(self, "_traj_point_items", None):
+                self._traj_point_items = tuple(labels)
+                configure("kin_traj_points", items=labels or [_NO_TRAJ_POINTS])
+            if not labels:
+                dpg.set_value("kin_traj_points", _NO_TRAJ_POINTS)
+            elif 0 <= book.active_point < len(labels):
+                dpg.set_value("kin_traj_points", labels[book.active_point])
+        if present("kin_traj_status"):
+            dpg.set_value("kin_traj_status", f"轨迹：{book.summary()}")
+        player = getattr(self, "_traj_player", None)
+        if present("kin_traj_play_hint"):
+            dpg.set_value(
+                "kin_traj_play_hint",
+                player.progress if player is not None else "—",
+            )
+        for tag, enabled in (
+            ("btn_traj_add", True),
+            ("btn_traj_insert", True),
+            ("btn_traj_play", len(points) >= 2),
+        ):
+            if present(tag):
+                self._set_disabled_look(tag, not enabled)
 
     def _build_diagnostic_tab(self) -> None:
         dpg = self.dpg
@@ -1696,6 +1997,271 @@ class _StudioWorkspace:
             matrix = matrix @ self._flange_to_sensor_matrix()
         return matrix
 
+    # ------------------------------------------------------------------
+    # Tool-frame gizmo: grab the scanner frame, follow it with IK
+    # ------------------------------------------------------------------
+    def _gizmo_camera(self) -> tool_gizmo.GizmoCamera:
+        """The pinhole camera the offscreen renderer was actually given.
+
+        Rebuilt from ``_yaw``/``_pitch``/``_distance`` exactly like
+        :meth:`_set_scene_camera` rather than read back from Open3D: the
+        renderer's own matrices are in the OpenGL clip convention, which is not
+        the millimetre space the tool frame lives in.
+        """
+        direction = _scene_view_direction(self._yaw, self._pitch)
+        eye = self._center + self._distance * direction
+        up = _scene_camera_up(self._yaw, self._pitch)
+        return tool_gizmo.GizmoCamera.from_eye(
+            eye, self._center, up, _SCENE_FOV_DEG, _SCENE_W, _SCENE_H
+        )
+
+    def _canvas_pixel(self, x: float, y: float) -> Optional[Tuple[float, float]]:
+        """Viewport point -> render pixel, or ``None`` when outside the canvas.
+
+        The widget rectangle comes from DearPyGui (the hint text above the image
+        changes height with the font size, so it cannot be assumed); the uv
+        window comes from the live layout, which is what the image is actually
+        drawn with.
+        """
+        get_min = getattr(self.dpg, "get_item_rect_min", None)
+        get_size = getattr(self.dpg, "get_item_rect_size", None)
+        if get_min is None or get_size is None:
+            return None
+        try:
+            origin = get_min("scene_image")
+            size = get_size("scene_image")
+        except Exception:  # pragma: no cover - item not laid out yet
+            return None
+        geo = getattr(self, "_geo", None)
+        uv = geo.uv if geo is not None else (0.0, 0.0, 1.0, 1.0)
+        pixel = _pixel_from_rect(
+            (x, y), (origin[0], origin[1]), (size[0], size[1]), uv,
+            (_SCENE_W, _SCENE_H),
+        )
+        if os.environ.get("INSPECT_STUDIO_SCENE_DEBUG", "").strip():
+            # The one thing that cannot be derived from geometry is whether
+            # DearPyGui reports the image rect in viewport or parent
+            # coordinates; printing it next to the hit pixel makes a wrong
+            # canvas mapping visible in one run instead of "the gizmo does not
+            # grab". Capped at five lines: a drag would otherwise flood the log.
+            count = getattr(self, "_canvas_probe_count", 0)
+            if count < 5:
+                self._canvas_probe_count = count + 1
+                print(
+                    f"[gizmo] cursor=({x:.0f},{y:.0f}) rect=({origin[0]:.0f},"
+                    f"{origin[1]:.0f})+{size[0]:.0f}x{size[1]:.0f} uv={uv} "
+                    f"pixel={'outside' if pixel is None else f'({pixel[0]:.0f},{pixel[1]:.0f})'}",
+                    file=sys.stderr,
+                )
+        return pixel
+
+    def _gizmo_frame(self) -> Optional[np.ndarray]:
+        """Frame the gizmo is rooted on, or ``None`` when it must not show.
+
+        Hidden with the scanner layer: a manipulator floating where the sensor
+        is not drawn reads as a stray object.
+        """
+        if not self.state.layers.get("scanner", True):
+            return None
+        frame = self._sensor_frame()
+        if frame is None or not np.all(np.isfinite(frame)):
+            return None
+        return frame
+
+    def _gizmo_handles(self) -> List[tool_gizmo.Handle]:
+        frame = self._gizmo_frame()
+        if frame is None:
+            return []
+        return tool_gizmo.build_handles(frame, self.state.gizmo_mode)
+
+    def _compose_gizmo(self, rgb: np.ndarray) -> np.ndarray:
+        """Draws the frame axes and the manipulator onto the rendered frame.
+
+        Composited *after* ``_safe_render`` so the last-good fallback frame
+        never accumulates handles; :func:`draw_handles` returns a new array for
+        exactly this reason.
+        """
+        frame = self._gizmo_frame()
+        if frame is None:
+            return rgb
+        origin = frame[:3, 3]
+        camera = self._gizmo_camera()
+        active = None
+        drag = getattr(self, "_gizmo_drag", None)
+        if drag is not None:
+            active = int(drag.get("axis", 0))
+        if not getattr(self.state, "gizmo_enabled", True):
+            # Handles off: the bare triad carries the labels, since it is the
+            # only thing on screen.
+            return tool_gizmo.draw_handles(
+                rgb, camera, tool_gizmo.build_axes(frame), origin, labels=True
+            )
+        # Handles on: label the arrows, not the triad. Two triads of letters on
+        # the same axes read as a rendering bug ("X X"), and the arrows are what
+        # the operator grabs.
+        rgb = tool_gizmo.draw_handles(
+            rgb, camera, tool_gizmo.build_axes(frame), origin, labels=False
+        )
+        return tool_gizmo.draw_handles(
+            rgb, camera, self._gizmo_handles(), origin,
+            active_axis=active, labels=True,
+        )
+
+    def _gizmo_drag_begin(self, pixel: Sequence[float]) -> bool:
+        """Starts a gizmo drag if a handle is under the cursor.
+
+        Returns ``False`` when the click missed every handle, which lets the
+        caller fall through to the ordinary orbit drag.  The grabbed axis, the
+        frozen start frame and the start pixel are all captured here: every
+        later step solves against *these*, so a dropped frame cannot
+        accumulate into a drift.
+        """
+        if not getattr(self.state, "gizmo_enabled", True):
+            return False
+        frame = self._gizmo_frame()
+        if frame is None:
+            return False
+        camera = self._gizmo_camera()
+        hit = tool_gizmo.pick(self._gizmo_handles(), camera, pixel)
+        if hit is None:
+            return False
+        self._gizmo_drag = {
+            "mode": hit.mode,
+            "axis": int(hit.axis),
+            "frame": np.asarray(frame, dtype=float).copy(),
+            "pixel": (float(pixel[0]), float(pixel[1])),
+        }
+        self._status_hint = (
+            f"Gizmo · {'平移' if hit.mode == 'translate' else '旋转'} "
+            f"{tool_gizmo.AXIS_LABELS[hit.axis]} 轴"
+        )
+        return True
+
+    def _gizmo_drag_step(self, pixel: Sequence[float]) -> None:
+        """Applies one drag step: solve the new frame, then follow it with IK."""
+        drag = getattr(self, "_gizmo_drag", None)
+        if not drag:
+            return
+        last = drag.get("pixel_last")
+        if last is not None and abs(pixel[0] - last[0]) < 1.0 and abs(pixel[1] - last[1]) < 1.0:
+            # DPG delivers drags faster than the eye; a sub-pixel move costs a
+            # 3-13 ms IK solve and changes nothing on screen.
+            return
+        drag["pixel_last"] = (float(pixel[0]), float(pixel[1]))
+        target = tool_gizmo.drag_transform(
+            str(drag["mode"]),
+            int(drag["axis"]),
+            drag["frame"],
+            self._gizmo_camera(),
+            drag["pixel"],
+            pixel,
+        )
+        if target is None:
+            # Axis nearly parallel to the view ray (or the ring plane behind
+            # the camera): keep the pose instead of applying a garbage step.
+            self._status_hint = "Gizmo · 该视角下此轴不可解（视角与轴接近平行）"
+            return
+        self._follow_tool_frame(target, str(drag["mode"]))
+
+    def _follow_tool_frame(self, target_sensor: np.ndarray, mode: str) -> None:
+        """IK 反算: makes the arm reach ``target_sensor`` at the wrist.
+
+        The gizmo works in the *sensor* frame because that is the frame the
+        operator is looking at; the URDF chain ends at the flange, so the
+        frozen ``flange_to_sensor`` offset is removed before the solve and the
+        target is expressed as a flange pose.
+
+        Translation and rotation deliberately use different objectives.  This
+        demo arm has a rank-deficient wrist (see the T24 notes): when the
+        orientation is held exactly, the wrist centre can no longer travel
+        freely, and vice versa.  A translate drag therefore optimises position
+        and lets the orientation stay where the wrist naturally puts it, while
+        a rotate drag optimises orientation and reports the position drift
+        instead of hiding it.
+        """
+        kin = getattr(self, "_robot_kin", None)
+        if kin is None or len(self.state.joint_angles) != kin.dof:
+            self._status_hint = "Gizmo · 需先加载 URDF 才能反算机械臂位姿"
+            return
+        target_flange = np.asarray(target_sensor, dtype=float) @ np.linalg.inv(
+            self._flange_to_sensor_matrix()
+        )
+        # The controlled point is the sensor origin, not the flange: it sits
+        # 120 mm out, so holding the flange still lets an 8 degree wrist drift
+        # move the point under the cursor by 16 mm. ``target_sensor`` already
+        # *is* that point, and the offset (in flange coordinates) is what makes
+        # ``follow_pose`` measure its error there.
+        offset = np.asarray(
+            (self.payload.get("flange_to_sensor") or {}).get("translation_mm")
+            or (0.0, 0.0, 0.0),
+            dtype=float,
+        ).reshape(3)
+        position = np.asarray(target_sensor, dtype=float)[:3, 3]
+        rpy = robot_kinematics.rpy_from_rotation(target_flange[:3, :3])
+        if mode == "rotate":
+            options: Dict[str, Any] = {
+                # Small but non-zero: hold the tool point within a fraction of a
+                # millimetre while the wrist tilts as far as it can. Measured on
+                # the demo arm, 0.0 drifts up to 230 mm (the solver is free to
+                # translate), 0.05 holds 0.04-0.2 mm with the same orientation
+                # result.
+                "position_weight": 0.05,
+                "rotation_tolerance_rad": 0.005,
+                "convergence": "rotation",
+                # A 0.12 rad step cap crawled along the near-singular manifold
+                # and still sat at 5 degrees after 24 iterations. 0.25 rad
+                # reaches the same pose in the same budget and lands at 1.0
+                # degree (3.8 on the worst axis), 13 ms per solve.
+                "max_step_rad": 0.25,
+                "damping": 0.01,
+                "max_iterations": 24,
+                "tool_offset_mm": offset,
+            }
+        else:
+            options = {
+                "position_weight": 1.0,
+                "position_tolerance_mm": 0.5,
+                # Stop on the term this drag promises. Asking for both made
+                # every translate step run the full budget because the ignored
+                # orientation error never came under tolerance (22 ms/frame).
+                "convergence": "position",
+                "max_iterations": 24,
+                "tool_offset_mm": offset,
+            }
+        result = kin.follow_pose(position, rpy, self.state.joint_angles, **options)
+        # The acceptance test follows the objective this drag optimises, not a
+        # single flag: a translate drag promises millimetres of position and
+        # tolerates the wrist settling a degree or two, and a rotate drag is the
+        # other way round. Gating both halves on one composite flag would make
+        # the gizmo stick on this rank-deficient wrist even when the half the
+        # operator is dragging came out exact.
+        if mode == "rotate":
+            accepted = math.degrees(result.rotation_error_rad) <= 5.0
+        else:
+            accepted = result.position_error_mm <= 2.0
+        if not accepted:
+            # Keeping the previous pose is the honest outcome: the alternative
+            # is a half-solved arm that visually snaps somewhere the operator
+            # did not ask for.
+            self.state.ik_status = (
+                f"Gizmo {mode} · 不可达 "
+                f"(残差 {math.degrees(result.rotation_error_rad):.1f}° / "
+                f"{result.position_error_mm:.1f} mm)"
+            )
+            self._refresh_labels()
+            return
+        label = "平移" if mode == "translate" else "旋转"
+        # Written before the action so the single ``_refresh_labels`` inside
+        # ``_apply`` already shows the solve report.
+        self.state.ik_status = (
+            f"Gizmo {label} · {result.iterations} 次迭代 · "
+            f"姿态残差 {math.degrees(result.rotation_error_rad):.2f}° · "
+            f"位置偏差 {result.position_error_mm:.1f} mm"
+        )
+        self._apply(
+            {"kind": "joint_vector", "value": list(result.q), "mode": "gizmo"}
+        )
+
     def _raw_surface(self) -> Tuple[List[Any], List[Any]]:
         """The workpiece source geometry, *before* the turntable rotation.
 
@@ -1854,8 +2420,9 @@ class _StudioWorkspace:
         """Resolve a deferred drag request from the main render loop.
 
         Hit-testing happens here (never in the DPG callback): a drag over a
-        sensor preview pans that preview, a drag over the scene orbits it, and
-        a drag anywhere else -- notably the teach sliders -- does neither.
+        sensor preview pans that preview, a drag that started on a gizmo
+        handle moves the tool frame, and a drag anywhere else -- notably the
+        teach sliders -- does neither.
         """
         request = getattr(self, "_drag_mouse", None)
         self._drag_mouse = None
@@ -1865,7 +2432,27 @@ class _StudioWorkspace:
         if pos is None:
             return
         x, y = pos
+        if getattr(self, "_gizmo_drag", None) is not None:
+            # A grab owns the drag until the button is released, even when the
+            # cursor leaves the canvas: the handle keeps tracking the ray, and
+            # orbiting the camera mid-grab would move the world under the
+            # operator's hand.
+            pixel = self._canvas_pixel(x, y)
+            if pixel is not None:
+                self._gizmo_drag_step(pixel)
+            self._drag_pos = (x, y)
+            return
         name = self._preview_at(x, y)
+        if self._drag_pos is None and name is None:
+            # First event of a drag: a hit on a manipulator handle must not
+            # also start an orbit, so this test comes before the camera path.
+            # Skipped over a preview window (and over the tree/sliders, which
+            # the region test inside the hit chain rejects) so a pan never pays
+            # for a DPG rect query.
+            pixel = self._canvas_pixel(x, y)
+            if pixel is not None and self._gizmo_drag_begin(pixel):
+                self._drag_pos = (x, y)
+                return
         if self._drag_pos is not None:
             dx, dy = x - self._drag_pos[0], y - self._drag_pos[1]
             if name is not None:
@@ -1875,6 +2462,11 @@ class _StudioWorkspace:
                 self._pitch = max(-_PITCH_LIMIT, min(_PITCH_LIMIT, self._pitch + dy * 0.006))
                 self._scene_dirty = True
         self._drag_pos = (x, y)
+
+    def _on_mouse_release(self) -> None:
+        """Ends any interaction that a button release must terminate."""
+        self._drag_pos = None
+        self._gizmo_drag = None
 
     def _preview_state(self, name: str) -> Dict[str, float]:
         transforms = getattr(self, "_preview_transform", None)
@@ -2049,6 +2641,11 @@ class _StudioWorkspace:
             urdf_source,
             bool(getattr(self.state, "turntable_enabled", False)),
             float(getattr(self.state, "turntable_angle_deg", 0.0)),
+            # The hand-built trajectory is real geometry, so adding/removing a
+            # point has to rebuild. Its ``revision`` bumps on exactly those
+            # edits -- selecting a point or switching groups does not, which is
+            # what keeps a click in the list from re-tessellating the workcell.
+            int(getattr(getattr(self.state, "trajectory", None), "revision", 0)),
         )
 
     def _populate_scene(self) -> None:
@@ -2221,6 +2818,20 @@ class _StudioWorkspace:
                     shader,
                     line_width=1.5,
                     matte=(shader == "defaultLit"),
+                )
+        # Hand-built trajectory (points + polylines). Real geometry rather than
+        # an overlay: these live in the world, must be occluded by the machine
+        # and must stay put while the camera orbits. Drawn after the machine so
+        # the two cyan tones read against the dark grid.
+        if self.state.layers.get("path", True):
+            for name, geometry, shader in scene_props.build_trajectory_prop(
+                self.o3d, getattr(self.state, "trajectory", None)
+            ):
+                self._add_material(
+                    name,
+                    geometry,
+                    shader,
+                    highlight=(highlight == "path" and shader == "defaultUnlit"),
                 )
         self.scene.set_background([0.09, 0.11, 0.15, 1.0])
         self.scene.set_lighting(
@@ -2570,7 +3181,7 @@ class _StudioWorkspace:
         eye = self._center + self._distance * direction
         up = _scene_camera_up(self._yaw, self._pitch)
         self.renderer.setup_camera(
-            50.0, self._center, eye, up, 1.0, 20000.0
+            _SCENE_FOV_DEG, self._center, eye, up, 1.0, 20000.0
         )
 
     @staticmethod
@@ -2641,7 +3252,10 @@ class _StudioWorkspace:
         # as a handful of matrix updates on geometry that is already uploaded.
         self._update_pose_transforms()
         self._set_scene_camera()
-        rgb = self._safe_render()
+        # The manipulator is composited into the pixels, not added as geometry:
+        # it must stay visible while buried inside the scanner housing, and an
+        # overlay here also reaches the headless snapshot export.
+        rgb = self._compose_gizmo(self._safe_render())
         self.dpg.set_value("studio_scene_tex", _texture_data(rgb))
         return rgb
 
@@ -3246,6 +3860,20 @@ class _StudioWorkspace:
             "diag_views",
             f"预览窗口：{len(open_views)}/4 · {mode}",
         )
+        # Gizmo mode and the trajectory editor mirror the same state the drag
+        # path writes, so a hotkey or a failed solve cannot leave the panel
+        # showing a pose that no longer exists.
+        if self._has_item("kin_gizmo_mode"):
+            label = next(
+                (
+                    name
+                    for name, mode_name in _GIZMO_MODE_LABELS.items()
+                    if mode_name == getattr(self.state, "gizmo_mode", "translate")
+                ),
+                "平移",
+            )
+            dpg.set_value("kin_gizmo_mode", label)
+        self._sync_trajectory_panel()
         self._sync_action_states()
 
     def _sync_action_states(self) -> None:
@@ -3326,12 +3954,14 @@ class _StudioWorkspace:
             self._sync_station_pose()
         kinematics_kinds = (
             "joint_limits", "joint", "joint_vector", "joint_home",
-            "teach_save", "teach_recall", "teach_clear", "ik",
+            "teach_save", "teach_recall", "teach_clear", "ik", "traj_recall",
         )
         if kind in (
             "layer", "station", "fidelity", "sensor", "tree_visibility",
             "tree_group", "joint_limits", "joint", "joint_vector", "joint_home",
-            "teach_recall", "ik",
+            "teach_recall", "ik", "traj_recall", "traj_add", "traj_insert",
+            "traj_remove", "traj_clear", "traj_group_new", "traj_group_select",
+            "traj_group_remove", "gizmo_mode", "gizmo_toggle",
         ):
             self._scene_dirty = True
             if kind in ("station", "tree_visibility", "tree_group"):
@@ -3401,6 +4031,23 @@ class _StudioWorkspace:
             "teach_save": f"已记录示教点 {len(self.state.teach_points)}",
             "teach_recall": "已调用示教点",
             "teach_clear": "示教点已清空",
+            "gizmo_mode": (
+                "Gizmo 平移模式：拖动箭头移动工具坐标系"
+                if getattr(self.state, "gizmo_mode", "") == "translate"
+                else "Gizmo 旋转模式：拖动圆环旋转工具坐标系"
+            ),
+            "gizmo_toggle": (
+                "Gizmo 已显示" if getattr(self.state, "gizmo_enabled", True)
+                else "Gizmo 已隐藏（坐标系仍显示）"
+            ),
+            "traj_add": f"已添加轨迹点（本组 {len(self.state.trajectory.group().points)} 点）",
+            "traj_insert": f"已插入轨迹点（本组 {len(self.state.trajectory.group().points)} 点）",
+            "traj_recall": "已回到所选轨迹点",
+            "traj_remove": f"已删除轨迹点（本组 {len(self.state.trajectory.group().points)} 点）",
+            "traj_clear": "本组轨迹点已清空",
+            "traj_group_new": f"已新建 {self.state.trajectory.group().name}",
+            "traj_group_select": f"当前 {self.state.trajectory.group().name}",
+            "traj_group_remove": "轨迹组已删除",
         }.get(str(kind))
         if hint:
             self._status_hint = hint
@@ -3487,6 +4134,11 @@ class _StudioWorkspace:
             self._load_part(pending)
         if getattr(self, "_kin_demo", False):
             self._kin_demo_step()
+        # Guarded: the pump tests drive a bare object with the steps they need
+        # stubbed out, and trajectory playback is not one of them.
+        advance_trajectory = getattr(self, "_pump_trajectory", None)
+        if advance_trajectory is not None:
+            advance_trajectory()
         if getattr(self, "_turntable_geometry_stale", False):
             # Turntable moved: hand the overlay the rotated workpiece before
             # the coverage evaluation below samples it.
@@ -3522,6 +4174,8 @@ class _StudioWorkspace:
         """Stop playback and joint demo before dropping the DPG context."""
         self._playing = False
         self._kin_demo = False
+        self._traj_player = None
+        self._gizmo_drag = None
 
     def _on_replan_clicked(self) -> None:
         if self.on_replan is None:

@@ -28,7 +28,22 @@ __all__ = [
     "RobotKinematics",
     "rotation_axis_angle",
     "rotation_error",
+    "rpy_from_rotation",
 ]
+
+
+def rpy_from_rotation(rotation: Sequence[Sequence[float]]) -> Tuple[float, float, float]:
+    """Roll / pitch / yaw (rad) of a rotation matrix, ZYX order.
+
+    Exact inverse of the matrix :meth:`RobotKinematics.inverse_kinematics`
+    builds from its ``target_rpy_rad`` argument, so a pose produced by forward
+    kinematics can be fed straight back into IK without a convention detour.
+    """
+    matrix = np.asarray(rotation, dtype=float).reshape(3, 3)
+    roll = math.atan2(matrix[2, 1], matrix[2, 2])
+    pitch = math.atan2(-matrix[2, 0], math.hypot(matrix[2, 1], matrix[2, 2]))
+    yaw = math.atan2(matrix[1, 0], matrix[0, 0])
+    return float(roll), float(pitch), float(yaw)
 
 
 def rotation_axis_angle(axis: Sequence[float], angle: float) -> np.ndarray:
@@ -79,6 +94,21 @@ def rotation_error(current: np.ndarray, target: np.ndarray) -> np.ndarray:
         return vector * math.pi
     angle = math.atan2(sine, cosine)
     return skew * (angle / sine)
+
+
+def _rotation_from_rpy(roll: float, pitch: float, yaw: float) -> np.ndarray:
+    """ZYX rotation matrix, the one convention both IK entry points share."""
+    cr, sr = math.cos(roll), math.sin(roll)
+    cp, sp = math.cos(pitch), math.sin(pitch)
+    cy, sy = math.cos(yaw), math.sin(yaw)
+    return np.array(
+        [
+            [cy * cp, cy * sp * sr - sy * cr, cy * sp * cr + sy * sr],
+            [sy * cp, sy * sp * sr + cy * cr, sy * sp * cr - cy * sr],
+            [-sp, cp * sr, cp * cr],
+        ],
+        dtype=float,
+    )
 
 
 @dataclass(frozen=True)
@@ -346,17 +376,7 @@ class RobotKinematics:
         generator = rng or np.random.default_rng(42)
         target_xyz = np.asarray(target_position_mm, dtype=float).reshape(3)
         roll, pitch, yaw = [float(value) for value in target_rpy_rad]
-        cr, sr = math.cos(roll), math.sin(roll)
-        cp, sp = math.cos(pitch), math.sin(pitch)
-        cy, sy = math.cos(yaw), math.sin(yaw)
-        target_rotation = np.array(
-            [
-                [cy * cp, cy * sp * sr - sy * cr, cy * sp * cr + sy * sr],
-                [sy * cp, sy * sp * sr + cy * cr, sy * sp * cr - cy * sr],
-                [-sp, cp * sr, cp * cr],
-            ],
-            dtype=float,
-        )
+        target_rotation = _rotation_from_rpy(roll, pitch, yaw)
 
         seeds: List[np.ndarray] = []
         if seed is not None:
@@ -446,6 +466,160 @@ class RobotKinematics:
             success, tuple(float(value) for value in best_q),
             position_error, rotation_error_norm, best_iterations, used_restarts,
         )
+
+    def follow_pose(
+        self,
+        target_position_mm: Sequence[float],
+        target_rpy_rad: Sequence[float],
+        seed: Sequence[float],
+        *,
+        position_tolerance_mm: float = 1.0,
+        rotation_tolerance_rad: float = 0.01,
+        damping: float = 0.02,
+        max_step_rad: float = 0.12,
+        max_iterations: int = 30,
+        position_weight: float = 1.0,
+        convergence: str = "both",
+        tool_offset_mm: Sequence[float] = (0.0, 0.0, 0.0),
+    ) -> IkResult:
+        """Single-seed IK for interactive following (gizmo dragging).
+
+        Deliberately *not* :meth:`inverse_kinematics`: that one restarts from
+        home, zero and random seeds, which is right for "find any pose that
+        reaches this point" and wrong for dragging.  A restart can return a
+        different elbow branch, and mid-drag that reads as the arm teleporting.
+        Here the caller's current configuration is the only seed, so the
+        solution stays on the branch the operator is already looking at; when
+        it cannot be reached, ``success`` is ``False`` and the caller keeps the
+        previous pose instead of jumping.
+
+        The budget is small on purpose: a drag step moves the target a few
+        millimetres, so convergence takes single-digit iterations.  A solve
+        that needs thirty is a singular or out-of-reach pose, and grinding
+        through thousands of forward-kinematics evaluations at 30 fps would
+        stall the very interaction this exists to serve.
+
+        ``position_weight`` scales the translation rows of the objective.  At
+        1.0 both halves compete (translation drag); at a small value the solve
+        buys orientation *even at the cost of position drift*, which is what a
+        rotate drag wants on a machine whose wrist can tilt but whose arm
+        cannot always keep the flange still.  The drift is reported back in
+        ``position_error_mm`` so the GUI can show it instead of hiding it.
+
+        ``convergence`` names which terms have to be satisfied to stop early:
+        ``"both"`` (default), ``"position"`` or ``"rotation"``.  It matters on
+        a rank-deficient wrist, where the term that is *not* being optimised
+        can never meet its tolerance: asking for both made a translation drag
+        burn the whole budget (22 ms/frame, measured) because the orientation
+        error it deliberately ignores sat at 6 degrees.  Stopping on the term
+        that was asked for brings that same drag back to single digits of
+        iterations.
+
+        ``tool_offset_mm`` moves the *controlled point* off the flange, in
+        flange coordinates.  It is not a refinement: the Studio's manipulator
+        sits on the scanner frame, 120 mm in front of the flange, so a solve
+        that holds the flange still lets an 8 degree wrist drift move the point
+        the operator is actually dragging by 16 mm.  With the offset applied,
+        ``position_error_mm`` describes the sensor origin -- the thing under
+        the cursor.
+        """
+        if convergence not in ("both", "position", "rotation"):
+            raise ValueError(f"unknown convergence mode: {convergence!r}")
+        target_xyz = np.asarray(target_position_mm, dtype=float).reshape(3)
+        offset = np.asarray(tool_offset_mm, dtype=float).reshape(3)
+        roll, pitch, yaw = [float(value) for value in target_rpy_rad]
+        target_rotation = _rotation_from_rpy(roll, pitch, yaw)
+        q = self.clamp(seed)
+        identity6 = np.eye(6)
+        weight = float(position_weight)
+        position_error = float("inf")
+        rotation_error_norm = float("inf")
+        iteration = 0
+
+        def tool_point(frame: np.ndarray) -> np.ndarray:
+            return frame[:3, 3] + frame[:3, :3] @ offset
+
+        for iteration in range(1, max_iterations + 1):
+            frame = self.forward_kinematics(q)
+            linear_error = target_xyz - tool_point(frame)
+            angular_error = rotation_error(frame[:3, :3], target_rotation)
+            error_vector = np.concatenate((weight * linear_error, angular_error))
+            position_error = float(np.linalg.norm(linear_error))
+            rotation_error_norm = float(np.linalg.norm(angular_error))
+            if self._follow_converged(
+                convergence, position_error, rotation_error_norm,
+                position_tolerance_mm, rotation_tolerance_rad,
+            ):
+                return IkResult(
+                    True, tuple(float(value) for value in q),
+                    position_error, rotation_error_norm, iteration, 0,
+                )
+
+            epsilon = 1e-4
+            jacobian = np.zeros((6, self.dof), dtype=float)
+            for index in range(self.dof):
+                perturbed = q.copy()
+                step = epsilon
+                if q[index] + step > self.upper_limits[index]:
+                    step = -epsilon
+                perturbed[index] += step
+                other = self.forward_kinematics(perturbed)
+                other_error = np.concatenate(
+                    (
+                        weight * (target_xyz - tool_point(other)),
+                        rotation_error(other[:3, :3], target_rotation),
+                    )
+                )
+                jacobian[:, index] = (other_error - error_vector) / step
+
+            damping_sq = damping * damping
+            try:
+                step = -jacobian.T @ np.linalg.solve(
+                    jacobian @ jacobian.T + damping_sq * identity6, error_vector
+                )
+            except np.linalg.LinAlgError:  # pragma: no cover - singular J only
+                break
+            norm = float(np.linalg.norm(step))
+            if norm < 1e-10 or not np.isfinite(norm):
+                break
+            if norm > max_step_rad:
+                step = step * (max_step_rad / norm)
+            moved = self.clamp(q + step)
+            if np.allclose(moved, q, atol=1e-9):
+                break  # pinned against every limit
+            q = moved
+
+        return IkResult(
+            self._follow_converged(
+                convergence, position_error, rotation_error_norm,
+                position_tolerance_mm, rotation_tolerance_rad,
+            ),
+            tuple(float(value) for value in q),
+            position_error, rotation_error_norm, iteration, 0,
+        )
+
+    @staticmethod
+    def _follow_converged(
+        convergence: str,
+        position_error_mm: float,
+        rotation_error_rad: float,
+        position_tolerance_mm: float,
+        rotation_tolerance_rad: float,
+    ) -> bool:
+        """Did the solve meet the objective it was actually given?
+
+        ``success`` has to describe the weighted objective.  A term that is not
+        being minimised can never satisfy its tolerance on a rank-deficient
+        wrist, so testing it would report "unreachable" on every drag that came
+        out exact in the sense the operator asked for.
+        """
+        position_ok = float(position_error_mm) <= float(position_tolerance_mm)
+        rotation_ok = float(rotation_error_rad) <= float(rotation_tolerance_rad)
+        if convergence == "position":
+            return position_ok
+        if convergence == "rotation":
+            return rotation_ok
+        return position_ok and rotation_ok
 
     def to_dict(self) -> Dict[str, Any]:
         """Pure-data description for reports and tests."""

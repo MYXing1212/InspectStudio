@@ -329,6 +329,23 @@ def demo_urdf_text() -> str:
         base ─+Z400→ shoulder ─+X300→ elbow ─+Y100→ wrist
              ─+Z250→ roll ─(coincident)→ wrist ─+Z220→ flange
 
+    The wrist is a **spherical wrist**: joints 4/5/6 must be three mutually
+    perpendicular axes meeting at the wrist centre, or the arm is not a 6-DOF
+    manipulator.  The previous demo model put joint 5 and joint 6 on the *same*
+    line (both rolling about the flange axis), which left the chain rank
+    deficient: translation could be followed but no tool tilt was reachable, so
+    a rotation-only IK target always came back unconverged.
+
+    The fix is deliberately *one attribute*: ``JOINT_AXES`` gives joint 5 its
+    own axis instead of the default local ``+Z``.  Rewriting the wrist frames
+    would have worked too, but every link's origin and member direction is a
+    published invariant of this model (``tests/test_t07_urdf_visual.py`` checks
+    them against the frozen planner chain), and moving a joint axis changes
+    none of them.  ``+Y`` is used because it is perpendicular to both the
+    220 mm wrist tube (local ``+Z``) and the world vertical at ``q = 0``, which
+    measured three orders of magnitude better on the Jacobian's smallest
+    singular value than leaving the two rolls coaxial.
+
     The geometry is illustrative simulation content, not a manufacturer
     model; the Studio labels it as such.
     """
@@ -337,12 +354,23 @@ def demo_urdf_text() -> str:
     orange = "0.95 0.42 0.10 1"
     steel = "0.55 0.60 0.66 1"
     half_pi = 1.5707963267948966
+    #: Joint index (1-based, ``joint_<i>``) -> axis in the *child* frame.  Only
+    #: joint 5 is listed; every other joint keeps the local ``+Z`` default.
+    joint_axes: Dict[int, Tuple[float, float, float]] = {5: (0.0, 1.0, 0.0)}
 
     # (link name, incoming joint xyz in metres, incoming joint rpy in rad).
     links: Tuple[Tuple[str, Optional[Tuple[float, float, float]], Optional[Tuple[float, float, float]]], ...] = (
         ("base_link", None, None),
-        ("link_1", (0.0, 0.0, 0.4), (half_pi, 0.0, 0.0)),
-        ("link_2", (0.3, 0.0, 0.0), (0.0, 0.0, 0.0)),
+        # Joint 1 is the base yaw about the world vertical.  It used to be
+        # rotated onto -Y by this origin's rpy, which made joints 1/2/3 all
+        # parallel: the wrist centre could then only move in one plane and the
+        # arm was a 5-DOF machine (no tool tilt was reachable).  Dropping the
+        # rpy here and moving it onto joint 2's origin keeps the q = 0 pose of
+        # every link identical -- link_1's members are all coaxial with X, so
+        # the rotation is invisible on them -- while giving the chain the
+        # missing third translation axis.
+        ("link_1", (0.0, 0.0, 0.4), (0.0, 0.0, 0.0)),
+        ("link_2", (0.3, 0.0, 0.0), (half_pi, 0.0, 0.0)),
         ("link_3", (0.0, 0.1, 0.0), (0.0, 0.0, half_pi)),
         ("link_4", (0.0, 0.0, 0.25), (half_pi, 0.0, 0.0)),
         ("link_5", (0.0, 0.0, 0.0), (-half_pi, 0.0, 0.0)),
@@ -437,7 +465,10 @@ def demo_urdf_text() -> str:
         lines.append(f'    <parent link="{parent}"/>')
         lines.append(f'    <child link="{child}"/>')
         lines.append(f'    <origin xyz="{xyz}" rpy="{angles}"/>')
-        lines.append('    <axis xyz="0 0 1"/>')
+        axis = joint_axes.get(index, (0.0, 0.0, 1.0))
+        lines.append('    <axis xyz="{}"/>'.format(
+            " ".join(f"{value:g}" for value in axis)
+        ))
         lines.append('    <limit lower="-3.14159" upper="3.14159" effort="100" velocity="2"/>')
         lines.append("  </joint>")
     lines.append("</robot>")

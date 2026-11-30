@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 from sim.camera_sim import VIEW_MODES
+from sim.trajectory_model import TrajectoryBook
 
 __all__ = [
     "FIDELITY_LEVELS",
@@ -22,6 +23,7 @@ __all__ = [
     "SCENE_TREE",
     "TREE_GROUPS",
     "TURNTABLE_LIMIT_DEG",
+    "GIZMO_MODES",
     "StudioState",
     "apply_action",
     "selected_layer",
@@ -121,6 +123,9 @@ _LAYER_NAMES: Tuple[str, ...] = (
 #: Turntable slider range, in degrees (a full revolution each way).
 TURNTABLE_LIMIT_DEG = 180.0
 
+#: Gizmo handles: move the tool frame, or spin it about its own axes.
+GIZMO_MODES: Tuple[str, ...] = ("translate", "rotate")
+
 
 @dataclass
 class StudioState:
@@ -170,6 +175,15 @@ class StudioState:
     # config keeps ``external_axes: []`` until a real axis is calibrated).
     turntable_enabled: bool = False
     turntable_angle_deg: float = 0.0
+    # Tool-frame gizmo and the operator's hand-built trajectory.  ``trajectory``
+    # is *not* the planner's ``Trajectory``: it is a list of poses the operator
+    # captured by hand, and it never reaches the planner.
+    gizmo_mode: str = GIZMO_MODES[0]
+    #: Whether the manipulator handles are drawn/grabbable. The coordinate
+    #: frame itself is always drawn, so the sensor's orientation stays readable
+    #: even with the (potentially click-stealing) handles switched off.
+    gizmo_enabled: bool = True
+    trajectory: TrajectoryBook = field(default_factory=TrajectoryBook)
 
     def to_dict(self) -> Dict[str, Any]:
         """JSON-friendly snapshot used by CLI reports and tests."""
@@ -203,6 +217,9 @@ class StudioState:
             "kinematics_mode": self.kinematics_mode,
             "turntable_enabled": self.turntable_enabled,
             "turntable_angle_deg": self.turntable_angle_deg,
+            "gizmo_mode": self.gizmo_mode,
+            "gizmo_enabled": self.gizmo_enabled,
+            "trajectory": self.trajectory.to_dict(),
         }
 
 
@@ -218,6 +235,64 @@ def _clamp(value: float, low: float, high: float) -> float:
     return max(low, min(high, float(value)))
 
 
+def _as_int(value: Any, default: int = -1) -> int:
+    """Integer coercion that never raises: the ribbon sends strings and None."""
+    if value is None:
+        return default
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _matrix_from_tcp(tcp_pose: Mapping[str, Any]) -> List[float]:
+    """Row-major 4x4 built from the state's ``position_mm`` / ``rpy_deg`` pair.
+
+    Deliberately dependency-free (no numpy, no kinematics import): this module
+    is the pure state model, and a trajectory point only needs a pose that can
+    be drawn and replayed.  ZYX convention, matching ``robot_kinematics``.
+    """
+    position = [float(value) for value in (tcp_pose.get("position_mm") or (0, 0, 0))]
+    rpy = [math.radians(float(value)) for value in (tcp_pose.get("rpy_deg") or (0, 0, 0))]
+    cr, sr = math.cos(rpy[0]), math.sin(rpy[0])
+    cp, sp = math.cos(rpy[1]), math.sin(rpy[1])
+    cy, sy = math.cos(rpy[2]), math.sin(rpy[2])
+    return [
+        cy * cp, cy * sp * sr - sy * cr, cy * sp * cr + sy * sr, position[0],
+        sy * cp, sy * sp * sr + cy * cr, sy * sp * cr - cy * sr, position[1],
+        -sp, cp * sr, cp * cr, position[2],
+        0.0, 0.0, 0.0, 1.0,
+    ]
+
+
+def _capture_trajectory_point(
+    state: "StudioState", action: Mapping[str, Any]
+) -> Optional[Tuple[List[float], List[float]]]:
+    """Resolves the pose a trajectory action should record.
+
+    The GUI passes the exact tool frame it just rendered (``tool_pose``, 16
+    floats); headless callers may omit it and the state then composes one from
+    its own ``tcp_pose``.  An explicit but malformed pose is rejected rather
+    than silently replaced -- a silently wrong capture is worse than a no-op.
+    """
+    q = action.get("q")
+    if q is None:
+        q = list(state.joint_angles)
+    try:
+        values = [float(value) for value in q]
+        pose = action.get("tool_pose")
+        if pose is None:
+            return values, _matrix_from_tcp(state.tcp_pose)
+        floats = [float(value) for value in pose]
+    except (TypeError, ValueError):
+        return None
+    if len(values) != len(state.joint_angles):
+        return None
+    if len(floats) != 16:
+        return None
+    return values, floats
+
+
 def apply_action(state: StudioState, action: Mapping[str, Any]) -> str:
     """Applies one ribbon action and returns a stable description of it.
 
@@ -228,6 +303,9 @@ def apply_action(state: StudioState, action: Mapping[str, Any]) -> str:
     ``tree_visibility``, ``tree_group``, ``joint_limits``, ``joint``,
     ``joint_vector``, ``joint_home``, ``teach_save``, ``teach_recall``,
     ``teach_clear``, ``ik``, ``part``, ``turntable``, ``turntable_toggle``,
+    ``gizmo_mode``, ``gizmo_toggle``, ``traj_add``, ``traj_insert``,
+    ``traj_point``, ``traj_recall``, ``traj_remove``, ``traj_clear``,
+    ``traj_group_new``, ``traj_group_select``, ``traj_group_remove``,
     ``confirm``.
     Unknown actions are reported as
     ``ignored:<kind>`` rather than mutating state silently.
@@ -376,6 +454,9 @@ def apply_action(state: StudioState, action: Mapping[str, Any]) -> str:
             state.teach_points = [
                 point for point in state.teach_points if len(point) == len(parsed)
             ]
+        # Same reasoning for the hand-built trajectory: a 6-vector replayed
+        # into a 7-axis model would feed garbage to the first six axes.
+        state.trajectory.drop_dof(len(parsed))
         description = f"joint_limits:updated:{len(parsed)}"
     elif kind == "joint":
         index = int(action.get("index", -1))
@@ -437,6 +518,81 @@ def apply_action(state: StudioState, action: Mapping[str, Any]) -> str:
         state.ik_status = str(action.get("status") or "")
         state.kinematics_mode = "manual"
         description = "ik:applied"
+    elif kind == "gizmo_mode":
+        mode = str(action.get("value", ""))
+        if mode not in GIZMO_MODES:
+            return "ignored:gizmo_mode"
+        state.gizmo_mode = mode
+        description = f"gizmo_mode:{mode}"
+    elif kind == "gizmo_toggle":
+        state.gizmo_enabled = bool(action.get("value", not state.gizmo_enabled))
+        description = f"gizmo:{'on' if state.gizmo_enabled else 'off'}"
+    elif kind in ("traj_add", "traj_insert"):
+        captured = _capture_trajectory_point(state, action)
+        if captured is None:
+            return f"ignored:{kind}"
+        q, pose = captured
+        book = state.trajectory
+        if kind == "traj_add":
+            index = book.add_point(q, pose)
+        else:
+            # Insert *after* the selected point: that is what "insert here"
+            # means in a sequence editor.  With no selection it appends, so a
+            # stray click never silently jumps the new point to the head.
+            anchor = action.get("index")
+            if anchor is None:
+                anchor = (
+                    len(book.group().points)
+                    if book.active_point < 0
+                    else book.active_point + 1
+                )
+            index = book.insert_point(_as_int(anchor, len(book.group().points)), q, pose)
+        description = f"{kind}:{index + 1}/{len(book.group().points)}"
+    elif kind == "traj_point":
+        book = state.trajectory
+        index = _as_int(action.get("index"))
+        if not (0 <= index < len(book.group().points)):
+            return "ignored:traj_point"
+        book.active_point = index
+        description = f"traj_point:{index + 1}"
+    elif kind == "traj_recall":
+        point = state.trajectory.point(
+            None if action.get("index") is None else _as_int(action.get("index"))
+        )
+        if point is None or len(point.q) != len(state.joint_angles):
+            return "ignored:traj_recall"
+        state.joint_angles = [
+            _clamp(value, *pair) for value, pair in zip(point.q, state.joint_limits)
+        ]
+        state.kinematics_mode = "traj"
+        description = "traj_recall:applied"
+    elif kind == "traj_remove":
+        book = state.trajectory
+        index = book.active_point if action.get("index") is None else _as_int(action.get("index"))
+        if not book.remove_point(index):
+            return "ignored:traj_remove"
+        description = f"traj_remove:{len(book.group().points)}"
+    elif kind == "traj_clear":
+        count = state.trajectory.clear_group()
+        description = f"traj_clear:{count}"
+    elif kind == "traj_group_new":
+        index = state.trajectory.new_group(str(action.get("value") or ""))
+        state.trajectory.select_group(index)
+        description = f"traj_group_new:{index + 1}"
+    elif kind == "traj_group_select":
+        book = state.trajectory
+        raw = action.get("index")
+        if raw is None:
+            raw = action.get("value", -1)
+        if not book.select_group(_as_int(raw)):
+            return "ignored:traj_group_select"
+        description = f"traj_group_select:{book.active_group + 1}"
+    elif kind == "traj_group_remove":
+        book = state.trajectory
+        index = book.active_group if action.get("index") is None else _as_int(action.get("index"))
+        if not book.remove_group(index):
+            return "ignored:traj_group_remove"
+        description = f"traj_group_remove:{len(book.groups)}"
     elif kind == "confirm":
         state.dirty_parameters = False
         description = "confirm"

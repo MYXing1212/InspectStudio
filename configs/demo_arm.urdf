@@ -234,14 +234,14 @@
   <joint name="joint_1" type="revolute">
     <parent link="base_link"/>
     <child link="link_1"/>
-    <origin xyz="0.000000 0.000000 0.400000" rpy="1.570796 0.000000 0.000000"/>
+    <origin xyz="0.000000 0.000000 0.400000" rpy="0.000000 0.000000 0.000000"/>
     <axis xyz="0 0 1"/>
     <limit lower="-3.14159" upper="3.14159" effort="100" velocity="2"/>
   </joint>
   <joint name="joint_2" type="revolute">
     <parent link="link_1"/>
     <child link="link_2"/>
-    <origin xyz="0.300000 0.000000 0.000000" rpy="0.000000 0.000000 0.000000"/>
+    <origin xyz="0.300000 0.000000 0.000000" rpy="1.570796 0.000000 0.000000"/>
     <axis xyz="0 0 1"/>
     <limit lower="-3.14159" upper="3.14159" effort="100" velocity="2"/>
   </joint>
@@ -263,7 +263,7 @@
     <parent link="link_4"/>
     <child link="link_5"/>
     <origin xyz="0.000000 0.000000 0.000000" rpy="-1.570796 0.000000 0.000000"/>
-    <axis xyz="0 0 1"/>
+    <axis xyz="0 1 0"/>
     <limit lower="-3.14159" upper="3.14159" effort="100" velocity="2"/>
   </joint>
   <joint name="joint_6" type="revolute">
