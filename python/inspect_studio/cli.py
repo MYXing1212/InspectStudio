@@ -1020,6 +1020,11 @@ def _replan_payload(args: argparse.Namespace, level: str) -> Optional[Dict[str, 
         # CoverageReport has no fidelity field; the tier is named explicitly so
         # the viewer never falls back to a hard-coded default after a switch.
         "fidelity_level": config.fidelity_level,
+        # The scan-coverage overlay builds its own sensor instance from these
+        # two texts so it evaluates with the same predicate and tier the plan
+        # just used (T19).
+        "sensors_json": config.sensors_json(),
+        "fidelity_json": config.fidelity_json(),
     }
 
 
@@ -1068,6 +1073,8 @@ def _studio_payload(
         "fidelity_level": fidelity_level,
         "sensor": sensor,
         "parameters": parameters,
+        "sensors_json": config.sensors_json(),
+        "fidelity_json": config.fidelity_json(),
     }
 
 

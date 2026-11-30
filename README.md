@@ -1,6 +1,6 @@
 # InspectStudio — 结构光三维测量路径规划软件
 
-> 阶段状态：**T01–T18 已完成**（构建骨架、内核、评估、规划、CLI、成像、Ribbon 工作台、运动学、3D 场景、审查整改、能力补齐、工件侧转台 + CUDA kernel 实体、RL 策略 + 轨迹时间律、T15 崩溃修复与双击启动脚本、T17 界面/交互全面整改、T18 三层健壮性审查整改）。全量回归 **692 passed / 6 skipped**（6 skip 为 CPU-only 构建下的 CUDA 对拍）。
+> 阶段状态：**T01–T19 已完成**（构建骨架、内核、评估、规划、CLI、成像、Ribbon 工作台、运动学、3D 场景、审查整改、能力补齐、工件侧转台 + CUDA kernel 实体、RL 策略 + 轨迹时间律、T15 崩溃修复与双击启动脚本、T17 界面/交互全面整改、T18 三层健壮性审查整改、T19 可扫描区域实时高亮）。全量回归 **710 passed / 6 skipped**（6 skip 为 CPU-only 构建下的 CUDA 对拍）。
 > 仓库策略：单仓 monorepo，需求/设计/代码/配置同仓（决策 D10）。
 > 技术路线：C++17 算法内核 + pybind11 绑定（`inspect_core`），Python 只做配置、CLI、Agent 契约与 Open3D 可视化（决策 D8）。
 > 需求细化：`docs/requirements/00` 为冻结基线（15 项决策），`docs/requirements/01` 为工业级验收矩阵与实现差距分析。
@@ -22,6 +22,7 @@
 | T13 | 工件侧转台/导轨（`T_world_object` 变换链 + 显式 opt-in + Python 分片编排，工件轴不进运动链、Planner 零改动）；自研 CUDA kernel 实体（元素级判定、sm_89、三 kernel CPU/CUDA 逐字节对拍 9/9 通过、`--verify-cuda consistent=true`） |
 | T15 / T17 | T15：旋转期 Filament 崩溃根治（renderer 零重建 + 帧回退）、Windows 双击启动 bat；T17：界面/交互全面整改——纯函数自适应布局（`sim/studio_layout.py`）、菜单栏顶带让位、3D 画布裁剪填充、四路预览三种排布、中文枚举标签、示教滑块/IK 字段可读性、禁用态可见化、场景树单一数据源、传感器预览隐藏自身外壳、双击复位视角 |
 | T18 | **三层（GUI / Python 后端 / C++ 内核）健壮性审查整改**：配置层拒绝 NaN/Inf 与"0 被当缺省"（四元数 `qw=0`、`fov_deg`、轴限位）、BOM 容错、`--set` 不再跨次累积、argparse 错误也走 JSON 信封、跨分片行程不再静默丢弃、`PlanSamples`/`StraightLineCollisionFree` 的 double→int UB 消除、外部轴组合数溢出与 `reserveCount` 越界、CUDA 空 `primary` 维度错配、Tracker 概率哨兵与 `Clamp(NaN)` 导致"全可见"、三角索引越界、位姿矩阵合法性前置校验；GUI 侧把 IK/示教回读移入 `pump()` 命令队列、回收被 X 关掉的预览窗、站姿态回放写回关节角、模式/参数中文化、参数行随面板宽度自适应、预览平移 1:1 跟手 |
+| T19 | **被测表面「可扫描区域」实时高亮**：`sim/scan_coverage.py` 逐采样点调用内核 `SensorModel.is_measurable`（与覆盖评估器同一谓词，Python 侧不复制 FOV/DOF/入射角判据）→ 背面剔除 → 可选 CPU 深度缓冲自遮挡 → 按**面积加权**百分比；粗网格自动中点细分到 ≥1500 采样点并用细分网格着色（12 面占位盒不再"只有 8 个色点"）；分快档（~10 ms，随关节拖动实时跟随）/ 精档（+深度缓冲，位姿静止 0.25 s 后补跑一次）两档；新增图层「可扫描区域 (Scan Coverage)」、状态栏占比读数、诊断页原因分解、帮助说明 |
 
 **分阶段项**：工件侧转台、CUDA kernel 已于 T13 实现并验证；RL 策略实体（D6）、轨迹动力学时间律（Q9）已于 T14 实现并验证，四项分阶段能力至此全部落地。全量回归 0 failed / golden 四件套不变。判定依据见 `docs/requirements/01-工业级需求细化与差距分析.md` §4；V-1/V-2 仍为内部工程风险项，留在 `docs/decisions/OPEN-DECISIONS.md`。
 
@@ -128,6 +129,7 @@ InspectStudio/
 ├── sim/robot_kinematics.py                      # T09：标准 URDF FK / 阻尼最小二乘 IK / 限位 / 示教插值
 ├── sim/sensor_views.py                          # T07：确定性采样点云与基础投影工具
 ├── sim/camera_sim.py                            # T08：相机画面处理 / 双目识别匹配 / RGB-灰度-深度-点云模式 / CPU 深度光栅化
+├── sim/scan_coverage.py                         # T19：可扫描区域高亮（内核判据逐点求值 / 背剔除 / 深度缓冲自遮挡 / 面积加权 / 三档采样，无 GUI 依赖）
 ├── tests/test_t02_contract.py                   # T02：契约与确定性测试
 ├── tests/test_t03_core.py                       # T03：传感器 / 覆盖 / 可见性 / FK-IK
 ├── tests/test_t04_collision.py                  # T04-1：几何原语 / BVH 对拍 / 三档精度 / CCD
@@ -160,6 +162,7 @@ InspectStudio/
 ├── tests/test_t17_studio_layout.py               # T17：自适应布局 / 组开关 / 禁用态 / 传感器预览隐藏外壳（63 条）
 ├── tests/test_t18_robustness.py                  # T18：配置/CLI/编排层健壮性（NaN、fov=0、BOM、跨分片行程等，18 条）
 ├── tests/test_t18_gui_regressions.py             # T18：GUI 命令队列 / 窗口回收 / 站姿态回写 / 参数行自适应（10 条）
+├── tests/test_t19_scan_coverage.py               # T19：传感器几何等价性 / 三档采样 / 背剔除与遮挡 / 面积加权 / 图层与节流接线（18 条）
 ├── third_party/                                 # 离线构建所需绿灯头文件（Eigen / nlohmann-json）
 ├── CMakeLists.txt                               # C++17 + pybind11 + USE_CUDA + EIGEN_MPL2_ONLY
 ├── pyproject.toml                               # PEP 517, scikit-build-core
@@ -226,10 +229,11 @@ python -m inspect_studio run --config configs/cell.json \
 - **场景树常驻面板**（参考 InspectPlanner 的 Workcell Tree）：按 **机械臂 / 检测场景 / 传感器 / 轨迹 / 参考系** 分组列出所有场景对象，始终显示在 3D 画布右侧、无需切换页签。每个叶节点带可见性勾选（与「视图」页签图层双向同步）与点击选中（在 3D 视口中以轻微自发光高亮对应图层）。面板顶部即「导入零件…」入口。纯状态逻辑在 `sim/studio_state.py`，无 GUI 可测。
 - **被测零件导入**：场景树面板的「导入零件…」或菜单可加载 **STL / OBJ / PLY / STEP / IGES**（`sim/scene_builder.py`：三角网格走 Open3D，STEP/IGES 走 OCP/OCCT 精确 B-rep + 0.02 mm 弦高三角化）。导入后替换规划链的占位盒子、自动隐藏失效的覆盖率热图，并把相机自动 fit 到零件 + 机械臂构成的工作单元。命令行可用 `--part configs/demo_part.stl` 在启动时导入。
 - 3D 画布由 Open3D 离屏渲染，包含被测零件、标志点、**Tracker 双目机身/镜头/落地支架**、**安装在机械臂末端的 Scanner（机身/镜头/视锥）**、轨迹与 **URDF `<visual>` 几何**。传感器实体由 `sim/scene_props.py` 按真实相机位姿和末端 link 帧生成，随关节运动实时跟随；「视图」页签可分别隐藏 `Tracker` / `末端 3D Scanner` 图层。渲染器对全黑帧做像素级检测，异常时自动重建一次并回退到上一有效帧，避免 3D 预览偶发黑屏后永久卡死。机械臂显示由 `sim/robot_kinematics.py` 的**标准 URDF 运动学**驱动：`child = parent @ origin @ R(axis,q)`，关节绕**自身原点**旋转而不移动子原点，因此任意关节角下每个连杆都从自身关节原点精确延伸到子关节原点（关节壳体、连杆、法兰、夹爪为一套连贯工业造型）。规划内核的 `R(q) @ origin` 顺序只用于冻结轨迹契约，不参与 GUI 渲染。默认 `configs/demo_arm.urdf` 为工业造型示意模型（非型号参数），也可导入外部 URDF。地面用稀疏低对比自定义网格线（替代 Open3D 内置密集 ground plane）以消除斜视摩尔纹，可在「场景树 → 参考系」中关闭。左键拖拽旋转、滚轮缩放，菜单/按钮提供等轴、顶视、正视预设。
+- **可扫描区域高亮**（T19）：视图页新增「可扫描区域 (Scan Coverage)」图层（默认开），把**当前 Scanner 位姿下可测的工件表面**染成琥珀色、其余染成蓝灰，随关节滑块 / 站点回放 / IK / 演示运动实时跟随。判定直接调用内核 `SensorModel.is_measurable`（与覆盖评估器同一个谓词），Python 侧不重写 FOV/DOF/入射角判据，因此传感器参数一改两层不会漂移；内核入射角用 `|cos|` 判据、背面也能过，故模块自己再做**背面剔除**，闭合网格不会整圈亮起。分**快档**（内核判定 + 背剔除，约 10 ms，位姿一动就重算）与**精档**（额外加 CPU 深度缓冲自遮挡，约 110 ms，仅在位姿静止 0.25 s 后补跑一次）；状态栏显示面积占比，诊断页分解被拒原因（视场/景深/入射角/遮挡…）。粗网格（如 12 面占位盒）会自动中点细分到 ≥1500 采样点并**用细分网格着色**，否则边界只能是几个色点。百分比按**三角面积加权**而非采样点数，避免细网格小面吞掉粗网格大面。
 - **运动学仿真页签**（对标工业示教器）：6 个关节滑块实时控制机械臂，右侧同步显示当前关节角（度）；TCP 位置/姿态 RPY 实时回读；回零、随机位姿、示教点记录/调用/清空；笛卡尔目标 IK（X/Y/Z mm + R/P/Y deg，阻尼最小二乘 + 关节限位 + 多次随机重启）；「演示运动」按正弦轨迹循环所有关节。滑块/IK 改动只走 studio_state 动作，经主循环延迟重绘 3D，不会在 DPG 事件回调或 teardown 中触碰 GPU。关节状态也可通过 `INSPECT_STUDIO_Q=20,-30,25,10,-20,15`（度）与 `INSPECT_STUDIO_TAB=运动学`、`INSPECT_STUDIO_DEMO=1` 预设，便于自动化/展台运行。
 - 四个可单独关闭/重开的预览子窗口：Tracker 左目、Tracker 右目、Scanner 相机、Scanner 视场点云。画面由 Open3D **按相机真实位姿离屏渲染**，再叠加确定性镜头噪声/暗角；Tracker 画面叠加标志点识别结果（编号、检测状态）与双目匹配 HUD（`L/R CAM DET n/N MATCH m`、匹配编号），未匹配目标以橙色区分。
 - 每个预览子窗口都有 **RGB / 灰度 / 深度 / 点云** 模式下拉框；深度图由 `sim/camera_sim.py` 对同一工件三角形/球笼标志点做 CPU 光栅化得到（本机 Vulkan 驱动的 Open3D 深度缓冲不可用），点云模式由该深度图按相机内参反投影生成，四种模式都逐像素确定。
-- `--views` 可指定启动时打开的预览窗口；`--urdf` 可指定启动时加载的模型；`--part` 可指定启动时导入的被测零件。无桌面的 CI 环境可用 `INSPECT_STUDIO_SNAPSHOT=out.png` 在启动时导出实际 3D 渲染帧用于验证。依赖 `dearpygui==2.3.1`（MIT，绿灯），仅用于 UI 容器；算法内核不依赖它。
+- `--views` 可指定启动时打开的预览窗口；`--urdf` 可指定启动时加载的模型；`--part` 可指定启动时导入的被测零件。无桌面的 CI 环境可用 `INSPECT_STUDIO_SNAPSHOT=out.png` 在启动时导出实际 3D 渲染帧用于验证（T19 起改为在渲染循环内延迟导出，`INSPECT_STUDIO_SNAPSHOT_DELAY` 默认 0.8 s；此前在循环开始前截图，任何由 `pump()` 产生的内容——实时高亮、精档重算、回放——都不在画面里）。依赖 `dearpygui==2.3.1`（MIT，绿灯），仅用于 UI 容器；算法内核不依赖它。
 - **健壮性整改**（T18）：`INSPECT_STUDIO_SNAPSHOT` 现在会打印成功/失败原因到 stderr，便于无头环境判定问题是渲染还是窗口捕获；被标题栏 X 关掉的预览窗与帮助窗会在下一帧被回收（勾选状态、视图页签、`--views` 入参三处同步）；切换 URDF 站点时回放会把 `station_joint_angles` 写回关节滑块，不再"播放了但机械臂不动"；IK / 示教回读改走命令队列在 `pump()` 内执行，事件回调里不再查询 DPG 状态；参数行宽度按面板宽度重算，日志里的"参数未应用"提示不再丢失具体失败原因。
 
 **退出码（"参数错误"与"不可行"严格区分）**
@@ -292,7 +296,7 @@ python -c "import inspect_studio; print(inspect_studio.__version__)"
 - 配置中的待确认参数仍未回填（`null` / `"TODO_CONFIRM"`）：CLI 不做静默兜底，而是把它们逐条列在报告的 `config.unresolved_fields` 里；内核当前实际消费的是各配置文件中**显式标注**的 `simulation_assumptions` 仿真假设块，报告用 `value_sources` 记录每个回退值的来源。实机迁移前必须用标定结果回填正式字段。
 - **数值合法性前置校验**（T18）：`cell.json` / `sensors.json` / `target-spec` 里的四元数分量、`fov_deg`、外部轴限位、传感器幅面与工作距离任一为非有限值（`NaN`/`Inf`）或取值退化（`fov_deg=0`、`limit_min >= limit_max`、幅面 ≤ 0）时直接抛 `CONFIG_INVALID` 并给出行路径。此前 `value or default` 会把合法的 `0.0`（例如 `qw=0.0` 的四元数）当成缺省改写，NaN 又能绕过所有 `<= 0` 比较门，两者都会让错误配置"看起来加载成功"。JSON 文件按 `utf-8-sig` 读取，Windows 记事本写入的 BOM 不再导致解析失败。
 - 可视化在无 GPU/无显示器环境下走 Open3D 离屏渲染；若离屏渲染不可用，会降级为 PLY 导出并把原因写进 `visualization.reason`（不假装成功）。交互式窗口仅在显式 `--visualize` 且未加 `--headless` 时尝试。
-- **本机桌面截图限制**：GPU 合成窗口（DearPyGui + Open3D 离屏纹理）无法被 `PrintWindow` / `BitBlt` 正确捕获，抓到的往往是纯白画面。核对界面内容请用 `INSPECT_STUDIO_SNAPSHOT=out.png`（启动时导出真实 3D 画布，成功/失败都会打印到 stderr），布局几何由 `sim/studio_layout.py` 的纯函数单测覆盖。
+- **本机桌面截图限制**：GPU 合成窗口（DearPyGui + Open3D 离屏纹理）无法被 `PrintWindow` / `BitBlt` 正确捕获，抓到的往往是纯白画面。核对界面内容请用 `INSPECT_STUDIO_SNAPSHOT=out.png`（在渲染循环内延迟 `INSPECT_STUDIO_SNAPSHOT_DELAY` 秒后导出真实 3D 画布，成功/失败都会打印到 stderr），布局几何由 `sim/studio_layout.py` 的纯函数单测覆盖。验证颜色类效果时**必须**先做一次换色判别（把待验色临时改成高饱和绿再跑），否则无法区分"高亮没生效"和"场景打光刚好也偏暖"。
 - `USE_CUDA=ON` 编译自研 CUDA kernel 实体（三枚举元素级判定）；CUDA 为 opt-in 加速后端，默认 CPU-only 构建完整正确，无 GPU/无 kernel 时 `--verify-cuda` 优雅跳过（不静默降级）。
 - 工件 STEP/IGES 三角化依赖 OCP/OCCT（黄灯），须遵守下方第三方许可声明。
 - 碰撞检测（T04-1）为自研 BVH + capsule-vs-triangle 近似，**不引入 hpp-fcl/OMPL**（D14）：`configs/robot.json` 的 `collision.link_radii_mm` 为 `TODO_CONFIRM` 待标定占位值；`querySwept` 的连通域检查是粗筛（两端点球扫掠为精确包络，连杆体中部依赖旋转矢高修正），长步长仍需规划器用 `precise` 档逐帧复验。

@@ -31,6 +31,7 @@ from sim import (  # noqa: E402
     interactive,
     preview_transform,
     robot_kinematics,
+    scan_coverage,
     scene_builder,
     scene_props,
     sensor_views,
@@ -49,6 +50,16 @@ __all__ = ["run_studio", "studio_available"]
 #: (5.2 M floats per repaint) because the scene only repaints on user actions.
 _SCENE_W, _SCENE_H = 1440, 900
 _PREVIEW_W, _PREVIEW_H = 640, 400
+#: Minimum wall-clock spacing between two coverage evaluations while the arm
+#: moves. One evaluation is ~10 ms for a 5 k-vertex part, so 50 ms keeps a
+#: joint drag interactive while the highlight still follows the pose.
+_SCAN_MIN_INTERVAL_S = 0.05
+#: How long the tool must hold still before the exact (depth-buffer) occlusion
+#: pass is allowed to run. That pass costs ~100 ms, so running it on the frame
+#: right after a pose change would make a slow drag alternate 10 ms and 110 ms
+#: frames -- visible stutter. A quiet period means it only ever runs once the
+#: operator has stopped, which is exactly when the extra accuracy matters.
+_SCAN_SETTLE_S = 0.25
 _TAB_TAGS = {
     "规划": "tab_planning",
     "视图": "tab_view",
@@ -93,6 +104,22 @@ _VIEW_MODE_LABELS: Dict[str, str] = {
 }
 #: Shown in the teach-point dropdown while the list is empty.
 _NO_TEACH_POINTS = "（尚无示教点）"
+#: Kernel rejection codes -> what the operator reads in the diagnostics tab.
+#: The codes come from ``SensorModel::isMeasurable``; unknown ones fall back to
+#: the raw string so a new kernel reason never disappears from the panel.
+_SCAN_REASON_LABELS: Dict[str, str] = {
+    "behind_sensor": "背向传感器",
+    "out_of_dof": "超出景深",
+    "out_of_fov": "超出视场",
+    "incidence": "入射角超限",
+    "projector_outside_fov": "投影器出视场",
+    "projector_incidence": "投影入射角超限",
+    "occluded": "被遮挡",
+    "low_modulation": "调制不足",
+    "low_contrast": "对比度不足",
+    "specular_glare": "镜面高光",
+    "saturated": "过曝",
+}
 #: Theme tag bound to a control that cannot act (see _set_disabled_look).
 _DISABLED_THEME = "studio_theme_disabled"
 
@@ -110,6 +137,17 @@ def _wire_value(table: Dict[str, str], label: Any) -> str:
         if shown == text:
             return value
     return text
+
+
+def _scan_reason_text(result: Any) -> str:
+    """One line: which occlusion model ran and what rejects the most surface."""
+    detail = getattr(result, "detail", "") or "精确遮挡（深度缓冲）"
+    reasons = getattr(result, "reasons", None) or {}
+    top = "、".join(
+        f"{_SCAN_REASON_LABELS.get(str(code), str(code))} {count}"
+        for code, count in list(reasons.items())[:3]
+    )
+    return f"遮挡判定：{detail}" + (f" · 主因 {top}" if top else "")
 
 
 def _yes_no(value: Any) -> str:
@@ -339,6 +377,25 @@ class _StudioWorkspace:
         self._pending_commands: List[str] = []
         self._help_open = False
         self._status_hint = "就绪"
+        # --- live scan-coverage overlay (T19) -------------------------------
+        # The mask is recomputed on the render thread from the *current* tool
+        # frame; ``_scan_last_pose`` memoises it so a joint drag does not pay
+        # the evaluation cost on every frame, and ``_scan_refined_pose``
+        # remembers which pose already got the (slow) exact-occlusion pass.
+        self._scan = scan_coverage.ScanOverlay(
+            str(self.payload.get("sensors_json") or ""),
+            str(self.payload.get("fidelity_json") or ""),
+            str(self.payload.get("fidelity_level") or "mid"),
+        )
+        self._scan_mesh: Any = None
+        self._scan_mesh_key: Tuple[int, int] = (0, 0)
+        self._scan_result: Optional[scan_coverage.ScanResult] = None
+        self._scan_last_tick = 0.0
+        self._scan_last_pose: Optional[Tuple[float, ...]] = None
+        self._scan_refined_pose: Optional[Tuple[float, ...]] = None
+        #: Last reason the overlay could not run; logged once so a headless run
+        #: says *why* the highlight never appeared instead of silently skipping.
+        self._scan_last_detail = ""
 
         stations = len(self.payload.get("station_link_frames") or [])
         # Seed the editable parameters from what the first plan actually ran with.
@@ -394,6 +451,8 @@ class _StudioWorkspace:
                     self.dpg.set_value(f"menu_view_{name}", True)
         if urdf_path:
             self._load_urdf(urdf_path)
+        # Probe set for the stand-in workpiece; an import replaces it later.
+        self._sync_scan_geometry()
 
     # ------------------------------------------------------------------
     # UI construction
@@ -1144,6 +1203,7 @@ class _StudioWorkspace:
             dpg.add_text("图层")
             for name, text in (
                 ("workpiece", "工件"),
+                ("scan_coverage", "可扫描区域高亮"),
                 ("obstacles", "障碍物"),
                 ("arm", "机械臂"),
                 ("tracker", "Tracker"),
@@ -1366,6 +1426,8 @@ class _StudioWorkspace:
             )
             dpg.add_text("重规划次数：0", tag="diag_replans")
             dpg.add_text("最近操作：—", tag="diag_action")
+            dpg.add_text("可扫描区域：—", tag="diag_scan", wrap=self._wrap())
+            dpg.add_text("遮挡判定：—", tag="diag_scan_reason", wrap=self._wrap())
             dpg.add_separator()
             dpg.add_text("界面", tag="diag_ui_header")
             dpg.add_text("窗口：—", tag="diag_window")
@@ -1455,6 +1517,17 @@ class _StudioWorkspace:
                 "F7  导入工件（STL / OBJ / PLY / STEP / IGES）",
                 "F8  复位视角（等轴）",
                 "F9  播放 / 暂停测量站点回放",
+            ):
+                dpg.add_text("· " + line, wrap=700)
+            dpg.add_separator()
+            dpg.add_text("可扫描区域高亮")
+            for line in (
+                "工件表面琥珀色 = 当前末端位姿下该处可被结构光测得；深灰 = 不可测。",
+                "拖动关节滑块 / 回放站点 / IK 时高亮实时跟随，颜色由内核的同一套"
+                "视场·景深·入射角·投影器判据给出。",
+                "位姿停下后会再跑一次精确遮挡（深度缓冲）；网格过大时退化为背面剔除近似，"
+                "「诊断」页会标明当前用的是哪一种。",
+                "「视图 → 可扫描区域高亮」可关闭叠加，恢复工件原色。",
             ):
                 dpg.add_text("· " + line, wrap=700)
             dpg.add_separator()
@@ -1801,6 +1874,7 @@ class _StudioWorkspace:
             link_frames=frames,
         )
         highlight = studio_state.selected_layer(self.state)
+        scan_mesh = getattr(self, "_scan_mesh", None) if self._scan_active() else None
         for name, geometry, shader in layers:
             # An imported CAD part replaces the stand-in box from the frozen
             # planning payload; showing both would be a duplicate workpiece.
@@ -1809,6 +1883,11 @@ class _StudioWorkspace:
             group = _layer_group(name)
             if group and not self.state.layers.get(group, True):
                 continue
+            if name == "workpiece" and scan_mesh is not None:
+                # Same shape, per-vertex coverage colours instead of the flat
+                # light grey. The scan layer is an either/or replacement: two
+                # co-planar copies would z-fight.
+                geometry = scan_mesh
             self._add_material(
                 name,
                 geometry,
@@ -1827,7 +1906,7 @@ class _StudioWorkspace:
         if self._imported_mesh is not None and self.state.layers.get("workpiece", True):
             self._add_material(
                 "__imported_part__",
-                self._imported_mesh,
+                scan_mesh if scan_mesh is not None else self._imported_mesh,
                 highlight=(highlight == "workpiece"),
                 matte=True,
             )
@@ -1883,6 +1962,196 @@ class _StudioWorkspace:
         if len(vertices):
             return np.mean(vertices, axis=0)
         return np.array([280.0, -180.0, 100.0])
+
+    # ------------------------------------------------------------------
+    # Live scan-coverage overlay (T19)
+    # ------------------------------------------------------------------
+    def _scan_surface(self) -> Tuple[List[Any], List[Any]]:
+        """The workpiece currently on screen, as raw ``(vertices, triangles)``."""
+        geometry = getattr(self, "_imported_geometry", None)
+        if geometry is not None:
+            return geometry["vertices"], geometry["triangles"]
+        workpiece = (self.payload.get("scene_dataset") or {}).get("workpiece") or {}
+        return (
+            list(workpiece.get("vertices") or []),
+            list(workpiece.get("triangles") or []),
+        )
+
+    def _sync_scan_geometry(self) -> None:
+        """Rebuilds the probe set after an import / replan / layer reset."""
+        overlay = getattr(self, "_scan", None)
+        if overlay is None:
+            return
+        vertices, triangles = self._scan_surface()
+        overlay.set_geometry(vertices, triangles)
+        obstacles = (self.payload.get("scene_dataset") or {}).get("obstacles") or []
+        overlay.set_occluders(
+            [
+                (obstacle.get("vertices") or [], obstacle.get("triangles") or [])
+                for obstacle in obstacles
+                if obstacle.get("triangles")
+            ]
+        )
+        self._scan_mesh = None
+        self._scan_mesh_key = (0, 0)
+        self._scan_last_pose = None
+        self._scan_refined_pose = None
+
+    def _scan_active(self) -> bool:
+        overlay = getattr(self, "_scan", None)
+        return bool(
+            overlay is not None
+            and overlay.available
+            and self.state.layers.get("scan_coverage", True)
+        )
+
+    def _scan_percent_text(self) -> str:
+        """Compact status-bar form of the coverage readout."""
+        if not getattr(self, "state", None) or not self.state.layers.get(
+            "scan_coverage", True
+        ):
+            return "关"
+        result = getattr(self, "_scan_result", None)
+        if result is None:
+            return "—"
+        if not result.available:
+            return "不可用"
+        return f"{result.percent:.1f}%"
+
+    def _scan_tool_frame(self) -> Optional[np.ndarray]:
+        """World frame of the tool the scanner is mounted on, or ``None``."""
+        try:
+            frames = self._current_frames()
+        except Exception:  # pragma: no cover - partially built workspace
+            return None
+        if not frames:
+            return None
+        matrix = np.asarray(frames[-1], dtype=float)
+        if matrix.shape != (4, 4) or not np.all(np.isfinite(matrix)):
+            return None
+        return matrix
+
+    def _scan_trace(self, reason: str, overlay: Any) -> None:
+        """One-shot stderr note for why the overlay is idle.
+
+        A highlight that silently never appears is the worst failure mode for
+        this feature, so the *first* reason per process is printed when
+        ``INSPECT_STUDIO_SCAN_DEBUG`` is set. Nothing is printed by default:
+        this runs once per frame.
+        """
+        if not os.environ.get("INSPECT_STUDIO_SCAN_DEBUG", "").strip():
+            return
+        seen = getattr(self, "_scan_traced", None)
+        if seen is None:
+            seen = self._scan_traced = set()
+        if reason in seen:
+            return
+        seen.add(reason)
+        available = getattr(overlay, "available", None)
+        probes = getattr(getattr(overlay, "probes", None), "size", None)
+        print(
+            f"[scan] idle: {reason} available={available} probes={probes} "
+            f"layer={self.state.layers.get('scan_coverage')} "
+            f"error={getattr(overlay, 'error', '')!r}",
+            file=sys.stderr,
+        )
+
+    def _update_scan_overlay(self, now: Optional[float] = None) -> bool:
+        """Re-evaluates the mask when the tool moved. Returns True on a change.
+
+        Called once per frame from :meth:`pump` (never from a DPG callback) so
+        the kernel call and the numpy work stay on the render thread. The pose
+        is quantised to 0.1 mm, which keeps a drag to ~20 evaluations/s while
+        the colours still track the arm.
+        """
+        overlay = getattr(self, "_scan", None)
+        if overlay is None or not self._scan_active():
+            self._scan_trace("inactive", overlay)
+            return False
+        if not overlay.geometry_ready:
+            self._scan_trace("no-geometry", overlay)
+            return False
+        frame = self._scan_tool_frame()
+        if frame is None:
+            self._scan_trace("no-tool-frame", overlay)
+            return False
+        stamp = time.perf_counter() if now is None else float(now)
+        key = scan_coverage.ScanOverlay.pose_key(frame)
+        moved = key != self._scan_last_pose
+        if moved:
+            if (stamp - self._scan_last_tick) < _SCAN_MIN_INTERVAL_S:
+                return False  # throttle: this frame keeps the previous colours
+            result = overlay.update(frame, depth_occlusion=False)
+            self._scan_last_pose = key
+        else:
+            if self._scan_refined_pose == key or not overlay.refine_useful:
+                return False
+            if (stamp - self._scan_last_tick) < _SCAN_SETTLE_S:
+                return False  # still moving (or just stopped): keep the fast tier
+            result = overlay.update(frame, depth_occlusion=True)
+            self._scan_refined_pose = key
+        self._scan_last_tick = stamp
+        if os.environ.get("INSPECT_STUDIO_SCAN_DEBUG", "").strip():
+            self._scan_debug_count = getattr(self, "_scan_debug_count", 0) + 1
+            if self._scan_debug_count <= 3:
+                print(
+                    f"[scan] pose={np.round(frame[:3, 3], 1).tolist()} "
+                    f"zaxis={np.round(frame[:3, 2], 2).tolist()} "
+                    f"ratio={result.ratio:.4f} probes={result.total} "
+                    f"reasons={list(result.reasons.items())[:3]}",
+                    file=sys.stderr,
+                )
+        if not result.available:
+            self._scan_result = result
+            if result.detail != self._scan_last_detail:
+                self._scan_last_detail = result.detail
+                print(
+                    f"[studio] scan overlay unavailable: {result.detail}",
+                    file=sys.stderr,
+                )
+            return False
+        self._scan_last_detail = ""
+        self._scan_result = result
+        self._apply_scan_colors(result)
+        return True
+
+    def _apply_scan_colors(self, result: scan_coverage.ScanResult) -> None:
+        """Writes the coverage colours onto the mesh the viewport will draw."""
+        overlay = getattr(self, "_scan", None)
+        if overlay is None:
+            return
+        vertices, triangles = overlay.display_mesh()
+        if vertices is None or triangles is None or len(triangles) == 0:
+            return
+        key = (int(len(vertices)), int(len(triangles)))
+        mesh = self._scan_mesh
+        if mesh is None or key != self._scan_mesh_key or len(mesh.vertices) != key[0]:
+            # Topology changed (first evaluation, or the mesh was subdivided
+            # because it was too coarse to resolve the boundary): rebuild once.
+            mesh = visualizer._make_mesh(
+                self.o3d, vertices, triangles, scan_coverage.COLOR_UNSCANNABLE
+            )
+            self._scan_mesh = mesh
+            self._scan_mesh_key = key
+        colors = scan_coverage.vertex_colors(result.coverage)
+        if len(colors) != key[0]:
+            # Defence in depth: a mismatched colour array would raise inside
+            # Open3D and take the whole viewport down.
+            return
+        mesh.vertex_colors = self.o3d.utility.Vector3dVector(colors)
+        # A refined pass does not change the pose, so the scene signature stays
+        # the same and ``_populate_scene`` would skip re-uploading the mesh.
+        self._scene_signature_cache = None
+        self._scene_dirty = True
+
+    def _reset_scan_overlay(self) -> None:
+        """Rebuilds the kernel objects after a fidelity/sensor change."""
+        self._scan = scan_coverage.ScanOverlay(
+            str(self.payload.get("sensors_json") or ""),
+            str(self.payload.get("fidelity_json") or ""),
+            str(self.payload.get("fidelity_level") or "mid"),
+        )
+        self._sync_scan_geometry()
 
     def _set_scene_camera(self) -> None:
         """Aim the offscreen camera with a continuous, non-collinear up axis.
@@ -2259,7 +2528,8 @@ class _StudioWorkspace:
             f"站点 {station} | "
             f"URDF {self.state.urdf_link_count or '—'} links | "
             f"零件 {Path(self.state.part_path).name or '—'} | "
-            f"{'参数待应用' if self.state.dirty_parameters else '已同步'}",
+            f"{'参数待应用' if self.state.dirty_parameters else '已同步'} | "
+            f"可扫面 {self._scan_percent_text()}",
         )
         # The enum combos hold display labels, so they have to be re-synced from
         # the state after every action (a hotkey or a re-plan can change them).
@@ -2283,6 +2553,19 @@ class _StudioWorkspace:
         dpg.set_value("diag_trajectory", f"轨迹有效：{_yes_no(trajectory.get('valid'))}")
         dpg.set_value("diag_replans", f"重规划次数：{self._replans}")
         dpg.set_value("diag_action", f"最近操作：{self.state.last_action}")
+        scan = getattr(self, "_scan_result", None)
+        if scan is None:
+            scan_text = "可扫描区域：—"
+            reason_text = "遮挡判定：—"
+        else:
+            scan_text = scan.summary()
+            reason_text = (
+                _scan_reason_text(scan)
+                if scan.available
+                else f"遮挡判定：{scan.detail or '不可用'}"
+            )
+        dpg.set_value("diag_scan", scan_text)
+        dpg.set_value("diag_scan_reason", reason_text)
         dpg.set_value("urdf_path_text", self.state.urdf_path or "未加载")
         dpg.set_value("urdf_link_text", f"link 数：{self.state.urdf_link_count}")
         dpg.set_value(
@@ -2532,6 +2815,9 @@ class _StudioWorkspace:
             self._load_part(pending)
         if getattr(self, "_kin_demo", False):
             self._kin_demo_step()
+        # Scan coverage before the paint: the painter only uploads the colours
+        # this call writes, and it must not do the kernel evaluation itself.
+        self._update_scan_overlay()
         if getattr(self, "_scene_dirty", False):
             self._scene_dirty = False
             self.render_scene()
@@ -2596,6 +2882,9 @@ class _StudioWorkspace:
         self.state.last_action = "replan:applied"
         self._status_hint = f"重新规划已应用（第 {self._replans} 次）"
         self._scene_dirty = True
+        # Fidelity / sensor may have changed: the measurability predicate is
+        # built from those, so the overlay has to be rebuilt, not just refreshed.
+        self._reset_scan_overlay()
         self._queue_previews()
         self._refresh_labels()
 
@@ -2640,6 +2929,9 @@ class _StudioWorkspace:
         self._imported_geometry = {"vertices": vertices, "triangles": triangles}
         # The imported part replaces the stand-in workpiece in every preview.
         self._scene_signature_cache = None
+        # ... and in the scan-coverage overlay: the probe set must describe the
+        # part that is actually on screen, not the payload's stand-in box.
+        self._sync_scan_geometry()
         # The frozen heatmap samples the stand-in box, not the imported CAD
         # part; leaving it on would paint a false rectangle over the part.
         self.state.layers["heatmap"] = False
@@ -2998,18 +3290,21 @@ def run_studio(
         workspace.refresh()
         # Optional PNG dump of the actual 3D canvas, useful for headless CI
         # verification when the desktop framebuffer cannot be captured.
+        #
+        # Written *inside* the loop, not before it: the pre-loop frame is the
+        # construction-time paint, so anything that a pump() tick produces --
+        # the live scan-coverage colours, a refine pass, playback -- was simply
+        # missing from every CI snapshot. INSPECT_STUDIO_SNAPSHOT_DELAY (s)
+        # controls how long the loop runs first.
         snapshot = os.environ.get("INSPECT_STUDIO_SNAPSHOT", "").strip()
-        if snapshot:
-            try:
-                from PIL import Image
-
-                Image.fromarray(workspace.render_scene()).save(snapshot)
-                print(f"[studio] snapshot written: {snapshot}", file=sys.stderr)
-            except Exception as exc:  # pragma: no cover - depends on driver
-                print(
-                    f"[studio] snapshot failed: {type(exc).__name__}: {exc}",
-                    file=sys.stderr,
-                )
+        try:
+            snapshot_delay = max(0.0, float(
+                os.environ.get("INSPECT_STUDIO_SNAPSHOT_DELAY", "0.8") or 0.8
+            ))
+        except (TypeError, ValueError):
+            snapshot_delay = 0.8
+        snapshot_due = time.perf_counter() + snapshot_delay
+        snapshot_pending = bool(snapshot)
         # Drive the GUI with our own render loop instead of start_dearpygui().
         # Playback advances in workspace.pump() using a wall-clock interval, so
         # no set_frame_callback is ever queued. DPG 2.x flushes queued frame
@@ -3018,6 +3313,18 @@ def run_studio(
         while dpg.is_dearpygui_running():
             workspace.pump()
             dpg.render_dearpygui_frame()
+            if snapshot_pending and time.perf_counter() >= snapshot_due:
+                snapshot_pending = False
+                try:
+                    from PIL import Image
+
+                    Image.fromarray(workspace.render_scene()).save(snapshot)
+                    print(f"[studio] snapshot written: {snapshot}", file=sys.stderr)
+                except Exception as exc:  # pragma: no cover - depends on driver
+                    print(
+                        f"[studio] snapshot failed: {type(exc).__name__}: {exc}",
+                        file=sys.stderr,
+                    )
         return workspace.snapshot()
     except Exception as exc:  # pragma: no cover - depends on display driver
         import traceback

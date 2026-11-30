@@ -37,6 +37,7 @@ SCENE_TREE: Tuple[Tuple[str, str, str], ...] = (
     ("arm_tool", "末端工具 / tool0", "arm"),
     ("root_scene", "检测场景 (Scene)", ""),
     ("scene_workpiece", "工件 (Workpiece)", "workpiece"),
+    ("scene_scan_cover", "可扫描区域 (Scan Coverage)", "scan_coverage"),
     ("scene_markers", "球笼标志点 (Markers)", "markers"),
     ("scene_heatmap", "覆盖率热力图 (Heatmap)", "heatmap"),
     ("scene_obstacles", "障碍物 (Obstacles)", "obstacles"),
@@ -101,6 +102,7 @@ VIEW_NAMES: Tuple[str, ...] = (
 
 _LAYER_NAMES: Tuple[str, ...] = (
     "workpiece",
+    "scan_coverage",
     "obstacles",
     "arm",
     "tracker",
