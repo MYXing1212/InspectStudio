@@ -1807,6 +1807,30 @@ class _StudioWorkspace:
         if props is None:
             props = self._added_props = {}
         props[name] = (geometry, material)
+        self._trace_scene_item(name, geometry)
+
+    @staticmethod
+    def _trace_scene_item(name: str, geometry: Any) -> None:
+        """Prints one line per scene object when ``INSPECT_STUDIO_SCENE_DEBUG``.
+
+        Identifying "which object is that floating box?" from a screenshot alone
+        is guesswork -- several props are boxes of similar size. This dumps the
+        world-space centre and size of everything the scene actually contains,
+        so a visual oddity can be matched to a name in one run.
+        """
+        if not os.environ.get("INSPECT_STUDIO_SCENE_DEBUG", "").strip():
+            return
+        bounds = getattr(geometry, "get_axis_aligned_bounding_box", None)
+        if not callable(bounds):
+            return
+        box = bounds()
+        low = np.asarray(box.get_min_bound(), dtype=float)
+        high = np.asarray(box.get_max_bound(), dtype=float)
+        print(
+            f"[scene] {name:26s} centre={np.round((low + high) / 2.0, 0).tolist()} "
+            f"size={np.round(high - low, 0).tolist()}",
+            file=sys.stderr,
+        )
 
     def _scene_signature(self) -> Tuple[Any, ...]:
         """Identity of everything ``_populate_scene`` draws.

@@ -85,11 +85,19 @@ def _place(
     geometry: Any,
     transform: np.ndarray,
     local: np.ndarray,
-    rotation: np.ndarray,
 ) -> Any:
-    """Moves a primitive from camera-local coordinates into the world frame."""
+    """Moves a primitive from frame-local coordinates into the world frame.
+
+    ``geometry`` must already be built in the target frame's local coordinates
+    (including its own offset and any intrinsic rotation).  Deliberately no
+    ``rotation`` parameter: an earlier version took one and every caller passed
+    ``transform[:3, :3]`` again, so the transform applied ``R @ [R | local]`` --
+    the offset moved correctly but the primitive's own vertices were rotated
+    twice.  That put the scanner body 100 mm off to the side of the flange and
+    left it floating beside the arm, and the tracker bodies ended up rotated
+    against their own lenses.  One authority for the frame, no second guess.
+    """
     matrix = np.eye(4, dtype=float)
-    matrix[:3, :3] = rotation
     matrix[:3, 3] = local
     geometry.transform(transform @ matrix)
     return geometry
@@ -172,13 +180,11 @@ def build_tracker_props(
     props: List[Tuple[str, Any, Tuple[float, float, float]]] = []
     for index, camera in enumerate(cameras):
         transform = pose_to_matrix(camera)
-        rotation = transform[:3, :3]
         head = _place(
             o3d,
             _box(o3d, (110.0, 78.0, 86.0), (0.0, 0.0, -20.0)),
             transform,
             np.zeros(3),
-            rotation,
         )
         props.append((f"tracker_body_{index}", head, COLOR_TRACKER_BODY))
         # Two lenses, separated along camera-local X (stereo baseline).
@@ -196,7 +202,6 @@ def build_tracker_props(
                 lens,
                 transform,
                 np.array([sign * baseline / 2.0, 0.0, -68.0]),
-                rotation,
             )
             props.append((f"tracker_lens_{index}_{eye}", lens, COLOR_TRACKER_LENS))
         # Stand: vertical column from the head down to the floor plus a base.
@@ -351,7 +356,6 @@ def build_scanner_prop(
         _cylinder_z(o3d, 16.0, 72.0, (0.0, 0.0, 36.0)),
         frame,
         np.zeros(3),
-        frame[:3, :3],
     )
     props.append(("scanner_mount", neck, COLOR_SCANNER_LENS, "defaultLit"))
     body = _place(
@@ -359,7 +363,6 @@ def build_scanner_prop(
         _box(o3d, (108.0, 72.0, 52.0), (0.0, 0.0, 100.0)),
         frame,
         np.zeros(3),
-        frame[:3, :3],
     )
     props.append(("scanner_body", body, COLOR_SCANNER_BODY, "defaultLit"))
     for eye, sign in (("proj", -1.0), ("cam", 1.0)):
@@ -375,7 +378,6 @@ def build_scanner_prop(
             lens,
             frame,
             np.array([sign * 38.0, 0.0, 108.0]),
-            frame[:3, :3],
         )
         props.append((f"scanner_lens_{eye}", lens, COLOR_SCANNER_LENS, "defaultLit"))
 
@@ -390,9 +392,7 @@ def build_scanner_prop(
         bead_mesh = o3d.geometry.TriangleMesh.create_sphere(
             radius=bead, resolution=12
         )
-        bead_mesh = _place(
-            o3d, bead_mesh, frame, centre, np.eye(3)
-        )
+        bead_mesh = _place(o3d, bead_mesh, frame, centre)
         props.append((
             f"scanner_cage_marker_{index}",
             _tint(bead_mesh, COLOR_CAGE_MARKER),

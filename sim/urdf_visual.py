@@ -251,6 +251,23 @@ _PALETTE: Tuple[Tuple[float, float, float], ...] = (
 )
 
 
+def _centred_box(o3d: Any, size: Sequence[float]) -> Any:
+    """URDF ``<box>`` semantics: centred on the visual origin.
+
+    Open3D's ``create_box`` is **corner**-anchored (``create_box(2, 2, 2)`` spans
+    ``[0, 2]`` on every axis) while ``create_cylinder`` / ``create_sphere`` are
+    centred.  Applying a URDF visual origin straight to a ``create_box`` result
+    therefore shifts the part by half its size -- for the demo arm's 240 mm side
+    panels that is a 120 mm displacement, which turns structural panels into
+    floating slabs and tears the gripper apart.  Same convention fix as
+    ``scene_props._box``; keep the two in sync.
+    """
+    width, height, depth = (max(0.1, float(value)) for value in size)
+    mesh = o3d.geometry.TriangleMesh.create_box(width, height, depth)
+    mesh.translate(np.array([-width, -height, -depth], dtype=float) / 2.0)
+    return mesh
+
+
 def build_link_meshes(
     o3d: Any,
     robot: UrdfRobotVisual,
@@ -275,8 +292,7 @@ def build_link_meshes(
             colour = list(visual.color_rgb) if visual.color_rgb else list(palette_colour)
             geometry: Any = None
             if visual.kind == "box":
-                size = [max(0.1, float(v)) for v in visual.params["size_mm"]]
-                geometry = o3d.geometry.TriangleMesh.create_box(*size)
+                geometry = _centred_box(o3d, visual.params["size_mm"])
             elif visual.kind == "cylinder":
                 radius = max(0.1, float(visual.params["radius_mm"]))
                 height = max(0.1, float(visual.params["height_mm"]))
@@ -349,11 +365,15 @@ def demo_urdf_text() -> str:
         ],
         "link_1": [
             # Shoulder yoke + upper arm: local +X, 0 → 0.300 m.
+            # No side panels: a thin flat plate bolted 70 mm off a round member
+            # protrudes ~12 mm past the member radius, and from the workcell
+            # camera it silhouettes *in front of* the arm and reads as a loose
+            # slab ("joints not connected") even when it is mathematically
+            # embedded. Round members between machined housings read correctly
+            # from every angle, so the decoration was dropped rather than tuned.
             ('<cylinder radius="0.075" length="0.300"/>', (0.150, 0, 0), (0, half_pi, 0), orange),
             ('<cylinder radius="0.108" length="0.080"/>', (0, 0, 0), (0, half_pi, 0), dark),
             ('<cylinder radius="0.082" length="0.020"/>', (0.040, 0, 0), (0, half_pi, 0), steel),
-            ('<box size="0.240 0.035 0.110"/>', (0.150, 0.070, 0), (0, 0, 0), dark),
-            ('<box size="0.240 0.035 0.110"/>', (0.150, -0.070, 0), (0, 0, 0), dark),
             ('<sphere radius="0.088"/>', (0.300, 0, 0), (0, 0, 0), dark),
         ],
         "link_2": [

@@ -54,7 +54,7 @@ def test_build_link_meshes_applies_link_frames_and_colours():
     robot = urdf_visual.parse_urdf_visual(str(DEMO))
     frames = [np.eye(4) for _ in range(7)]
     meshes = urdf_visual.build_link_meshes(o3d, robot, frames)
-    assert len(meshes) == 33  # multi-primitive industrial demo arm
+    assert len(meshes) == 31  # multi-primitive industrial demo arm
     assert all(len(geometry.vertices) > 0 for _, geometry, _ in meshes)
     assert all(len(colour) == 3 for _, _, colour in meshes)
     assert meshes[0][0].startswith("urdf:base_link")
@@ -139,3 +139,95 @@ def test_demo_joint_origins_match_consecutive_dh_frames():
     for index, joint in enumerate(robot.joints):
         relative = np.linalg.inv(frames[index]) @ frames[index + 1]
         assert joint.origin_xyz_mm == pytest.approx(relative[:3, 3], abs=1e-3)
+
+
+# ---------------------------------------------------------------------------
+# Primitive conventions
+# ---------------------------------------------------------------------------
+def test_every_primitive_is_centred_on_its_visual_origin():
+    """A URDF primitive is centred; Open3D's ``create_box`` is not.
+
+    Regression guard: ``create_box(w, h, d)`` spans ``[0, w] x [0, h] x [0, d]``
+    while ``create_cylinder`` / ``create_sphere`` are centred, so applying a
+    visual origin straight to a raw box shifts it by half its size.  The demo
+    arm's 240 mm side panels then hung 120 mm past the elbow as floating slabs
+    and the two gripper fingers collapsed into one offset block -- the arm read
+    as "joints not connected" although the kinematic chain was correct.
+    """
+    o3d = pytest.importorskip("open3d")
+    robot = urdf_visual.parse_urdf_visual(str(DEMO))
+    frames = [np.eye(4) for _ in range(len(robot.links))]
+    meshes = urdf_visual.build_link_meshes(o3d, robot, frames)
+
+    # Identity frames and every demo primitive resolvable -> strict lockstep.
+    assert len(meshes) == sum(len(link.visuals) for link in robot.links)
+    cursor = 0
+    for link in robot.links:
+        for visual in link.visuals:
+            geometry = meshes[cursor][1]
+            cursor += 1
+            vertices = np.asarray(geometry.vertices, dtype=float)
+            centre = 0.5 * (vertices.min(axis=0) + vertices.max(axis=0))
+            assert centre == pytest.approx(
+                np.asarray(visual.origin_xyz_mm, dtype=float), abs=1e-6
+            ), f"{link.name} {visual.kind} is off its visual origin by {centre}"
+
+
+def test_box_visuals_are_still_centred_after_a_composed_link_frame():
+    """Centring must survive ``frame @ visual_origin``, not cancel it out."""
+    o3d = pytest.importorskip("open3d")
+    xml = """<robot name="plate">
+      <link name="a">
+        <visual>
+          <origin xyz="0.1 0.02 -0.03" rpy="0 0.5 0.25"/>
+          <geometry><box size="0.24 0.035 0.11"/></geometry>
+        </visual>
+      </link>
+      <link name="b"/>
+      <joint name="j" type="fixed"><parent link="a"/><child link="b"/>
+        <origin xyz="0 0 0"/></joint>
+    </robot>"""
+    robot = urdf_visual.parse_urdf_visual(xml)
+    frame = np.eye(4)
+    frame[:3, 3] = [300.0, -200.0, 500.0]
+    meshes = urdf_visual.build_link_meshes(o3d, robot, [frame, frame])
+    assert len(meshes) == 1
+    vertices = np.asarray(meshes[0][1].vertices, dtype=float)
+    visual = robot.links[0].visuals[0]
+    # Express the built vertices back in the visual's own frame: there the box
+    # must be exactly +/- size/2, which proves neither the frame nor the visual
+    # origin leaked a translation.
+    applied = frame @ urdf_visual._visual_origin_matrix(visual)
+    homogeneous = np.column_stack([vertices, np.ones(len(vertices))])
+    back = (np.linalg.inv(applied) @ homogeneous.T).T[:, :3]
+    half = np.array([240.0, 35.0, 110.0], dtype=float) / 2.0
+    assert back.min(axis=0) == pytest.approx(-half, abs=1e-6)
+    assert back.max(axis=0) == pytest.approx(half, abs=1e-6)
+
+
+def test_the_gripper_fingers_straddle_the_tool_axis_symmetrically():
+    """A parallel gripper is mirror-symmetric; an offset must be visible here."""
+    o3d = pytest.importorskip("open3d")
+    robot = urdf_visual.parse_urdf_visual(str(DEMO))
+    frames = [np.eye(4) for _ in range(len(robot.links))]
+    tool_index = [link.name for link in robot.links].index("tool0")
+    tool_meshes = [
+        geometry
+        for tag, geometry, _colour in urdf_visual.build_link_meshes(o3d, robot, frames)
+        if tag.startswith("urdf:tool0:")
+    ]
+    assert len(tool_meshes) == len(robot.links[tool_index].visuals)
+
+    fingers = []
+    for geometry in tool_meshes:
+        vertices = np.asarray(geometry.vertices, dtype=float)
+        extent = vertices.max(axis=0) - vertices.min(axis=0)
+        if np.allclose(extent, [22.0, 34.0, 95.0], atol=1e-6):
+            fingers.append(0.5 * (vertices.min(axis=0) + vertices.max(axis=0)))
+    assert len(fingers) == 2, "both gripper fingers must be built from the same box"
+    centres = sorted(fingers, key=lambda value: value[0])
+    assert centres[0][0] == pytest.approx(-44.0, abs=1e-6)
+    assert centres[1][0] == pytest.approx(44.0, abs=1e-6)
+    assert centres[0][0] == pytest.approx(-centres[1][0], abs=1e-9)
+    # Fingers sit at the far end of the tool, above the flange -- not beside it.
+    assert centres[0][2] == pytest.approx(112.0, abs=1e-6)

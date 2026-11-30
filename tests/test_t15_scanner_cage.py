@@ -212,3 +212,47 @@ def test_visual_defaults_stay_large_enough_to_be_seen():
         next(item[1] for item in overridden if item[0] == "scanner_cage_frame").points
     )
     assert np.ptp(span_override, axis=0).max() == pytest.approx(120.0, abs=1.0)
+
+
+def _tilted_frame(origin=(300.0, -470.0, 500.0)):
+    """Tool frame whose rotation is deliberately not its own inverse."""
+    frame = robot_kinematics.rotation_axis_angle([1.0, 1.0, 0.0], 1.0471975511965976)
+    frame[:3, 3] = origin
+    return frame
+
+
+def _centre(geometry):
+    return 0.5 * (
+        np.asarray(geometry.get_min_bound(), dtype=float)
+        + np.asarray(geometry.get_max_bound(), dtype=float)
+    )
+
+
+def test_the_scanner_is_mounted_along_the_tool_axis_not_beside_it():
+    """The body must sit on the flange, concentric with its own ball cage.
+
+    Regression guard: ``_place`` used to take a rotation argument that every
+    caller filled with ``frame[:3, :3]`` *as well as* passing the frame, so the
+    transform applied ``R @ [R | local]``.  Offsets moved correctly but the
+    primitive's own vertices were rotated twice -- with the demo tool frame that
+    put the scanner body 100 mm off in world +X while the cage (transformed
+    correctly) stayed on the tool axis, which read as a grey box floating beside
+    the robot arm.
+    """
+    o3d = pytest.importorskip("open3d")
+    frame = _tilted_frame()
+    props = {item[0]: item[1] for item in scene_props.build_scanner_prop(o3d, frame, focus=None)}
+    rotation = frame[:3, :3]
+    on_axis = lambda local: rotation @ np.asarray(local, dtype=float) + frame[:3, 3]  # noqa: E731
+
+    body_centre = _centre(props["scanner_body"])
+    assert body_centre == pytest.approx(on_axis([0.0, 0.0, 100.0]), abs=1e-6)
+    # The old double rotation would have landed 100 mm away: prove the test bites.
+    doubled = rotation @ (rotation @ np.array([0.0, 0.0, 100.0])) + frame[:3, 3]
+    assert np.linalg.norm(doubled - body_centre) > 50.0
+
+    # The neck bridges flange -> body, so the assembly is one solid, not a gap.
+    assert _centre(props["scanner_mount"]) == pytest.approx(on_axis([0.0, 0.0, 36.0]), abs=1e-6)
+
+    # Body inside its cage, both on the tool axis.
+    assert _centre(props["scanner_cage_frame"]) == pytest.approx(body_centre, abs=1e-6)

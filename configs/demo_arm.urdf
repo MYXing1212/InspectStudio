@@ -67,20 +67,6 @@
       <material name="studio_material"><color rgba="0.55 0.60 0.66 1"/></material>
     </visual>
     <visual>
-      <origin xyz="0.150000 0.070000 0.000000" rpy="0.000000 0.000000 0.000000"/>
-      <geometry>
-        <box size="0.240 0.035 0.110"/>
-      </geometry>
-      <material name="studio_material"><color rgba="0.16 0.19 0.23 1"/></material>
-    </visual>
-    <visual>
-      <origin xyz="0.150000 -0.070000 0.000000" rpy="0.000000 0.000000 0.000000"/>
-      <geometry>
-        <box size="0.240 0.035 0.110"/>
-      </geometry>
-      <material name="studio_material"><color rgba="0.16 0.19 0.23 1"/></material>
-    </visual>
-    <visual>
       <origin xyz="0.300000 0.000000 0.000000" rpy="0.000000 0.000000 0.000000"/>
       <geometry>
         <sphere radius="0.088"/>
