@@ -1,0 +1,426 @@
+# Copyright (c) 2026 InspectStudio Team. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""Pure layout geometry for the InspectStudio workspace (no GUI imports).
+
+The workspace used to hard-code a 3200x1200 viewport with 830/330/540 child
+windows and absolute preview origins. On a 2560x1440 desktop at 150% scaling
+that put the control panel and the status bar outside the visible client area,
+and the four sensor preview windows were parked at fixed coordinates that only
+made sense for the original author's monitor -- DearPyGui draws every window
+inside the single OS window, so anything past the viewport edge is simply
+invisible.
+
+Everything here is a pure function of the live client size, the display size
+and the number of open previews. Three placements are supported, chosen from
+what actually fits:
+
+``bottom``
+    The previews form a strip under the workspace. Preferred on wide displays:
+    it keeps the 3D canvas wide (a robot cell reads badly in a portrait view)
+    and every feed stays visible without covering the controls.
+``right``
+    A 2x2 wall to the right of the workspace. Used when the display is not wide
+    enough for a strip but can still spare a column.
+``float``
+    The previews overlay the workspace's right edge, clamped on screen. Last
+    resort for narrow displays; the operator can close them.
+
+Sizes are in DearPyGui client units, i.e. the same space as
+``dpg.get_viewport_client_width()`` and ``dpg.get_mouse_pos()``.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Dict, List, Sequence, Tuple
+
+__all__ = [
+    "PREVIEW_WINDOW",
+    "PREVIEW_ORDER",
+    "STATUS_HEIGHT",
+    "MIN_SCENE_W",
+    "MIN_TREE_W",
+    "MIN_PANEL_W",
+    "MENU_BAR_HEIGHT",
+    "StudioGeometry",
+    "Arrangement",
+    "ViewportPlan",
+    "arrange_workspace",
+    "compute_geometry",
+    "desktop_size",
+    "fit_uv",
+    "preview_grid",
+    "wall_size",
+    "strip_size",
+    "plan_viewport",
+]
+
+#: Sensor preview window size (a 640x400 image plus title/controls chrome).
+PREVIEW_WINDOW: Tuple[int, int] = (500, 404)
+#: Wall/strip order. Mirrors ``studio_state.VIEW_NAMES``; kept as a literal so
+#: this module stays importable without the GUI package.
+PREVIEW_ORDER: Tuple[str, ...] = (
+    "tracker_left",
+    "tracker_right",
+    "scanner_camera",
+    "scanner_pointcloud",
+)
+
+WINDOW_PAD = 10          # dpg.mvStyleVar_WindowPadding
+GAP = 8                  # dpg.mvStyleVar_ItemSpacing
+MENU_ALLOWANCE = 40      # viewport menu bar + slack above the workspace
+#: Fallback height of the viewport menu bar when the live height is unknown.
+#: DearPyGui draws every window inside one OS window, so a workspace placed at
+#: y=0 has its first row *covered* by the menu bar -- the caller must offset the
+#: workspace down by this band (see :func:`arrange_workspace`'s ``reserve_top``).
+MENU_BAR_HEIGHT = 34
+STATUS_HEIGHT = 96       # two status lines at the 26 px UI font
+#: Renderer aspect (1440x900). The canvas keeps it by cropping, never by
+#: stretching -- a square workpiece must look square in a metrology tool.
+SCENE_ASPECT = 1440.0 / 900.0
+SCENE_CHROME_H = 152     # hint text + two button rows inside the 3D panel
+
+MIN_SCENE_W = 520
+MIN_TREE_W = 300
+MIN_PANEL_W = 400
+MIN_BODY_H = 460
+MIN_WINDOW_W = MIN_SCENE_W + MIN_TREE_W + MIN_PANEL_W + 2 * WINDOW_PAD + 2 * GAP
+
+TREE_RATIO = 0.16
+PANEL_RATIO = 0.26
+MAX_TREE_W = 420
+#: The parameter rows are a fixed 404 px wide (176 px label + 220 px field),
+#: so a panel much wider than this is dead space rather than room for controls.
+#: The extra width goes to the 3D view, which is what the operator is looking at.
+MAX_PANEL_W = 470
+#: Smallest workspace that still shows a usable 3D view next to a side wall.
+MIN_DOCKED_APP_W = 1180
+#: Gap kept between a floating preview and the viewport edge.
+SCREEN_MARGIN = 8
+
+
+def _clamp(value: float, low: float, high: float) -> int:
+    return int(max(low, min(high, value)))
+
+
+# ---------------------------------------------------------------------------
+# Geometry of one workspace client area
+# ---------------------------------------------------------------------------
+@dataclass(frozen=True)
+class StudioGeometry:
+    """Column split and 3D canvas size for one client area."""
+
+    window_w: int
+    window_h: int
+    body_h: int
+    scene_w: int
+    tree_w: int
+    panel_w: int
+    image_w: int
+    image_h: int
+    preview_size: Tuple[int, int] = PREVIEW_WINDOW
+    #: Texture sub-rectangle ``(u0, v0, u1, v1)`` for the 3D image.
+    uv: Tuple[float, float, float, float] = (0.0, 0.0, 1.0, 1.0)
+
+    def scene_rect(self) -> Tuple[float, float, float, float]:
+        """Interactive 3D area ``(left, top, width, height)``.
+
+        The button rows live at the bottom of the panel and are excluded so a
+        drag that starts on a button never orbits the camera.
+        """
+        return (
+            float(WINDOW_PAD),
+            float(WINDOW_PAD),
+            float(self.scene_w),
+            float(max(120, self.body_h - 96)),
+        )
+
+
+def compute_geometry(
+    window_w: int,
+    window_h: int,
+    preview_size: Tuple[int, int] = PREVIEW_WINDOW,
+) -> StudioGeometry:
+    """Column split and 3D canvas size for one client area.
+
+    The three columns always sum to the available width. Narrow clients lose
+    width from the side columns first and only then from the scene, so nothing
+    is ever pushed outside the window (which is what used to clip the control
+    panel and the status bar).
+    """
+    window_w = max(MIN_WINDOW_W, int(window_w))
+    window_h = max(MIN_BODY_H + STATUS_HEIGHT + MENU_ALLOWANCE, int(window_h))
+    inner_w = window_w - 2 * WINDOW_PAD
+
+    body_h = window_h - MENU_ALLOWANCE - STATUS_HEIGHT
+
+    tree_w = _clamp(inner_w * TREE_RATIO, MIN_TREE_W, MAX_TREE_W)
+    panel_w = _clamp(inner_w * PANEL_RATIO, MIN_PANEL_W, MAX_PANEL_W)
+    scene_w = inner_w - tree_w - panel_w - 2 * GAP
+    if scene_w < MIN_SCENE_W:
+        deficit = MIN_SCENE_W - scene_w
+        trim_tree = min(deficit // 2, max(0, tree_w - MIN_TREE_W))
+        tree_w -= trim_tree
+        deficit -= trim_tree
+        trim_panel = min(deficit, max(0, panel_w - MIN_PANEL_W))
+        panel_w -= trim_panel
+        scene_w = inner_w - tree_w - panel_w - 2 * GAP
+        scene_w = max(320, scene_w)
+
+    # The 3D canvas fills its panel; the render keeps its own aspect and the
+    # surplus axis is cropped (see :func:`fit_uv`), so there is no dead band
+    # under the image and no stretched geometry.
+    image_w = max(240, scene_w - 20)
+    image_h = max(160, body_h - SCENE_CHROME_H)
+
+    return StudioGeometry(
+        window_w=window_w,
+        window_h=window_h,
+        body_h=body_h,
+        scene_w=scene_w,
+        tree_w=tree_w,
+        panel_w=panel_w,
+        image_w=image_w,
+        image_h=image_h,
+        preview_size=preview_size,
+        uv=fit_uv(image_w, image_h),
+    )
+
+
+def fit_uv(
+    box_w: int, box_h: int, source_aspect: float = SCENE_ASPECT
+) -> Tuple[float, float, float, float]:
+    """Centred texture sub-rectangle that covers a box without distortion."""
+    if box_w <= 0 or box_h <= 0:
+        return (0.0, 0.0, 1.0, 1.0)
+    box_aspect = float(box_w) / float(box_h)
+    if box_aspect > source_aspect:      # box wider -> crop top/bottom
+        margin = (1.0 - source_aspect / box_aspect) / 2.0
+        return (0.0, margin, 1.0, 1.0 - margin)
+    if box_aspect < source_aspect:      # box taller -> crop left/right
+        margin = (1.0 - box_aspect / source_aspect) / 2.0
+        return (margin, 0.0, 1.0 - margin, 1.0)
+    return (0.0, 0.0, 1.0, 1.0)
+
+
+# ---------------------------------------------------------------------------
+# Display + preview placement
+# ---------------------------------------------------------------------------
+def desktop_size(fallback: Tuple[int, int] = (1920, 1080)) -> Tuple[int, int]:
+    """Display size used to size the viewport request.
+
+    ``create_viewport`` takes OS logical units, which is exactly what
+    ``GetSystemMetrics`` returns for this process. Any failure falls back to a
+    conservative 1920x1080 instead of raising.
+    """
+    try:
+        import ctypes
+
+        user32 = ctypes.windll.user32  # type: ignore[attr-defined]
+        width = int(user32.GetSystemMetrics(0))
+        height = int(user32.GetSystemMetrics(1))
+        if width >= 800 and height >= 600:
+            return width, height
+    except Exception:  # pragma: no cover - non-Windows / locked-down host
+        pass
+    return fallback
+
+
+def strip_size(count: int, preview_size: Tuple[int, int] = PREVIEW_WINDOW) -> Tuple[int, int]:
+    """Footprint of a single-row preview strip."""
+    if count <= 0:
+        return (0, 0)
+    width = count * preview_size[0] + (count + 1) * GAP
+    height = preview_size[1] + 2 * GAP
+    return (width, height)
+
+
+def wall_size(
+    count: int,
+    preview_size: Tuple[int, int] = PREVIEW_WINDOW,
+    columns: int = 2,
+) -> Tuple[int, int]:
+    """Footprint of the 2-column preview wall."""
+    if count <= 0:
+        return (0, 0)
+    rows = (int(count) + columns - 1) // columns
+    width = columns * preview_size[0] + (columns + 1) * GAP
+    height = rows * preview_size[1] + (rows + 1) * GAP
+    return (width, height)
+
+
+def preview_grid(
+    names: Sequence[str],
+    origin: Tuple[float, float],
+    preview_size: Tuple[int, int] = PREVIEW_WINDOW,
+    columns: int = 2,
+) -> Dict[str, Tuple[float, float]]:
+    """Positions for ``names`` in reading order, starting at ``origin``."""
+    positions: Dict[str, Tuple[float, float]] = {}
+    for index, name in enumerate(names):
+        row, column = divmod(index, columns)
+        positions[name] = (
+            float(origin[0]) + column * (preview_size[0] + GAP),
+            float(origin[1]) + row * (preview_size[1] + GAP),
+        )
+    return positions
+
+
+def preview_row(
+    names: Sequence[str],
+    origin: Tuple[float, float],
+    preview_size: Tuple[int, int] = PREVIEW_WINDOW,
+) -> Dict[str, Tuple[float, float]]:
+    """Positions for ``names`` in one horizontal row."""
+    return {
+        name: (
+            float(origin[0]) + index * (preview_size[0] + GAP),
+            float(origin[1]),
+        )
+        for index, name in enumerate(names)
+    }
+
+
+def fit_preview_on_screen(
+    position: Tuple[float, float],
+    preview_size: Tuple[int, int],
+    screen: Tuple[int, int],
+) -> Tuple[float, float]:
+    """Clamps a preview origin so the window stays fully on screen."""
+    max_x = max(0.0, float(screen[0] - preview_size[0]))
+    max_y = max(0.0, float(screen[1] - preview_size[1]))
+    return (
+        float(min(max(0.0, position[0]), max_x)),
+        float(min(max(0.0, position[1]), max_y)),
+    )
+
+
+@dataclass(frozen=True)
+class Arrangement:
+    """Workspace size and preview origins for one client area."""
+
+    mode: str          # "none" | "bottom" | "right" | "float"
+    app_w: int
+    app_h: int
+    previews: Dict[str, Tuple[float, float]]
+    #: Y offset of the workspace inside the client area (menu bar band).
+    app_top: int = 0
+
+    @property
+    def docked(self) -> bool:
+        return self.mode in ("bottom", "right")
+
+
+def arrange_workspace(
+    client_w: int,
+    client_h: int,
+    names: Sequence[str],
+    preview_size: Tuple[int, int] = PREVIEW_WINDOW,
+    reserve_top: int = 0,
+) -> Arrangement:
+    """Decides where the workspace and the open previews go.
+
+    ``names`` may arrive in any order; the wall keeps :data:`PREVIEW_ORDER` so
+    opening a third preview never reshuffles the ones already on screen.
+
+    ``reserve_top`` is a band that belongs to someone else at the top of the
+    client area (in practice the viewport menu bar, which DearPyGui paints over
+    the workspace). Every returned y coordinate is offset by it, and the
+    workspace loses that much height, so no row is ever drawn underneath it.
+    """
+    client_w = max(640, int(client_w))
+    client_h = max(400, int(client_h))
+    top = max(0, min(int(reserve_top), max(0, client_h - 400)))
+    available_h = client_h - top
+    wanted = [name for name in PREVIEW_ORDER if name in set(names)]
+    if not wanted:
+        return Arrangement("none", client_w, available_h, {}, top)
+
+    width, height = preview_size
+
+    # 1. A single strip under the workspace: best on a wide display.
+    strip_w, strip_h = strip_size(len(wanted), preview_size)
+    if strip_w <= client_w - 2 * SCREEN_MARGIN:
+        app_h = available_h - strip_h
+        left = max(SCREEN_MARGIN, (client_w - strip_w) // 2 + GAP)
+        origin = (float(left), float(top + app_h + GAP))
+        return Arrangement(
+            "bottom", client_w, app_h, preview_row(wanted, origin, preview_size), top
+        )
+
+    # 2. A 2x2 wall to the right of the workspace.
+    wall_w, wall_h = wall_size(len(wanted), preview_size)
+    app_w = client_w - wall_w - 2 * GAP
+    if app_w >= MIN_DOCKED_APP_W:
+        origin = (
+            float(app_w + 2 * GAP),
+            float(top + max(GAP, (available_h - wall_h) // 2)),
+        )
+        return Arrangement(
+            "right", app_w, available_h, preview_grid(wanted, origin, preview_size), top
+        )
+
+    # 3. Overlay on the right edge; the workspace keeps its full size.
+    origin = (
+        float(max(SCREEN_MARGIN, client_w - wall_w - SCREEN_MARGIN)),
+        float(top + max(SCREEN_MARGIN, (available_h - wall_h) // 2)),
+    )
+    grid = preview_grid(wanted, origin, preview_size)
+    clamped = {
+        name: fit_preview_on_screen(position, preview_size, (client_w, client_h))
+        for name, position in grid.items()
+    }
+    return Arrangement("float", client_w, available_h, clamped, top)
+
+
+@dataclass(frozen=True)
+class ViewportPlan:
+    """Viewport size plus the arrangement for that size."""
+
+    width: int
+    height: int
+    arrangement: Arrangement
+
+    @property
+    def docked(self) -> bool:
+        return self.arrangement.docked
+
+    @property
+    def app_width(self) -> int:
+        return self.arrangement.app_w
+
+    @property
+    def app_height(self) -> int:
+        return self.arrangement.app_h
+
+    @property
+    def previews(self) -> Dict[str, Tuple[float, float]]:
+        return self.arrangement.previews
+
+
+def plan_viewport(
+    desktop: Tuple[int, int],
+    open_previews: int,
+    preview_size: Tuple[int, int] = PREVIEW_WINDOW,
+    *,
+    max_fraction: float = 0.94,
+    min_width: int = 1180,
+    reserve_top: int = 0,
+) -> ViewportPlan:
+    """Sizes the viewport for a display and arranges ``open_previews`` feeds."""
+    desk_w, desk_h = int(desktop[0]), int(desktop[1])
+    width = _clamp(desk_w * max_fraction, min_width, desk_w)
+    height = _clamp(desk_h * max_fraction, 720, desk_h)
+    names = list(PREVIEW_ORDER)[: max(0, int(open_previews))]
+    return ViewportPlan(
+        width,
+        height,
+        arrange_workspace(width, height, names, preview_size, reserve_top),
+    )
+
+
+def open_preview_names(
+    views: Dict[str, bool], order: Sequence[str] = PREVIEW_ORDER
+) -> List[str]:
+    """Open preview names in wall order (stable, so the grid never reshuffles)."""
+    return [name for name in order if views.get(name)]

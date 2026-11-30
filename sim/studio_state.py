@@ -20,9 +20,11 @@ __all__ = [
     "RIBBON_TABS",
     "VIEW_NAMES",
     "SCENE_TREE",
+    "TREE_GROUPS",
     "StudioState",
     "apply_action",
     "selected_layer",
+    "tree_group_layers",
 ]
 
 #: Scene-tree node catalogue: (node id, human label, controlling layer or "").
@@ -47,6 +49,41 @@ SCENE_TREE: Tuple[Tuple[str, str, str], ...] = (
     ("root_ref", "参考系 (Reference)", ""),
     ("ref_grid", "地面网格", "grid"),
 )
+
+
+def _tree_groups() -> Dict[str, Tuple[str, ...]]:
+    """Maps every ``root_*`` node onto the visibility nodes it contains.
+
+    Derived from :data:`SCENE_TREE` so the panel, the state and the tests can
+    never disagree about which nodes belong to "机械臂" or "传感器". Only nodes
+    that actually control a layer are members; a group with no members is
+    dropped.
+    """
+    groups: Dict[str, List[str]] = {}
+    current: Optional[str] = None
+    for node_id, _label, layer in SCENE_TREE:
+        if node_id.startswith("root_"):
+            current = node_id
+            groups[current] = []
+        elif current is not None and layer:
+            groups[current].append(node_id)
+    return {root: tuple(nodes) for root, nodes in groups.items() if nodes}
+
+
+#: Group id -> member node ids (reading order).
+TREE_GROUPS: Dict[str, Tuple[str, ...]] = _tree_groups()
+
+
+def tree_group_layers(group: str) -> Tuple[str, ...]:
+    """Distinct scene layers controlled by one tree group, in reading order."""
+    layer_by_id = {item[0]: item[2] for item in SCENE_TREE}
+    layers: List[str] = []
+    for node_id in TREE_GROUPS.get(str(group), ()):
+        layer = layer_by_id.get(node_id, "")
+        if layer and layer not in layers:
+            layers.append(layer)
+    return tuple(layers)
+
 
 FIDELITY_LEVELS: Tuple[str, ...] = ("low", "mid", "high")
 SENSOR_TYPES: Tuple[str, ...] = (
@@ -173,9 +210,9 @@ def apply_action(state: StudioState, action: Mapping[str, Any]) -> str:
     ``station``, ``playback_speed``, ``fidelity``, ``sensor``,
     ``target_coverage``, ``safety_margin``, ``tracker_n_min``,
     ``occlusion``, ``urdf``, ``view_mode``, ``detections``, ``select``,
-    ``tree_visibility``, ``joint_limits``, ``joint``, ``joint_vector``,
-    ``joint_home``, ``teach_save``, ``teach_recall``, ``teach_clear``,
-    ``ik``, ``part``, ``confirm``.
+    ``tree_visibility``, ``tree_group``, ``joint_limits``, ``joint``,
+    ``joint_vector``, ``joint_home``, ``teach_save``, ``teach_recall``,
+    ``teach_clear``, ``ik``, ``part``, ``confirm``.
     Unknown actions are reported as
     ``ignored:<kind>`` rather than mutating state silently.
     """
@@ -269,6 +306,22 @@ def apply_action(state: StudioState, action: Mapping[str, Any]) -> str:
         enabled = bool(action.get("value", not state.layers[layer]))
         state.layers[layer] = enabled
         description = f"tree_visibility:{node}:{'on' if enabled else 'off'}"
+    elif kind == "tree_group":
+        # A group row toggles every layer below it in one click. ``value`` may
+        # be omitted: then the group flips as a whole (all-on -> all-off),
+        # which is the behaviour of the tri-state header checkbox.
+        group = str(action.get("name", ""))
+        layers = tree_group_layers(group)
+        if not layers:
+            return "ignored:tree_group"
+        requested = action.get("value")
+        if requested is None:
+            enabled = not all(state.layers.get(layer, True) for layer in layers)
+        else:
+            enabled = bool(requested)
+        for layer in layers:
+            state.layers[layer] = enabled
+        description = f"tree_group:{group}:{'on' if enabled else 'off'}"
     elif kind == "urdf":
         state.urdf_path = str(action.get("value", ""))
         state.urdf_link_count = int(action.get("link_count", 0))

@@ -1,6 +1,6 @@
 # InspectStudio — 结构光三维测量路径规划软件
 
-> 阶段状态：**T01–T14 已完成**（构建骨架、内核、评估、规划、CLI、成像、Ribbon 工作台、运动学、3D 场景、审查整改、能力补齐、工件侧转台 + CUDA kernel 实体、RL 策略实体 + 轨迹时间律独立产物）。
+> 阶段状态：**T01–T15 / T17 已完成**（构建骨架、内核、评估、规划、CLI、成像、Ribbon 工作台、运动学、3D 场景、审查整改、能力补齐、工件侧转台 + CUDA kernel 实体、RL 策略 + 轨迹时间律、T15 崩溃修复与双击启动脚本、T17 界面/交互全面整改）。全量回归 **659 passed / 6 skipped**（6 skip 为 CPU-only 构建下的 CUDA 对拍）。
 > 仓库策略：单仓 monorepo，需求/设计/代码/配置同仓（决策 D10）。
 > 技术路线：C++17 算法内核 + pybind11 绑定（`inspect_core`），Python 只做配置、CLI、Agent 契约与 Open3D 可视化（决策 D8）。
 > 需求细化：`docs/requirements/00` 为冻结基线（15 项决策），`docs/requirements/01` 为工业级验收矩阵与实现差距分析。
@@ -20,6 +20,7 @@
 | T07–T11 | Ribbon 工作台、四路相机预览（RGB/灰度/深度/点云）、标准 URDF 工业造型、运动学示教、3D 道具与零件导入、黑屏防护、审查整改（QA verdict=pass） |
 | T12 | 三类检测目标命令行可达（`--target-spec`）、外部轴配置接线（`robot.json.external_axes` → 链 + Scene）、工业级需求细化矩阵 |
 | T13 | 工件侧转台/导轨（`T_world_object` 变换链 + 显式 opt-in + Python 分片编排，工件轴不进运动链、Planner 零改动）；自研 CUDA kernel 实体（元素级判定、sm_89、三 kernel CPU/CUDA 逐字节对拍 9/9 通过、`--verify-cuda consistent=true`） |
+| T15 / T17 | T15：旋转期 Filament 崩溃根治（renderer 零重建 + 帧回退）、Windows 双击启动 bat；T17：界面/交互全面整改——纯函数自适应布局（`sim/studio_layout.py`）、菜单栏顶带让位、3D 画布裁剪填充、四路预览三种排布、中文枚举标签、示教滑块/IK 字段可读性、禁用态可见化、场景树单一数据源、传感器预览隐藏自身外壳、双击复位视角 |
 
 **分阶段项**：工件侧转台、CUDA kernel 已于 T13 实现并验证；RL 策略实体（D6）、轨迹动力学时间律（Q9）已于 T14 实现并验证，四项分阶段能力至此全部落地。全量回归 0 failed / golden 四件套不变。判定依据见 `docs/requirements/01-工业级需求细化与差距分析.md` §4；V-1/V-2 仍为内部工程风险项，留在 `docs/decisions/OPEN-DECISIONS.md`。
 
@@ -119,7 +120,8 @@ InspectStudio/
 ├── sim/scene_props.py                           # T10：Tracker 机身/支架、末端 Scanner 与视锥 3D 道具
 ├── sim/visualizer.py                            # T05：Open3D 离屏可视化 + T06-UI：交互式窗口（图层/回放/档位）
 ├── sim/interactive.py                           # T06-UI：纯交互状态层（无 Open3D 依赖，可单测）
-├── sim/studio_gui.py                            # T07/T08：Ribbon 工作台（页签/控件/四路预览 + Open3D 离屏 3D + 轨道交互）
+├── sim/studio_gui.py                            # T07/T08/T17：Ribbon 工作台（页签/控件/四路预览 + Open3D 离屏 3D + 轨道交互 + 自适应布局接线）
+├── sim/studio_layout.py                         # T17：自适应布局纯函数模块（三栏分栏 / 3D 画布裁剪 / 预览排布 / 视口规划，无 GUI 依赖）
 ├── sim/studio_state.py                          # T07/T08：Ribbon 纯状态层（含预览模式与叠加开关，可单测）
 ├── sim/urdf_visual.py                           # T07/T08/T09：URDF <visual> 多原语 industrial 造型 / 材质色解析
 ├── sim/robot_kinematics.py                      # T09：标准 URDF FK / 阻尼最小二乘 IK / 限位 / 示教插值
@@ -154,6 +156,7 @@ InspectStudio/
 ├── tests/test_t09_robot_kinematics.py            # T09：标准 URDF FK / IK / 限位 / 连杆连接性（10 条）
 ├── tests/test_t09_studio_kinematics_ui.py        # T09：关节滑块 / TCP 读数 / 示教点 / 演示运动（11 条）
 ├── tests/test_t10_studio_scene_upgrade.py        # T10：传感器道具 / 零件导入 / 黑帧恢复 / 常驻树（8 条）
+├── tests/test_t17_studio_layout.py               # T17：自适应布局 / 组开关 / 禁用态 / 传感器预览隐藏外壳（63 条）
 ├── third_party/                                 # 离线构建所需绿灯头文件（Eigen / nlohmann-json）
 ├── CMakeLists.txt                               # C++17 + pybind11 + USE_CUDA + EIGEN_MPL2_ONLY
 ├── pyproject.toml                               # PEP 517, scikit-build-core
@@ -214,7 +217,9 @@ python -m inspect_studio run --config configs/cell.json \
   --out results/studio
 ```
 
-- 顶部为菜单，中间从左到右依次是 **3D 场景 / 常驻场景树 / 控制面板**，控制面板含五个页签：**规划 / 参数**、**视图 / 回放**、**URDF 机械臂**、**运动学仿真**、**诊断**。中文界面使用 26 px 微软雅黑（可用 `INSPECT_STUDIO_FONT_SIZE` 覆盖）与放大后的控件间距/命中区域，高 DPI 桌面上可直接阅读。参数控件改动后标记为“参数待应用”，只有点“重新规划并应用”且规划成功才刷新场景；失败保留当前场景。
+- 顶部为菜单，中间从左到右依次是 **3D 场景 / 常驻场景树 / 控制面板**，控制面板含五个页签：**规划**、**视图**、**URDF**、**运动学**、**诊断**。中文界面使用 26 px 微软雅黑（可用 `INSPECT_STUDIO_FONT_SIZE` 覆盖）与放大后的控件间距/命中区域，高 DPI 桌面上可直接阅读。参数控件改动后标记为“参数待应用”，只有点“重新规划并应用”且规划成功才刷新场景；失败保留当前场景。
+- **自适应布局**（T17）：所有尺寸由 `sim/studio_layout.py`（纯函数、53 条纯函数单测、不 import GUI）按视口 client 尺寸算出，三栏在任何宽度下都不溢出；菜单栏占用的顶部条带由 `reserve_top` 让出，不会再压住 3D 面板第一行；3D 画布填满面板并用 `uv_min/uv_max` 居中裁剪，既不留黑带也不拉伸。四路预览窗口按屏幕宽度自动选择 **底部单排条 / 右侧 2×2 墙 / 屏内浮动**，任何时刻都在屏幕内。
+- **快捷键**：`F1` 帮助（打开真实说明窗口）· `F5` 重新规划并应用 · `F7` 导入零件 · `F8` 复位视角 · `F9` 播放/暂停回放；在 3D 区域**双击**也可复位视角（视口级 handler，pump 内做命中测试，双击滑块/树不会动相机）。所有按键只把动作入队，实际执行统一在主渲染循环里，绝不在 DPG 回调线程操作 GPU 或弹窗。
 - **场景树常驻面板**（参考 InspectPlanner 的 Workcell Tree）：按 **机械臂 / 检测场景 / 传感器 / 轨迹 / 参考系** 分组列出所有场景对象，始终显示在 3D 画布右侧、无需切换页签。每个叶节点带可见性勾选（与「视图」页签图层双向同步）与点击选中（在 3D 视口中以轻微自发光高亮对应图层）。面板顶部即「导入零件…」入口。纯状态逻辑在 `sim/studio_state.py`，无 GUI 可测。
 - **被测零件导入**：场景树面板的「导入零件…」或菜单可加载 **STL / OBJ / PLY / STEP / IGES**（`sim/scene_builder.py`：三角网格走 Open3D，STEP/IGES 走 OCP/OCCT 精确 B-rep + 0.02 mm 弦高三角化）。导入后替换规划链的占位盒子、自动隐藏失效的覆盖率热图，并把相机自动 fit 到零件 + 机械臂构成的工作单元。命令行可用 `--part configs/demo_part.stl` 在启动时导入。
 - 3D 画布由 Open3D 离屏渲染，包含被测零件、标志点、**Tracker 双目机身/镜头/落地支架**、**安装在机械臂末端的 Scanner（机身/镜头/视锥）**、轨迹与 **URDF `<visual>` 几何**。传感器实体由 `sim/scene_props.py` 按真实相机位姿和末端 link 帧生成，随关节运动实时跟随；「视图」页签可分别隐藏 `Tracker` / `末端 3D Scanner` 图层。渲染器对全黑帧做像素级检测，异常时自动重建一次并回退到上一有效帧，避免 3D 预览偶发黑屏后永久卡死。机械臂显示由 `sim/robot_kinematics.py` 的**标准 URDF 运动学**驱动：`child = parent @ origin @ R(axis,q)`，关节绕**自身原点**旋转而不移动子原点，因此任意关节角下每个连杆都从自身关节原点精确延伸到子关节原点（关节壳体、连杆、法兰、夹爪为一套连贯工业造型）。规划内核的 `R(q) @ origin` 顺序只用于冻结轨迹契约，不参与 GUI 渲染。默认 `configs/demo_arm.urdf` 为工业造型示意模型（非型号参数），也可导入外部 URDF。地面用稀疏低对比自定义网格线（替代 Open3D 内置密集 ground plane）以消除斜视摩尔纹，可在「场景树 → 参考系」中关闭。左键拖拽旋转、滚轮缩放，菜单/按钮提供等轴、顶视、正视预设。

@@ -438,8 +438,9 @@ def test_preview_geometry_uses_imported_part_and_focus(monkeypatch):
 
     captured = {}
 
-    def fake_render(pose, fov, geometry=None, fringe=False):
+    def fake_render(pose, fov, geometry=None, fringe=False, hide_prefix=None):
         captured["geometry"] = geometry
+        captured["hide"] = hide_prefix
         return np.zeros((8, 8, 3), np.uint8), np.zeros((8, 8), np.float32)
 
     monkeypatch.setattr(ws, "_render_camera_frame", fake_render)
@@ -619,14 +620,14 @@ def test_refresh_labels_recomputes_coverage_and_trajectory_after_replan():
     ws.state.station_index = 2
     ws._refresh_labels()
     assert ws.dpg.values["diag_coverage"] == "覆盖率：0.873"
-    assert ws.dpg.values["diag_trajectory"] == "轨迹有效：True"
+    assert ws.dpg.values["diag_trajectory"] == "轨迹有效：是"
     assert ws.dpg.values["diag_stations"] == "测量站点：3/9"
     # A replan with fresh values must overwrite the stale labels.
     ws.payload["coverage_payload"]["global_coverage"] = 0.951
     ws.payload["trajectory_payload"]["valid"] = False
     ws._refresh_labels()
     assert ws.dpg.values["diag_coverage"] == "覆盖率：0.951"
-    assert ws.dpg.values["diag_trajectory"] == "轨迹有效：False"
+    assert ws.dpg.values["diag_trajectory"] == "轨迹有效：否"
 
 
 def test_station_label_shows_em_dash_when_no_stations():
