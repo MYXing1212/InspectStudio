@@ -142,20 +142,30 @@ def _merged_marker_visibility(
 ) -> Dict[str, Any]:
     marker_ids = [str(item) for item in scenario.dataset["markers"]["ids"]]
     visible = set()
-    stations = 0
+    station_visibility: List[Dict[str, Any]] = []
     for segment in segments:
         for waypoint in segment["trajectory"].waypoints:
             if not waypoint.is_measurement:
                 continue
-            stations += 1
             panel = segment["checker"].is_pose_visible(
                 waypoint.sensor_pose, segment["scene"], scenario.profile
             )
-            visible.update(str(item) for item in panel.visible_marker_ids)
+            station_visible = {str(item) for item in panel.visible_marker_ids}
+            visible.update(station_visible)
+            station_visibility.append(
+                {
+                    "station_index": len(station_visibility),
+                    "visible_ids": sorted(station_visible),
+                    "invisible_ids": [
+                        item for item in marker_ids if item not in station_visible
+                    ],
+                }
+            )
     return {
         "visible_ids": sorted(visible),
         "invisible_ids": [item for item in marker_ids if item not in visible],
-        "station_count": stations,
+        "station_count": len(station_visibility),
+        "by_station": station_visibility,
     }
 
 

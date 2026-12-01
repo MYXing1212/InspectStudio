@@ -686,17 +686,27 @@ def _marker_visibility(
     """
     marker_ids = [str(item) for item in scenario.dataset["markers"]["ids"]]
     visible: set = set()
+    station_visibility: List[Dict[str, Any]] = []
     stations = 0
     for waypoint in waypoints:
         if not getattr(waypoint, "is_measurement", True):
             continue
-        stations += 1
         panel = checker.is_pose_visible(waypoint.sensor_pose, scenario.scene, scenario.profile)
-        visible.update(str(item) for item in panel.visible_marker_ids)
+        station_visible = {str(item) for item in panel.visible_marker_ids}
+        visible.update(station_visible)
+        station_visibility.append(
+            {
+                "station_index": stations,
+                "visible_ids": sorted(station_visible),
+                "invisible_ids": [item for item in marker_ids if item not in station_visible],
+            }
+        )
+        stations += 1
     return {
         "visible_ids": sorted(visible),
         "invisible_ids": [item for item in marker_ids if item not in visible],
         "station_count": stations,
+        "by_station": station_visibility,
     }
 
 

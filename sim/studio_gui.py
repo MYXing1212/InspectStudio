@@ -17,6 +17,7 @@ import math
 import os
 import sys
 import time
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
@@ -28,6 +29,7 @@ if _ROOT not in sys.path:
 
 from sim import (  # noqa: E402
     camera_sim,
+    capture_workflow,
     studio_log,
     interactive,
     preview_transform,
@@ -104,6 +106,7 @@ _SCAN_SETTLE_S = 0.25
 _TAB_TAGS = {
     "规划": "tab_planning",
     "视图": "tab_view",
+    "取图": "tab_capture",
     "URDF": "tab_urdf",
     "运动学": "tab_kinematics",
     "诊断": "tab_diagnostic",
@@ -478,6 +481,18 @@ class _StudioWorkspace:
         self._gizmo_drag: Optional[Dict[str, Any]] = None
         self._traj_player: Optional[trajectory_model.TrajectoryPlayer] = None
         self._traj_last_tick = 0.0
+        # --- pose/trajectory capture workflow ---------------------------------
+        # A captured result is a frozen artefact: moving the arm afterwards
+        # must not silently change what the operator is about to export. The
+        # selection is mirrored in the tab; the render itself is pumped.
+        self._capture_selection = capture_workflow.CaptureSelection()
+        self._capture_result: Optional[Dict[str, Any]] = None
+        self._capture_view_active = False
+        self._capture_tool_override: Optional[np.ndarray] = None
+        self._capture_frames_override: Optional[List[Any]] = None
+        self._capture_group_items: Tuple[str, ...] = ()
+        self._capture_point_items: Tuple[str, ...] = ()
+        self._capture_station_items: Tuple[str, ...] = ()
         # Per-preview view transform lives in the workspace, never in
         # StudioState, so the CLI/JSON payload stays byte-for-byte unchanged.
         self._preview_transform: Dict[str, Dict[str, float]] = {
@@ -497,9 +512,15 @@ class _StudioWorkspace:
             name: (float(pos[0]), float(pos[1]))
             for name, pos in _PREVIEW_POSITIONS.items()
         }
+        # Docked preview geometry (refined by ``_arrange_previews`` from the
+        # live client width). Zero means "not laid out yet", so callers fall
+        # back to the source-texture size.
+        self._preview_dock_h = 0
+        self._preview_cell_w = 0
+        self._preview_image_h = 0
         self._layout_dirty = False   # a resize landed; re-flow on the next pump
         self._last_layout_tick = 0.0
-        self._docked = False         # previews beside the workspace (vs floating)
+        self._docked = True          # previews are a dock inside the workspace
         # Keyboard shortcuts are queued here and dispatched from pump(): a key
         # handler must not open dialogs or re-plan on DPG's callback thread.
         self._pending_keys: List[str] = []
@@ -727,6 +748,7 @@ class _StudioWorkspace:
                 ("mvKey_F1", "help"),
                 ("mvKey_F2", "console"),
                 ("mvKey_F5", "replan"),
+                ("mvKey_F6", "capture_tab"),
                 ("mvKey_F7", "import_part"),
                 ("mvKey_F8", "reset_view"),
                 ("mvKey_F9", "play"),
@@ -793,6 +815,13 @@ class _StudioWorkspace:
                         dpg.add_button(label="正视", callback=lambda: self._preset("front"))
                         dpg.add_button(label="导入零件…", callback=self._on_import_part)
                         dpg.add_button(label="帮助", callback=self._show_help)
+                        back = dpg.add_button(
+                            label="返回 3D 场景", tag="btn_capture_back",
+                            callback=lambda: self._queue_command("capture_back"),
+                            width=160,
+                        )
+                        if dpg.configure_item is not None:
+                            dpg.configure_item(back, show=False)
                 # The scene tree is always on screen, mirroring the permanent
                 # workcell panel of an industrial cell viewer.
                 self._build_tree_panel(width=geo.tree_w, height=geo.body_h)
@@ -815,14 +844,30 @@ class _StudioWorkspace:
                         with dpg.tab_bar(tag="studio_tabs"):
                             self._build_planning_tab()
                             self._build_view_tab()
+                            self._build_capture_tab()
                             self._build_urdf_tab()
                             self._build_kinematics_tab()
                             self._build_diagnostic_tab()
             dpg.add_separator()
+            # The four sensor feeds live *inside* the workspace as a docked
+            # strip. They used to be separate top-level windows that floated
+            # over the 3D canvas; clicking the canvas raised studio_main above
+            # them and the operator saw all four "disappear" (DPG still
+            # reported them visible). A child window cannot be hidden behind
+            # its own parent, so docking removes the z-order failure mode.
+            with dpg.child_window(
+                tag="preview_dock",
+                height=studio_layout.docked_preview_geometry(
+                    max(600, geo.window_w - 2 * studio_layout.WINDOW_PAD), 4
+                )[2],
+                border=True,
+                no_scrollbar=True,
+            ):
+                with dpg.group(horizontal=True, tag="preview_dock_row"):
+                    self._build_preview_windows()
             dpg.add_text("状态：初始化", tag="studio_status", wrap=geo.window_w - 40)
             dpg.add_text("", tag="studio_hint", wrap=geo.window_w - 40)
 
-        self._build_preview_windows()
         self._build_help_window()
         self._build_console_window()
         # Deep link for automated runs: open with the log already visible, the
@@ -943,17 +988,23 @@ class _StudioWorkspace:
     def _layout_now(self) -> None:
         """Recomputes the layout from the live client size (called from pump).
 
-        The workspace is a normal (title-bar-less) window rather than the
-        primary window: DearPyGui draws every window inside one OS window, so
-        the only way to show the sensor previews around the workspace is to
-        give the workspace a smaller rectangle than the client area.
+        The workspace is a normal (title-bar-less) window placed below the
+        viewport menu bar. The preview strip is a child of that window, so the
+        workspace now uses the *full* client width; only its body loses the
+        dock height. No preview can be hidden behind the canvas any more.
         """
         self._arrange_previews()
         arrangement = getattr(self, "_arrangement", None)
         if arrangement is None:  # pragma: no cover - defensive
             return
+        client_w, client_h = self._viewport_client()
+        band = int(arrangement.app_top)
+        dock_h = int(getattr(self, "_preview_dock_h", 0))
         geo = studio_layout.compute_geometry(
-            arrangement.app_w, arrangement.app_h, self._preview_size()
+            client_w,
+            client_h - band,
+            self._preview_size(),
+            preview_dock_h=dock_h,
         )
         self._apply_geometry(geo)
         configure = getattr(self.dpg, "configure_item", None)
@@ -963,7 +1014,7 @@ class _StudioWorkspace:
                 "studio_main",
                 width=geo.window_w,
                 height=geo.window_h,
-                pos=[0, int(arrangement.app_top)],
+                pos=[0, band],
             )
         self._docked = arrangement.docked
         if getattr(self, "_console_visible", False):
@@ -993,11 +1044,11 @@ class _StudioWorkspace:
             print(f"[layout] canvas{rect}", file=sys.stderr)
         if os.environ.get("INSPECT_STUDIO_LAYOUT_TRACE", "").strip():
             print(
-                f"[layout] client={self._viewport_client()} mode={arrangement.mode} "
-                f"top={arrangement.app_top} app={arrangement.app_w}x{arrangement.app_h} "
+                f"[layout] client={self._viewport_client()} mode=dock "
+                f"top={band} app={geo.window_w}x{geo.window_h} "
                 f"scene={geo.scene_w} tree={geo.tree_w} panel={geo.panel_w} "
                 f"body={geo.body_h} image={geo.image_w}x{geo.image_h} uv={geo.uv} "
-                f"origins={arrangement.previews}",
+                f"dock={dock_h} origins={getattr(self, '_preview_origins', {})}",
                 file=sys.stderr,
             )
 
@@ -1028,6 +1079,10 @@ class _StudioWorkspace:
                 label="重新规划并应用  F5", callback=self._on_replan_clicked
             )
             dpg.add_menu_item(label="重置视角  F8", callback=self._on_reset_view)
+            dpg.add_menu_item(
+                label="取图工作台  F6",
+                callback=lambda: self._queue_command("capture_tab"),
+            )
             with dpg.menu(label="视角预设"):
                 dpg.add_menu_item(label="等轴", callback=lambda: self._preset("iso"))
                 dpg.add_menu_item(label="顶视", callback=lambda: self._preset("top"))
@@ -1043,7 +1098,7 @@ class _StudioWorkspace:
                     )
                 dpg.add_separator()
                 dpg.add_menu_item(
-                    label="排列预览窗口", callback=self._on_arrange_previews
+                    label="重排预览停靠条", callback=self._on_arrange_previews
                 )
             dpg.add_menu_item(
                 label="Console 运行日志  F2", callback=lambda: self._toggle_console()
@@ -1056,7 +1111,7 @@ class _StudioWorkspace:
 
     def _on_arrange_previews(self) -> None:
         self._layout_dirty = True
-        self._status_hint = "预览窗口已重新排列"
+        self._status_hint = "预览停靠条已重新排列"
         self._refresh_labels()
 
     def _on_hotkey(self, _sender: Any, _key: Any, action: Any) -> None:
@@ -1094,6 +1149,11 @@ class _StudioWorkspace:
                 self._toggle_playback()
             elif action == "console":
                 self._toggle_console()
+            elif action == "capture_tab":
+                if self.dpg.set_value is not None:
+                    self.dpg.set_value("studio_tabs", _TAB_TAGS["取图"])
+                self.state.active_tab = "取图"
+                self._status_hint = "取图工作台：选来源 → 定位 → 选视图 → 捕获"
 
     def _pump_active_tab(self) -> None:
         """Keeps ``state.active_tab`` in step with the visible tab.
@@ -1129,16 +1189,29 @@ class _StudioWorkspace:
         try:
             if getattr(self, "_help_open", False) and not is_visible("help_window"):
                 self._help_open = False
-        except (TypeError, ValueError):
+        except Exception:  # pragma: no cover - DPG build dependent
             pass
         for name in list(getattr(self, "view_windows", {})):
             if not self.view_windows.get(name):
                 continue
-            try:
-                visible = bool(is_visible(f"win_{name}"))
-            except (TypeError, ValueError):
-                continue
-            if visible:
+            # Docked previews are child windows: before their first layout DPG
+            # has no ``visible`` state key at all, and ``is_item_visible``
+            # raises KeyError. The authoritative "should this feed be open"
+            # flag is the widget's ``show`` configuration, so prefer that and
+            # only fall back to the old visibility query.
+            shown = None
+            getter = getattr(self.dpg, "get_item_configuration", None)
+            if getter is not None:
+                try:
+                    shown = bool(getter(f"win_{name}").get("show"))
+                except Exception:  # pragma: no cover - fake/legacy DPG
+                    shown = None
+            if shown is None:
+                try:
+                    shown = bool(is_visible(f"win_{name}"))
+                except Exception:  # pragma: no cover - not laid out yet
+                    continue
+            if shown:
                 continue
             self.view_windows[name] = False
             self.state.views[name] = False
@@ -1165,6 +1238,18 @@ class _StudioWorkspace:
                 self._run_ik_solve()
             elif command == "teach_recall":
                 self._run_teach_recall()
+            elif command == "capture_locate":
+                self._run_capture_locate()
+            elif command == "capture":
+                self._run_capture()
+            elif command == "capture_show":
+                self._show_capture_result()
+            elif command == "capture_back":
+                self._return_to_3d_scene()
+            elif command == "capture_tab":
+                if self.dpg.set_value is not None:
+                    self.dpg.set_value("studio_tabs", _TAB_TAGS["取图"])
+                self.state.active_tab = "取图"
 
     # ------------------------------------------------------------------
     # Form helpers
@@ -1427,7 +1512,10 @@ class _StudioWorkspace:
                 callback=lambda _s, v: self._apply({"kind": "detections", "value": v}),
             )
             dpg.add_separator()
-            dpg.add_text("传感器预览窗口（可单独关闭 · 可切模式 · 滚轮缩放）", wrap=self._wrap())
+            dpg.add_text(
+                "传感器预览停靠条（主画布下方 · 可单独关闭 · 可切模式 · 滚轮缩放）",
+                wrap=self._wrap(),
+            )
             for name, text in (
                 ("tracker_left", "Tracker 左目"),
                 ("tracker_right", "Tracker 右目"),
@@ -1444,10 +1532,473 @@ class _StudioWorkspace:
                     user_data=name,
                 )
             dpg.add_button(
-                label="排列预览窗口", tag="btn_arrange_previews",
+                label="重排预览停靠条", tag="btn_arrange_previews",
                 callback=self._on_arrange_previews, width=220,
             )
-            dpg.add_text("预览贴在主窗口右侧；窗口过窄时浮于右边缘", wrap=self._wrap())
+            dpg.add_text(
+                "预览固定停靠在主画布下方，拖拽视角或切换页签都不会遮挡。",
+                wrap=self._wrap(),
+            )
+
+    def _build_capture_tab(self) -> None:
+        """One linear workflow: pick a source, locate, capture, inspect/export."""
+        dpg = self.dpg
+        with dpg.tab(label="取图", tag="tab_capture"):
+            dpg.add_text(
+                "① 选位姿来源 → ② 定位 → ③ 选相机/模式 → ④ 捕获并查看结果",
+                wrap=self._wrap(),
+            )
+            dpg.add_text("取图只复制仿真结果，不会改动规划载荷。", wrap=self._wrap())
+            dpg.add_separator()
+            dpg.add_text("① 位姿来源")
+            self._form_row(
+                "来源",
+                lambda width: dpg.add_combo(
+                    items=[
+                        capture_workflow.SOURCE_LABELS[value]
+                        for value in capture_workflow.SOURCES
+                    ],
+                    default_value=capture_workflow.SOURCE_LABELS[
+                        self._capture_selection.source
+                    ],
+                    width=width,
+                    tag="cap_source",
+                    callback=self._on_capture_source,
+                ),
+            )
+            self._form_row(
+                "站点",
+                lambda width: dpg.add_combo(
+                    items=["（无测量站点）"],
+                    default_value="（无测量站点）",
+                    width=width,
+                    tag="cap_station",
+                    callback=self._on_capture_station,
+                ),
+            )
+            self._form_row(
+                "轨迹组",
+                lambda width: dpg.add_combo(
+                    items=[self.state.trajectory.group().name],
+                    default_value=self.state.trajectory.group().name,
+                    width=width,
+                    tag="cap_group",
+                    callback=self._on_capture_group,
+                ),
+            )
+            self._form_row(
+                "轨迹点",
+                lambda width: dpg.add_combo(
+                    items=[_NO_TRAJ_POINTS],
+                    default_value=_NO_TRAJ_POINTS,
+                    width=width,
+                    tag="cap_point",
+                    callback=self._on_capture_point,
+                ),
+            )
+            dpg.add_text("来源不可用：—", tag="cap_source_status", wrap=self._wrap())
+            dpg.add_button(
+                label="定位到该位姿", tag="btn_capture_locate",
+                callback=lambda: self._queue_command("capture_locate"),
+                width=220,
+            )
+            dpg.add_separator()
+            dpg.add_text("② 相机与显示模式")
+            self._form_row(
+                "相机",
+                lambda width: dpg.add_combo(
+                    items=list(capture_workflow.VIEW_LABELS.values()),
+                    default_value=capture_workflow.VIEW_LABELS[
+                        self._capture_selection.view
+                    ],
+                    width=width,
+                    tag="cap_view",
+                    callback=self._on_capture_view,
+                ),
+            )
+            self._form_row(
+                "模式",
+                lambda width: dpg.add_combo(
+                    items=list(capture_workflow.MODE_LABELS.values()),
+                    default_value=capture_workflow.MODE_LABELS[
+                        self._capture_selection.mode
+                    ],
+                    width=width,
+                    tag="cap_mode",
+                    callback=self._on_capture_mode,
+                ),
+            )
+            dpg.add_text(
+                "Scanner 视场点云固定使用点云模式；其余相机可切彩色/灰度/深度/点云。",
+                wrap=self._wrap(),
+            )
+            dpg.add_button(
+                label="捕获并在画布查看", tag="btn_capture",
+                callback=lambda: self._queue_command("capture"),
+                width=220,
+            )
+            dpg.add_text("结果：尚未捕获", tag="cap_result", wrap=self._wrap())
+            with dpg.group(horizontal=True):
+                dpg.add_button(
+                    label="查看结果", tag="btn_capture_show", width=104,
+                    callback=lambda: self._queue_command("capture_show"),
+                )
+                dpg.add_button(
+                    label="导出 PNG…", tag="btn_capture_save", width=112,
+                    callback=lambda: dpg.configure_item("capture_save_dialog", show=True),
+                )
+            dpg.add_separator()
+            dpg.add_text(
+                "捕获后主画布显示冻结的结果；点画布中的「返回 3D 场景」继续调姿态。",
+                wrap=self._wrap(),
+            )
+        with dpg.file_dialog(
+            directory_selector=False,
+            show=False,
+            callback=self._on_capture_saved,
+            tag="capture_save_dialog",
+            width=720,
+            height=480,
+            default_path="results",
+        ):
+            if hasattr(dpg, "add_file_extension"):
+                dpg.add_file_extension(".png", color=(120, 200, 255, 255))
+
+    # -- capture workflow callbacks -------------------------------------
+    def _capture_resolved(self) -> Tuple[Optional[capture_workflow.ResolvedCapture], str]:
+        """Resolves the current tab selection against live station/point data."""
+        selection = getattr(self, "_capture_selection", None)
+        if selection is None:
+            selection = self._capture_selection = capture_workflow.CaptureSelection()
+        stations = self.payload.get("station_link_frames") or []
+        groups = list(getattr(self.state, "trajectory", None).groups)
+        return capture_workflow.resolve_selection(selection, len(stations), groups)
+
+    def _on_capture_source(self, _sender: Any, value: Any) -> None:
+        source = _wire_value(capture_workflow.SOURCE_LABELS, value)
+        if source in capture_workflow.SOURCES:
+            self._capture_selection = replace(self._capture_selection, source=source)
+        self._sync_capture_panel()
+
+    def _on_capture_station(self, _sender: Any, value: Any) -> None:
+        self._capture_selection = replace(
+            self._capture_selection,
+            station_index=capture_workflow.as_index(value),
+        )
+        self._sync_capture_panel()
+
+    def _on_capture_group(self, _sender: Any, value: Any) -> None:
+        groups = list(self.state.trajectory.groups)
+        index = next(
+            (i for i, group in enumerate(groups) if group.name == str(value)), 0
+        )
+        self._capture_selection = replace(
+            self._capture_selection, group_index=index, point_index=0
+        )
+        self._sync_capture_panel()
+
+    def _on_capture_point(self, _sender: Any, value: Any) -> None:
+        self._capture_selection = replace(
+            self._capture_selection,
+            point_index=capture_workflow.as_index(value),
+        )
+        self._sync_capture_panel()
+
+    def _on_capture_view(self, _sender: Any, value: Any) -> None:
+        view = _wire_value(capture_workflow.VIEW_LABELS, value)
+        if view in capture_workflow.VIEW_LABELS:
+            self._capture_selection = replace(self._capture_selection, view=view)
+        self._sync_capture_panel()
+
+    def _on_capture_mode(self, _sender: Any, value: Any) -> None:
+        mode = _wire_value(capture_workflow.MODE_LABELS, value)
+        if mode in capture_workflow.MODE_LABELS:
+            self._capture_selection = replace(self._capture_selection, mode=mode)
+        self._sync_capture_panel()
+
+    def _sync_capture_panel(self) -> None:
+        """Mirrors the selection into the tab and says whether it is actionable."""
+        # Many existing tests build a bare workspace with only the widgets they
+        # exercise; a diagnostics mirror must never be the reason an unrelated
+        # joint action raises.
+        if getattr(self, "_capture_selection", None) is None:
+            self._capture_selection = capture_workflow.CaptureSelection()
+        for field, default in (
+            ("_capture_station_items", ()),
+            ("_capture_group_items", ()),
+            ("_capture_point_items", ()),
+        ):
+            if getattr(self, field, None) is None:
+                setattr(self, field, default)
+        dpg = self.dpg
+        exists = getattr(dpg, "does_item_exist", None)
+
+        def present(tag: str) -> bool:
+            return exists is None or bool(exists(tag))
+
+        def set_value(tag: str, value: Any) -> None:
+            if present(tag) and getattr(dpg, "set_value", None) is not None:
+                dpg.set_value(tag, value)
+
+        selection = self._capture_selection
+        stations = self.payload.get("station_link_frames") or []
+        station_items = (
+            [f"站点 {index + 1}/{len(stations)}" for index in range(len(stations))]
+            if stations
+            else ["（无测量站点）"]
+        )
+        groups = list(self.state.trajectory.groups)
+        group_items = tuple(group.name for group in groups)
+        group_index = max(0, min(selection.group_index, len(groups) - 1))
+        points = list(groups[group_index].points) if groups else []
+        point_items = tuple(
+            f"P{index + 1} · " + ", ".join(f"{v:.0f}" for v in point.position_mm()[:3])
+            for index, point in enumerate(points)
+        ) or (_NO_TRAJ_POINTS,)
+        configure = getattr(dpg, "configure_item", None)
+        if configure is not None:
+            if tuple(station_items) != self._capture_station_items:
+                self._capture_station_items = tuple(station_items)
+                configure("cap_station", items=station_items)
+            if group_items != self._capture_group_items:
+                self._capture_group_items = group_items
+                configure("cap_group", items=list(group_items))
+            if point_items != self._capture_point_items:
+                self._capture_point_items = point_items
+                configure("cap_point", items=list(point_items))
+
+        set_value("cap_source", capture_workflow.SOURCE_LABELS[selection.source])
+        set_value(
+            "cap_station",
+            station_items[
+                min(max(0, selection.station_index), len(station_items) - 1)
+            ],
+        )
+        set_value("cap_group", group_items[group_index])
+        set_value(
+            "cap_point",
+            point_items[
+                min(max(0, selection.point_index), len(point_items) - 1)
+            ],
+        )
+        set_value(
+            "cap_view", capture_workflow.VIEW_LABELS.get(selection.view, "Scanner · 相机")
+        )
+        set_value(
+            "cap_mode", capture_workflow.MODE_LABELS.get(selection.mode, "彩色")
+        )
+        resolved, reason = self._capture_resolved()
+        if resolved is not None:
+            status = (
+                f"来源可用：{resolved.source_label} · "
+                f"{capture_workflow.VIEW_LABELS[resolved.view]} · "
+                f"{capture_workflow.MODE_LABELS[resolved.mode]}"
+            )
+        else:
+            status = f"来源不可用：{reason}"
+        set_value("cap_source_status", status)
+        result = getattr(self, "_capture_result", None)
+        set_value("cap_result", result["caption"] if result else "结果：尚未捕获")
+        for tag, disabled in (
+            ("cap_station", selection.source != capture_workflow.SOURCE_STATION),
+            ("cap_group", selection.source != capture_workflow.SOURCE_TRAJECTORY),
+            ("cap_point", selection.source != capture_workflow.SOURCE_TRAJECTORY),
+            ("btn_capture_show", result is None),
+            ("btn_capture_save", result is None),
+        ):
+            self._set_disabled_look(tag, disabled)
+
+    def _run_capture_locate(self) -> None:
+        """Applies the selected station or trajectory point to the live arm."""
+        resolved, reason = self._capture_resolved()
+        if resolved is None:
+            self._status_hint = f"无法定位：{reason}"
+            self._log_event("WARN", self._status_hint, source="capture")
+            self._refresh_labels()
+            return
+        self._capture_selection = replace(
+            self._capture_selection,
+            station_index=resolved.station_index,
+            group_index=resolved.group_index,
+            point_index=resolved.point_index,
+        )
+        if resolved.source == capture_workflow.SOURCE_STATION:
+            self.state.station_index = resolved.station_index
+            self._sync_station_pose()
+            self._scene_dirty = True
+            self._queue_previews()
+        elif resolved.source == capture_workflow.SOURCE_TRAJECTORY:
+            book = self.state.trajectory
+            book.select_group(resolved.group_index)
+            book.active_point = resolved.point_index
+            point = book.point(resolved.point_index)
+            if point is not None:
+                self._apply(
+                    {"kind": "joint_vector", "value": list(point.q), "mode": "traj"}
+                )
+        if (
+            resolved.source == capture_workflow.SOURCE_TRAJECTORY
+            and getattr(self, "_robot_kin", None) is None
+        ):
+            self._status_hint = (
+                f"已选中 {resolved.source_label}；无 URDF 时取图仍按记录的工具位姿渲染"
+            )
+        else:
+            self._status_hint = f"已定位到 {resolved.source_label}"
+        self._log_event("INFO", self._status_hint, source="capture")
+        self._refresh_labels()
+
+    def _capture_pose_source(
+        self, resolved: capture_workflow.ResolvedCapture
+    ) -> Tuple[Optional[np.ndarray], Optional[List[Any]]]:
+        """Sensor frame + arm frames for a non-current capture source."""
+        if resolved.source == capture_workflow.SOURCE_STATION:
+            stations = self.payload.get("station_link_frames") or []
+            if not (0 <= resolved.station_index < len(stations)):
+                return None, None
+            frames = [np.asarray(frame, dtype=float) for frame in stations[resolved.station_index]]
+            return (frames[-1] if frames else None), frames
+        if resolved.source == capture_workflow.SOURCE_TRAJECTORY:
+            point = self.state.trajectory.group(resolved.group_index).point(
+                resolved.point_index
+            )
+            if point is None:
+                return None, None
+            frame = point.matrix()
+            return frame, [frame]
+        return None, None
+
+    def _run_capture(self) -> None:
+        """Renders the selected view for the selected source and freezes it."""
+        resolved, reason = self._capture_resolved()
+        if resolved is None:
+            self._status_hint = f"无法取图：{reason}"
+            self._log_event("WARN", self._status_hint, source="capture")
+            self._refresh_labels()
+            return
+        tool, frames = self._capture_pose_source(resolved)
+        try:
+            context = self._preview_context(
+                tool_override=tool,
+                frames_override=frames,
+                station_index=(
+                    resolved.station_index
+                    if resolved.source == capture_workflow.SOURCE_STATION
+                    else None
+                ),
+            )
+            self._render_preview_view(resolved.view, context)
+        except Exception as exc:  # pragma: no cover - renderer/driver failure
+            self._status_hint = f"取图失败：{type(exc).__name__}"
+            self._log_event("ERROR", self._status_hint, source="capture")
+            self._refresh_labels()
+            return
+        frame = self.frames.get(resolved.view)
+        if frame is None:
+            self._status_hint = "取图失败：没有拿到完整仿真帧"
+            self._refresh_labels()
+            return
+        frozen = camera_sim.ViewFrame(
+            rgb=np.asarray(frame.rgb).copy(),
+            pose=dict(frame.pose),
+            fov_deg=float(frame.fov_deg),
+            depth_mm=(
+                np.asarray(frame.depth_mm).copy()
+                if frame.depth_mm is not None
+                else None
+            ),
+            label=f"{resolved.source_label}:{resolved.view}",
+        )
+        image = self._image_for_frame(resolved.view, frozen, resolved.mode, transform=False)
+        detail = ""
+        if resolved.mode == "pointcloud":
+            points, _colours = camera_sim.depth_to_points(frozen)
+            detail = f"有效点 {len(points)}"
+        else:
+            distance = self._median_work_distance(frozen.depth_mm)
+            if distance is not None:
+                detail = f"中心距 {distance:.0f} mm"
+        caption = capture_workflow.format_caption(
+            resolved, (int(image.shape[1]), int(image.shape[0])), detail
+        )
+        from PIL import Image
+
+        resample = getattr(getattr(Image, "Resampling", Image), "LANCZOS", 3)
+        texture = np.asarray(
+            Image.fromarray(image).resize((_SCENE_W, _SCENE_H), resample)
+        ).astype(np.uint8)
+        self._capture_result = {
+            "source": resolved.source_label,
+            "view": resolved.view,
+            "mode": resolved.mode,
+            "image": image,
+            "texture": texture,
+            "caption": caption,
+            "detail": detail,
+            "pose": dict(frozen.pose),
+        }
+        self._show_capture_result()
+        self._status_hint = "已捕获结果并显示在画布"
+        self._log_event("INFO", f"{caption}（已冻结，可导出）", source="capture")
+        self._refresh_labels()
+
+    def _show_capture_result(self) -> None:
+        result = getattr(self, "_capture_result", None)
+        if result is None:
+            self._status_hint = "尚无取图结果"
+            self._refresh_labels()
+            return
+        self._capture_view_active = True
+        self.dpg.set_value("studio_scene_tex", _texture_data(result["texture"]))
+        configure = getattr(self.dpg, "configure_item", None)
+        if configure is not None and self._has_item("btn_capture_back"):
+            configure("btn_capture_back", show=True)
+        self.dpg.set_value(
+            "scene_hint", result["caption"] + " · 点「返回 3D 场景」继续调姿态"
+        )
+        self.dpg.set_value(
+            "scene_station_text", f"取图结果：{result['source']}"
+        )
+
+    def _return_to_3d_scene(self) -> None:
+        self._capture_view_active = False
+        configure = getattr(self.dpg, "configure_item", None)
+        if configure is not None and self._has_item("btn_capture_back"):
+            configure("btn_capture_back", show=False)
+        self.dpg.set_value(
+            "scene_hint",
+            "工件 / 标志点 / Tracker / 末端 Scanner / 轨迹 / URDF 机械臂"
+            "（左键拖拽旋转 · 滚轮缩放 · F8 复位）",
+        )
+        self._scene_dirty = True
+        self.render_scene()
+        self._refresh_labels()
+
+    def _on_capture_saved(self, _sender: Any, app_data: Any) -> None:
+        result = getattr(self, "_capture_result", None)
+        if result is None:
+            self._status_hint = "尚无取图结果可导出"
+            self._refresh_labels()
+            return
+        path = app_data.get("file_path") if isinstance(app_data, dict) else app_data
+        if isinstance(path, (list, tuple)):
+            path = path[0] if path else ""
+        if not path:
+            return
+        path = Path(str(path))
+        if path.suffix.lower() != ".png":
+            path = path.with_suffix(".png")
+        try:
+            from PIL import Image
+
+            path.parent.mkdir(parents=True, exist_ok=True)
+            Image.fromarray(result["image"]).save(path)
+            self._status_hint = f"取图结果已导出：{path}"
+            self._log_event("INFO", self._status_hint, source="capture")
+        except OSError as exc:  # pragma: no cover - depends on host filesystem
+            self._status_hint = f"导出失败：{exc}"
+            self._log_event("ERROR", self._status_hint, source="capture")
+        self._refresh_labels()
 
     def _build_urdf_tab(self) -> None:
         dpg = self.dpg
@@ -1916,23 +2467,26 @@ class _StudioWorkspace:
         dpg = self.dpg
         # Titles come from the module table, which the menu and the view tab
         # share, so a rename can never leave one of the three behind.
-        # Preview geometry comes from the layout plan: a 2x2 wall beside the
-        # workspace when the display is wide enough, otherwise floating over
-        # its right edge. Either way the wall is clamped inside the display, so
-        # no preview can open off-screen (the old fixed 1740/2460 origins could).
+        # Previews are docked as children of ``studio_main``; their width and
+        # image height are refined by ``_arrange_previews`` once the live
+        # client size is known. The static sizes here only seed the first
+        # construction-time frame.
         width, height = self._preview_size()
-        inner_w = max(200, width - 28)
+        inner_w = max(200, width - 2 * studio_layout.WINDOW_PAD)
         image_w = min(inner_w, _PREVIEW_W)
         image_h = int(round(image_w * _PREVIEW_H / float(_PREVIEW_W)))
-        origins = getattr(self, "_preview_origins", None) or {
-            name: (float(pos[0]), float(pos[1]))
-            for name, pos in _PREVIEW_POSITIONS.items()
-        }
         for name in studio_state.VIEW_NAMES:
-            with dpg.window(
+            # A child window (not a top-level window): it is laid out by the
+            # parent's horizontal group and can never be re-z-ordered behind
+            # the 3D canvas by a mouse click or a drag.
+            with dpg.child_window(
                 label=_PREVIEW_TITLES[name], tag=f"win_{name}",
-                width=width, height=height, show=False,
+                width=width, height=height, show=False, border=True,
             ):
+                # A docked child_window has no title bar, so the source name
+                # must be an explicit text row -- otherwise four identical
+                # "colour/reset/collapse" strips are impossible to tell apart.
+                dpg.add_text(_PREVIEW_TITLES[name], tag=f"title_{name}")
                 with dpg.group(horizontal=True):
                     dpg.add_combo(
                         items=[
@@ -1963,11 +2517,11 @@ class _StudioWorkspace:
                         user_data=name,
                         width=64,
                     )
-                dpg.add_image(f"tex_{name}", width=image_w, height=image_h)
+                dpg.add_image(
+                    f"tex_{name}", tag=f"img_{name}",
+                    width=image_w, height=image_h,
+                )
                 dpg.add_text("模式：彩色", tag=f"hud_{name}", wrap=inner_w)
-            dpg.set_item_pos(
-                f"win_{name}", list(origins.get(name, tuple(_PREVIEW_POSITIONS[name])))
-            )
             self.view_windows[name] = False
 
     # ------------------------------------------------------------------
@@ -2221,6 +2775,7 @@ class _StudioWorkspace:
                 "F1  打开 / 关闭本帮助",
                 "F2  打开 / 关闭 Console 运行日志",
                 "F5  按当前参数重新规划并应用",
+                "F6  打开「取图」工作台（位姿 / 站点 / 轨迹点 → 图像 / 点云）",
                 "F7  导入工件（STL / OBJ / PLY / STEP / IGES）",
                 "F8  复位视角（等轴）",
                 "F9  播放 / 暂停测量站点回放",
@@ -2238,6 +2793,14 @@ class _StudioWorkspace:
             ):
                 dpg.add_text("· " + line, wrap=700)
             dpg.add_separator()
+            dpg.add_text("取图（位姿 / 站点 / 轨迹点 → 仿真图像 / 点云）")
+            for line in (
+                "F6 进入「取图」页：选来源 → 定位 → 选相机与模式 → 捕获并在主画布查看。",
+                "「定位到该位姿」只改变仿真臂的姿态；捕获结果会冻结，后续移动不会偷偷改图。",
+                "结果说明给出来源、相机、模式、分辨率、中心工作距 / 有效点数；「导出 PNG…」保存当前结果。",
+            ):
+                dpg.add_text("· " + line, wrap=700)
+            dpg.add_separator()
             dpg.add_text(
                 "规划参数只影响下一次规划；重新规划被拒绝时当前场景保持不变。",
                 wrap=700,
@@ -2245,30 +2808,58 @@ class _StudioWorkspace:
             dpg.add_button(label="关闭", callback=self._show_help, width=120)
 
     def _arrange_previews(self) -> None:
-        """Decides where the workspace and the open previews go for this client.
+        """Sizes the preview dock that lives *inside* ``studio_main``.
 
-        Delegates the whole decision to :func:`studio_layout.arrange_workspace`
-        so the live GUI and the start-up viewport plan can never disagree: a
-        strip under the workspace on wide displays, a 2x2 wall beside it when
-        the display can spare a column, and an on-screen overlay otherwise.
+        The previews used to be top-level windows placed by
+        :func:`studio_layout.arrange_workspace`. On a 1080p/720p display that
+        function fell back to ``float``, overlaying the workspace; a click on
+        the 3D canvas then raised the workspace above the feeds and they
+        visually vanished. Docking them as children removes that failure mode
+        completely: a child is always painted with its parent.
+
+        We still publish viewport-space ``_preview_origins`` so the existing
+        drag/wheel hit tests keep working on the docked thumbnails.
         """
         client_w, client_h = self._viewport_client()
+        band = self._menu_bar_height()
         views = getattr(self, "view_windows", {}) or {}
         names = [name for name in studio_layout.PREVIEW_ORDER if views.get(name)]
-        arrangement = studio_layout.arrange_workspace(
-            client_w,
-            client_h,
-            names,
-            self._preview_size(),
-            reserve_top=self._menu_bar_height(),
+        available_w = max(600, client_w - 2 * studio_layout.WINDOW_PAD)
+        # The cell width is derived from the full four-feed row, not from the
+        # number currently open. Otherwise closing one feed makes the others
+        # wider, grows the dock height and reflows the whole 3D canvas -- a
+        # jarring jump for an operation that is meant to just hide a panel.
+        cell_w, image_h, dock_h = studio_layout.docked_preview_geometry(
+            available_w, len(studio_layout.PREVIEW_ORDER)
         )
-        self._arrangement = arrangement
-        self._preview_origins = dict(arrangement.previews)
-        move = getattr(self.dpg, "set_item_pos", None)
-        if move is None:
-            return
-        for name, position in arrangement.previews.items():
-            move(f"win_{name}", [position[0], position[1]])
+        self._preview_dock_h = dock_h
+        self._preview_cell_w = cell_w
+        self._preview_image_h = image_h
+        self._arrangement = studio_layout.Arrangement(
+            "dock", client_w, client_h - band, {}, band
+        )
+
+        configure = getattr(self.dpg, "configure_item", None)
+        if configure is not None:
+            configure("preview_dock", height=dock_h)
+            image_w = max(80, cell_w - 2 * studio_layout.WINDOW_PAD)
+            for name in studio_state.VIEW_NAMES:
+                configure(f"win_{name}", width=cell_w, height=dock_h)
+                configure(f"img_{name}", width=image_w, height=image_h)
+                configure(f"hud_{name}", wrap=image_w)
+
+        # The dock is a child of studio_main, which starts below the menu bar.
+        # Its body sits above the dock, so the y origin is derived from the
+        # geometry the layout last applied (or the construction seed).
+        geo = getattr(self, "_geo", None)
+        body_h = int(geo.body_h) if geo is not None else 0
+        dock_top = band + studio_layout.WINDOW_PAD + body_h + 10
+        origins: Dict[str, Tuple[float, float]] = {}
+        x = float(studio_layout.WINDOW_PAD)
+        for name in studio_state.VIEW_NAMES:
+            origins[name] = (x, float(dock_top))
+            x += cell_w + studio_layout.GAP
+        self._preview_origins = origins
 
     # ------------------------------------------------------------------
     # Rendering
@@ -2700,7 +3291,10 @@ class _StudioWorkspace:
         origins = getattr(self, "_preview_origins", None)
         if not origins:
             return _preview_window_at(x, y)
-        width, height = self._preview_size()
+        # Docked thumbnails are smaller than the source texture; use the dock
+        # cell size, otherwise a drag just below a thumbnail is swallowed.
+        width = getattr(self, "_preview_cell_w", None) or self._preview_size()[0]
+        height = getattr(self, "_preview_dock_h", None) or self._preview_size()[1]
         views = getattr(self, "view_windows", {}) or {}
         for name, origin in origins.items():
             if not views.get(name, True):
@@ -3857,11 +4451,18 @@ class _StudioWorkspace:
         # hidden-then-restored scanner would snap back to the build pose.
         self._update_pose_transforms()
 
-    def _paint_preview(self, name: str) -> None:
-        frame = self.frames.get(name)
-        if frame is None:
-            return
-        mode = self.state.view_modes.get(name, "rgb")
+    def _image_for_frame(
+        self,
+        name: str,
+        frame: Any,
+        mode: str,
+        transform: bool = True,
+    ) -> np.ndarray:
+        """Frame + display mode -> the exact image the operator sees.
+
+        Captured results call this with ``transform=False``: the preview pane's
+        zoom/pan is a *viewing* aid, never part of the exported image.
+        """
         image = camera_sim.apply_view_mode(frame, mode)
         if name.startswith("tracker") and self.state.show_detections and self.detections:
             side = "left" if name == "tracker_left" else "right"
@@ -3873,18 +4474,25 @@ class _StudioWorkspace:
                 len(self.detections.get("visible_ids") or []),
                 show=True,
             )
-        transform = (getattr(self, "_preview_transform", {}) or {}).get(name) or {}
-        zoom = float(transform.get("zoom", 1.0))
-        pan_x = float(transform.get("pan_x", 0.0))
-        pan_y = float(transform.get("pan_y", 0.0))
-        zoomed = not preview_transform.is_default_transform(zoom, pan_x, pan_y)
-        if zoomed:
-            # The transform is applied to the final image (after mode and
-            # detection overlays) so every pixel the operator sees is zoomed.
+        if not transform:
+            return image
+        state = (getattr(self, "_preview_transform", {}) or {}).get(name) or {}
+        zoom = float(state.get("zoom", 1.0))
+        pan_x = float(state.get("pan_x", 0.0))
+        pan_y = float(state.get("pan_y", 0.0))
+        if not preview_transform.is_default_transform(zoom, pan_x, pan_y):
             image = preview_transform.apply_zoom_pan(
                 image, zoom, pan_x, pan_y,
                 out_w=int(image.shape[1]), out_h=int(image.shape[0]),
             )
+        return image
+
+    def _paint_preview(self, name: str) -> None:
+        frame = self.frames.get(name)
+        if frame is None:
+            return
+        mode = self.state.view_modes.get(name, "rgb")
+        image = self._image_for_frame(name, frame, mode)
         self.dpg.set_value(f"tex_{name}", _texture_data(image))
         detail = ""
         if name.startswith("tracker") and self.detections:
@@ -3900,6 +4508,13 @@ class _StudioWorkspace:
             result = getattr(self, "_scan_result", None)
             if result is not None and result.available:
                 detail += f" | 覆盖率 {result.percent:.1f}%"
+        transform = (getattr(self, "_preview_transform", {}) or {}).get(name) or {}
+        zoom = float(transform.get("zoom", 1.0))
+        zoomed = not preview_transform.is_default_transform(
+            zoom,
+            float(transform.get("pan_x", 0.0)),
+            float(transform.get("pan_y", 0.0)),
+        )
         zoom_text = f" | 缩放 {zoom:.1f}x" if zoomed else ""
         self.dpg.set_value(
             f"hud_{name}",
@@ -4016,7 +4631,9 @@ class _StudioWorkspace:
             return None
         return overlay.sensor_view_geometry()
 
-    def _preview_markers(self, frames: Sequence[Any]) -> Tuple[Dict[str, Any], Optional[List[str]]]:
+    def _preview_markers(
+        self, frames: Sequence[Any], station_index: Optional[int] = None
+    ) -> Tuple[Dict[str, Any], Optional[List[str]]]:
         """Ball-cage markers for the Tracker previews, following the joints.
 
         In manual teaching mode (URDF kinematics active) the markers are the
@@ -4051,22 +4668,45 @@ class _StudioWorkspace:
         else:
             world = local.tolist()
         visibility = self.payload.get("marker_visibility") or {}
+        by_station = visibility.get("by_station") or []
+        index = self.state.station_index if station_index is None else int(station_index)
+        if 0 <= index < len(by_station):
+            visible_ids = by_station[index].get("visible_ids") or []
+        else:
+            visible_ids = visibility.get("visible_ids") or []
         return (
             {
                 "ids": ids,
                 "positions": world,
                 "diameter_mm": float(stored.get("diameter_mm") or 8.0),
             },
-            list(visibility.get("visible_ids") or []),
+            list(visible_ids),
         )
 
-    def _preview_context(self) -> Dict[str, Any]:
-        """Everything the four previews need for one pose snapshot."""
+    def _preview_context(
+        self,
+        tool_override: Optional[np.ndarray] = None,
+        frames_override: Optional[Sequence[Any]] = None,
+        station_index: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Everything the four previews need for one pose snapshot.
+
+        ``tool_override`` is used only by the capture tab: it renders a
+        station or trajectory point without moving the live arm. Standard
+        previews keep following the current pose, unchanged.
+        """
         dataset = self.payload.get("scene_dataset") or {}
         cameras = list(dataset.get("cameras") or [])
         workpiece = self._preview_workpiece()
-        frames = self._current_frames()
-        markers, planner_visible = self._preview_markers(frames)
+        frames = (
+            list(frames_override)
+            if frames_override is not None
+            else self._current_frames()
+        )
+        markers, planner_visible = self._preview_markers(frames, station_index)
+        resolved_station_index = (
+            self.state.station_index if station_index is None else int(station_index)
+        )
         # The Tracker heads are *fixed*: use the recorded camera pose verbatim
         # so the preview matches the visibility the planner evaluated.  The
         # look_at re-aim fallback only serves hand-built payloads that carry no
@@ -4100,7 +4740,13 @@ class _StudioWorkspace:
         # convention looks along -Z, so the pose for the renderer is the
         # sensor frame flipped -- it therefore follows every joint of the
         # wrist exactly, instead of being re-aimed at the workpiece centre.
-        sensor_frame = self._sensor_frame()
+        sensor_frame = (
+            np.asarray(tool_override, dtype=float)
+            if tool_override is not None
+            else self._sensor_frame()
+        )
+        if sensor_frame is not None and np.asarray(sensor_frame).shape != (4, 4):
+            sensor_frame = None
         view_geometry = self._scanner_view_geometry()
         if view_geometry is not None:
             fov_w, fov_h = view_geometry.fov_width_deg, view_geometry.fov_height_deg
@@ -4136,6 +4782,7 @@ class _StudioWorkspace:
             "fov_h": fov_h,
             "dof_min": dof_min,
             "dof_max": dof_max,
+            "station_index": resolved_station_index,
         }
 
     def _render_preview_view(self, name: str, context: Dict[str, Any]) -> None:
@@ -4146,6 +4793,7 @@ class _StudioWorkspace:
         scanner_pose = context["scanner_pose"]
         render_fov = context["render_fov"]
         fov_w, fov_h = context["fov_w"], context["fov_h"]
+        station_index = int(context.get("station_index", self.state.station_index))
         if name in ("tracker_left", "tracker_right"):
             camera = cameras_2d[0 if name == "tracker_left" else 1]
             rendered = self._render_camera_frame(
@@ -4157,7 +4805,7 @@ class _StudioWorkspace:
                 return  # keep the previous frame; never paint black
             rgb, depth = rendered
             rgb = camera_sim.lens_effects(
-                rgb, self._seed_for(str(camera.get("id", name)), self.state.station_index)
+                rgb, self._seed_for(str(camera.get("id", name)), station_index)
             )
             self.frames[name] = camera_sim.ViewFrame(
                 rgb, pose=camera, fov_deg=camera["fov_deg"], depth_mm=depth, label=name
@@ -4174,7 +4822,7 @@ class _StudioWorkspace:
             if fov_w is not None and fov_h is not None:
                 rgb = self._draw_measurement_window(rgb, fov_w, fov_h, render_fov)
             rgb = camera_sim.lens_effects(
-                rgb, self._seed_for(name, self.state.station_index)
+                rgb, self._seed_for(name, station_index)
             )
             self.frames[name] = camera_sim.ViewFrame(
                 rgb, pose=scanner_pose, fov_deg=render_fov, depth_mm=depth, label=name
@@ -4279,7 +4927,7 @@ class _StudioWorkspace:
         hint = getattr(self, "_status_hint", "")
         dpg.set_value(
             "studio_hint",
-            f"{hint or '就绪'} · F1 帮助 · F5 重新规划 · F7 导入零件 · "
+            f"{hint or '就绪'} · F1 帮助 · F5 重新规划 · F6 取图 · F7 导入零件 · "
             f"F8 复位视角 · F9 回放",
         )
         # A-05: recompute coverage/trajectory validity from the (possibly
@@ -4320,6 +4968,7 @@ class _StudioWorkspace:
         open_views = [name for name in studio_layout.PREVIEW_ORDER if views.get(name)]
         arrangement = getattr(self, "_arrangement", None)
         mode = {
+            "dock": "主窗口停靠",
             "bottom": "底部条",
             "right": "右侧栏",
             "float": "浮动",
@@ -4327,7 +4976,7 @@ class _StudioWorkspace:
         }.get(getattr(arrangement, "mode", "none"), "—")
         dpg.set_value(
             "diag_views",
-            f"预览窗口：{len(open_views)}/4 · {mode}",
+            f"预览停靠：{len(open_views)}/4 · {mode}",
         )
         # Read-back health, right next to the canvas size: when the picture
         # hesitates, this line says whether the driver handed back a damaged
@@ -4354,6 +5003,9 @@ class _StudioWorkspace:
             )
             dpg.set_value("kin_gizmo_mode", label)
         self._sync_trajectory_panel()
+        sync_capture = getattr(self, "_sync_capture_panel", None)
+        if sync_capture is not None:
+            sync_capture()
         self._sync_action_states()
 
     def _sync_action_states(self) -> None:
@@ -4487,7 +5139,7 @@ class _StudioWorkspace:
             "layer": "图层已更新",
             "tree_visibility": "图层已更新",
             "tree_group": "整组可见性已更新",
-            "view": "预览窗口已更新",
+            "view": "预览停靠条已更新",
             "turntable": (
                 f"转台 {self.state.turntable_angle_deg:.0f}° · 工件已旋转"
                 if getattr(self.state, "turntable_enabled", False)
@@ -4637,7 +5289,10 @@ class _StudioWorkspace:
         self._update_scan_overlay()
         # The 3D canvas repaints at most ~30 fps while a pose changes; the
         # flag stays set and the freshest pose is painted on the next tick.
-        if getattr(self, "_scene_dirty", False):
+        if (
+            getattr(self, "_scene_dirty", False)
+            and not getattr(self, "_capture_view_active", False)
+        ):
             stamp = time.perf_counter()
             if (stamp - getattr(self, "_last_scene_paint", 0.0)) >= _SCENE_MIN_REPAINT_S:
                 self._scene_dirty = False
@@ -5072,6 +5727,17 @@ class _StudioWorkspace:
                 "stale_paints": getattr(self, "_render_stale", 0),
                 "rebuilds": getattr(self, "_renderer_rebuilds", 0),
             },
+            "capture": (
+                {
+                    "source": result["source"],
+                    "view": result["view"],
+                    "mode": result["mode"],
+                    "caption": result["caption"],
+                    "shape": list(result["image"].shape[:2]),
+                }
+                if (result := getattr(self, "_capture_result", None)) is not None
+                else None
+            ),
         }
 
 
@@ -5100,6 +5766,13 @@ def _complete_paint(workspace: Any, attempts: int = 8) -> np.ndarray:
     attempt only costs a render.  A damaged paint already returns the previous
     complete frame, so the worst case is that this returns the last good one.
     """
+    # A capture result is deliberately frozen on the canvas; re-rendering the
+    # 3D scene for a snapshot would export something the operator is not
+    # looking at. Only the normal 3D view needs the damaged-read-back loop.
+    if getattr(workspace, "_capture_view_active", False):
+        result = getattr(workspace, "_capture_result", None)
+        if result is not None:
+            return result["texture"]
     frame = workspace.render_scene()
     for _ in range(max(0, attempts - 1)):
         if not getattr(workspace, "_damage_streak", 0):
@@ -5134,15 +5807,10 @@ def run_studio(
             # Called from the main flow (not a DPG event callback), so the
             # B-rep triangulation and GPU upload happen on the render thread.
             workspace._load_part(str(part_path))
-        # Size the window from the actual display instead of a hard-coded
-        # 3200x1200. With the sensor previews docked the workspace keeps a
-        # reserved column on the right; without them it uses nearly the full
-        # screen. Both stay inside the desktop, so no panel can be clipped.
-        plan = studio_layout.plan_viewport(
-            studio_layout.desktop_size(),
-            len([name for name in initial_views if name in studio_state.VIEW_NAMES]),
-            studio_layout.PREVIEW_WINDOW,
-        )
+        # Size the window from the actual display. The sensor feeds are now a
+        # dock inside the workspace, so no screen space is reserved for
+        # floating windows: --views only decides which thumbnails are shown.
+        plan = studio_layout.plan_viewport(studio_layout.desktop_size(), 0)
         workspace._plan = plan
         dpg.create_viewport(
             title="InspectStudio Studio",
@@ -5166,6 +5834,13 @@ def run_studio(
         if layout_now is not None:
             layout_now()
         workspace.refresh()
+        # Kiosk/CI deep link: captures the current pose once after startup so a
+        # headless snapshot can verify the capture pipeline end to end without
+        # synthesising DPG mouse input.
+        if os.environ.get("INSPECT_STUDIO_CAPTURE", "").strip().lower() in (
+            "1", "true", "yes", "on",
+        ):
+            workspace._queue_command("capture")
         # Optional PNG dump of the actual 3D canvas, useful for headless CI
         # verification when the desktop framebuffer cannot be captured.
         #

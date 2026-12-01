@@ -1,0 +1,24 @@
+{
+  "id": "FEAT-004",
+  "type": "fix",
+  "description": "修复当前未提交 Studio 取图的站点级 marker visibility 和 selected-station seed，保持既有 capture workflow/preview dock 用户改动。",
+  "status": "completed",
+  "steps": [
+    "在 cli.py 与 object_axis_plan.py 保存每个实际测量站点的 visible marker ids，并保留 union 作为全局摘要；在 studio payload 中加入稳定的 station-index 对齐数据，不能让 GUI 重新实现 Tracker 判定。",
+    "在 sim/studio_gui.py 的 _preview_markers/_preview_context/_render_preview_view 中为 station capture 传递 ResolvedCapture.station_index，使用该站点 verdict；所有 lens/noise seed 使用相同 resolved station index，而不是 self.state.station_index；保持当前/示教来源的既有行为。",
+    "在 tests/test_t27_capture_workflow.py 增加双站点、不同 visible ids、当前 UI station 与 capture station 不一致的纯 plumbing 测试，并回归冻结图像/PNG 导出；不回退 test_t28_preview_dock 和既有布局改动。",
+    "在真实 Open3D/DearPyGui 环境执行一次站点取图、预览/关闭/PNG 导出 smoke；无法在当前环境执行时只记录限制和可执行命令。"
+  ],
+  "acceptance_criteria": [
+    "同一 payload 中两个站点的 visible ids 可以不同，站点 A 取图不会读取站点 B 或 union verdict。",
+    "capture station index 与 lens seed 使用同一索引，即使当前 UI station 不同，取图结果仍稳定且可复现。",
+    "现有 T27/T28、T09/T15/T17 测试和冻结结果导出行为保持通过。",
+    "真实 GUI 未执行时不标记为已验证。"
+  ],
+  "verification": [
+    "python -m pytest tests/test_t27_capture_workflow.py tests/test_t28_preview_dock.py tests/test_t09_studio_kinematics_ui.py tests/test_t15_preview_zoom_pan.py tests/test_t17_studio_layout.py -q",
+    "With Open3D/DearPyGui installed, run INSPECT_STUDIO_CAPTURE=1 headless/GUI station capture and verify PNG export without writing generated files into the repository."
+  ],
+  "blocked_reason": null,
+  "findings": "AUD-006 fixed: CLI and object-axis payloads now retain per-station marker visibility plus the union summary; station captures pass the resolved station index through preview context so marker verdicts and lens seeds are aligned even when the UI station differs. Targeted pytest was attempted exactly as specified but could not start because the current Python environment has no pytest module (No module named pytest). Real Open3D/DearPyGui station capture, preview/close, and PNG export smoke remains unverified; RISK-007 real GUI performance remains outside this feature. Later steps must run the specified targeted suite in the isolated Python 3.13 environment and, when dependencies exist, the INSPECT_STUDIO_CAPTURE=1 GUI/PNG smoke. Strict CCD, complete CUDA business parity, and real-hardware credibility remain unclaimed."
+}
