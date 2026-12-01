@@ -1514,6 +1514,9 @@ PYBIND11_MODULE(inspect_core, m) {
       .def("set_safety_margin_mm", &CollisionChecker::setSafetyMarginMm,
            py::arg("safety_margin_mm"))
       .def("safety_margin_mm", &CollisionChecker::safetyMarginMm)
+      .def("tool_envelope_length_mm", &CollisionChecker::toolEnvelopeLengthMm)
+      .def("set_tool_envelope_length_mm", &CollisionChecker::setToolEnvelopeLengthMm,
+           py::arg("length_mm"))
       .def("set_default_mode", &CollisionChecker::setDefaultMode,
            py::arg("mode"))
       .def("default_mode", &CollisionChecker::defaultMode)

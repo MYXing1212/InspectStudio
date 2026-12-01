@@ -31,11 +31,23 @@ def test_release_gate_fails_for_pending_evidence():
     assert "RELEASE BLOCKED" in result.stderr
 
 
-def test_constraints_are_exact_and_do_not_lock_generated_outputs():
+def test_constraints_are_exact_and_hashed_without_generated_outputs():
     text = (ROOT / "requirements/constraints-py313-win-amd64.txt").read_text(encoding="utf-8")
     assert "Pillow==11.3.0" in text
     assert "open3d==0.20.0" in text
+    assert text.count("--hash=sha256:") == 11
     assert "build/" not in text and "results/" not in text
+
+
+def test_dependency_lock_gate_passes():
+    result = subprocess.run(
+        [sys.executable, "tools/check_dependency_lock.py"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
 
 
 def test_ci_has_cpu_required_and_cli_gates():

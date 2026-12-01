@@ -509,6 +509,16 @@ def validate_structure(documents: Mapping[str, Mapping[str, Any]]) -> None:
                 "message": f"must be a number >= 0, got {safety_margin!r}",
             }
         )
+    tool_length = _get(robot, "collision.tool_envelope_length_mm")
+    if tool_length is not None and (
+        not _is_number(tool_length) or float(tool_length) <= 0.0
+    ):
+        violations.append(
+            {
+                "field": "robot.collision.tool_envelope_length_mm",
+                "message": f"must be a number > 0 when provided, got {tool_length!r}",
+            }
+        )
     collision_mode = _get(robot, "collision.mode")
     if isinstance(collision_mode, str) and collision_mode != PLACEHOLDER_STRING:
         if collision_mode not in COLLISION_MODES:
@@ -858,6 +868,11 @@ class LoadedConfig:
     def safety_margin_mm(self) -> float:
         """Collision safety margin in mm (defaults to 0.0 per contract §3)."""
         value = _get(self.documents["robot"], "collision.safety_margin_mm", 0.0)
+        return 0.0 if value is None else float(value)
+
+    def tool_envelope_length_mm(self) -> float:
+        """Conservative flange/tool envelope length; zero means unmodeled."""
+        value = _get(self.documents["robot"], "collision.tool_envelope_length_mm")
         return 0.0 if value is None else float(value)
 
     def collision_mode(self) -> str:

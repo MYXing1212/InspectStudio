@@ -415,6 +415,9 @@ inline EffectiveThresholds ResolveThresholds(const FidelityProfile& profile) {
   if (result.trackerNMin <= 0) {
     result.warnings.push_back("quality_gate_disabled:tracker_n_min");
   }
+  if (result.minRank <= 0) {
+    result.warnings.push_back("quality_gate_disabled:fim_min_rank");
+  }
   if (!(result.noncoplanarityThreshold > 0.0)) {
     result.warnings.push_back(
         "quality_gate_disabled:noncoplanarity_threshold");

@@ -204,6 +204,10 @@ class CollisionChecker {
 
   void setSafetyMarginMm(double safetyMarginMm);
   double safetyMarginMm() const noexcept { return safetyMarginMm_; }
+  /// Configured conservative flange/tool envelope length in mm. Zero means
+  /// the robot configuration did not provide this geometry and proof is partial.
+  double toolEnvelopeLengthMm() const noexcept { return toolEnvelopeLengthMm_; }
+  void setToolEnvelopeLengthMm(double lengthMm);
 
   void setDefaultMode(CollisionMode mode);
   CollisionMode defaultMode() const noexcept { return defaultMode_; }
@@ -319,6 +323,7 @@ class CollisionChecker {
   DoubleVec linkRadii_;
   bool linkRadiiSpecified_ = false;
   double safetyMarginMm_ = 0.0;
+  double toolEnvelopeLengthMm_ = 0.0;
   CollisionMode defaultMode_ = CollisionMode::kBalanced;
 
   std::vector<Primitive> primitives_;

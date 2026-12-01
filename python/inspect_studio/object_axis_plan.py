@@ -115,8 +115,19 @@ def _merged_filter_report(segments: Sequence[Mapping[str, Any]], poses: Sequence
         if first_reason:
             rejected.append(index)
         reasons.append(first_reason)
+    profile_copied = False
     for segment in segments:
-        for key, value in json_dispatch(segment["filter_report"]).items():
+        source = segment["filter_report"]
+        if not profile_copied:
+            report.effective_thresholds = source.effective_thresholds
+            profile_copied = True
+        for warning in list(source.warnings):
+            if warning not in report.warnings:
+                report.warnings.append(warning)
+        for warning in list(source.effective_thresholds.warnings):
+            if warning not in report.effective_thresholds.warnings:
+                report.effective_thresholds.warnings.append(warning)
+        for key, value in json_dispatch(source).items():
             dispatch[key] = dispatch.get(key, 0) + int(value)
     report.visible = [pose for index, pose in enumerate(poses) if index not in set(rejected)]
     report.rejected_reasons = reasons
@@ -231,6 +242,7 @@ def plan_object_axes(ctx: Mapping[str, Any]) -> Dict[str, Any]:
         planner.set_collision_checker(
             _collision_checker(config, scene_k, _FIDELITY_COLLISION_MODE)
         )
+        planner.set_sensor_offset_mm(config.tool_envelope_length_mm())
         planner.set_safety_margin_mm(config.safety_margin_mm())
         planner.set_settings(_planner_settings(
             config, args, _FIDELITY_COLLISION_MODE, deadline

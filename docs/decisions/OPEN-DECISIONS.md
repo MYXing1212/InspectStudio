@@ -2,7 +2,7 @@
 
 ## FEAT-003 质量门与发布证据（2026-12-01）
 
-- Pillow 11.3.0 已声明为直接运行依赖；Python 3.13 Windows x64 CPU 约束文件和 required CI 门禁已建立。约束版本必须在 clean install 中复核，且 wheel hashes 仍需随正式验证产物补齐。
+- Pillow 11.3.0 已声明为直接运行依赖；Python 3.13 Windows x64 CPU 约束文件和 required CI 门禁已建立。约束版本现已附带目标平台 artifact 的 SHA-256，`tools/check_dependency_lock.py` 和 CI 在安装前强制检查每条精确约束均有哈希。
 - `docs/license-evidence.json` 是许可证状态的单一机器可读入口。OCCT 动态链接/源码获取材料、内部资产正式书面授权缺失时，release gate 必须失败；CUDA 仅记录为构建期可选路径，不代表完整业务 parity。
 - 本机未具备本轮所需的完整 MSVC/CMake/扩展环境，因此不把本地未执行的 build、严格 CCD 或实机可信度写成已验证。
 
@@ -191,7 +191,7 @@ could regress the frozen GUI/3D contracts.
 
 **尺寸自洽性**：`radius` 语义仍是"节点所在球面的半径"。笼体实测包围盒 = `2R + 4.5`（R=95，即每侧 +2.25：半筋厚 1.5 + 节点盘边缘 0.75），R=45 时每侧 +1.07。测试据此用 `atol` 而不是等号，并在注释里写明这个偏移的来源。
 
-**已知限制（非缺陷）**：球笼是**视觉件**，规划内核的碰撞检查只用冻结的 tool frame，不知道这层 190 mm 的壳。所以在深度折叠姿态（如 `q5=163°`）下球笼会与自身小臂在画面里互相穿插。要根治需要把球笼外形纳入 `CollisionModel`，那会改动冻结的碰撞契约与黄金轨迹 SHA256，不在本轮处理。
+**已知限制（非缺陷）**：球笼是视觉件，规划内核现在通过 `collision.tool_envelope_length_mm` 检查法兰到工具的保守胶囊，缺失该配置时结果明确降为 `partial`；完整 190 mm 壳体、支臂和节点盘仍未建模。要根治需要把完整球笼外形纳入 `CollisionModel`，这会改动冻结的碰撞契约与黄金轨迹 SHA256，仍不在本轮宣称完成。
 
 **测试**：710 → **718 passed / 6 skipped**（新增 3 条：buckyball 拓扑 `V=60 / E=90 / 度数全 3 / V-E+F=2`；`marker_count` 被节点数封顶；支臂确实穿入机身与节点盘）。另改写了 5 条沿用 `LineSet` 假设的旧断言（`.points` → `.vertices`、`unlitLine` → `defaultLit`、首颗标志点不再固定在 `(0,R,100)` 而是"落在某个节点上且距球心恰为 R"）。
 

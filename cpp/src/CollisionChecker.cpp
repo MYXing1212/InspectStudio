@@ -106,6 +106,19 @@ CollisionChecker CollisionChecker::FromConfig(const Scene& scene,
     marginMm = block["safety_margin_mm"].get<double>();
   }
 
+  double toolEnvelopeLengthMm = 0.0;
+  if (block.contains("tool_envelope_length_mm")) {
+    if (!block["tool_envelope_length_mm"].is_number() ||
+        !std::isfinite(block["tool_envelope_length_mm"].get<double>()) ||
+        block["tool_envelope_length_mm"].get<double>() <= 0.0) {
+      throw InspectError(
+          ErrorCode::kConfigInvalid,
+          "robot.json collision.tool_envelope_length_mm must be a finite positive number",
+          nlohmann::json{{"field", "collision.tool_envelope_length_mm"}});
+    }
+    toolEnvelopeLengthMm = block["tool_envelope_length_mm"].get<double>();
+  }
+
   CollisionMode mode = CollisionMode::kBalanced;
   if (block.contains("mode")) {
     if (!block["mode"].is_string()) {
@@ -121,6 +134,7 @@ CollisionChecker CollisionChecker::FromConfig(const Scene& scene,
   CollisionChecker checker(scene);
   checker.setLinkRadii(radii);
   checker.setSafetyMarginMm(marginMm);
+  checker.setToolEnvelopeLengthMm(toolEnvelopeLengthMm);
   checker.setDefaultMode(mode);
   return checker;
 }
@@ -139,6 +153,17 @@ void CollisionChecker::setSafetyMarginMm(double safetyMarginMm) {
                        {"value", safetyMarginMm}});
   }
   safetyMarginMm_ = safetyMarginMm;
+}
+
+void CollisionChecker::setToolEnvelopeLengthMm(double lengthMm) {
+  if (!std::isfinite(lengthMm) || lengthMm < 0.0) {
+    throw InspectError(
+        ErrorCode::kConfigInvalid,
+        "tool envelope length must be finite and non-negative",
+        nlohmann::json{{"field", "collision.tool_envelope_length_mm"},
+                       {"value", lengthMm}});
+  }
+  toolEnvelopeLengthMm_ = lengthMm;
 }
 
 void CollisionChecker::setDefaultMode(CollisionMode mode) {
@@ -639,6 +664,8 @@ void CollisionChecker::FinalizeProof(CollisionHit* hit, bool swept,
   if (hasToolEnvelope) {
     hit->collisionSources.push_back("tool_ball_cage_envelope");
     hit->checkedScope.push_back("tool_ball_cage_conservative_envelope");
+  } else {
+    hit->unmodeledEntities.push_back("tool_ball_cage_conservative_envelope");
   }
   hit->strictCcd = false;
   if (swept) {

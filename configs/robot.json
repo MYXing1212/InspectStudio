@@ -90,8 +90,9 @@
   },
   "external_axes": [],
   "collision": {
-    "_note": "T04 碰撞检测配置（自研 BVH，决策 D14）。link_radii_mm 长度必须等于 linkFrames 长度 = dof + 1 = 7（第 0..5 项为 6 段连杆的胶囊包络半径，第 6 项为法兰→工具的传感器体包络）。数值为 TODO_CONFIRM 待标定占位值：按实际连杆截面/护罩外形测量后回填，实机迁移前必须复核。safety_margin_mm 为碰撞安全余量；mode ∈ fast | balanced | precise，须与 fidelity.json 的档位语义一致（low→fast, mid→balanced, high→precise）。",
+    "_note": "T04 碰撞检测配置（自研 BVH，决策 D14）。link_radii_mm 长度必须等于 linkFrames 长度 = dof + 1 = 7（第 0..5 项为 6 段连杆的胶囊包络半径，第 6 项为法兰→工具的传感器体包络）。数值为 TODO_CONFIRM 待标定占位值：按实际连杆截面/护罩外形测量后回填，实机迁移前必须复核。tool_envelope_length_mm 是工具/球笼保守包络的轴向长度，当前为仿真假设，缺失时结果只能是 partial。safety_margin_mm 为碰撞安全余量；mode ∈ fast | balanced | precise，须与 fidelity.json 的档位语义一致（low→fast, mid→balanced, high→precise）。",
     "link_radii_mm": [70, 65, 55, 45, 38, 32, 30],
+    "tool_envelope_length_mm": 120.0,
     "safety_margin_mm": 5.0,
     "mode": "balanced"
   },

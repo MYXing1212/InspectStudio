@@ -1,14 +1,14 @@
 # InspectStudio Python 3.13 / Windows x64 CPU quality-gate constraints.
-# Pins are intentionally exact. Hashes are emitted by the clean-install job's
-# wheel audit; do not treat this file as evidence of a local build.
-cmake==4.1.2
-ninja==1.13.0
-scikit-build-core==0.11.6
-pybind11==3.0.1
-numpy==2.2.6
-open3d==0.20.0
-urdf-parser-py==0.0.4
-cadquery-ocp-novtk==7.9.3.1.1
-dearpygui==2.3.1
-Pillow==11.3.0
-pytest==8.4.2
+# Each hash pins the selected CPython 3.13 Windows artifact; urdf-parser-py
+# publishes an sdist for this version and is pinned to that source artifact.
+cmake==4.1.2 --hash=sha256:0a5edb762341220649794580b3b9608ea782b5ba6a3f7fe4e21eb4a4f705ec39
+ninja==1.13.0 --hash=sha256:fb8ee8719f8af47fed145cced4a85f0755dd55d45b2bddaf7431fa89803c5f3e
+scikit-build-core==0.11.6 --hash=sha256:ce6d8fe64e6b4c759ea0fb95d2f8a68f60d2df31c2989838633b8ec930736360
+pybind11==3.0.1 --hash=sha256:aa8f0aa6e0a94d3b64adfc38f560f33f15e589be2175e103c0a33c6bce55ee89
+numpy==2.2.6 --hash=sha256:b0544343a702fa80c95ad5d3d608ea3599dd54d4632df855e4c8d24eb6ecfa1c
+open3d==0.20.0 --hash=sha256:689fd4fb3579b2312439b9bceaf92cbb147586b6afc95bdbf6c16e98f5ea15c5
+urdf-parser-py==0.0.4 --hash=sha256:e983f637145fded67bcff6a542302069bb975b2edf1b18318c093abba1b794cc
+cadquery-ocp-novtk==7.9.3.1.1 --hash=sha256:3390be6d8199a50b01ae0137a60f56d0cfecd8753dbee08532bbbeb8b7169682
+dearpygui==2.3.1 --hash=sha256:7946722c50f1e08866dfdb78eb33dd4e67dea1a3cfe4400b159e1c96861116dc
+Pillow==11.3.0 --hash=sha256:0bce5c4fd0921f99d2e858dc4d4d64193407e1b99478bc5cacecba2311abde51
+pytest==8.4.2 --hash=sha256:872f880de3fc3a5bdc88a11b39c9710c3497a547cfa9320bc3c5e62fbf272e79

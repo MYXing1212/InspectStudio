@@ -592,6 +592,7 @@ void Planner::setCoverageReport(const CoverageReport& report) {
 
 void Planner::setCollisionChecker(const CollisionChecker& checker) {
   checker_ = std::make_unique<CollisionChecker>(checker);
+  sensorOffsetMm_ = checker.toolEnvelopeLengthMm();
 }
 
 void Planner::setLinkRadiiMm(const DoubleVec& radiiMm) {
@@ -1112,7 +1113,14 @@ CollisionHit Planner::QueryConfiguration(const VecXd& q,
   CollisionQuery query = checker_->makeQuery(capsules);
   query.mode = mode;
   const auto queryStart = std::chrono::steady_clock::now();
-  const CollisionHit hit = checker_->query(query);
+  CollisionHit hit = checker_->query(query);
+  // A pointwise configuration query cannot prove the motion between samples.
+  // Keep the limitation on the planner result even when the static query has
+  // complete geometry coverage; strict swept CCD is intentionally not claimed.
+  if (!hit.strictCcd) {
+    hit.proofStatus = "approximate";
+    AppendUnique(&hit.unmodeledEntities, StringVec{"strict_swept_ccd"});
+  }
   const auto queryEnd = std::chrono::steady_clock::now();
   timing_.collisionQueryMs +=
       std::chrono::duration<double, std::milli>(queryEnd - queryStart).count();
@@ -2093,7 +2101,7 @@ Trajectory Planner::plan(const std::vector<DetectionTarget>& targets,
   collisionSources_.clear();
   collisionScope_.clear();
   collisionUnmodeledEntities_.clear();
-  collisionProofStatus_ = "complete";
+  collisionProofStatus_ = "partial";
   planningStart_ = std::chrono::steady_clock::now();
   planningDeadlineEnabled_ = settings_.maxPlanningTimeS > 0.0;
   planningDeadline_ = planningDeadlineEnabled_

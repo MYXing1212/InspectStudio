@@ -1034,6 +1034,7 @@ def _plan_core(
     planner.set_kinematics(scenario.chain)
     planner.set_coverage_report(coverage)
     planner.set_collision_checker(checker_collision)
+    planner.set_sensor_offset_mm(config.tool_envelope_length_mm())
     planner.set_safety_margin_mm(config.safety_margin_mm())
     settings = core.PlannerSettings()
     settings.target_coverage = float(args.target_coverage)
