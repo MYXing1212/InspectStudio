@@ -34,6 +34,8 @@ dependencies = [
     "cadquery-ocp-novtk==7.9.3.1.1",
     # T07 Ribbon workspace container (MIT green; UI only, never used by the kernel).
     "dearpygui==2.3.1",
+    # Pillow is imported directly by preview, camera and capture helpers.
+    "Pillow==11.3.0",
 ]
 
 [project.optional-dependencies]

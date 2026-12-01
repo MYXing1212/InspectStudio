@@ -1,0 +1,48 @@
+name: quality
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  cpu-required:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      PIP_CONSTRAINT: requirements/constraints-py313-win-amd64.txt
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+          architecture: x64
+      - name: Clean editable install
+        run: python -m pip install -e ".[dev]" --no-build-isolation
+      - name: Dependency and source gates
+        run: |
+          python -m pip check
+          git diff --check
+          python tools/check_license_evidence.py
+      - name: Tests
+        run: python -m pytest -q
+      - name: CLI gates
+        run: |
+          python -m inspect_studio --help
+          python -m inspect_studio validate --config configs/cell.json
+      - name: Headless deterministic smoke
+        shell: pwsh
+        run: |
+          $a = Join-Path $env:RUNNER_TEMP 'inspect-a'
+          $b = Join-Path $env:RUNNER_TEMP 'inspect-b'
+          python -m inspect_studio run --config configs/cell.json --robot configs/robot.json --sensors configs/sensors.json --fidelity mid --backend cpu --headless --out $a
+          python -m inspect_studio run --config configs/cell.json --robot configs/robot.json --sensors configs/sensors.json --fidelity mid --backend cpu --headless --out $b
+          python -c "from pathlib import Path; import hashlib,sys; a=Path(sys.argv[1]); b=Path(sys.argv[2]); names={p.name for p in a.iterdir()}-{ 'timing.json' }; assert all(hashlib.sha256((a/n).read_bytes()).digest()==hashlib.sha256((b/n).read_bytes()).digest() for n in names)" $a $b
+      - name: Release evidence (expected blocked until formal materials exist)
+        continue-on-error: true
+        run: python tools/check_license_evidence.py --release
+
+  cuda:
+    if: ${{ false }}
+    runs-on: windows-latest
+    steps:
+      - run: echo CUDA validation skipped; requires CUDA build and GPU

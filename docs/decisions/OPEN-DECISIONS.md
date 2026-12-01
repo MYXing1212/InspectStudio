@@ -1,5 +1,11 @@
 # Open Decisions / Technical Debt
 
+## FEAT-003 质量门与发布证据（2026-12-01）
+
+- Pillow 11.3.0 已声明为直接运行依赖；Python 3.13 Windows x64 CPU 约束文件和 required CI 门禁已建立。约束版本必须在 clean install 中复核，且 wheel hashes 仍需随正式验证产物补齐。
+- `docs/license-evidence.json` 是许可证状态的单一机器可读入口。OCCT 动态链接/源码获取材料、内部资产正式书面授权缺失时，release gate 必须失败；CUDA 仅记录为构建期可选路径，不代表完整业务 parity。
+- 本机未具备本轮所需的完整 MSVC/CMake/扩展环境，因此不把本地未执行的 build、严格 CCD 或实机可信度写成已验证。
+
 Deferred items deliberately **not** executed in the current remediation round.
 They are recorded here rather than in code to avoid high-risk refactors that
 could regress the frozen GUI/3D contracts.
@@ -477,3 +483,50 @@ eye-to-hand 精确；异常样本可被识别并剔除。
   若要在界面里显示候选视点或有效覆盖率热图，应另开一轮并走离屏快照验收。
 - 「有效测量覆盖率」尚无真机数据验证，默认模型是显式标注的保守先验，
   不能当标定结果使用。
+
+## UI/UX 取图链路整改（2026-12-01）
+
+用户反馈：「各位姿/轨迹点获取仿真图像/点云的操作更清晰，结果更直观、方便交互」。
+本轮先做证据审查，再改交互链路；不碰内核、不改冻结轨迹契约、不引入新依赖。
+
+| 审查发现 | 根因 | 处置 |
+|---|---|---|
+| 想看某轨迹点的 Scanner 视图，要在运动学页选点、视图页开预览、预览窗切模式三处来回跳 | 「位姿来源」「相机」「结果」是三套彼此不知道的控件 | 新增独立「取图」页签（F6 / 菜单），把「选来源 → 定位 → 选相机与模式 → 捕获」做成一条线性流程 |
+| 开几个预览窗会改变工作区宽度，预览位置随数量重排，刚找到的窗口换了地方 | 预览窗既是实时监视器又被当作取图结果 | 预览窗职责不变；取图结果冻结后直接占用 3D 主画布，画布顶部写明来源/模式，画布内提供「返回 3D 场景」 |
+| 捕获后继续拖动关节，画面跟着变，无法确认刚才是哪个位姿的结果 | 旧链路没有「冻结结果」概念 | 捕获结果复制 RGB / 深度缓冲并打上来源标签；后续姿态变化不再改写它，只有显式返回才恢复实时场景 |
+| 结果图没有上下文，不知道来自站点几 / 哪个轨迹点 / 什么模式 / 有效点多少 | 预览窗 HUD 只写模式与检测数 | 结果说明统一输出来源、相机、模式、分辨率、中心工作距或点云有效点数，并随 PNG 文件命名与快照 JSON 一起走 |
+| 无站点 / 空轨迹组时按钮仍像能用，点了没反应 | 来源可用性没有集中校验 | `sim/capture_workflow.py` 统一校验并给出「载荷中没有规划测量站点」等明确原因；不可用控件置灰且动作侧守卫 |
+| 选站点 / 轨迹点取图会悄悄移动机械臂，和实时预览互相污染 | 旧实现只能改当前位姿再拍 | 捕获支持 `tool_override` / `frames_override`：站点和轨迹点按记录的工具位姿直接渲染，不动当前臂；只有显式「定位到该位姿」才改仿真臂 |
+
+验收：
+
+- 新增 `sim/capture_workflow.py`（纯函数、可无头单测）+ `tests/test_t27_capture_workflow.py`（11 条），
+  覆盖来源校验、轨迹组/点解析、点云模式强制、结果说明、冻结语义、导出与快照行为。
+- 全量 **850 passed / 6 skipped**（6 skip 仍是 CPU-only 下 CUDA 对拍）。
+- 真实离屏验收：`results/ui_t27/studio_t27.png`（常规 3D 画布）与
+  `results/ui_t27/studio_t27_capture2.png`（取图结果画布，可见 Scanner 测量窗与条纹）。
+  `INSPECT_STUDIO_CAPTURE=1` 会在启动后自动捕获一次，便于无头回归。
+- 取舍：取图页不喂规划器；轨迹点仍是示教点，不冒充规划器的 13 键 `Trajectory`。
+
+## 四路预览停靠整改（2026-12-01）
+
+用户反馈：刚启动时四路预览可见，在 3D 视口里拖拽改视角后四个窗口一起「消失」。
+
+| 现象 | 根因 | 处置 |
+|---|---|---|
+| 拖拽主画布后四路预览同时不见，勾选框却仍显示打开 | 1080p/720p 下 `arrange_workspace` 回落到 `float`，四个顶层预览窗浮在 `studio_main` 上；点击/拖拽画布使主窗获得焦点并置顶，把预览全部盖住。DPG 的 `is_item_visible` 对「被遮挡」仍返回 `True`，旧关闭检测看不到这件事 | 预览改为 `studio_main` 内部的固定停靠条（child window），子窗不可能被父窗盖住；移除 `set_item_pos` 浮动定位。纯函数 `arrange_workspace` 保留不动，供启动视口规划与既有测试使用 |
+| 停靠 child window 首帧 `is_item_visible` 抛 `KeyError: 'visible'`，工作台启动即降级 | DPG 对尚未布局的 child window 没有 `visible` 状态键；旧关闭检测直接索引该键 | 改为以 `get_item_configuration(...)["show"]` 为准，`is_item_visible` 退化为兜底且异常不再冒泡 |
+| 只开一个预览时停靠条被撑到上千像素高 | 格宽均分无上限，单路时铺满整个客户端宽度 | 新增 `DOCK_MAX_PREVIEW_W = 520`；零预览时 `docked_preview_geometry` 返回全零，停靠条不占高度 |
+| 关闭一个预览后其余变宽、停靠条变高、3D 画布跟着跳动 | 格宽按当前打开数量重算 | 格宽固定按四路满员计算，开关只改变占用格数，画布高度不再跳动 |
+| 停靠后四路预览没有标题，难以分辨 | child window 不绘制标题栏 | 每格增加显式来源标题行，并把 `DOCK_CHROME_H` 提到 98 给它留出空间 |
+
+验收：
+
+- 新增 `tests/test_t28_preview_dock.py`（8 条），覆盖格宽上限/下限、宽高比、零预览收缩、
+  停靠条与 3D `scene_rect` 不相交、停靠 child 尺寸下发、开关不重排、缺 `visible` 键时不崩。
+- 更新 `tests/test_t17_studio_layout.py` 的命中测试到停靠格宽；`test_t15_preview_zoom_pan.py`
+  的 DPG 桩补 `child_window`。全量 **858 passed / 6 skipped**。
+- 真实 GUI 验收：`results/ui_t28/dock6_before.png` 与 `dock6_after.png`。四路预览在 3D 画布下方横向停靠；
+  在画布内拖拽改变相机角度后四路仍在原位，没有再被遮挡。
+- 取舍：预览不再是可独立拖到屏幕任意位置的浮动窗，换来任何分辨率下都不会丢失。
+  取图结果仍走主画布冻结显示，与实时预览互不干扰。

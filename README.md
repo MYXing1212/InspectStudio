@@ -35,9 +35,10 @@
 
 ### 3D 工作台
 
-- **Ribbon 工作台**（`--studio`）：3D 场景 + 常驻场景树 + 五页签控制面板（规划 / 视图 / URDF / 运动学 / 诊断），三栏自适应布局，菜单栏与画布不互相压盖。
+- **Ribbon 工作台**（`--studio`）：3D 场景 + 常驻场景树 + 六页签控制面板（规划 / 视图 / 取图 / URDF / 运动学 / 诊断），三栏自适应布局，菜单栏与画布不互相压盖。
 - **几何呈现**：URDF `<visual>` 工业造型、末端扫描头与测量视锥、Tracker 双目机身 / 镜头 / 落地支架、碳纤维球笼（截角二十面体实体桁架：60 节点 / 90 筋条 / 12 五边形 + 20 六边形窗口 / 20 颗琥珀色靶球，360° 可视）。
-- **四路相机预览**：Tracker 左目 / 右目 / Scanner 相机 / Scanner 视场点云，各自可切 RGB / 灰度 / 深度 / 点云；深度由 CPU 光栅化，四种模式逐像素确定。
+- **四路相机预览**：Tracker 左目 / 右目 / Scanner 相机 / Scanner 视场点云，各自可切 RGB / 灰度 / 深度 / 点云；深度由 CPU 光栅化，四种模式逐像素确定。四路固定停靠在主画布下方，可单独收起；拖拽视角或切换页签都不会被遮挡。
+- **取图工作台**（`F6`）：从当前位姿 / 规划测量站点 / 示教轨迹点选来源，定位后选相机与显示模式，一键捕获并在主画布查看冻结结果；结果标注来源、分辨率、中心工作距或有效点数，可导出 PNG，不改动规划载荷。
 - **可扫描区域高亮**：当前 Scanner 位姿下可测的工件表面实时染琥珀色、其余蓝灰。判定直接调用内核 `SensorModel.is_measurable`，Python 侧不复制 FOV / 景深 / 入射角判据；快档约 10 ms 随拖动跟随，精档额外加 CPU 深度缓冲自遮挡（约 110 ms，位姿静止后补跑一次）；百分比按三角面积加权，状态栏显示占比、诊断页分解被拒原因。
 - **工具坐标系 Gizmo**：测量帧上常显 RGB 三轴，支持平移 / 旋转两种模式，逐像素经 `follow_pose` 单种子反算关节角实时跟随（不会忽然换肘分支）；手柄烘焙进渲染像素缓冲，无头快照导出同样能看到手柄。
 - **轨迹建模**：轨迹点 / 轨迹组 / 多组簿，支持添加、插入、回点、删除、清空、新建/删除组与关节空间回放；世界中以青色小球 + 折线绘制并随图层开关隐藏。只用于示教，不喂规划器。
@@ -50,18 +51,18 @@
 - **手眼标定**：eye-in-hand 解 `AX=XB`（轴对齐闭式解 + SE(3) Gauss-Newton 精修）、eye-to-hand 解 Procrustes；多方法对比自动选优、姿态多样性诊断、按靶标在基座系一致性剔除异常样本，输出可直接回填 `flange_to_sensor` / Tracker 外参。仅依赖 NumPy，不需要 OpenCV / ROS。
 - **stdout 只输出一份 JSON**（成功为报告、失败为结构化错误），人读日志与规划摘要走 stderr，可直接 `| jq`。
 - 产物：`report.json`、`trajectory.json`、`coverage.json`、`uncovered_points.json`、`timing.json`、`summary.md`、`scene.png`。除 `timing.json`（墙钟耗时，标注 `deterministic=false`）外，同一配置两次运行**逐字节相同**。
-- **CUDA 可选加速**：自研元素级判定 kernel（sm_89），CPU / CUDA 逐字节对拍，`--verify-cuda` 给出 `consistent`；默认 CPU-only 构建即完整正确。
+- **CUDA 可选构建**：自研元素级 kernel（sm_89）可在具备 CUDA 工具链/GPU 的环境中构建；`--verify-cuda` 只表示已覆盖的比较入口一致，不代表完整业务 parity。CPU 质量门是必需路径；当前文档不宣称严格 CCD、完整 CUDA parity、实机可信度或本机已完成构建验证。
 - **Agent 工具契约**：仅 schema，供后续 function calling 接入，不改变算法行为。
 
 ## 环境要求
 
 | 项目 | 要求 / 已验证环境 |
 |---|---|
-| Python | `>=3.10`（已验证 3.13.14） |
+| Python | `>=3.10`（目标验证环境：3.13.x Windows x64；本工作区不宣称已完成该环境验证） |
 | 编译器 | VS2022（Community 或 BuildTools），MSVC 14.44 |
 | CMake / Ninja | 无需系统安装，由 pip wheel 提供 |
 | 可视化 | `open3d==0.20.0`、`dearpygui==2.3.1` |
-| 可选 GPU | CUDA 12.8 / sm_89，`USE_CUDA=ON` 时编译自研 kernel |
+| 可选 GPU | CUDA 12.8 / sm_89；仅为可选构建路径，未证明完整业务 parity |
 
 `cl.exe` 不在 PATH 时 CMake 一般能自动发现 MSVC；报找不到编译器先跑 `vcvars64.bat`。
 
@@ -75,7 +76,7 @@ python -m pip install cmake ninja scikit-build-core pybind11
 python -m pip install -e .
 
 # 可视化与开发依赖
-python -m pip install "open3d==0.20.0"
+python -m pip install "open3d==0.20.0" "Pillow==11.3.0"
 python -m pip install -e ".[dev]"
 ```
 
@@ -165,6 +166,7 @@ python -m inspect_studio run --config configs/cell.json \
 | `INSPECT_STUDIO_TAB` | 启动后激活的页签 |
 | `INSPECT_STUDIO_DEMO=1` | 启动即演示运动 |
 | `INSPECT_STUDIO_CONSOLE=1` | 启动即打开 Console |
+| `INSPECT_STUDIO_CAPTURE=1` | 启动即执行一次取图并在画布显示结果（便于无头验收） |
 | `INSPECT_STUDIO_LOG_FILE` | 日志落盘路径（运行中每 0.5 s 覆写） |
 | `INSPECT_STUDIO_SNAPSHOT` / `_DELAY` | 无头导出画布快照与延迟秒数 |
 | `INSPECT_STUDIO_SCENE_DEBUG=1` | 打印每个场景对象的世界包围盒（定位"画面上多出来的东西"） |
@@ -204,6 +206,10 @@ InspectStudio/
 └── 启动InspectStudio.bat  # Windows 双击启动
 ```
 
+## 验证边界
+
+Windows CPU 是 required 质量门；`.github/workflows/quality.yml` 负责干净安装、扩展构建、`pip check`、pytest、CLI smoke、确定性产物检查和许可证证据检查。当前工作区没有把本地缺失的 MSVC/CMake/Python 扩展依赖冒充为已验证。完整 swept CCD、完整 CUDA 业务 parity、真实硬件/标定可信度仍是未证明限制。
+
 ## 第三方许可声明
 
 本产品使用了下列第三方组件；许可与合规义务记录于 `docs/许可证审查记录.md`。
@@ -215,7 +221,7 @@ InspectStudio/
 - 完全豁免上述义务需向 Open CASCADE 购买商业许可。
 - **未引入** `cadquery` 本体，因而未传递引入 casadi（LGPL）、VTK 等依赖；PyPI 上同名但无关的 `OCP==0.1.x` 是 Node.js IoT 平台，**不是** OCCT 绑定。
 
-**绿灯组件**：Eigen 3.4.0（MPL-2.0，构建时定义 `EIGEN_MPL2_ONLY`，源码随 `third_party/` 提供）、nlohmann/json 3.11.3（MIT）、Open3D 0.20.0（MIT）、pybind11（BSD-3）、urdf_parser_py（BSD-3）、PyYAML（MIT）、lxml（BSD-3）、DearPyGui 2.3.1（MIT，仅作 UI 容器，算法内核不依赖）。
+**绿灯组件**：Eigen 3.4.0（MPL-2.0，构建时定义 `EIGEN_MPL2_ONLY`，源码随 `third_party/` 提供）、nlohmann/json 3.11.3（MIT）、Open3D 0.20.0（MIT）、pybind11（BSD-3）、urdf_parser_py（BSD-3）、PyYAML（MIT）、lxml（BSD-3）、DearPyGui 2.3.1（MIT，仅作 UI 容器，算法内核不依赖）、Pillow 11.3.0（MIT，用于确定性预览/图像导出）。
 
 **自有资产**：`cpp/src/GeometryPrimitives.cpp` 中的四个几何谓词（point-triangle 距离、Möller–Trumbore 线段-三角求交、线段-线段距离、capsule-AABB slab 剔除）复用自本单位内部仓库，已授权本项目以 Apache-2.0 复用，**不属于第三方组件**；接入时改用 `Eigen::Vector3d` 重写并补充退化输入数值保护，明细见 `docs/内部资产复用授权记录.md`。
 

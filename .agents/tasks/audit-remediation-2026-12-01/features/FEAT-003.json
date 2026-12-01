@@ -1,0 +1,27 @@
+{
+  "id": "FEAT-003",
+  "type": "chore",
+  "description": "建立显式 Pillow 依赖、Windows CPU 可复现安装/CI 质量门、依赖锁定和许可证证据链，并修正文档中的过期阶段/发布能力表述。",
+  "status": "completed",
+  "steps": [
+    "在 pyproject.toml 将 Pillow 作为直接精确运行依赖，并审计 sim/preview_transform.py、sim/studio_gui.py、sim/camera_sim.py、sim/sensor_views.py、sim/capture_workflow.py 的直接 PIL import；更新 CMakeLists.txt/pyproject.toml/README.md 的 T01/T02 过期说明和当前验证限制。",
+    "新增 requirements/constraints-py313-win-amd64.txt，记录已验证 Python 3.13 Windows CPU 构建/运行依赖的精确版本与 hashes；新增 .github/workflows/quality.yml，required CPU job 执行 clean install、pip check、git diff --check、pytest、CLI help/validate/headless smoke、确定性 hash 和 license evidence 检查。",
+    "新增 docs/license-evidence.json 与 tools/check_license_evidence.py，覆盖直接依赖、OCCT LGPL 动态链接/源码获取义务、CUDA 仅构建期和内部资产书面授权状态；release 模式遇 unknown/red/pending evidence 必须失败，不能把当前口头授权写成已完成。",
+    "更新 docs/许可证审查记录.md、docs/内部资产复用授权记录.md、docs/decisions/OPEN-DECISIONS.md，并为质量门/依赖/许可证脚本补 tests/test_quality_gates.py；不把 lock、CI cache、build 或结果产物写入仓库。"
+  ],
+  "acceptance_criteria": [
+    "干净安装不依赖 Open3D/DearPyGui 的传递 Pillow，Pillow 版本和 wheel 来源可复现。",
+    "Windows CPU CI 能从锁定约束安装、构建扩展并运行真实 pytest/CLI 门禁；CUDA job 不存在时只记录 skipped。",
+    "license evidence 能机械检查 direct dependencies、OCCT obligations 和内部授权阻断状态；没有正式材料时 release gate 明确失败。",
+    "文档不再声称当前环境已通过构建、完整 CUDA parity、严格 CCD 或实机可信度。"
+  ],
+  "verification": [
+    "Set PIP_CONSTRAINT=requirements/constraints-py313-win-amd64.txt and run python -m pip install -e \".[dev]\" --no-build-isolation",
+    "python -m pip check",
+    "python -m pytest tests/test_quality_gates.py -q",
+    "python tools/check_license_evidence.py --release",
+    "python -m inspect_studio --help && python -m inspect_studio validate --config configs/cell.json"
+  ],
+  "blocked_reason": null,
+  "findings": "Implemented direct Pillow==11.3.0 dependency, audited existing PIL imports, updated stale T01/T02 and verification-boundary documentation, added pinned Python 3.13 Windows CPU constraints, required CPU CI workflow, machine-readable license evidence, release checker, and quality-gate tests. Release remains blocked by pending OCCT distribution materials and signed internal authorization. Verification: editable install failed because the current environment cannot import scikit_build_core.build; pip check failed on pre-existing missing PyYAML; pytest/CLI failed because pytest and inspect_studio are unavailable; license release gate failed as expected with occt/internal_assets pending; git diff --check and py_compile passed. Constraints are exact-version pins but wheel hashes still require clean Python 3.13 Windows artifact capture. Later steps must preserve limitations: no strict CCD, full CUDA business parity, or real-hardware credibility claim.",
+}

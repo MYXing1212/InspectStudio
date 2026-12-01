@@ -1,0 +1,30 @@
+{
+  "schema_version": 1,
+  "project": "inspect-studio",
+  "status": "release-blocked",
+  "direct_dependencies": [
+    {"name": "numpy", "version": "2.x", "license": "BSD-3-Clause", "evidence": "pyproject.toml", "status": "green"},
+    {"name": "open3d", "version": "0.20.0", "license": "MIT", "evidence": "pyproject.toml", "status": "green"},
+    {"name": "urdf-parser-py", "version": "0.0.4", "license": "BSD-3-Clause", "evidence": "pyproject.toml", "status": "green"},
+    {"name": "cadquery-ocp-novtk", "version": "7.9.3.1.1", "license": "Apache-2.0 + OCCT LGPL-2.1 with exception", "evidence": "docs/许可证审查记录.md", "status": "yellow"},
+    {"name": "dearpygui", "version": "2.3.1", "license": "MIT", "evidence": "pyproject.toml", "status": "green"},
+    {"name": "Pillow", "version": "11.3.0", "license": "MIT", "evidence": "pyproject.toml", "status": "green"}
+  ],
+  "occt": {
+    "status": "pending",
+    "obligations": ["prominent notice", "corresponding source or valid retrieval method", "user-replaceable dynamic library", "publish OCCT modifications under LGPL"],
+    "evidence": "docs/许可证审查记录.md",
+    "missing": ["release package source/retrieval bundle", "distribution-time dynamic replacement test"]
+  },
+  "cuda": {
+    "status": "build-time-only",
+    "evidence": "docs/许可证审查记录.md",
+    "limitation": "No full business parity claim; CUDA compiler/GPU validation is skipped when unavailable."
+  },
+  "internal_assets": {
+    "status": "pending",
+    "evidence": "docs/内部资产复用授权记录.md",
+    "missing": ["signed authorization from rights holder"]
+  },
+  "release_gate": {"unknown_red_pending_fail": true}
+}

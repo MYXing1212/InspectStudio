@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.20)
 
 project(inspect_core
         VERSION 0.1.0
-        DESCRIPTION "InspectStudio C++ kernel pybind11 extension (T02 core data model / deterministic backend)"
+        DESCRIPTION "InspectStudio C++ kernel pybind11 extension (deterministic CPU backend)"
         LANGUAGES CXX)
 
 # --- Language standard -------------------------------------------------------
@@ -11,9 +11,9 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
 # --- Options -----------------------------------------------------------------
-# USE_CUDA gates the CUDA scheduling branch. T02 ships the framework and a
-# --verify-cuda comparison entry point but no CUDA kernel entity (P1).
-option(USE_CUDA "Enable the optional CUDA acceleration backend (kernels arrive in later tasks)" OFF)
+# USE_CUDA gates the optional acceleration branch. The required quality gate is
+# CPU-only; CUDA remains an optional build-time path and is not full parity proof.
+option(USE_CUDA "Enable the optional CUDA acceleration backend" OFF)
 message(STATUS "[inspect_core] USE_CUDA=${USE_CUDA}")
 
 # Must be set before pybind11_add_module() creates the target, otherwise the
