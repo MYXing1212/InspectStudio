@@ -290,4 +290,31 @@ def merge_trajectories(segments: Sequence[Any], coverage: Any) -> Any:
     merged.measurement_station_count = sum(
         1 for waypoint in waypoints if waypoint.is_measurement
     )
+
+    # Preserve the proof provenance from every external-axis slice.  The
+    # merged trajectory is the report boundary, so dropping these fields would
+    # make an approximate or partial slice look like an unannotated result.
+    proof_rank = {"complete": 0, "approximate": 1, "partial": 2}
+    proof_status = "complete"
+    collision_sources: List[str] = []
+    collision_scope: List[str] = []
+    unmodeled_entities: List[str] = []
+    for item in segments:
+        trajectory = _trajectory(item)
+        status = str(getattr(trajectory, "collision_proof_status", "partial"))
+        if proof_rank.get(status, proof_rank["partial"]) > proof_rank[proof_status]:
+            proof_status = status if status in proof_rank else "partial"
+        for value in getattr(trajectory, "collision_sources", []):
+            if value not in collision_sources:
+                collision_sources.append(str(value))
+        for value in getattr(trajectory, "collision_scope", []):
+            if value not in collision_scope:
+                collision_scope.append(str(value))
+        for value in getattr(trajectory, "collision_unmodeled_entities", []):
+            if value not in unmodeled_entities:
+                unmodeled_entities.append(str(value))
+    merged.collision_proof_status = proof_status
+    merged.collision_sources = collision_sources
+    merged.collision_scope = collision_scope
+    merged.collision_unmodeled_entities = unmodeled_entities
     return merged
