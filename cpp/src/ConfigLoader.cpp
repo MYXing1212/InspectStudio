@@ -161,8 +161,11 @@ FidelityProfile FidelityProfile::FromConfig(const nlohmann::json& levels,
   profile.calibrationRotationSigma =
       NumberOr(tier, "calibration_error.rotation_sigma_rad", 0.0);
   profile.trackerNMin = IntOr(tier, "tracker_n_min", 4);
+  // A missing threshold must remain fail-closed until the tier or simulation
+  // assumptions provide an explicit value. Keep this source default aligned
+  // with FidelityProfile and EffectiveThresholds in Types.h.
   profile.noncoplanarityThreshold =
-      NumberOr(tier, "noncoplanarity_threshold", 0.0);
+      NumberOr(tier, "noncoplanarity_threshold", 1.0);
   profile.coverageTolerance = NumberOr(tier, "coverage_tolerance", 1e-6);
   return profile;
 }

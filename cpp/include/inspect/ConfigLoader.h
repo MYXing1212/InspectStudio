@@ -36,7 +36,7 @@ struct KernelConfig {
   Vec3 workpieceDimensionsMm = Vec3(400.0, 300.0, 200.0);
 
   int trackerNMin = 4;
-  double noncoplanarityThreshold = 0.0;
+  double noncoplanarityThreshold = 1.0;
   double coverageTolerance = 1e-6;
 
   /// Enumerates placeholder fields; empty means runtime-ready.

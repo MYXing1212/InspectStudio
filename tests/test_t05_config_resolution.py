@@ -248,6 +248,19 @@ def probe(tmp_path: Path, mode: str) -> tuple:
 # ---------------------------------------------------------------------------
 # 1. One pass, two outlets, the same field identities
 # ---------------------------------------------------------------------------
+def test_sparse_profile_keeps_noncoplanarity_gate_fail_closed():
+    """Both public profile outlets use the documented 1.0 mm fallback."""
+    fidelity = _sparse_configs()["fidelity"]
+
+    json_profile = json.loads(core.make_fidelity_profile_json(fidelity, "mid"))
+    object_profile = core.make_fidelity_profile(fidelity, "mid")
+    object_payload = json.loads(core.fidelity_profile_json_of(object_profile))
+
+    assert json_profile["noncoplanarity_threshold"] == pytest.approx(1.0)
+    assert object_profile.noncoplanarity_threshold == pytest.approx(1.0)
+    assert object_payload["noncoplanarity_threshold"] == pytest.approx(1.0)
+
+
 def test_the_two_outlets_describe_the_same_fields():
     """``config_warnings`` and the ``builtin_default`` rows of ``value_sources``.
 
