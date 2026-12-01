@@ -165,9 +165,20 @@ _REPORT_ENVELOPE = {
             "description": "CoverageReport.to_json() 的原样字段。",
             "required": ["global_coverage", "uncovered_point_ids"],
         },
+        "collision": {
+            "type": "object",
+            "description": (
+                "collision_free/sample_collision_free 是离散采样结果，不是连续无碰撞证书；"
+                "proof_status、proof_complete、strict_ccd 和 unmodeled_entities 定义证明边界。"
+            ),
+        },
         "trajectory": {
             "type": "object",
-            "description": "Trajectory.to_json() 的原样字段。",
+            "description": (
+                "Trajectory.to_json() 的原样字段；valid 仅表示离散采样规划可行性，"
+                "完整碰撞证明必须检查 collision_proof_status 和"
+                "collision_unmodeled_entities。"
+            ),
             "required": ["valid", "waypoints", "segments", "total_travel_mm"],
         },
         "artifact_paths": {

@@ -215,27 +215,35 @@ def _visibility_summary(outcome: PlanningOutcome) -> Dict[str, Any]:
 
 
 def _collision_summary(trajectory: Any) -> Dict[str, Any]:
-    """Summarises the swept-collision outcome per segment."""
+    """Summarises sampled collision feasibility and proof limits per segment."""
     segments = list(trajectory.segments)
     blocked = [
         index for index, segment in enumerate(segments)
         if not segment.collision_free
     ]
+    proof_status = str(getattr(trajectory, "collision_proof_status", "partial"))
+    unmodeled_entities = list(
+        getattr(trajectory, "collision_unmodeled_entities", [])
+    )
+    strict_ccd = False
     return {
         "segment_count": len(segments),
+        # Backward-compatible sampled result: this is not a continuous proof.
         "collision_free": not blocked,
+        "sampled_collision_free": not blocked,
         "blocked_segment_indices": blocked,
         "rrt_fallback_segment_indices": [
             index for index, segment in enumerate(segments)
             if segment.requires_rrt_fallback
         ],
-        "proof_status": str(getattr(trajectory, "collision_proof_status", "partial")),
+        "proof_status": proof_status,
+        "proof_complete": (
+            proof_status == "complete" and not unmodeled_entities and strict_ccd
+        ),
         "collision_sources": list(getattr(trajectory, "collision_sources", [])),
         "checked_scope": list(getattr(trajectory, "collision_scope", [])),
-        "unmodeled_entities": list(
-            getattr(trajectory, "collision_unmodeled_entities", [])
-        ),
-        "strict_ccd": False,
+        "unmodeled_entities": unmodeled_entities,
+        "strict_ccd": strict_ccd,
     }
 
 

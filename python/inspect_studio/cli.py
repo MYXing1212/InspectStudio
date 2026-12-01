@@ -1366,13 +1366,16 @@ def _command_run(args: argparse.Namespace) -> int:
 
     coverage_value = float(coverage.global_coverage)
     blocked = sum(1 for segment in trajectory.segments if not segment.collision_free)
+    proof_status = str(getattr(trajectory, "collision_proof_status", "partial"))
+    proof_complete = bool(report["collision"].get("proof_complete", False))
     _log(
         "plan summary: "
         f"seed={config.seed()} backend={backend} fidelity={config.fidelity_level} "
         f"candidates={len(scenario.candidate_poses)} "
         f"visible={len(visible_indices)} coverage={coverage_value:.6f} "
         f"stations={trajectory.measurement_station_count} collisions={blocked} "
-        f"valid={bool(trajectory.valid)} "
+        f"valid={bool(trajectory.valid)} proof_status={proof_status} "
+        f"proof_complete={proof_complete} "
         f"fk_capsule_ms={float(timing.get('fk_capsule_ms', 0.0)):.3f} "
         f"collision_ms={float(timing.get('collision_query_ms', 0.0)):.3f}"
     )

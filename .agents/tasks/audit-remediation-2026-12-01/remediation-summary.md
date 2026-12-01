@@ -4,7 +4,7 @@
 
 ## 本轮已修复
 
-- **离散碰撞证明**：`Planner::QueryConfiguration` 对未执行严格 swept CCD 的点查询强制写入 `strict_swept_ccd`，将结果提升为 `approximate`；规划器初始证明状态也不再默认为 `complete`。`Trajectory::valid` 会因未建模证明缺口而不能作为完整连续无碰撞成功语义。
+- **离散碰撞证明**：`Planner::QueryConfiguration` 对未执行严格 swept CCD 的点查询强制写入 `strict_swept_ccd`，将结果记录为 `approximate`；规划器初始证明状态也不再默认为 `complete`。本轮收敛修复恢复独立 `FidelityProfile` pybind 注册，并让 `Trajectory::valid` 保留离散采样规划可行性语义；完整性由 `proof_status`、`proof_complete`、`strict_ccd`、`unmodeled_entities` 和 warnings 表达，不能被解释为完整连续无碰撞证明。
 - **工具/球笼范围**：`collision.tool_envelope_length_mm` 成为显式、正值校验的配置来源，CLI 与 workpiece-side external-axis planner 均传入该长度。缺少工具包络时 `CollisionChecker` 写入 `tool_ball_cage_conservative_envelope` 未建模项并降级 proof；当前 demo 配置的 120 mm 仍标为仿真假设，不代表实机标定。
 - **外部轴质量门报告**：`_merged_filter_report` 保留首个实际 slice 的 `effective_thresholds`，并稳定合并 slice warnings 与 effective-threshold warnings。
 - **FIM rank fail-closed**：`min_rank <= 0` 现在产生 `quality_gate_disabled:fim_min_rank` 警告。
@@ -15,19 +15,19 @@
 
 通过：
 
-- `python -m py_compile python/inspect_studio/config.py python/inspect_studio/cli.py python/inspect_studio/object_axis_plan.py tools/check_dependency_lock.py tools/check_license_evidence.py tests/test_quality_gates.py`
+- `python -m py_compile python/inspect_studio/config.py python/inspect_studio/cli.py python/inspect_studio/object_axis_plan.py tools/check_dependency_lock.py tools/check_license_evidence.py tests/test_quality_gates.py`（历史基线）
+- `python -m py_compile python/inspect_studio/report.py python/inspect_studio/cli.py python/inspect_studio/agent.py tests/test_t04_planner.py tests/test_t04_verdict_contract.py tests/test_t05_cli.py`
 - `python tools/check_dependency_lock.py` → `dependency lock verified: 11 exact entries with sha256 hashes`
 - `git diff --check` → 通过（仅 Git 报告现有 LF/CRLF 转换提示）
 - `python tools/check_license_evidence.py --release` 的门禁逻辑按预期阻断，明确报告 `occt: pending; internal_assets: pending`
 
 当前环境阻断/未验证：
 
-- `python -m pip install -e ".[dev]" --no-build-isolation`：当前 shell 预设 `PIP_CONSTRAINT=requirements/constraints-py313-win-amd64.txt`；哈希约束会让 pip 进入 hash-checking mode，而 editable 源目录没有单一 wheel hash，因此安装失败。CI 已采用“先验证 hashed artifacts，再生成临时 resolver constraints”的流程。
+- `python -m pip install -e ".[dev]" --no-build-isolation`：当前解释器缺少 `scikit_build_core.build`，editable metadata/build 未能启动。
 - `python -m pip check`：报告现有环境缺少 `PyYAML`（ament/launch ROS 包依赖），与本次源码整改无关。
 - `python -m pytest -q` 及各 targeted pytest：当前解释器没有 `pytest` 模块。
-- `python -m inspect_studio --help` / `validate`：editable 安装未完成，当前解释器没有 `inspect_studio`。
-- 真实 Open3D/DearPyGui 站点取图、预览关闭和 PNG 导出：未执行；不能标记为 GUI 已验证。
-- C++ editable build、Windows MSVC/Ninja build 和 CPU headless smoke：当前环境未具备完整可用扩展构建链，未宣称通过。
+- `python -m inspect_studio --help` / `validate --config configs/cell.json`：editable 安装未完成，当前解释器没有 `inspect_studio`。
+- CMake/Ninja/MSVC 探测：当前 shell 均不在 PATH，未执行 native build。
 
 ## 仍明确 deferred 的边界
 

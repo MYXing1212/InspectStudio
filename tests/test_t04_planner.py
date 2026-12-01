@@ -1242,7 +1242,10 @@ def test_t04_2b_detour_is_found_and_marked_as_fallback():
                            pose_matrix(kinematics.forward_kinematics(
                                np.array(wp.q, dtype=float))), atol=1e-9)
         assert wp.cumulative_coverage == pytest.approx(previous_coverage)
-    assert trajectory.warnings == []
+    # The default planner records the deferred continuous-proof boundary while
+    # preserving sampled feasibility.
+    assert any("collision_proof_partial" in warning
+               for warning in trajectory.warnings)
 
 
 GOLDEN_PAYLOAD_PATH = Path(__file__).resolve().parent / "data" / "golden_trajectory.json"

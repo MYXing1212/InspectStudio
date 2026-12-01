@@ -73,8 +73,9 @@ def test_opt_out_is_announced_on_the_trajectory():
     """E6: `valid=true` with the check off must carry its own caveat.
 
     Pre-fix baseline, measured on the same fixture: `collision_query_count == 0`
-    and `warnings == []`. Only the second number moved, and that is deliberate --
-    the fix is a disclosure, not a behaviour change. If `collision_query_count`
+    and the opt-out now carries explicit proof-limit warnings. Only the second
+    number moved, and that is deliberate -- the fix is a disclosure, not a
+    behaviour change. If `collision_query_count` ever starts moving here,
     ever starts moving here, someone has "fixed" E6 by measuring anyway, and
     `test_opt_out_never_issues_a_query` (I1-b) is the trip wire.
     """
@@ -185,10 +186,13 @@ def test_the_empty_scene_paid_the_full_price_for_nothing():
     assert golden_timing["queries_by_mode"] == GOLDEN_BY_MODE
     assert golden_timing["fk_capsule_calls"] == GOLDEN_QUERY_COUNT
 
-    # The only observable difference: the empty run carries the caveat.
-    assert golden.warnings == [], golden.warnings
-    assert [warning.split(":")[0] for warning in bare.warnings] == [
-        "no_collision_geometry"], bare.warnings
+    # The default planner records the deferred continuous-proof boundary while
+    # preserving sampled feasibility.
+    assert any("collision_proof_partial" in warning
+               for warning in golden.warnings)
+    bare_starts = [warning.split(":")[0] for warning in bare.warnings]
+    assert "no_collision_geometry" in bare_starts, bare.warnings
+    assert "collision_proof_partial" in bare_starts, bare.warnings
 
 
 def test_valid_implies_geometry_and_queries():

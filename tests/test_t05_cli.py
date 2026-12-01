@@ -152,8 +152,15 @@ def test_closed_loop_exits_zero_and_prints_parseable_json(closed_loop):
     assert sum(visibility["reason_counts"].values()) == visibility["rejected_count"]
 
     assert payload["collision"]["collision_free"] is True
+    assert payload["collision"]["sampled_collision_free"] is True
     assert payload["collision"]["blocked_segment_indices"] == []
-    assert payload["warnings"] == []
+    # The default planner performs pointwise sampling, not strict swept CCD.
+    assert payload["collision"]["proof_status"] in {"partial", "approximate"}
+    assert payload["collision"]["proof_complete"] is False
+    assert payload["collision"]["strict_ccd"] is False
+    assert "strict_swept_ccd" in payload["collision"]["unmodeled_entities"]
+    assert any("collision_proof_partial" in warning
+               for warning in payload["warnings"])
 
 
 def test_report_sections_reuse_the_kernel_field_names(closed_loop):

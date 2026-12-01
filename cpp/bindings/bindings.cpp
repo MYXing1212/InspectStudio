@@ -513,6 +513,7 @@ PYBIND11_MODULE(inspect_core, m) {
         return value.Serialize().dump();
       });
 
+  py::class_<FidelityProfile>(m, "FidelityProfile")
       .def(py::init<>())
       .def_readwrite("level", &FidelityProfile::level)
       .def_readwrite("noise_sigma", &FidelityProfile::noiseSigma)

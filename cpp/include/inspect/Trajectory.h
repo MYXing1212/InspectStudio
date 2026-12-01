@@ -10,7 +10,8 @@
 // Contract constraints (design 03 §2), re-stated here because they are the
 // acceptance criteria every consumer relies on:
 //   1. `Trajectory::valid` == every segment is `collisionFree` AND
-//      `globalCoverage >= targetCoverage`. One half is never enough.
+//      `globalCoverage >= targetCoverage`. This is sampled-planning
+//      feasibility; collision proof completeness is reported separately.
 //   2. Same Scene + same rngSeed + same candidate set => `ToJson()` is
 //      byte-identical. Everything below is therefore serialised from plain
 //      scalars in a fixed order (nlohmann::json sorts object keys), and no
@@ -117,7 +118,9 @@ struct Trajectory {
   double totalTravelMm = 0.0;
   double globalCoverage = 0.0;
   int measurementStationCount = 0;
-  bool valid = false;              // 全部段 collisionFree 且覆盖达标
+  // Sampled-planning feasibility only; proof completeness is reported by
+  // collisionProofStatus and collisionUnmodeledEntities.
+  bool valid = false;
   StringVec warnings;
 
   // 可复现性与可审计性（验证工具的硬要求）

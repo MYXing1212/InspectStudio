@@ -3117,11 +3117,16 @@ Trajectory Planner::plan(const std::vector<DetectionTarget>& targets,
     trajectory.warnings.push_back(out.str());
   }
 
+  // `valid` is the sampled-planning feasibility result. It deliberately does
+  // not require a complete collision proof: pointwise configuration checks do
+  // not execute strict swept CCD, and optional tool/ball-cage geometry may be
+  // absent. Those limitations remain explicit in collisionProofStatus,
+  // collisionUnmodeledEntities and the warnings below, so callers cannot treat
+  // a feasible sampled plan as a complete continuous no-collision certificate.
   trajectory.valid = allSegmentsFree && coverageOk && coverageProven &&
                      !stationDropped && stationConfigurationFree &&
                      trajectory.measurementStationCount > 0 &&
-                     settings_.requireCollisionFree &&
-                     collisionUnmodeledEntities_.empty();
+                     settings_.requireCollisionFree;
 
   // --- E6/E8: `valid=true` must never be vacuous --------------------------
   // `valid` means "this trajectory is collision free". There are two states in
