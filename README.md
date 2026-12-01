@@ -223,7 +223,7 @@ python -m inspect_studio run \
 
 无显示器或窗口创建失败时，CLI 记录 `visualization.status = "degraded"` 及原因，并继续走 `--screenshot` / `--out` 的离屏导出，不假装交互成功。交互结束时报告的 `visualization.interaction` 记录最终状态快照（图层开关、站点索引、档位及是否生效），便于回放问题定位。
 
-### 5.2 Ribbon 工作台（`--studio`，T07/T08/T09）
+### 5.2 Ribbon 工作台（`--studio`，T07 起）
 
 **Windows 双击启动**：直接双击项目根目录的 `启动InspectStudio.bat`。脚本会切换到项目根目录、按优先级查找带齐依赖的 Python 解释器（`INSPECT_STUDIO_PYTHON` 环境变量 → `.venv` → PATH 中的 `python` → `py -3.13` → 常见 3.13 安装路径），每个候选都做真实 import 自检（内核 pyd 是 cp313 专用），选中后启动下面的 Ribbon 工作台命令。可用 `启动InspectStudio.bat check` 只做环境检查而不打开界面。
 
@@ -281,20 +281,22 @@ python -c "import inspect_studio; print(inspect_studio.__version__)"
 
 **占位约定**：未知数值用 `null`；未知枚举/字符串用 `"TODO_CONFIRM"`；可插拔列表默认 `[]`；可加 `_notes` 说明。必须运行前回填，禁止在代码中写死具体型号。逐字段含义、类型、必填性与回填流程见 `docs/design/02-接口契约与配置规范.md`。
 
-## 7. 验收步骤（T01–T12 累计）
+## 7. 验收步骤
 
-在 `E:/Hexagon/InspectStudio` 下依次执行：
+先做下面这组环境健康检查（构建一次成功、扩展可在工作目录外导入、配置可解析、包可导入）：
+
+在**仓库根目录**下依次执行：
 
 ```bash
 # 1) 构建安装一次成功
 python -m pip install -e .
 
-# 2) 非工作目录可导入 C++ 扩展（cd E:/ 后执行）
-cd /e
+# 2) 非工作目录可导入 C++ 扩展（离开仓库根目录再试，排除"靠 cwd 才导入得到"）
+cd ..
 python -c "import inspect_core; print(inspect_core.version()); print(inspect_core.build_info())"
 
-# 3) 4 份配置可被 json.load 解析
-cd /e/Hexagon/InspectStudio
+# 3) 全部配置可被 json.load 解析（回到仓库根目录）
+cd -
 python -c "import json,glob; [json.load(open(f,encoding='utf-8')) for f in glob.glob('configs/*.json')]; print('ok')"
 
 # 4) 仓库已初始化且工作区干净
@@ -304,9 +306,17 @@ git status --short
 python -c "import inspect_studio; print(inspect_studio.__version__)"
 ```
 
+功能验收以全量回归为准（**818 passed / 6 skipped**，6 skip 为 CPU-only 构建下的 CUDA 对拍）：
+
+```bash
+PYTHONPATH= python -m pytest -q tests/
+```
+
+GUI 验收本机只能靠离屏快照（GPU 合成窗口抓不到）：`INSPECT_STUDIO_SNAPSHOT=out.png` 配合 `INSPECT_STUDIO_SNAPSHOT_DELAY` 延迟导出；运行日志可加 `INSPECT_STUDIO_LOG_FILE=run.log` 落盘，或直接按 `F2` 打开 Console 窗口。
+
 ## 8. 已知限制
 
-- `inspect_core` 暴露 T02 数据模型/配置/后端契约、T03 传感器/覆盖/可见性、T04-1 碰撞与 T04-2b/2c 三层规划、T06 成像谓词、T13 工件轴变换 helper；上层 T05–T13 的 CLI/报告/Agent 契约/Ribbon 工作台/运动学/场景/能力补齐随 Python 交付。
+- `inspect_core` 暴露 T02–T04 / T06 / T13 的内核能力（数据模型与配置、后端契约、传感器覆盖与可见性、自研 BVH 碰撞、三层轨迹规划、成像谓词、工件轴变换 helper）；T05 起的 CLI / 报告 / Agent 契约 / Ribbon 工作台 / 运动学 / 3D 场景 / Console 等全部随 Python 层交付（当前进度 T25）。详见 `docs/requirements/00` 与 `docs/design/`。
 - **工件侧承载外部轴**（转台载工件）于 T13 实现：需在 `robot.json.external_axes` 提供 `mount_pose`（+可选 `object_mount`/`grid_step`/`grid_max`）显式 opt-in；无 mount 的 `carried_object=true` 仍抛 `CONFIG_INVALID`（不静默忽略）。工件轴不进运动链，采用 Python 分片编排（每轴角独立评估+规划后合并），Planner 与双运动学约定零改动。详见 `docs/design/07` 与 ADR-001。
 - **CUDA kernel 实体**于 T13 实现：三枚举元素级 kernel（自研、sm_89、动态 cudart），CPU/CUDA 逐字节对拍 9/9 通过、`--verify-cuda consistent=true`；默认 CPU-only 构建（cuda=OFF）。
 - **RL 策略实体**与**轨迹速度/加速度时间律**于 T14 实现并验证（D6/Q9）：C++ `RlPolicy` 规则/RL 双策略可注入，identity baseline 与规则策略逐位等价；时间律为独立产物（梯形 + 退化三角形 + 七段 S 曲线），不进 Trajectory 13 键。新增 CLI 参数：`--policy {rule,rl}`、`--policy-weights`、`--record-transitions`、`--time-law {off,trapezoidal,scurve}`、`--time-law-assume`。轨迹上限为 `null` 时不猜数，仅显式 `--time-law-assume` 才读仿真假设；详见 `docs/design/08` 与 `docs/requirements/01` §4。
