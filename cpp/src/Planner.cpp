@@ -503,6 +503,14 @@ void Planner::setSettings(const PlannerSettings& settings) {
                        {"mode", static_cast<int>(settings.validateMode)},
                        {"allowed", {"fast", "balanced", "precise"}}});
   }
+  if (!std::isfinite(settings.maxPlanningTimeS) ||
+      settings.maxPlanningTimeS < 0.0) {
+    throw InspectError(
+        ErrorCode::kConfigInvalid,
+        "PlannerSettings::maxPlanningTimeS must be finite and non-negative",
+        nlohmann::json{{"field", "planner.max_planning_time_s"},
+                       {"value", settings.maxPlanningTimeS}});
+  }
   // --- T04-2b L3 fallback settings (design 03 §3) -------------------------
   if (settings.rrtMaxIterations < 0) {
     throw InspectError(
@@ -623,6 +631,20 @@ std::size_t Planner::collisionTriangleCount() const noexcept {
 }
 
 PlanTiming Planner::lastTiming() const { return timing_; }
+
+void Planner::CheckPlanningDeadline(const char* stage) const {
+  if (!planningDeadlineEnabled_) return;
+  if (std::chrono::steady_clock::now() <= planningDeadline_) return;
+  const double elapsed = std::chrono::duration<double>(
+      std::chrono::steady_clock::now() - planningStart_).count();
+  throw InspectError(
+      ErrorCode::kPlanningTimeout,
+      "planning deadline exceeded",
+      nlohmann::json{{"stage", stage},
+                     {"max_planning_time_s", settings_.maxPlanningTimeS},
+                     {"elapsed_s", elapsed},
+                     {"partial_result_discarded", true}});
+}
 
 // ---------------------------------------------------------------------------
 // T04-2c: external axis discretisation (design 03 §6)
@@ -753,6 +775,7 @@ std::vector<DoubleVec> Planner::ExternalAxisGrid() const {
 
 std::vector<Planner::Station> Planner::BuildStationCandidates(
     const PoseVec& poses, int* ikSolveCount, StringVec* warnings) const {
+  CheckPlanningDeadline("station_candidates");
   const std::vector<ExternalAxisSpec> enabled = EnabledExternalAxes();
 
   // Base list: the T03 report stations in pose-index order (the ordering and the
@@ -811,6 +834,7 @@ std::vector<Planner::Station> Planner::BuildStationCandidates(
     std::vector<std::size_t> index(grid.size(), 0);
     int feasible = 0;
     for (std::size_t c = 0; c < combinations; ++c) {
+      CheckPlanningDeadline("external_axis_candidates");
       DoubleVec axisValues;
       axisValues.reserve(grid.size());
       for (std::size_t a = 0; a < grid.size(); ++a) {
@@ -1063,6 +1087,7 @@ CollisionHit Planner::QueryConfiguration(const VecXd& q,
                                         const DoubleVec& axisValues,
                                         CollisionMode mode,
                                         PassKind pass) const {
+  CheckPlanningDeadline("collision_query");
   // Timing and pass attribution are recorded here, at the single point that
   // actually performs the work. This is the whole reason the counters are
   // trustworthy: there is exactly one place to update, so a query cannot be
@@ -1207,6 +1232,7 @@ Planner::SegmentCheck Planner::CheckExtendedSegment(const ExtendedConfig& from,
   int firstBlockedStep = -1;
   CollisionHit blockHit;
   for (int step = 1; step <= steps; ++step) {
+    CheckPlanningDeadline("segment_sampling");
     const ExtendedConfig sample = configurationAt(parameterAt(step));
     const CollisionHit hit =
         QueryConfiguration(sample.q, sample.axisValues, settings_.sampleMode,
@@ -1228,6 +1254,7 @@ Planner::SegmentCheck Planner::CheckExtendedSegment(const ExtendedConfig& from,
     for (; iterations < kBisectionIterations &&
            (highT - lowT) > kBisectionTolerance;
          ++iterations) {
+      CheckPlanningDeadline("segment_bisection");
       const double midT = 0.5 * (lowT + highT);
       const ExtendedConfig sample = configurationAt(midT);
       const CollisionHit hit =
@@ -1927,6 +1954,7 @@ Planner::Selection Planner::SelectStations(
 
   while (!remaining.empty() &&
          stepIndex <= static_cast<int>(all.size())) {
+    CheckPlanningDeadline("station_selection");
     PlannerContext context;
     context.targets = &targets;
     context.candidatePoses = &poses;
@@ -2066,6 +2094,15 @@ Trajectory Planner::plan(const std::vector<DetectionTarget>& targets,
   collisionScope_.clear();
   collisionUnmodeledEntities_.clear();
   collisionProofStatus_ = "complete";
+  planningStart_ = std::chrono::steady_clock::now();
+  planningDeadlineEnabled_ = settings_.maxPlanningTimeS > 0.0;
+  planningDeadline_ = planningDeadlineEnabled_
+                          ? planningStart_ + std::chrono::duration_cast<
+                                std::chrono::steady_clock::duration>(
+                                std::chrono::duration<double>(
+                                    settings_.maxPlanningTimeS))
+                          : std::chrono::steady_clock::time_point{};
+  CheckPlanningDeadline("plan_start");
   // A policy may hold sampling state (RlPolicy's epsilon-greedy RNG). Without
   // this hook that state carried over between plan() calls, so the same input
   // and the same policy produced a different station set the second time --
@@ -2153,6 +2190,7 @@ Trajectory Planner::plan(const std::vector<DetectionTarget>& targets,
   StringVec candidateWarnings;
   const std::vector<Station> candidates =
       BuildStationCandidates(poses, &ikSolveCount, &candidateWarnings);
+  CheckPlanningDeadline("station_candidates_complete");
   for (const std::string& warning : candidateWarnings) {
     trajectory.warnings.push_back(warning);
   }
@@ -2160,6 +2198,7 @@ Trajectory Planner::plan(const std::vector<DetectionTarget>& targets,
   // --- L1 + policy replay -------------------------------------------------
   const Selection selection =
       SelectStations(targets, poses, policy, totalWeight, candidates);
+  CheckPlanningDeadline("station_selection_complete");
 
   if (selection.stations.empty()) {
     trajectory.orderingMethod = "none";
@@ -2207,6 +2246,7 @@ Trajectory Planner::plan(const std::vector<DetectionTarget>& targets,
   double aliveGainSum = 0.0;
   VecXd seed = VecXd::Zero(static_cast<Eigen::Index>(chain_.dof()));
   for (std::size_t index = 0; index < ordered.size(); ++index) {
+    CheckPlanningDeadline("ik_prepass");
     const Station& station = ordered[index];
     allGainSum += station.gain;
     VecXd q;
@@ -2456,6 +2496,7 @@ Trajectory Planner::plan(const std::vector<DetectionTarget>& targets,
   if (!trajectory.waypoints.empty()) {
     finalWaypoints.push_back(trajectory.waypoints.front());
     for (std::size_t i = 1; i < trajectory.waypoints.size(); ++i) {
+      CheckPlanningDeadline("segment_planning");
       const Waypoint& from = trajectory.waypoints[i - 1];
       // T04-2d: the target is a mutable COPY because a lazy branch repair may
       // replace its joint configuration. It stays byte-identical to the original

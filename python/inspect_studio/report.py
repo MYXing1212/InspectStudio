@@ -176,6 +176,17 @@ def _scene_summary(scenario: Any) -> Dict[str, Any]:
             "count": len(targets),
             "ids": [target.get("id", "") for target in targets],
             "point_count": point_count,
+            "sampling_area_mm2": targets[0].get("sampling_area_mm2") if targets else None,
+            "configured_sampling_density_per_mm2": (
+                targets[0].get("configured_sampling_density_per_mm2")
+                if targets else None
+            ),
+            "effective_sampling_density_per_mm2": (
+                targets[0].get("sampling_density_per_mm2") if targets else None
+            ),
+            "sampling_density_source": (
+                targets[0].get("sampling_density_source") if targets else None
+            ),
         },
     }
 
@@ -281,11 +292,22 @@ def build_report(outcome: PlanningOutcome) -> Dict[str, Any]:
         "scene": _scene_summary(scenario),
         "candidates": {
             "count": len(scenario.candidate_poses),
+            "configured_count": config.candidate_pose_count(),
+            "effective_count": len(scenario.candidate_poses),
             "joint_space_lattice": config.candidate_pose_count(),
             "lattice_digest": _digest(scenario.candidate_joint_angles),
-            "source": "reference_lattice_forward_kinematics",
+            "source": (
+                "seeded_joint_space_sampling"
+                if config.candidate_pose_count() is not None
+                else "reference_lattice_forward_kinematics"
+            ),
         },
         "visibility": _visibility_summary(outcome),
+        "planning": {
+            "configured_max_planning_time_s": config.max_planning_time_s(),
+            "effective_max_planning_time_s": config.max_planning_time_s(),
+            "deadline_enabled": config.max_planning_time_s() is not None,
+        },
         "coverage": coverage_json,
         "uncovered_points": {
             "uncovered_point_ids": uncovered_ids,
@@ -456,15 +478,20 @@ def render_markdown(report: Mapping[str, Any]) -> str:
     lines.append("")
     lines.extend(
         _table(
-            ("配置", "文件名", "SHA-256"),
+            ("配置", "文件名", "源文件 SHA-256", "有效文档 SHA-256"),
             [
-                (root, name, config["file_digests"].get(name, ""))
+                (
+                    root,
+                    name,
+                    config.get("source_file_digests", {}).get(root, ""),
+                    config.get("effective_file_digests", {}).get(root, ""),
+                )
                 for root, name in sorted(config["files"].items())
             ],
         )
     )
     lines.append("")
-    lines.append(f"- 合并摘要：`{config['combined_digest']}`")
+    lines.append(f"- 合并摘要（有效文档）：`{config['combined_digest']}`")
     lines.append(f"- 命令行覆盖：{len(config['overrides'])} 项")
     for override in config["overrides"]:
         lines.append(f"  - `{override}` → `{config['applied_overrides'].get(override, '')}`")

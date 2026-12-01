@@ -88,13 +88,14 @@ def _collision_checker(config: Any, scene: Any, from_cli: Any) -> Any:
     return checker
 
 
-def _planner_settings(config: Any, args: Any, from_cli: Any) -> Any:
+def _planner_settings(config: Any, args: Any, from_cli: Any, deadline: Any) -> Any:
     settings = core.PlannerSettings()
     settings.target_coverage = float(args.target_coverage)
     settings.seed = config.seed()
     settings.joint_sample_step_rad = config.joint_sample_step_rad()
     settings.sample_mode = core.CollisionMode.FAST
     settings.validate_mode = getattr(core.CollisionMode, from_cli[config.fidelity_level])
+    settings.max_planning_time_s = deadline.remaining_s()
     return settings
 
 
@@ -167,6 +168,16 @@ def plan_object_axes(ctx: Mapping[str, Any]) -> Dict[str, Any]:
     config = ctx["config"]
     scenario = ctx["scenario"]
     backend = str(ctx.get("backend") or "cpu")
+    deadline = ctx.get("deadline")
+    if deadline is None:
+        # Direct callers retain the historical unlimited behaviour.
+        class _UnlimitedDeadline:
+            def check(self, _stage: str) -> None:
+                return
+            def remaining_s(self) -> float:
+                return 0.0
+        deadline = _UnlimitedDeadline()
+    deadline.check("object_axis_start")
     radius_check = config.link_radii_mm()
     if not radius_check:
         raise CliError(
@@ -186,12 +197,14 @@ def plan_object_axes(ctx: Mapping[str, Any]) -> Dict[str, Any]:
     policies: List[Any] = []
 
     for theta in axis_grid(scenario.object_axis_meta):
+        deadline.check("object_axis_slice_start")
         transform = core.workpiece_object_transform(scenario.scene.axes, list(theta))
         scene_k = core.transform_scene_workpiece(scenario.scene, transform)
         targets_k = core.transform_detection_targets(scenario.targets, transform)
         filter_k = checker.filter_candidates_detailed(
             scenario.candidate_poses, scene_k, scenario.profile
         )
+        deadline.check("object_axis_visibility_complete")
         rejected = set(int(index) for index in filter_k.rejected_indices)
         visible_indices = [
             index for index in range(len(scenario.candidate_poses))
@@ -201,6 +214,7 @@ def plan_object_axes(ctx: Mapping[str, Any]) -> Dict[str, Any]:
         coverage_k = evaluator.evaluate(
             targets_k, visible_poses, sensor, scene_k, scenario.profile
         )
+        deadline.check("object_axis_coverage_complete")
         planner = core.Planner(scene_k)
         planner.set_kinematics(scenario.chain)
         planner.set_coverage_report(coverage_k)
@@ -208,10 +222,14 @@ def plan_object_axes(ctx: Mapping[str, Any]) -> Dict[str, Any]:
             _collision_checker(config, scene_k, _FIDELITY_COLLISION_MODE)
         )
         planner.set_safety_margin_mm(config.safety_margin_mm())
-        planner.set_settings(_planner_settings(config, args, _FIDELITY_COLLISION_MODE))
+        planner.set_settings(_planner_settings(
+            config, args, _FIDELITY_COLLISION_MODE, deadline
+        ))
+        deadline.check("object_axis_planner_start")
         policy = make_policy(args)
         policies.append(policy)
         trajectory_k = planner.plan(targets_k, visible_poses, scene_k, policy)
+        deadline.check("object_axis_planner_complete")
         for waypoint in trajectory_k.waypoints:
             waypoint.external_axis_values = list(theta)
         segments.append(
@@ -228,6 +246,7 @@ def plan_object_axes(ctx: Mapping[str, Any]) -> Dict[str, Any]:
             }
         )
 
+    deadline.check("object_axis_merge_start")
     coverage = merge_coverage(segments, scenario.targets)
     trajectory = merge_trajectories(segments, coverage)
     timing: Dict[str, float] = {}

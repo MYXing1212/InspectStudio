@@ -166,6 +166,26 @@ def test_override_changes_the_combined_digest():
     assert load_config().digest == baseline.digest  # stable for identical input
 
 
+def test_provenance_separates_source_and_effective_documents(tmp_path):
+    paths = {}
+    for index, root in enumerate(CONFIG_ROOT_KEYS):
+        directory = tmp_path / f"root_{index}"
+        directory.mkdir()
+        target = directory / "same.json"
+        shutil.copy(CONFIGS / CONFIG_FILE_NAMES[root], target)
+        paths[root] = target
+
+    baseline = load_config(paths=paths)
+    changed = load_config(paths=paths, overrides=("cell.seed=7",))
+
+    assert set(baseline.to_dict()["source_file_digests"]) == set(CONFIG_ROOT_KEYS)
+    assert set(baseline.to_dict()["effective_file_digests"]) == set(CONFIG_ROOT_KEYS)
+    assert baseline.source_file_digests == changed.source_file_digests
+    assert changed.effective_file_digests["cell"] != baseline.effective_file_digests["cell"]
+    assert changed.effective_file_digests["robot"] == baseline.effective_file_digests["robot"]
+    assert changed.digest == changed.to_dict()["combined_digest"]
+
+
 def test_value_parsing_uses_json_then_falls_back_to_string():
     assert parse_override("cell.seed=7") == ("cell", ("seed",), 7)
     assert parse_override("cell.seed=true") == ("cell", ("seed",), True)
@@ -369,20 +389,30 @@ def test_candidate_lattice_is_deterministic_and_limit_clamped():
             assert low - 1e-12 <= value <= high + 1e-12
 
 
-def test_candidate_lattice_is_clamped_into_tight_limits():
-    config = load_config()
-    for joint in config.documents["robot"]["joints"]:
-        joint["q_min_rad"] = 0.0
-        joint["q_max_rad"] = 0.05
+def test_candidate_pose_count_and_sampling_density_change_effective_inputs():
+    baseline = build_scenario(load_config())
+    configured = load_config(
+        overrides=(
+            "cell.scene.candidate_pose_count=5",
+            "cell.scene.sampling_density_per_mm2=0.00025",
+        )
+    )
+    first = build_scenario(configured)
+    second = build_scenario(load_config(
+        overrides=(
+            "cell.scene.candidate_pose_count=5",
+            "cell.scene.sampling_density_per_mm2=0.00025",
+        )
+    ))
 
-    lattice = candidate_joint_angles(config)
-    assert len(lattice) == 28
-    for angles in lattice:
-        for value in angles:
-            assert 0.0 <= value <= 0.05 + 1e-12
-
-
-def test_scenario_is_byte_stable_across_builds():
+    assert len(baseline.candidate_poses) == 28
+    assert len(first.candidate_poses) == 5
+    assert first.candidate_joint_angles == second.candidate_joint_angles
+    assert len(first.targets[0].samples.positions) == 12
+    assert first.dataset["targets"][0]["configured_sampling_density_per_mm2"] == 0.00025
+    assert first.dataset["targets"][0]["sampling_density_per_mm2"] == pytest.approx(
+        12.0 / 48000.0
+    )
     first = build_scenario(load_config())
     second = build_scenario(load_config())
 

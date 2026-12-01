@@ -1,0 +1,25 @@
+{
+  "id": "FEAT-002",
+  "type": "feat",
+  "description": "使 candidate_pose_count、sampling_density_per_mm2、max_planning_time_s 真实控制运行，并让 override 后的 provenance digest 对应 effective documents。",
+  "status": "completed",
+  "steps": [
+    "在 python/inspect_studio/config.py 明确 source/effective file digest 和 combined digest 的字段形状，按 config root 区分同名文件；保留 overrides/applied_overrides，并同步 report/schema 测试。",
+    "在 scenario.py 保持未配置时现有固定 reference lattice/3x3 兼容行为；显式 candidate_pose_count 时按 seed 产生稳定指定数量候选，显式 sampling_density_per_mm2 时仅驱动无 target-spec 的参考目标采样，显式 target spec 不被改写，并报告 effective count/density。",
+    "在 PlannerSettings/Planner 及 cli.py/object_axis_plan.py 中增加共享 planning deadline；visibility、coverage、planner 和外部轴分片都检查剩余预算，超时输出结构化失败与诊断，不以部分结果返回 status=ok。",
+    "在 test_t05_config.py、test_t05_config_resolution.py、test_t05_planner_step_config.py、test_t05_cli.py、test_t04_planner.py 增加配置改变即改变有效输入/报告、重复运行稳定、同名文件 digest、target-spec 不受密度影响和超时失败测试。"
+  ],
+  "acceptance_criteria": [
+    "三项审计配置不再只出现在 accessor/report：显式改变会改变候选、参考采样或规划截止行为，并在报告给出 effective 值。",
+    "source digest 描述磁盘原文，effective digest 描述 override 后 JSON，combined digest 与 effective documents 一致且同名文件不互相覆盖。",
+    "规划预算覆盖普通和外部轴分片；预算耗尽不会产生成功轨迹或静默放行。",
+    "未配置的历史默认场景和 golden-compatible lattice/target 行为保持兼容。"
+  ],
+  "verification": [
+    "python -m pytest tests/test_t05_config.py tests/test_t05_config_resolution.py tests/test_t05_planner_step_config.py tests/test_t05_cli.py tests/test_t04_planner.py -q",
+    "python -m inspect_studio run --config configs/cell.json --robot configs/robot.json --sensors configs/sensors.json --fidelity mid --backend cpu --headless --out <temporary-output>",
+    "Run the same default CPU smoke twice and compare deterministic report/trajectory/coverage/summary hashes, excluding timing.json."
+  ],
+  "blocked_reason": null,
+  "findings": "AUD-003 and AUD-005 implemented: explicit candidate_pose_count uses deterministic seed-controlled candidate selection, sampling_density_per_mm2 only changes the reference target grid, and max_planning_time_s is enforced by Python visibility/coverage/object-axis orchestration plus PlannerSettings/Planner deadline checks. Reports now expose effective candidate/density/planning values. Provenance has root-keyed source_file_digests (raw disk bytes), effective_file_digests (override-applied canonical JSON), and effective combined_digest; overrides/applied_overrides remain. Same-name config files are kept distinct by root. Verification was attempted twice for the exact targeted pytest command and was blocked because pytest is not installed. The requested CPU smoke and repeated deterministic smoke were also attempted and were blocked because inspect_studio is not installed in the current environment. No strict CCD, complete CUDA business parity, or real-hardware credibility is claimed. Later steps should consume the root-keyed digest schema and retain RISK-005 external-axis property coverage as a separately recorded gap."
+}

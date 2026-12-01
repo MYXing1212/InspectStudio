@@ -78,6 +78,7 @@ enum class ErrorCode {
   kCoverageShortfall,
   kCollisionDetected,
   kBackendMismatch,
+  kPlanningTimeout,
   kInternal,
 };
 
@@ -91,6 +92,7 @@ inline const char* ErrorCodeToString(ErrorCode code) noexcept {
     case ErrorCode::kCoverageShortfall: return "COVERAGE_SHORTFALL";
     case ErrorCode::kCollisionDetected: return "COLLISION_DETECTED";
     case ErrorCode::kBackendMismatch: return "BACKEND_MISMATCH";
+    case ErrorCode::kPlanningTimeout: return "PLANNING_TIMEOUT";
     case ErrorCode::kInternal: return "INTERNAL";
   }
   return "INTERNAL";

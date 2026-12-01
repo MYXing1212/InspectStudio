@@ -43,6 +43,7 @@ import argparse
 import json
 import os
 import sys
+import time
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
@@ -100,6 +101,7 @@ INFEASIBLE_CODES = frozenset(
         "VISIBILITY_FAIL",
         "IK_UNREACHABLE",
         "INFEASIBLE",
+        "PLANNING_TIMEOUT",
     }
 )
 
@@ -118,6 +120,36 @@ class CliError(RuntimeError):
         self.code = code
         self.message = str(message)
         self.details: Dict[str, Any] = dict(details or {})
+
+
+class _PlanningDeadline:
+    """Shared monotonic budget for Python stages and sliced planning."""
+
+    def __init__(self, max_seconds: Optional[float]) -> None:
+        self.max_seconds = max_seconds
+        self.started = time.monotonic()
+        self.deadline = (
+            self.started + max_seconds if max_seconds is not None else None
+        )
+
+    def remaining_s(self) -> float:
+        if self.deadline is None:
+            return 0.0
+        return max(0.0, self.deadline - time.monotonic())
+
+    def check(self, stage: str) -> None:
+        if self.deadline is None or time.monotonic() <= self.deadline:
+            return
+        raise CliError(
+            "PLANNING_TIMEOUT",
+            "planning deadline exceeded",
+            {
+                "stage": stage,
+                "max_planning_time_s": self.max_seconds,
+                "remaining_s": 0.0,
+                "partial_result_discarded": True,
+            },
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -914,6 +946,8 @@ def _plan_core(
     from the report's numbers). CUDA parity probing stays in the caller: it is
     a verification side-effect, not part of producing a trajectory.
     """
+    deadline = _PlanningDeadline(config.max_planning_time_s())
+    deadline.check("plan_start")
     # The tier threshold comes from `fidelity.json` only. `--set
     # fidelity.levels.<tier>.tracker_n_min=N` changes it *through* the kernel's
     # tier resolution (`make_fidelity_profile`), so there is exactly one
@@ -928,6 +962,7 @@ def _plan_core(
         profile_payload=profile_payload,
         target_spec_path=getattr(args, "target_spec", None),
     )
+    deadline.check("scenario_complete")
 
     # Workpiece-side axes move the target geometry, not the sensor. The sliced
     # path returns exactly the same seven keys, so report export stays untouched.
@@ -938,16 +973,19 @@ def _plan_core(
                 "config": config,
                 "scenario": scenario,
                 "backend": backend,
+                "deadline": deadline,
             }
         )
 
     # 1. Tracker visibility hard pruning, before any coverage work.
+    deadline.check("visibility_start")
     checker = core.make_tracker_visibility_checker_with_profile(
         config.cell_json(), profile, backend
     )
     filter_report = checker.filter_candidates_detailed(
         scenario.candidate_poses, scenario.scene, scenario.profile
     )
+    deadline.check("visibility_complete")
     rejected = set(int(index) for index in filter_report.rejected_indices)
     visible_indices = [
         index for index in range(len(scenario.candidate_poses)) if index not in rejected
@@ -955,6 +993,7 @@ def _plan_core(
     visible_poses = [scenario.candidate_poses[index] for index in visible_indices]
 
     # 2. Coverage over the survivors only (numerator rule, contract §2.2).
+    deadline.check("coverage_start")
     evaluator = _evaluator_for(scenario, backend)
     coverage = evaluator.evaluate(
         scenario.targets,
@@ -963,6 +1002,7 @@ def _plan_core(
         scenario.scene,
         scenario.profile,
     )
+    deadline.check("coverage_complete")
 
     # 3. Planning with the single collision configuration (contract §2.3).
     radius_mm = config.link_radii_mm()
@@ -993,10 +1033,13 @@ def _plan_core(
     settings.validate_mode = getattr(
         core.CollisionMode, _FIDELITY_COLLISION_MODE[config.fidelity_level]
     )
+    settings.max_planning_time_s = deadline.remaining_s()
     planner.set_settings(settings)
+    deadline.check("planner_start")
     policy = make_policy(args)
 
     trajectory = planner.plan(scenario.targets, visible_poses, scenario.scene, policy)
+    deadline.check("planner_complete")
     return {
         "policies": [policy],
         "scenario": scenario,

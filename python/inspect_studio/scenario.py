@@ -45,6 +45,7 @@ from __future__ import annotations
 
 import json
 import math
+import random
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
@@ -444,21 +445,15 @@ def _joint_limits(config: LoadedConfig) -> List[Tuple[float, float]]:
 
 
 def candidate_joint_angles(config: LoadedConfig) -> List[List[float]]:
-    """Returns the deterministic joint-space candidate lattice.
+    """Returns deterministic candidates, preserving the historic default lattice.
 
-    The lattice is clamped into the declared joint limits, so a tighter
-    ``robot.json`` shrinks the candidate set rather than producing poses the arm
-    cannot reach. The order of the lattice is fixed and is part of the input
-    signature recorded in the report.
-
-    Args:
-        config: The loaded configuration.
-
-    Returns:
-        A list of joint vectors, each of length ``dof``.
+    An omitted ``candidate_pose_count`` intentionally keeps the fixed 7x2x2
+    lattice. An explicit count switches to seeded uniform joint-space samples so
+    the configured count is both effective and reproducible.
     """
     limits = _joint_limits(config)
     dof = config.dof()
+    requested = config.candidate_pose_count()
 
     def clamp(index: int, value: float) -> float:
         if index >= len(limits):
@@ -472,6 +467,19 @@ def candidate_joint_angles(config: LoadedConfig) -> List[List[float]]:
             for q2 in _LATTICE_JOINT_2:
                 values = [q0, q1, q2] + list(_LATTICE_FIXED_TAIL)
                 lattice.append([clamp(index, values[index]) for index in range(dof)])
+
+    if requested is not None:
+        rng = random.Random(config.seed())
+        if requested <= len(lattice):
+            rng.shuffle(lattice)
+            return lattice[:requested]
+        return lattice + [
+            [
+                clamp(index, rng.uniform(low, high))
+                for index, (low, high) in enumerate(limits[:dof])
+            ]
+            for _ in range(requested - len(lattice))
+        ]
     return lattice
 
 
@@ -812,16 +820,44 @@ def build_targets(
         )
         return spec_targets, target_datasets
 
-    positions: List[List[float]] = []
-    normals: List[List[float]] = []
-    weights: List[float] = []
-    ids: List[str] = []
-    for row in REFERENCE_TARGET_ROWS:
-        for column in REFERENCE_TARGET_COLUMNS:
-            positions.append([float(column), float(row), PLATE_TOP_Z_MM])
-            normals.append([0.0, 0.0, 1.0])
-            weights.append(1.0)
-            ids.append(f"p{len(ids):02d}")
+    x0, x1 = REFERENCE_TARGET_COLUMNS[0], REFERENCE_TARGET_COLUMNS[-1]
+    y0, y1 = REFERENCE_TARGET_ROWS[0], REFERENCE_TARGET_ROWS[-1]
+    width = float(x1 - x0)
+    height = float(y1 - y0)
+    area_mm2 = width * height
+    density = config.sampling_density_per_mm2()
+    if density is None:
+        grid_columns = tuple(float(value) for value in REFERENCE_TARGET_COLUMNS)
+        grid_rows = tuple(float(value) for value in REFERENCE_TARGET_ROWS)
+        sample_count = len(grid_columns) * len(grid_rows)
+        density_source = "reference_default"
+        density_value = sample_count / area_mm2
+        positions = [
+            [column, row, PLATE_TOP_Z_MM]
+            for row in grid_rows
+            for column in grid_columns
+        ]
+    else:
+        sample_count = max(1, int(math.ceil(area_mm2 * density)))
+        columns = max(1, int(math.ceil(math.sqrt(sample_count * width / height))))
+        rows = max(1, int(math.ceil(sample_count / columns)))
+        positions = []
+        for index in range(sample_count):
+            row = index // columns
+            column = index % columns
+            positions.append(
+                [
+                    x0 + width * (column + 0.5) / columns,
+                    y0 + height * (row + 0.5) / rows,
+                    PLATE_TOP_Z_MM,
+                ]
+            )
+        density_source = "cell.scene.sampling_density_per_mm2"
+        density_value = sample_count / area_mm2
+
+    normals: List[List[float]] = [[0.0, 0.0, 1.0] for _ in positions]
+    weights: List[float] = [1.0 for _ in positions]
+    ids: List[str] = [f"p{index:02d}" for index in range(len(positions))]
 
     samples = core.SamplePointSet()
     samples.positions = positions
@@ -847,6 +883,10 @@ def build_targets(
         "positions": positions,
         "normals": normals,
         "coverage_threshold": 1.0,
+        "sampling_area_mm2": area_mm2,
+        "sampling_density_per_mm2": density_value,
+        "configured_sampling_density_per_mm2": density,
+        "sampling_density_source": density_source,
     }
     return [target], [dataset]
 

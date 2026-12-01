@@ -621,6 +621,39 @@ def validate_structure(documents: Mapping[str, Mapping[str, Any]]) -> None:
             }
         )
 
+    candidate_count = _get(cell, "scene.candidate_pose_count")
+    if candidate_count is not None and (
+        not isinstance(candidate_count, int)
+        or isinstance(candidate_count, bool)
+        or candidate_count <= 0
+    ):
+        violations.append(
+            {
+                "field": "cell.scene.candidate_pose_count",
+                "message": f"must be a positive integer when configured, got {candidate_count!r}",
+            }
+        )
+    sampling_density = _get(cell, "scene.sampling_density_per_mm2")
+    if sampling_density is not None and (
+        not _is_number(sampling_density) or float(sampling_density) <= 0.0
+    ):
+        violations.append(
+            {
+                "field": "cell.scene.sampling_density_per_mm2",
+                "message": f"must be a finite number > 0 when configured, got {sampling_density!r}",
+            }
+        )
+    planning_budget = _get(cell, "scene.max_planning_time_s")
+    if planning_budget is not None and (
+        not _is_number(planning_budget) or float(planning_budget) <= 0.0
+    ):
+        violations.append(
+            {
+                "field": "cell.scene.max_planning_time_s",
+                "message": f"must be a finite number > 0 when configured, got {planning_budget!r}",
+            }
+        )
+
     # ---- fidelity.json ----------------------------------------------------
     default_level = fidelity.get("default_level")
     if default_level not in FIDELITY_LEVELS:
@@ -723,7 +756,9 @@ class LoadedConfig:
         overrides: The raw ``--set`` strings, in the order given.
         applied_overrides: ``{override_text: resolved_dotted_path}``.
         fidelity_level: The resolved fidelity tier.
-        file_digests: ``{file_name: sha256}`` of the canonical JSON actually used.
+        source_file_digests: ``{root: sha256}`` of the bytes read from disk.
+        effective_file_digests: ``{root: sha256}`` of canonical JSON after overrides.
+        file_digests: Legacy filename-keyed alias of effective digests.
         file_names: ``{root: file_name}`` for the files actually read.
     """
 
@@ -732,6 +767,10 @@ class LoadedConfig:
     overrides: Tuple[str, ...] = ()
     applied_overrides: Dict[str, str] = field(default_factory=dict)
     fidelity_level: str = "mid"
+    source_file_digests: Dict[str, str] = field(default_factory=dict)
+    effective_file_digests: Dict[str, str] = field(default_factory=dict)
+    # Kept for consumers of the pre-FEAT-002 report shape. New code must use
+    # the root-keyed maps above because filenames are not unique identifiers.
     file_digests: Dict[str, str] = field(default_factory=dict)
     file_names: Dict[str, str] = field(default_factory=dict)
 
@@ -756,6 +795,9 @@ class LoadedConfig:
         return {
             "schema_version": str(_get(self.documents["cell"], "schema_version", "0.1")),
             "files": self.file_names_map(),
+            "source_file_digests": dict(sorted(self.source_file_digests.items())),
+            "effective_file_digests": dict(sorted(self.effective_file_digests.items())),
+            # Deprecated filename-keyed view retained for older report readers.
             "file_digests": dict(sorted(self.file_digests.items())),
             "combined_digest": self.digest,
             "fidelity_level": self.fidelity_level,
@@ -880,6 +922,11 @@ class LoadedConfig:
         """Configured candidate count, or ``None`` when the config leaves it open."""
         value = _get(self.documents["cell"], "scene.candidate_pose_count")
         return int(value) if isinstance(value, int) and not isinstance(value, bool) else None
+
+    def sampling_density_per_mm2(self) -> Optional[float]:
+        """Configured reference-target density, or ``None`` for the 3x3 default."""
+        value = _get(self.documents["cell"], "scene.sampling_density_per_mm2")
+        return float(value) if _is_number(value) else None
 
     def max_planning_time_s(self) -> Optional[float]:
         """Configured planning budget in seconds, or ``None``."""
@@ -1101,7 +1148,7 @@ def load_config(
     """
     directory = Path(config_dir) if config_dir is not None else default_config_dir()
     documents: Dict[str, Dict[str, Any]] = {}
-    file_digests: Dict[str, str] = {}
+    source_file_digests: Dict[str, str] = {}
     resolved_paths: Dict[str, Path] = {}
     for root in CONFIG_ROOT_KEYS:
         override_path = (paths or {}).get(root)
@@ -1111,11 +1158,20 @@ def load_config(
         document = _read_document(path, root)
         documents[root] = document
         resolved_paths[root] = path
-        # Provenance records the file *name* only: absolute directories would
-        # make exported reports non-reproducible across machines.
-        file_digests[path.name] = _canonical_digest(document)
+        # Source provenance is the exact bytes read from disk. Root keys keep
+        # same-named files from overwriting one another.
+        source_file_digests[root] = hashlib.sha256(path.read_bytes()).hexdigest()
 
     applied = apply_overrides(documents, overrides) if overrides else {}
+    effective_file_digests = {
+        root: _canonical_digest(documents[root]) for root in CONFIG_ROOT_KEYS
+    }
+    # Compatibility only: callers needing unambiguous provenance must use the
+    # root-keyed maps. A duplicate filename necessarily aliases here.
+    file_digests = {
+        resolved_paths[root].name: effective_file_digests[root]
+        for root in CONFIG_ROOT_KEYS
+    }
 
     if fidelity_level is None:
         configured = documents["fidelity"].get("default_level", "mid")
@@ -1139,6 +1195,8 @@ def load_config(
         overrides=tuple(overrides),
         applied_overrides=applied,
         fidelity_level=fidelity_level,
+        source_file_digests=source_file_digests,
+        effective_file_digests=effective_file_digests,
         file_digests=file_digests,
         file_names={root: resolved_paths[root].name for root in CONFIG_ROOT_KEYS},
     )

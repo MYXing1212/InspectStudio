@@ -447,6 +447,7 @@ PYBIND11_MODULE(inspect_core, m) {
       .value("COVERAGE_SHORTFALL", ErrorCode::kCoverageShortfall)
       .value("COLLISION_DETECTED", ErrorCode::kCollisionDetected)
       .value("BACKEND_MISMATCH", ErrorCode::kBackendMismatch)
+      .value("PLANNING_TIMEOUT", ErrorCode::kPlanningTimeout)
       .value("INTERNAL", ErrorCode::kInternal)
       .export_values();
 
@@ -1654,6 +1655,8 @@ PYBIND11_MODULE(inspect_core, m) {
       .def_readwrite("sample_mode", &PlannerSettings::sampleMode)
       .def_readwrite("validate_mode", &PlannerSettings::validateMode)
       .def_readwrite("seed", &PlannerSettings::seed)
+      .def_readwrite("max_planning_time_s",
+                     &PlannerSettings::maxPlanningTimeS)
       .def_readwrite("require_collision_free",
                      &PlannerSettings::requireCollisionFree)
       // T04-2b L3 fallback settings (design 03 §3).

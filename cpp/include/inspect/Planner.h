@@ -59,6 +59,7 @@
 #include "inspect/Types.h"
 
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <limits>
 #include <memory>
@@ -83,6 +84,8 @@ struct PlannerSettings {
   CollisionMode validateMode = CollisionMode::kPrecise;  // 终验期
   std::uint32_t seed = 42;
   bool requireCollisionFree = true;
+  // 0 means unlimited; a positive value is a hard wall-clock budget per plan().
+  double maxPlanningTimeS = 0.0;
 
   // --- T04-2b: L3 fallback (design 03 §3, defaults frozen by the contract) ---
   bool enableRrtFallback = true;   // straight line blocked -> bidirectional RRT
@@ -364,6 +367,8 @@ class Planner {
   PlanTiming lastTiming() const;
 
  private:
+  void CheckPlanningDeadline(const char* stage) const;
+
   /// One selected measurement station.
   struct Station {
     int poseIndex = -1;
@@ -634,6 +639,9 @@ class Planner {
   double sensorOffsetMm_ = 0.0;
   /// Mutable because the query path is const but must accumulate counters.
   mutable PlanTiming timing_;
+  mutable std::chrono::steady_clock::time_point planningStart_{};
+  mutable std::chrono::steady_clock::time_point planningDeadline_{};
+  mutable bool planningDeadlineEnabled_ = false;
   mutable StringVec collisionSources_;
   mutable StringVec collisionScope_;
   mutable StringVec collisionUnmodeledEntities_;
