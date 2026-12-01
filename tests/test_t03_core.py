@@ -357,6 +357,25 @@ def test_fim_gate_pass_fail_and_disabled_low_tier():
     assert checker.is_pose_visible(pose, scene, disabled).ok is True
 
 
+@pytest.mark.parametrize("disabled_value", [-1.0, 0.0])
+def test_non_positive_fim_thresholds_are_disabled_consistently(disabled_value):
+    pose = looking_down(490.0)
+    scene = scene_with(sphere_markers())
+    checker = core.make_tracker_visibility_checker(CELL, FIDELITY, "mid")
+    profile = fidelity_profile()
+    profile.visibility.log_det_fim_min = disabled_value
+    profile.visibility.gdop_max = disabled_value
+
+    verdict = checker.is_pose_visible(pose, scene, profile)
+
+    assert verdict.ok is True
+    assert (
+        "quality_gate_disabled:log_det_fim_min"
+        in verdict.effective_thresholds.warnings
+    )
+    assert "quality_gate_disabled:gdop_max" in verdict.effective_thresholds.warnings
+
+
 def test_probabilistic_visibility_rejects_high_dropout_markers():
     pose = looking_down(490.0)
     scene = scene_with(sphere_markers())

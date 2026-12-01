@@ -415,15 +415,17 @@ VisibilityResult TrackerVisibilityChecker::isPoseVisible(
   result.gdop = metrics.gdop;
 
   if (thresholds.fimEnabled) {
-    if (metrics.rank < thresholds.minRank) {
+    if (thresholds.minRank > 0 && metrics.rank < thresholds.minRank) {
       result.failReason = "vis_rank";
       return result;
     }
-    if (!(metrics.logDeterminant >= thresholds.logDetFimMin)) {
+    if (thresholds.logDetFimMin > 0.0 &&
+        !(metrics.logDeterminant >= thresholds.logDetFimMin)) {
       result.failReason = "vis_fim";
       return result;
     }
-    if (!(metrics.gdop <= thresholds.gdopMax)) {
+    if (thresholds.gdopMax > 0.0 && std::isfinite(thresholds.gdopMax) &&
+        !(metrics.gdop <= thresholds.gdopMax)) {
       result.failReason = "vis_gdop";
       return result;
     }

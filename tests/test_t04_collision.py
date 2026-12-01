@@ -583,6 +583,22 @@ def test_empty_scene_is_collision_free():
         assert math.isinf(hit.min_distance_mm)
         assert hit.link_index == -1
         assert hit.mesh_index == -1
+        assert hit.proof_status == "partial"
+        assert "workpiece_geometry" in hit.unmodeled_entities
+
+
+def test_empty_workpiece_never_reports_complete_collision_proof():
+    scene = core.Scene()
+    scene.robot.dof = 6
+    checker = core.CollisionChecker(scene, EXPECTED_RADII)
+    checker.build()
+
+    hit = checker.query(_query([
+        _capsule(6, [0.0, 0.0, 20.0], [0.0, 0.0, 40.0], 5.0)
+    ], 0.0, core.CollisionMode.PRECISE))
+
+    assert hit.proof_status == "partial"
+    assert "workpiece_geometry" in hit.unmodeled_entities
 
 
 def test_static_collision_reports_provenance():

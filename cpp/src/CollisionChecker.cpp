@@ -618,7 +618,8 @@ void CollisionChecker::FinalizeProof(CollisionHit* hit, bool swept,
   hit->collisionSources.clear();
   hit->checkedScope.clear();
   hit->unmodeledEntities.clear();
-  if (scene_.workpieceGeometryComplete && !scene_.workpiece.IsEmpty()) {
+  if (scene_.workpieceGeometryComplete && !scene_.workpiece.IsEmpty() &&
+      !scene_.workpiece.triangles.empty()) {
     hit->collisionSources.push_back("workpiece");
     hit->checkedScope.push_back("workpiece_geometry");
   } else {
