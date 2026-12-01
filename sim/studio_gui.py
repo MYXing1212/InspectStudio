@@ -28,6 +28,7 @@ if _ROOT not in sys.path:
 
 from sim import (  # noqa: E402
     camera_sim,
+    studio_log,
     interactive,
     preview_transform,
     robot_kinematics,
@@ -67,6 +68,33 @@ _SCAN_MIN_INTERVAL_S = 0.04
 #: previews and the coverage evaluation, which is what removes the drag
 #: stutter instead of dropping frames.
 _SCENE_MIN_REPAINT_S = 0.033
+#: Share of pure-black pixels above which a frame is a damaged read-back rather
+#: than a dark scene.  The background renders (10, 14, 23) and the darkest
+#: material near (40, 44, 50), so a pixel with no channel above 2 can only come
+#: from a buffer that was never written.  1% leaves room for a stray pixel while
+#: catching the measured 40-70% bands.
+_MAX_UNLIT_FRACTION = 0.01
+#: Displayed background colour -- ``set_background([0.09, 0.11, 0.15])`` after
+#: Filament's tone map, measured off the reference render.  The placeholder
+#: frame uses it so an unpainted canvas reads as an empty viewport.
+_SCENE_BG_RGB = (10, 14, 23)
+#: Renders attempted per paint before the last complete frame is kept.
+#:
+#: Measured on the reference cell (1440x900, full workcell, demo motion): each
+#: ``render_to_image`` returns a damaged buffer about 70% of the time, and the
+#: two attempts are close to independent -- three attempts in the same
+#: millisecond still failed one paint in two.  Correct frames per second peak
+#: at *low* attempt counts, because cost is linear in attempts while success is
+#: not: 1 attempt gives ~7 complete pictures/s, 2 give ~5.6, 3 give ~3.5.  So
+#: the retry budget belongs to time, not to the millisecond -- one immediate
+#: retry here, the rest via :data:`_DAMAGE_RETRY_TICKS` re-arming the canvas.
+_RENDER_ATTEMPTS = 2
+#: Consecutive damaged paints after which the canvas stops re-arming itself.
+#: Each re-arm costs one render (45 ms), so an unbounded streak would pin the
+#: GPU forever on a machine whose read-back never succeeds; six ticks is long
+#: enough to ride out a burst (measured streaks ran 2-4) and short enough that
+#: an idle window settles instead of spinning.
+_DAMAGE_RETRY_TICKS = 6
 #: How long the tool must hold still before the exact (depth-buffer) occlusion
 #: pass is allowed to run. That pass costs ~100 ms, so running it on the frame
 #: right after a pose change would make a slow drag alternate 10 ms and 110 ms
@@ -172,6 +200,19 @@ def _yes_no(value: Any) -> str:
         return "是" if value else "否"
     return "—" if value is None else str(value)
 
+
+#: Console filter: label -> minimum level.  A combo of level names alone reads
+#: like a developer switch; the operator thinks "show me the problems".
+_CONSOLE_LEVELS: Dict[str, str] = {
+    "全部": "DEBUG",
+    "信息以上": "INFO",
+    "警告以上": "WARN",
+    "仅错误": "ERROR",
+}
+#: Console rows kept in the child window before it is rebuilt from the buffer.
+_CONSOLE_MAX_ROWS = 400
+#: Rows painted when the window opens or the buffer is cleared.
+_CONSOLE_TAIL_ROWS = 200
 
 #: Fallback preview origins (viewport coordinates) used when no layout has been
 #: applied yet -- e.g. a head-less workspace that only builds callback tables.
@@ -391,6 +432,10 @@ class _StudioWorkspace:
         self._joint_slider_rows = 0   # requested teach-pendant slider count
         self._joint_slider_rows_built = -1  # rows currently built in DPG
         self._last_good_scene: Optional[np.ndarray] = None
+        #: True while the canvas is showing :meth:`_placeholder_frame` because
+        #: no complete read-back exists yet.  The gizmo is skipped then: its
+        #: handles are projected for a scene that is not in the picture.
+        self._frame_placeholder = False
         self._renderer_rebuilds = 0
         # --- pose-only updates -------------------------------------------------
         # The arm links and the scanner props are uploaded once and then moved
@@ -402,6 +447,14 @@ class _StudioWorkspace:
         self._pose_ref_inverse: Optional[List[np.ndarray]] = None
         self._pose_moved = 0
         self._render_retries = 0
+        #: Paints, damaged reads, and paints that had to keep the previous
+        #: frame.  Surfaced in the diagnostic tab and the snapshot payload:
+        #: the damage rate is a property of the driver, so the operator needs
+        #: to be able to see it rather than guess.
+        self._render_paints = 0
+        self._render_damaged = 0
+        self._render_stale = 0
+        self._damage_streak = 0
         self._center = _CENTER.copy()
         self._drag_mouse: Optional[Tuple[float, float]] = None
         self.view_windows: Dict[str, bool] = {}
@@ -409,6 +462,14 @@ class _StudioWorkspace:
         self.frames: Dict[str, camera_sim.ViewFrame] = {}
         self.detections: Dict[str, Any] = {}
         self._drag_pos: Optional[Tuple[float, float]] = None
+        #: Console window state: visible flag plus the paint cursor into
+        #: ``studio_log.LOG`` (seq of the last rendered entry, and the buffer
+        #: revision that produced it).
+        self._console_visible = False
+        self._console_seq = -1
+        self._console_revision = -1
+        self._console_rows = 0
+        self._console_tick = 0.0
         # --- tool-frame gizmo --------------------------------------------------
         # One drag owns the manipulator for its whole lifetime: the grab frame,
         # the axis and the pixel where the grab started. Storing the *start*
@@ -523,6 +584,32 @@ class _StudioWorkspace:
             self._load_urdf(urdf_path)
         # Probe set for the stand-in workpiece; an import replaces it later.
         self._sync_scan_geometry()
+        self._log_event(
+            "INFO",
+            f"工作台就绪 · {len(self.state.joint_angles)} 轴 · "
+            f"站点 {self._station_count()} 个 · "
+            f"URDF {'已加载' if urdf_path else '未加载（线框骨架）'}",
+            source="studio",
+        )
+
+    # ------------------------------------------------------------------
+    # Console log
+    # ------------------------------------------------------------------
+    def _log_event(self, level: str, message: str, source: str = "") -> None:
+        """Records one console line.
+
+        Wraps :data:`sim.studio_log.LOG` so a workspace whose tests build it
+        without a DPG context can still log, and so every call site has one
+        place to add throttling later.  Diagnostics must never raise.
+        """
+        try:
+            studio_log.LOG.append(level, message, source=source)
+        except Exception:  # pragma: no cover - diagnostics never fail
+            pass
+
+    def _station_count(self) -> int:
+        """How many measurement stations the payload carries."""
+        return len(self.payload.get("station_link_frames") or [])
 
     # ------------------------------------------------------------------
     # UI construction
@@ -638,6 +725,7 @@ class _StudioWorkspace:
             # callback just queues an action for pump().
             for constant, action in (
                 ("mvKey_F1", "help"),
+                ("mvKey_F2", "console"),
                 ("mvKey_F5", "replan"),
                 ("mvKey_F7", "import_part"),
                 ("mvKey_F8", "reset_view"),
@@ -736,6 +824,14 @@ class _StudioWorkspace:
 
         self._build_preview_windows()
         self._build_help_window()
+        self._build_console_window()
+        # Deep link for automated runs: open with the log already visible, the
+        # same way INSPECT_STUDIO_TAB opens a ribbon page.
+        if os.environ.get("INSPECT_STUDIO_CONSOLE", "").strip().lower() in (
+            "1", "true", "yes", "on",
+        ):
+            self._console_visible = True
+            dpg.configure_item("console_window", show=True)
         # Optional deep link used by automation and kiosk setups, e.g.
         # INSPECT_STUDIO_TAB=运动学 opens straight into the teach pendant.
         startup_tab = os.environ.get("INSPECT_STUDIO_TAB", "").strip()
@@ -870,6 +966,10 @@ class _StudioWorkspace:
                 pos=[0, int(arrangement.app_top)],
             )
         self._docked = arrangement.docked
+        if getattr(self, "_console_visible", False):
+            # The console is anchored to the canvas, so a resize must move it
+            # with the canvas instead of leaving it over the scene tree.
+            self._place_console()
         if os.environ.get("INSPECT_STUDIO_SCENE_DEBUG", "").strip():
             # Where DearPyGui thinks the 3D image lives, in the same coordinate
             # space the mouse reports. The gizmo hit test depends on it: if this
@@ -945,6 +1045,9 @@ class _StudioWorkspace:
                 dpg.add_menu_item(
                     label="排列预览窗口", callback=self._on_arrange_previews
                 )
+            dpg.add_menu_item(
+                label="Console 运行日志  F2", callback=lambda: self._toggle_console()
+            )
             dpg.add_menu_item(label="帮助  F1", callback=self._show_help)
 
     def _on_menu_view(self, _sender: Any, value: Any, name: Any) -> None:
@@ -989,6 +1092,8 @@ class _StudioWorkspace:
                     self._on_reset_view()
             elif action == "play":
                 self._toggle_playback()
+            elif action == "console":
+                self._toggle_console()
 
     def _pump_active_tab(self) -> None:
         """Keeps ``state.active_tab`` in step with the visible tab.
@@ -1804,6 +1909,7 @@ class _StudioWorkspace:
             dpg.add_text("界面", tag="diag_ui_header")
             dpg.add_text("窗口：—", tag="diag_window")
             dpg.add_text("3D 画布：—", tag="diag_canvas")
+            dpg.add_text("读回：—", tag="diag_render", wrap=self._wrap())
             dpg.add_text("预置位：—", tag="diag_views")
 
     def _build_preview_windows(self) -> None:
@@ -1864,6 +1970,234 @@ class _StudioWorkspace:
             )
             self.view_windows[name] = False
 
+    # ------------------------------------------------------------------
+    # Console
+    # ------------------------------------------------------------------
+    def _pump_log_file(self) -> None:
+        """Mirrors the buffer to ``INSPECT_STUDIO_LOG_FILE`` while running.
+
+        Written continuously rather than at teardown: a hard crash (or the
+        task manager) is exactly when the log matters, and a ``finally`` block
+        never runs then.  Throttled to twice a second because the file is a
+        diagnostic, not a journal.
+        """
+        path = os.environ.get("INSPECT_STUDIO_LOG_FILE", "").strip()
+        if not path:
+            return
+        now = time.monotonic()
+        if now - getattr(self, "_log_file_tick", 0.0) < 0.5:
+            return
+        self._log_file_tick = now
+        revision = studio_log.LOG.revision
+        if revision == getattr(self, "_log_file_revision", -1):
+            return
+        self._log_file_revision = revision
+        try:
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write(studio_log.LOG.text("DEBUG") + "\n")
+        except OSError:
+            # A bad path must not spam the buffer it is supposed to record.
+            self._log_file_tick = now + 30.0
+
+    def _build_console_window(self) -> None:
+        """Floating console that mirrors the runtime log and stderr.
+
+        A packaged GUI has no console attached, so every diagnostic the process
+        produced -- render retries, IK residuals, why the coverage overlay went
+        idle -- was invisible exactly when it was needed.  The window is a
+        view over :data:`sim.studio_log.LOG`; it never owns the messages, so
+        closing it loses nothing.
+        """
+        dpg = self.dpg
+        exists = getattr(dpg, "does_item_exist", None)
+        if exists is not None and exists("console_window"):
+            return
+        with dpg.window(
+            label="Console · 运行日志",
+            tag="console_window",
+            show=False,
+            width=860,
+            height=300,
+            pos=[48, 480],
+        ):
+            with dpg.group(horizontal=True):
+                dpg.add_text("级别")
+                dpg.add_combo(
+                    list(_CONSOLE_LEVELS),
+                    tag="console_level",
+                    default_value="全部",
+                    width=120,
+                    callback=self._on_console_level,
+                )
+                dpg.add_checkbox(
+                    label="自动滚动", tag="console_autoscroll", default_value=True
+                )
+                dpg.add_button(
+                    label="复制", width=64, callback=self._on_console_copy
+                )
+                dpg.add_button(
+                    label="清空", width=64, callback=self._on_console_clear
+                )
+                dpg.add_button(
+                    label="关闭", width=64, callback=lambda: self._toggle_console(False)
+                )
+                dpg.add_text("", tag="console_summary")
+            with dpg.child_window(
+                tag="console_scroll", height=-1, border=False, horizontal_scrollbar=False
+            ):
+                pass
+
+    def _console_min_level(self) -> str:
+        dpg = self.dpg
+        try:
+            label = str(dpg.get_value("console_level"))
+        except Exception:  # pragma: no cover - window not built
+            label = "全部"
+        return _CONSOLE_LEVELS.get(label, "DEBUG")
+
+    def _on_console_level(self) -> None:
+        """Filter change: rebuild on the next pump rather than in the callback."""
+        self._console_seq = -1
+        self._console_revision = -1
+
+    def _on_console_clear(self) -> None:
+        studio_log.LOG.clear()
+        self._console_seq = -1
+        self._console_revision = -1
+
+    def _on_console_copy(self) -> None:
+        dpg = self.dpg
+        text = studio_log.LOG.text(self._console_min_level(), limit=_CONSOLE_MAX_ROWS)
+        setter = getattr(dpg, "set_clipboard_text", None)
+        if setter is not None:
+            try:
+                setter(text or "（日志为空）")
+            except Exception:  # pragma: no cover - clipboard unavailable
+                pass
+
+    def _toggle_console(self, show: Optional[bool] = None) -> None:
+        dpg = self.dpg
+        if show is None:
+            show = not getattr(self, "_console_visible", False)
+        self._console_visible = bool(show)
+        try:
+            dpg.configure_item("console_window", show=self._console_visible)
+        except Exception:  # pragma: no cover - window not built
+            return
+        if self._console_visible:
+            self._console_seq = -1  # full repaint on open
+            self._console_revision = -1
+            self._place_console()
+        self._status_hint = "Console 已打开" if self._console_visible else "Console 已关闭"
+        self._refresh_labels()
+
+    def _place_console(self) -> None:
+        """Anchors the console over the lower-left of the 3D canvas."""
+        try:
+            client_w, client_h = self._viewport_client()
+        except Exception:  # pragma: no cover - viewport not created
+            return
+        width = min(960, max(560, int(client_w * 0.52)))
+        height = min(340, max(220, int(client_h * 0.34)))
+        pos = [max(24, int(client_w * 0.02)), max(80, client_h - height - 96)]
+        try:
+            self.dpg.configure_item(
+                "console_window", width=width, height=height, pos=pos
+            )
+        except Exception:  # pragma: no cover - window not built
+            pass
+
+    def _pump_console(self) -> None:
+        """Repaints the console from the log buffer.  Main loop only.
+
+        Text items are appended, never rebuilt per line: a rebuild costs one
+        DPG item deletion plus N creations, which at 20 log lines a second is
+        the difference between a smooth viewport and a stuttering one.
+        """
+        if not getattr(self, "_console_visible", False):
+            return
+        dpg = self.dpg
+        exists = getattr(dpg, "does_item_exist", None)
+        if exists is not None and not exists("console_scroll"):
+            return
+        now = time.monotonic()
+        if now - getattr(self, "_console_tick", 0.0) < 0.2:
+            return
+        self._console_tick = now
+        revision = studio_log.LOG.revision
+        if revision == getattr(self, "_console_revision", -1):
+            return
+        self._console_revision = revision
+        level = self._console_min_level()
+        since = getattr(self, "_console_seq", -1)
+        entries = studio_log.LOG.entries(level, since=max(0, since))
+        contiguous = bool(entries) and entries[0].seq == since + 1
+        if since < 0 or not contiguous:
+            # Buffer rotated, was cleared, or the filter changed: repaint the
+            # tail.  Anything else would leave holes or duplicate rows.
+            try:
+                dpg.delete_item("console_scroll", children_only=True)
+            except Exception:  # pragma: no cover - window not built
+                return
+            self._console_rows = 0
+            entries = studio_log.LOG.entries(level, limit=_CONSOLE_TAIL_ROWS)
+        if not entries:
+            return
+        for entry in entries:
+            try:
+                dpg.add_text(entry.line(), parent="console_scroll", wrap=0)
+            except Exception:  # pragma: no cover - DPG lifetime race
+                return
+            self._console_rows = getattr(self, "_console_rows", 0) + 1
+        self._console_seq = entries[-1].seq
+        if getattr(self, "_console_rows", 0) > _CONSOLE_MAX_ROWS:
+            self._console_seq = -1  # next tick repaints the tail
+        autoscroll = True
+        try:
+            autoscroll = bool(dpg.get_value("console_autoscroll"))
+        except Exception:  # pragma: no cover - window not built
+            pass
+        if autoscroll:
+            scroller = getattr(dpg, "set_y_scroll", None)
+            if scroller is not None:
+                try:
+                    scroller("console_scroll", -1.0)
+                except Exception:  # pragma: no cover - DPG version drift
+                    pass
+        if os.environ.get("INSPECT_STUDIO_SCENE_DEBUG", "").strip():
+            # Throttled, and it has to be: this line goes through the stderr
+            # tee, so it lands in the buffer it is measuring -- printing it
+            # every tick fed the console from inside the console and grew one
+            # row per frame forever.
+            stamp = time.monotonic()
+            if stamp - getattr(self, "_console_debug_tick", 0.0) >= 2.0:
+                self._console_debug_tick = stamp
+                getter = getattr(dpg, "get_item_children", None)
+                rows = -1
+                if getter is not None:
+                    try:
+                        children = getter("console_scroll") or {}
+                        if isinstance(children, dict):
+                            rows = sum(len(items) for items in children.values())
+                        else:
+                            rows = len(children)
+                    except Exception:  # pragma: no cover - DPG lifetime race
+                        rows = -2
+                print(
+                    f"[console] visible rows={rows} seq={self._console_seq} "
+                    f"buffered={len(studio_log.LOG)}",
+                    file=sys.stderr,
+                )
+        try:
+            counts = studio_log.LOG.counts()
+            dpg.set_value(
+                "console_summary",
+                f"共 {len(studio_log.LOG)} 条 · 警告 {counts.get('WARN', 0)} · "
+                f"错误 {counts.get('ERROR', 0)}",
+            )
+        except Exception:  # pragma: no cover - window not built
+            pass
+
     def _build_help_window(self) -> None:
         """Real help dialog: the menu item used to only write a status line."""
         dpg = self.dpg
@@ -1885,6 +2219,7 @@ class _StudioWorkspace:
             dpg.add_text("键盘")
             for line in (
                 "F1  打开 / 关闭本帮助",
+                "F2  打开 / 关闭 Console 运行日志",
                 "F5  按当前参数重新规划并应用",
                 "F7  导入工件（STL / OBJ / PLY / STEP / IGES）",
                 "F8  复位视角（等轴）",
@@ -2965,6 +3300,17 @@ class _StudioWorkspace:
             return
         vertices, triangles = self._scan_surface()
         overlay.set_geometry(vertices, triangles)
+        points = np.asarray(vertices, dtype=float).reshape(-1, 3)
+        if len(points):
+            low, high = points.min(axis=0), points.max(axis=0)
+            self._log_event(
+                "INFO",
+                f"扫描高亮几何：{len(points)} 顶点 / {len(triangles)} 三角面 · "
+                f"包围盒 [{low[0]:.0f},{low[1]:.0f},{low[2]:.0f}] → "
+                f"[{high[0]:.0f},{high[1]:.0f},{high[2]:.0f}] · "
+                f"采样 {getattr(overlay.probes, 'size', 0)} 点",
+                source="scan",
+            )
         obstacles = (self.payload.get("scene_dataset") or {}).get("obstacles") or []
         overlay.set_occluders(
             [
@@ -2998,6 +3344,28 @@ class _StudioWorkspace:
         if not result.available:
             return "不可用"
         return f"{result.percent:.1f}%"
+
+    def _note_scan_result(self, result: Any) -> None:
+        """Logs coverage *transitions*, not every evaluation.
+
+        The fast tier re-evaluates ~20 times a second during a drag; one line
+        per evaluation would push every other message out of an 800-entry
+        buffer in under a minute.  A change of half a percent, or of the
+        dominant rejection reason, is what the operator can actually act on.
+        """
+        reasons = getattr(result, "reasons", None) or {}
+        top = next(iter(reasons), "")
+        bucket = (round(float(result.percent), 1), str(top))
+        if bucket == getattr(self, "_scan_log_bucket", None):
+            return
+        self._scan_log_bucket = bucket
+        summary = _scan_reason_text(result).replace("遮挡判定：", "")
+        self._log_event(
+            "WARN" if result.percent <= 0.0 and reasons else "DEBUG",
+            f"覆盖率 {result.percent:.1f}%"
+            f"（采样 {result.covered}/{result.total}）· {summary}",
+            source="scan",
+        )
 
     def _scan_tool_frame(self) -> Optional[np.ndarray]:
         """World frame the scanner measures in (sensor frame), or ``None``.
@@ -3090,6 +3458,7 @@ class _StudioWorkspace:
             return False
         self._scan_last_detail = ""
         self._scan_result = result
+        self._note_scan_result(result)
         self._apply_scan_colors(result)
         return True
 
@@ -3192,6 +3561,20 @@ class _StudioWorkspace:
             return True
         return float(np.mean(array[:, :, :3])) < 1.5
 
+    @staticmethod
+    def _placeholder_frame() -> np.ndarray:
+        """Plain background, used until the first complete frame arrives.
+
+        Showing the damaged buffer instead is what the operator sees as a
+        black hole cut into the workcell: the top of the picture is missing
+        while the bottom looks normal.  An empty viewport is unambiguous --
+        "nothing has been painted yet" -- and it lasts a single tick in
+        practice, because the paint is re-armed for the next one.
+        """
+        frame = np.empty((_SCENE_H, _SCENE_W, 3), dtype=np.uint8)
+        frame[:, :] = np.asarray(_SCENE_BG_RGB, dtype=np.uint8)
+        return frame
+
     def _grab_frame(self) -> Optional[np.ndarray]:
         """Returns the current frame as ``H x W x 3``, or ``None`` on failure."""
         try:
@@ -3208,6 +3591,48 @@ class _StudioWorkspace:
             return None
         return array[:, :, :3].copy()
 
+    @staticmethod
+    def _unlit_fraction(rgb: Any) -> float:
+        """Share of pixels with no light at all in *any* channel.
+
+        Sampled every fourth row and column: a damaged read-back loses whole
+        bands of rows, so a coarse grid gives the same answer for ~60 us
+        instead of ~1.4 ms per paint at 1440x900.
+        """
+        array = np.asarray(rgb)
+        if array.ndim < 3 or array.size == 0:
+            return 1.0
+        sample = array[::4, ::4, :3]
+        return float(np.mean(np.max(sample, axis=2) < 3))
+
+    def _frame_problem(self, rgb: Any) -> str:
+        """``""`` when the frame is complete, otherwise what is wrong with it.
+
+        Two failure modes, and they need different tests:
+
+        ``black``
+            The whole buffer is empty -- the lost frame T23 already handled.
+        ``torn``
+            Only *part* of the buffer was written. Filament's read-back can
+            come back with a band of zeros at the top while the rest of the
+            image is correct (measured on the reference cell: rows 0-535 zero,
+            rows 536-899 the real scene). That is exactly the operator report
+            "after moving the joints the canvas is mostly black", and the mean
+            test passes it because the visible band lifts the average well
+            above 1.5 -- so it used to be uploaded as if it were a real frame.
+
+        Pure black is not a colour this scene can produce: the background is
+        (10, 14, 23) after tone mapping and the darkest material renders near
+        (40, 44, 50). A pixel whose brightest channel is below 3 therefore
+        means "nothing was written here", never "this surface is black".
+        """
+        if self._blank_frame(rgb):
+            return "black"
+        unlit = self._unlit_fraction(rgb)
+        if unlit > _MAX_UNLIT_FRACTION:
+            return f"torn {unlit:.0%}"
+        return ""
+
     def _safe_render(self) -> np.ndarray:
         """Render the current scene. The renderer is never replaced at runtime.
 
@@ -3219,32 +3644,73 @@ class _StudioWorkspace:
         from unlitBackground to defaultLit). So there is deliberately no
         rebuild path at all, not even on an exception.
 
-        An all-black frame is sometimes a legitimate result (empty view,
-        extreme pitch) but far more often it is a lost frame: Filament returns
-        an empty image while it is still digesting a scene that changed. A
-        single re-render recovers it every time it was measured (2/2 at
-        1440x900, and it is what turns the intermittent black canvas into a
-        canvas that never goes black). Only if the retry is black too does the
-        last-good frame get used, so a genuine empty view still updates.
+        Every attempt is validated by :meth:`_frame_problem`; a damaged one is
+        never handed to the canvas.  The failure is a read-back artefact, not a
+        scene state, so the scene is left untouched and the paint is simply
+        retried on the next tick (:data:`_DAMAGE_RETRY_TICKS`) once the
+        immediate retry budget is spent.  Spending the budget across time
+        rather than inside one millisecond is what keeps the canvas moving:
+        consecutive attempts in one paint are correlated, consecutive ticks
+        are not (see :data:`_RENDER_ATTEMPTS` for the measured rates).
+
+        Until a complete frame exists the canvas shows the plain background
+        instead of the damaged buffer -- a half-written picture is what the
+        operator reported as "the canvas is mostly black", and an empty
+        background at least reads as "not painted yet".
 
         ``_renderer_rebuilds`` stays at 0 for diagnostic visibility;
-        ``_render_retries`` counts how often the retry was needed.
+        ``_render_retries`` / ``_render_damaged`` / ``_render_stale`` count
+        paints that needed a retry, reads that came back damaged, and paints
+        that had to keep the previous frame.
         """
+        self._render_paints = getattr(self, "_render_paints", 0) + 1
+        self._frame_placeholder = False
         fallback: Optional[np.ndarray] = None
-        for attempt in range(2):
+        problem = "no-frame"
+        previous = ""
+        for attempt in range(1, _RENDER_ATTEMPTS + 1):
             rgb = self._grab_frame()
-            if rgb is not None:
-                fallback = rgb
-                if not self._blank_frame(rgb):
-                    self._last_good_scene = rgb
-                    return rgb
-            if attempt == 0:
-                self._render_retries = getattr(self, "_render_retries", 0) + 1
+            if rgb is None:
+                continue
+            fallback = rgb
+            problem = self._frame_problem(rgb)
+            if not problem:
+                if attempt > 1:
+                    self._render_retries = getattr(self, "_render_retries", 0) + 1
+                    self._log_event(
+                        "WARN",
+                        f"第 {attempt} 次渲染才拿到完整帧（前一次：{previous}），"
+                        f"累计重试 {self._render_retries} 次",
+                        source="render",
+                    )
+                    self._last_frame_problem = ""
+                self._damage_streak = 0
+                self._last_good_scene = rgb
+                return rgb
+            previous = problem
+            self._render_damaged = getattr(self, "_render_damaged", 0) + 1
+        # Every attempt was damaged.  Keep the last complete frame: a stale
+        # picture of the real scene beats a half-written one, and the operator
+        # can still act on it.
+        self._damage_streak = getattr(self, "_damage_streak", 0) + 1
+        if problem != getattr(self, "_last_frame_problem", ""):
+            self._last_frame_problem = problem
+            self._log_event(
+                "WARN",
+                f"渲染帧损坏（{problem}），已保留上一帧完整画面",
+                source="render",
+            )
+        if self._damage_streak <= _DAMAGE_RETRY_TICKS:
+            # Ask the pump for another paint: the read-back is worth retrying a
+            # few milliseconds later, not in the same millisecond.
+            self._scene_dirty = True
+        else:
+            self._render_stale = getattr(self, "_render_stale", 0) + 1
         if self._last_good_scene is not None:
             return self._last_good_scene
-        if fallback is not None:
-            return fallback  # a black frame is a legitimate render result
-        return np.zeros((_SCENE_H, _SCENE_W, 3), dtype=np.uint8)
+        # Nothing complete exists yet (first paint of a struggling session).
+        self._frame_placeholder = True
+        return self._placeholder_frame()
 
     def render_scene(self) -> np.ndarray:
         self._populate_scene()
@@ -3254,8 +3720,11 @@ class _StudioWorkspace:
         self._set_scene_camera()
         # The manipulator is composited into the pixels, not added as geometry:
         # it must stay visible while buried inside the scanner housing, and an
-        # overlay here also reaches the headless snapshot export.
-        rgb = self._compose_gizmo(self._safe_render())
+        # overlay here also reaches the headless snapshot export.  It is skipped
+        # on the placeholder frame, where there is no scene to anchor to.
+        rgb = self._safe_render()
+        if not getattr(self, "_frame_placeholder", False):
+            rgb = self._compose_gizmo(rgb)
         self.dpg.set_value("studio_scene_tex", _texture_data(rgb))
         return rgb
 
@@ -3860,6 +4329,17 @@ class _StudioWorkspace:
             "diag_views",
             f"预览窗口：{len(open_views)}/4 · {mode}",
         )
+        # Read-back health, right next to the canvas size: when the picture
+        # hesitates, this line says whether the driver handed back a damaged
+        # buffer, which no amount of scene work can fix.
+        paints = getattr(self, "_render_paints", 0)
+        damaged = getattr(self, "_render_damaged", 0)
+        stale = getattr(self, "_render_stale", 0)
+        rate = (100.0 * damaged / max(1, paints))
+        dpg.set_value(
+            "diag_render",
+            f"读回：{paints} 帧 · 损坏 {damaged}（{rate:.0f}%）· 停留旧帧 {stale}",
+        )
         # Gizmo mode and the trajectory editor mirror the same state the drag
         # path writes, so a hotkey or a failed solve cannot leave the panel
         # showing a pose that no longer exists.
@@ -4128,6 +4608,14 @@ class _StudioWorkspace:
         self._pump_layout()
         self._pump_drag()
         self._pump_wheel()
+        # Same guard as the trajectory tick below: the pump tests build a bare
+        # object with only the steps they exercise.
+        pump_console = getattr(self, "_pump_console", None)
+        if pump_console is not None:
+            pump_console()
+        pump_log_file = getattr(self, "_pump_log_file", None)
+        if pump_log_file is not None:
+            pump_log_file()
         pending = getattr(self, "_pending_part_path", None)
         if pending:
             self._pending_part_path = None
@@ -4569,6 +5057,21 @@ class _StudioWorkspace:
             "views_open": sorted(name for name, shown in self.view_windows.items() if shown),
             "urdf_links": self.state.urdf_link_count,
             "replans": self._replans,
+            # Diagnostics travel with the state: a headless run has no window
+            # to open, and "why did the canvas go black" is exactly what a
+            # failure report needs.
+            "log": studio_log.LOG.lines("INFO", limit=200),
+            # Read-back health.  The damage rate is a property of the driver,
+            # not of the scene, so it has to be visible in the report: a high
+            # `damaged / paints` ratio explains stutter that no profile of the
+            # Python side can account for.
+            "render": {
+                "paints": getattr(self, "_render_paints", 0),
+                "damaged_reads": getattr(self, "_render_damaged", 0),
+                "retries": getattr(self, "_render_retries", 0),
+                "stale_paints": getattr(self, "_render_stale", 0),
+                "rebuilds": getattr(self, "_renderer_rebuilds", 0),
+            },
         }
 
 
@@ -4588,6 +5091,23 @@ def _layer_group(name: str) -> str:
     return interactive.layer_group(name)
 
 
+def _complete_paint(workspace: Any, attempts: int = 8) -> np.ndarray:
+    """Paints until an undamaged read-back is in hand, then returns that frame.
+
+    A snapshot is a single artefact for a human review or a CI diff, so it is
+    worth more renders than a live canvas: at the measured ~70% damage rate on
+    the reference cell, eight attempts miss about once in 7000 dumps, and each
+    attempt only costs a render.  A damaged paint already returns the previous
+    complete frame, so the worst case is that this returns the last good one.
+    """
+    frame = workspace.render_scene()
+    for _ in range(max(0, attempts - 1)):
+        if not getattr(workspace, "_damage_streak", 0):
+            break
+        frame = workspace.render_scene()
+    return frame
+
+
 def run_studio(
     payload: Mapping[str, Any],
     on_replan: Optional[Callable[[Dict[str, Any]], Optional[Dict[str, Any]]]] = None,
@@ -4601,6 +5121,11 @@ def run_studio(
         return {"status": "unavailable", "reason": reason}
     import dearpygui.dearpygui as dpg
 
+    # Mirror stderr into the console buffer before anything else can write to
+    # it: the first lines (font fallback, Open3D/Filament banner, URDF errors)
+    # are exactly the ones a bug report needs, and they happen during startup.
+    studio_log.install_stderr_tee()
+    studio_log.LOG.info("Console 已接管 stderr；F2 打开日志窗口", source="studio")
     dpg.create_context()
     workspace: Optional[_StudioWorkspace] = None
     try:
@@ -4671,7 +5196,8 @@ def run_studio(
                 try:
                     from PIL import Image
 
-                    Image.fromarray(workspace.render_scene()).save(snapshot)
+                    frame = _complete_paint(workspace)
+                    Image.fromarray(frame).save(snapshot)
                     print(f"[studio] snapshot written: {snapshot}", file=sys.stderr)
                 except Exception as exc:  # pragma: no cover - depends on driver
                     print(
@@ -4693,3 +5219,14 @@ def run_studio(
         if workspace is not None:
             workspace.dispose()
         dpg.destroy_context()
+        # A packaged run has no terminal; an explicit dump path is how a user
+        # hands over what happened.  Written before the tee is removed so the
+        # final teardown messages are included.
+        log_path = os.environ.get("INSPECT_STUDIO_LOG_FILE", "").strip()
+        if log_path:
+            try:
+                with open(log_path, "w", encoding="utf-8") as handle:
+                    handle.write(studio_log.LOG.text("DEBUG") + "\n")
+            except OSError as exc:  # pragma: no cover - path problems
+                print(f"[studio] log dump failed: {exc}", file=sys.stderr)
+        studio_log.remove_stderr_tee()

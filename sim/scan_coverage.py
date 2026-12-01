@@ -190,6 +190,16 @@ def vertex_normals(vertices: np.ndarray, triangles: np.ndarray) -> np.ndarray:
 
     Open3D computes the same quantity for display, but the sampler must not
     depend on the display mesh carrying normals (an imported STL does not).
+
+    Normals follow the triangle winding, so a mesh whose triangles are wound
+    clockwise-when-seen-from-outside comes back with every normal pointing
+    *into* the solid.  The back-face cull in :func:`evaluate_coverage` would
+    then delete exactly the surface facing the scanner and keep the far side --
+    the "measurable areas are dark, hidden areas are lit" failure.  Imported
+    CAD and hand-built boxes have both shipped with that winding, so the
+    orientation is verified here instead of trusted: for a closed mesh the
+    signed volume ``sum(v0 . (v1 x v2)) / 6`` is positive exactly when the
+    winding is outward, and a negative value flips every normal.
     """
     count = len(vertices)
     normals = np.zeros((count, 3), dtype=float)
@@ -207,6 +217,9 @@ def vertex_normals(vertices: np.ndarray, triangles: np.ndarray) -> np.ndarray:
     length[flat] = 1.0
     normals /= length[:, None]
     normals[flat] = (0.0, 0.0, 1.0)
+    volume = float(np.einsum("ij,ij->i", p0, np.cross(p1, p2)).sum()) / 6.0
+    if volume < 0.0:
+        normals = -normals
     return normals
 
 

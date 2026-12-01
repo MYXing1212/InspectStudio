@@ -192,7 +192,12 @@ def test_safe_render_does_not_rebuild_after_a_black_frame():
     ws = _render_workspace([black])
     first_renderer = ws.renderer
     rgb = ws._safe_render()
-    assert ws._blank_frame(rgb)
+    # With no complete frame to fall back to, the canvas gets the plain
+    # background -- never the all-zero buffer, which is what the operator
+    # reports as a black hole cut into the workcell.
+    assert rgb.shape == (studio_gui._SCENE_H, studio_gui._SCENE_W, 3)
+    assert np.all(rgb == np.asarray(studio_gui._SCENE_BG_RGB, dtype=np.uint8))
+    assert ws._frame_placeholder is True
     assert ws._renderer_rebuilds == 0
     assert ws.renderer is first_renderer, "a black frame must not replace the renderer"
     assert ws._last_good_scene is None
@@ -255,7 +260,7 @@ def test_studio_rotation_never_rebuilds_renderer():
         ws._set_scene_camera()  # real implementation: no instance override
         result = ws._safe_render()
         assert isinstance(result, np.ndarray)
-        assert result.shape == (2, 2, 3)
+        assert result.shape == (studio_gui._SCENE_H, studio_gui._SCENE_W, 3)
         assert ws._renderer_rebuilds == 0, f"rebuild on rotating frame {frame}"
         assert ws.renderer is first_renderer
 
@@ -311,11 +316,11 @@ def test_render_exception_falls_back_to_last_good_without_rebuilding():
     assert ws.renderer is first_renderer
     assert ws._renderer_rebuilds == 0
 
-    # Without one: all-black result at the canvas size, still no rebuild.
+    # Without one: the plain background at the canvas size, still no rebuild.
     ws._last_good_scene = None
     result = ws._safe_render()
     assert result.shape == (studio_gui._SCENE_H, studio_gui._SCENE_W, 3)
-    assert ws._blank_frame(result)
+    assert np.all(result == np.asarray(studio_gui._SCENE_BG_RGB, dtype=np.uint8))
     assert ws.renderer is first_renderer
     assert ws._renderer_rebuilds == 0
 

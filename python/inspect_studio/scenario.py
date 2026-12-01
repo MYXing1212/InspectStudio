@@ -512,7 +512,25 @@ def _box_mesh(
     center: Tuple[float, float, float],
     half_extents: Tuple[float, float, float],
 ) -> Tuple[core.Mesh, Dict[str, Any]]:
-    """Builds a closed axis-aligned box (12 triangles) plus its plain dict.
+    """Builds a closed axis-aligned box (12 triangles, 24 vertices) plus its dict.
+
+    Winding matters, and getting it backwards was a real defect, not a
+    cosmetic one:
+
+    * ``sim.scan_coverage`` culls back faces with ``n . (sensor - p) > 0``.  The
+      previous ordering produced *inward* normals, so the coverage overlay lit
+      the far side of the workpiece and left the side facing the scanner dark
+      -- "areas I can measure are not highlighted, areas I cannot are";
+    * Open3D derives shading normals from the same winding, so the stand-in box
+      was lit from the inside.
+
+    The box is built with **four vertices per face, not eight shared corners**,
+    because ``Mesh.normals`` is load bearing: the kernel interpolates it on
+    scene-surface raycasts (:func:`RayHitSurface`).  Eight shared corners force
+    every vertex normal to be a cube diagonal, which tilts the interpolated
+    normal by up to 45 degrees near a face edge and changes measurability
+    there.  Four per face gives exact ``+Z`` on the top face -- the surface the
+    reference targets sit on -- and exact lateral normals elsewhere.
 
     Args:
         mesh_id: Stable mesh identifier.
@@ -525,24 +543,33 @@ def _box_mesh(
     """
     cx, cy, cz = center
     hx, hy, hz = half_extents
+    #: ``(normal, four corners counter-clockwise seen from outside)``.  Corner
+    #: components are signed unit offsets on (x, y, z) in that order.
+    faces: Tuple[Tuple[Tuple[float, float, float], Tuple[Tuple[float, float, float], ...]], ...] = (
+        ((0.0, 0.0, 1.0), ((-1, -1, 1), (1, -1, 1), (1, 1, 1), (-1, 1, 1))),
+        ((0.0, 0.0, -1.0), ((-1, -1, -1), (-1, 1, -1), (1, 1, -1), (1, -1, -1))),
+        ((0.0, -1.0, 0.0), ((-1, -1, -1), (1, -1, -1), (1, -1, 1), (-1, -1, 1))),
+        ((0.0, 1.0, 0.0), ((-1, 1, -1), (-1, 1, 1), (1, 1, 1), (1, 1, -1))),
+        ((1.0, 0.0, 0.0), ((1, -1, -1), (1, 1, -1), (1, 1, 1), (1, -1, 1))),
+        ((-1.0, 0.0, 0.0), ((-1, -1, -1), (-1, -1, 1), (-1, 1, 1), (-1, 1, -1))),
+    )
     vertices: List[List[float]] = []
-    for z_sign in (-1.0, 1.0):
-        for x_sign, y_sign in ((-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)):
+    normals: List[List[float]] = []
+    triangles: List[List[int]] = []
+    for normal, corners in faces:
+        base = len(vertices)
+        for x_sign, y_sign, z_sign in corners:
             vertices.append(
                 [cx + x_sign * hx, cy + y_sign * hy, cz + z_sign * hz]
             )
-    triangles = [
-        [0, 1, 2], [0, 2, 3],        # bottom
-        [4, 6, 5], [4, 7, 6],        # top
-        [0, 4, 5], [0, 5, 1],        # -Y
-        [1, 5, 6], [1, 6, 2],        # +X
-        [2, 6, 7], [2, 7, 3],        # +Y
-        [3, 7, 4], [3, 4, 0],        # -X
-    ]
+            normals.append([float(normal[0]), float(normal[1]), float(normal[2])])
+        triangles.extend(
+            [[base, base + 1, base + 2], [base, base + 2, base + 3]]
+        )
     mesh = core.Mesh()
     mesh.id = mesh_id
     mesh.vertices = vertices
-    mesh.normals = [[0.0, 0.0, 1.0] for _ in vertices]
+    mesh.normals = normals
     mesh.triangles = triangles
     dataset = {
         "id": mesh_id,

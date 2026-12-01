@@ -521,7 +521,9 @@ def test_safe_render_black_frame_never_counts_a_rebuild():
     result = ws._safe_render()
     assert ws._renderer_rebuilds == 0
     assert ws.renderer is first_renderer
-    assert ws._blank_frame(result)
+    # A damaged read is never handed to the canvas: with no complete frame in
+    # hand the result is the plain background, not the empty buffer.
+    assert np.all(result == np.asarray(studio_gui._SCENE_BG_RGB, dtype=np.uint8))
 
 
 def test_bad_stl_import_is_reported_without_raising(tmp_path):
