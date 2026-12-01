@@ -426,3 +426,54 @@ T23 的守卫按 `mean < 1.5` 抓全黑帧。用户截图里黑的是**画布上
   观感是偶发顿感而非黑屏。若后续换上能暴露栅栏的渲染后端，应优先替换 `_grab_frame`。
 - 遗留 3：`_MAX_UNLIT_FRACTION` 的 1% 阈值按本场景材质标定。若将来把背景改成真正的黑
   （或加一层纯黑遮罩/暗角），判据会误报，须同步改成"按背景色差判定"。
+
+## T26 开源调研落地记录（2026-12-01）
+
+用户要求「搜索当前项目相关的 GitHub 开源项目，补齐功能缺失、借鉴效果好的地方」。
+检索与筛选见 `docs/research/weekly/2026-12-01-每周技术调研.md`；本轮只落地**不碰冻结内核、
+不引入新依赖、不破坏黄金 SHA256** 的三项能力。
+
+### 1. 手眼标定：从配置占位到可用变换
+
+`configs/robot.json:flange_to_sensor` 与 `configs/cell.json` 的 Tracker 外参此前全是
+`null` / `TODO_CONFIRM`，仿真值写在 `simulation_assumptions` 里——实机迁移时无法回填。
+新增 `sim/hand_eye.py`（NumPy + 标准库）：
+
+- eye-in-hand：以 `G_i X C_i` 恒定推导 `G_0⁻¹G_i X = X C_0 C_i⁻¹`。
+  **四元数线性式 `L(q_A)q_X = R(q_B)q_X` 的系数矩阵是反对称的、零空间有两维**，
+  取最小奇异向量得到的是错误旋转（实测偏 76°）。改用轴对齐 Wahba 解
+  `R_X a_B = a_A` + 平移最小二乘，再以 SE(3) Gauss-Newton 精修。
+- eye-to-hand：正交 Procrustes 直接解 `G_i = X C_i`。
+- 借鉴 MIT 的 `realsense-hand-eye-calibration` 的四项设计：多方法对比选优、
+  姿态多样性诊断（旋转范围 / 平移秩 / 条件数）、按靶标在基座系的一致性剔除外点、
+  用**物理不变量**而非代数 `‖AX−XB‖` 验证。
+- 拒绝退化输入：少于 3 对样本、非刚体矩阵、纯平移位姿（相对旋转为零时旋转不可观测）
+  一律报错，不给「看起来成功」的假解。
+- `calibrate` 子命令输出 `config_patch`，直接给出 `flange_to_sensor` 的 x/y/z/qx/qy/qz/qw。
+
+验收：合成数据无噪声位置/旋转误差 < 1e-6；0.2 mm 噪声下 < 2 mm / 1°；
+eye-to-hand 精确；异常样本可被识别并剔除。
+
+### 2. 有效测量覆盖率（调研 P1）
+
+内核 `SensorModel.is_measurable` 给出几何布尔/质量，但反光/深色面「扫得到却无深度」。
+新增 `sim/measurement_quality.py`：距离 / 入射角 / 归一化强度 → 四参数逻辑回归
+`P(usable depth)`，面积加权输出有效覆盖率；`quality` 子命令可拟合实测样本，
+无数据时用保守先验。只做后处理，不修改内核判定——几何覆盖率仍是规划的唯一权威。
+
+### 3. 候选视点生成与集合覆盖
+
+新增 `sim/viewpoint_sampling.py`：Fibonacci 半球准均匀采样 + `look_at` 位姿枚举 +
+贪心 set cover。借鉴 `ViewPathPlaning` 的两级结构与 `MicroSplat`/`active_mapping_3D`
+的 Fibonacci 候选思想；只实现确定性的贪心部分，随机优化器因不可复现被排除。
+与内核规划器解耦，可独立调用。
+
+### 4. 取舍与遗留
+
+- 三项都是**可插拔的纯函数层**，不改 C++、不改轨迹契约、不改 GUI 帧循环，
+  因此黄金 SHA256 与既有 818 条断言不受影响；新增 21 条测试，全量 **839 passed / 6 skipped**。
+- 未做：把这些能力接进 Ribbon 工作台的按钮/图层。GUI 改动历来是回归高发区
+  （DPG 回调、read-back 撕裂、URDF 双约定），本轮先以 CLI + 库函数交付；
+  若要在界面里显示候选视点或有效覆盖率热图，应另开一轮并走离屏快照验收。
+- 「有效测量覆盖率」尚无真机数据验证，默认模型是显式标注的保守先验，
+  不能当标定结果使用。

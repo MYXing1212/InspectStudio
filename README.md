@@ -18,6 +18,7 @@
 - **两套覆盖评估器**：面结构光与多线结构光各一套，FOV / 景深 / 工作距离 / 入射角判据同源。
 - **Tracker 可见性**：固定式双目内外参 + 球笼标志点，按 N_min 4–6 非共面判据求可见位姿，作为规划前置剪枝。
 - **成像正向模型**：辐射链、多频相位展开、真实表面求交、确定性噪声、Phong 半角叶瓣高光拒点；低 / 中 / 高三档，缺参即 fail-closed，不静默降级。
+- **有效测量覆盖率**（可选后处理）：几何可测不等于能取到深度。以距离 / 入射角 / 归一化强度三特征拟合四参数 dropout 模型（确定性逻辑回归），把几何覆盖率折算为「有效覆盖率」；无实测数据时可用保守先验。不修改内核判定，几何覆盖率仍是规划的唯一权威。
 
 ### 运动学与碰撞
 
@@ -30,6 +31,7 @@
 - **策略可注入**：规则策略（默认）与 RL 策略，identity baseline 与规则策略逐位等价。
 - **时间律**：速度 / 加速度规划为独立产物，支持梯形、退化三角形与七段 S 曲线，不侵入轨迹契约。
 - 轨迹契约固定 13 键，与 GUI 示教模型完全解耦。
+- **候选视点生成**：Fibonacci 半球准均匀采样 + `look_at` 位姿枚举，贪心集合覆盖把候选压到最少视点后再交给运动学与碰撞规划；纯确定性函数，不与内核规划器耦合。
 
 ### 3D 工作台
 
@@ -44,7 +46,8 @@
 
 ### 命令行与输出
 
-- 三个子命令：`run`（配置 → 场景 → 剪枝 → 覆盖 → 规划 → 碰撞 → 导出）、`validate`（只校验配置并打印溯源）、`schema`（打印 Agent 工具 schema）。`python -m inspect_studio` 与 `inspect-studio` 等价。
+- 五个子命令：`run`（配置 → 场景 → 剪枝 → 覆盖 → 规划 → 碰撞 → 导出）、`validate`（只校验配置并打印溯源）、`schema`（打印 Agent 工具 schema）、`calibrate`（手眼标定）、`quality`（有效测量覆盖率）。`python -m inspect_studio` 与 `inspect-studio` 等价。
+- **手眼标定**：eye-in-hand 解 `AX=XB`（轴对齐闭式解 + SE(3) Gauss-Newton 精修）、eye-to-hand 解 Procrustes；多方法对比自动选优、姿态多样性诊断、按靶标在基座系一致性剔除异常样本，输出可直接回填 `flange_to_sensor` / Tracker 外参。仅依赖 NumPy，不需要 OpenCV / ROS。
 - **stdout 只输出一份 JSON**（成功为报告、失败为结构化错误），人读日志与规划摘要走 stderr，可直接 `| jq`。
 - 产物：`report.json`、`trajectory.json`、`coverage.json`、`uncovered_points.json`、`timing.json`、`summary.md`、`scene.png`。除 `timing.json`（墙钟耗时，标注 `deterministic=false`）外，同一配置两次运行**逐字节相同**。
 - **CUDA 可选加速**：自研元素级判定 kernel（sm_89），CPU / CUDA 逐字节对拍，`--verify-cuda` 给出 `consistent`；默认 CPU-only 构建即完整正确。
@@ -124,6 +127,8 @@ python -m inspect_studio run --config configs/cell.json \
 | `--set ROOT.path=value` | 点路径覆盖，`ROOT` 取 `cell\|robot\|sensors\|fidelity` |
 | `--policy rule\|rl` | 规划策略 |
 | `--time-law off\|trapezoidal\|scurve` | 轨迹时间律 |
+| `calibrate --samples PATH [--convention ...] [--exclude ...] [--out PATH]` | 手眼标定，输出变换、诊断与配置回填片段 |
+| `quality --samples PATH [--no-fit] [--out PATH]` | 拟合 dropout 模型并报告有效覆盖率 |
 | `--studio` / `--urdf PATH` / `--part PATH` | 打开工作台 / 载入模型 / 载入工件 |
 | `--views ...` | 启动时打开的预览窗口 |
 | `--visualize` / `--headless` / `--screenshot PATH` | 交互窗口 / 不弹窗 / 离屏截图 |
@@ -189,6 +194,7 @@ InspectStudio/
 │                         #   studio_gui / studio_state / studio_layout / studio_log
 │                         #   robot_kinematics / urdf_visual / scene_builder / scene_props
 │                         #   camera_sim / sensor_views / scan_coverage / tool_gizmo / trajectory_model
+│                         #   hand_eye / measurement_quality / viewpoint_sampling
 ├── configs/              # robot.json / sensors.json / cell.json / fidelity.json / demo_arm.urdf
 ├── tests/                # pytest 全量回归
 ├── third_party/          # 离线构建所需绿灯头文件（Eigen / nlohmann-json）

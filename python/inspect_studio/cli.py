@@ -447,6 +447,49 @@ def build_parser() -> argparse.ArgumentParser:
     )
     _add_config_arguments(validate)
 
+    calibrate = subparsers.add_parser(
+        "calibrate",
+        help="solve hand-eye calibration from paired robot / target poses",
+        description="Solves AX=XB (eye-in-hand) or Procrustes (eye-to-hand) "
+        "and emits the transform together with verification diagnostics "
+        "and a config backfill patch.",
+    )
+    calibrate.add_argument(
+        "--samples", required=True, metavar="PATH",
+        help="JSON with {'convention': ..., 'samples': [{robot_pose, "
+        "target_pose_in_camera}, ...]}",
+    )
+    calibrate.add_argument(
+        "--convention", choices=["eye_in_hand", "eye_to_hand"], default=None,
+        help="overrides the convention stored in the sample file",
+    )
+    calibrate.add_argument(
+        "--exclude", type=int, nargs="*", default=(), metavar="IDX",
+        help="sample indices to drop before solving",
+    )
+    calibrate.add_argument(
+        "--no-outlier-filter", action="store_true",
+        help="keep all samples even when the verification residual flags outliers",
+    )
+    calibrate.add_argument("--out", default=None, metavar="PATH", help="write the JSON result to a file")
+
+    quality = subparsers.add_parser(
+        "quality",
+        help="estimate effective coverage from measured sensor return",
+        description="Fits a compact distance/incidence/intensity dropout model "
+        "and reports area-weighted effective coverage next to geometric coverage.",
+    )
+    quality.add_argument(
+        "--samples", required=True, metavar="PATH",
+        help="JSON with a samples array of {distance_mm, incidence_deg, "
+        "intensity, valid, area_mm2}",
+    )
+    quality.add_argument(
+        "--no-fit", action="store_true",
+        help="use the conservative built-in prior instead of fitting the samples",
+    )
+    quality.add_argument("--out", default=None, metavar="PATH", help="write the JSON result to a file")
+
     subparsers.add_parser(
         "schema",
         help="print the Agent tool contract (JSON Schema, contract only)",
@@ -1323,6 +1366,94 @@ def _sensor_for(scenario: Scenario) -> Any:
 
 
 # ---------------------------------------------------------------------------
+# Calibration and measurement-quality tools
+# ---------------------------------------------------------------------------
+def _read_json_document(path: str, label: str) -> Dict[str, Any]:
+    try:
+        document = json.loads(Path(path).read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError) as exc:
+        raise CliError(
+            "CONFIG_INVALID", f"cannot read {label} {path!r}: {exc}",
+            {"stage": label, "path": path},
+        ) from exc
+    if not isinstance(document, dict):
+        raise CliError("CONFIG_INVALID", f"{label} must contain a JSON object",
+                       {"stage": label, "path": path})
+    return document
+
+
+def _write_result(path: Optional[str], payload: Mapping[str, Any]) -> None:
+    if not path:
+        return
+    try:
+        Path(path).write_text(
+            json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+    except OSError as exc:
+        raise CliError("INTERNAL", f"cannot write {path!r}: {exc}",
+                       {"stage": "cli.write_result"}) from exc
+
+
+def _command_calibrate(args: argparse.Namespace) -> int:
+    from sim import hand_eye
+
+    document = _read_json_document(args.samples, "calibration samples")
+    convention = args.convention or document.get("convention", "eye_in_hand")
+    try:
+        samples = hand_eye.load_samples(args.samples)
+        result = hand_eye.solve_hand_eye(
+            samples,
+            convention=convention,
+            exclude=args.exclude,
+            auto_outliers=not args.no_outlier_filter,
+        )
+    except hand_eye.CalibrationError as exc:
+        raise CliError("CONFIG_INVALID", str(exc),
+                       {"stage": "calibrate", "path": args.samples}) from exc
+    payload = hand_eye.calibration_payload(result)
+    _write_result(args.out, payload)
+    _emit(payload)
+    return EXIT_OK
+
+
+def _command_quality(args: argparse.Namespace) -> int:
+    from sim import measurement_quality as quality_model
+
+    document = _read_json_document(args.samples, "measurement samples")
+    try:
+        samples = quality_model.samples_from_payload(document)
+        if args.no_fit:
+            model = quality_model.default_model()
+            fit_payload: Dict[str, Any] = {
+                "model": model.to_payload(), "source": "builtin_prior"
+            }
+        else:
+            fit = quality_model.fit_dropout_model(samples)
+            model = fit.model
+            fit_payload = {**fit.to_payload(), "source": "fitted"}
+        distances = [s.distance_mm for s in samples]
+        incidence = [s.incidence_deg for s in samples]
+        intensities = [s.intensity for s in samples]
+        areas = [s.area_mm2 for s in samples]
+        coverage = quality_model.effective_coverage(
+            model, distances, incidence, intensities, areas
+        )
+        total_area = max(sum(areas), 1e-12)
+        coverage["observed_valid_area_fraction"] = float(
+            sum(a for s, a in zip(samples, areas) if s.valid) / total_area
+        )
+        coverage["model_source"] = fit_payload["source"]
+    except (ValueError, TypeError) as exc:
+        raise CliError("CONFIG_INVALID", str(exc),
+                       {"stage": "quality", "path": args.samples}) from exc
+    payload = {"status": "ok", "fit": fit_payload, "coverage": coverage}
+    _write_result(args.out, payload)
+    _emit(payload)
+    return EXIT_OK
+
+
+# ---------------------------------------------------------------------------
 # Entry point
 # ---------------------------------------------------------------------------
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -1352,6 +1483,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return _command_validate(args)
         if args.command == "schema":
             return _command_schema(args)
+        if args.command == "calibrate":
+            return _command_calibrate(args)
+        if args.command == "quality":
+            return _command_quality(args)
         return _emit_error("INTERNAL", f"unknown subcommand {args.command!r}")
     except ConfigError as exc:
         _log(f"configuration error: {exc.message}")
