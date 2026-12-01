@@ -197,6 +197,8 @@ def _visibility_summary(outcome: PlanningOutcome) -> Dict[str, Any]:
         "reason_counts": dict(sorted(reason_counts.items())),
         "rejected_indices": rejected,
         "visible_indices": list(outcome.visible_indices),
+        "effective_thresholds": payload.get("effective_thresholds", {}),
+        "warnings": list(payload.get("warnings", [])),
         "dispatch": payload.get("dispatch", {}),
     }
 
@@ -216,6 +218,13 @@ def _collision_summary(trajectory: Any) -> Dict[str, Any]:
             index for index, segment in enumerate(segments)
             if segment.requires_rrt_fallback
         ],
+        "proof_status": str(getattr(trajectory, "collision_proof_status", "partial")),
+        "collision_sources": list(getattr(trajectory, "collision_sources", [])),
+        "checked_scope": list(getattr(trajectory, "collision_scope", [])),
+        "unmodeled_entities": list(
+            getattr(trajectory, "collision_unmodeled_entities", [])
+        ),
+        "strict_ccd": False,
     }
 
 

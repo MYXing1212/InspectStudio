@@ -204,6 +204,8 @@ Result TrackerVisibilityChecker::DispatchRays(const KernelParams& params) const 
 VisibilityResult TrackerVisibilityChecker::isPoseVisible(
     const Pose& sensorPose, const Scene& scene, const FidelityProfile& fp) const {
   VisibilityResult result;
+  const EffectiveThresholds thresholds = ResolveThresholds(fp);
+  result.effectiveThresholds = thresholds;
   const std::vector<CameraFrame> frames = BuildCameraFrames(scene);
   if (frames.empty()) {
     result.failReason = "vis_no_cameras";
@@ -228,7 +230,7 @@ VisibilityResult TrackerVisibilityChecker::isPoseVisible(
 
   const std::size_t cameraCount = frames.size();
   const std::size_t markerCount = worldMarkers.size();
-  const double margin = fp.occlusionEnabled ? fp.occlusionMarginMm : 0.0;
+  const double margin = thresholds.occlusionEnabled ? fp.occlusionMarginMm : 0.0;
 
   KernelParams rayParams;
   rayParams.points.reserve(cameraCount * markerCount);
@@ -249,12 +251,12 @@ VisibilityResult TrackerVisibilityChecker::isPoseVisible(
         continue;
       }
       // Positive scalar == ray reached the marker; negative == occluded.
-      const bool blocked = fp.occlusionEnabled && fp.occlusionRayCast &&
+      const bool blocked = thresholds.occlusionEnabled && thresholds.occlusionRayCast &&
                            SegmentBlocked(origin, marker, scene, margin);
       rayParams.primary.push_back(blocked ? -1.0 : distance);
       rayDirections.push_back(delta);
       double dropout = markerDropoutProbability_;
-      if (fp.opticalDegradation) {
+      if (thresholds.opticalDegradation) {
         dropout = detail::Clamp(dropout * (1.0 + 0.5 * fp.opticalIntensity),
                                 0.0, 0.95);
       }
@@ -302,7 +304,7 @@ VisibilityResult TrackerVisibilityChecker::isPoseVisible(
     }
   }
 
-  const double probabilityMin = fp.visibility.probabilisticVisibilityMin;
+  const double probabilityMin = thresholds.probabilisticVisibilityMin;
   bool anyStereoVisible = false;
   for (std::size_t m = 0; m < markerCount; ++m) {
     if (seenCount[m] < requiredCameras_) continue;
@@ -326,7 +328,7 @@ VisibilityResult TrackerVisibilityChecker::isPoseVisible(
     result.probability = total / static_cast<double>(result.count);
   }
 
-  const int nMin = nMinOverride_ >= 0 ? nMinOverride_ : fp.trackerNMin;
+  const int nMin = nMinOverride_ >= 0 ? nMinOverride_ : thresholds.trackerNMin;
   if (result.count < nMin) {
     if (result.count > 0) {
       // Enough geometry is visible but below the configured N_min count.
@@ -373,7 +375,7 @@ VisibilityResult TrackerVisibilityChecker::isPoseVisible(
   result.minEigenvalueMm = std::sqrt(smallest);
   const double noncoplanarity =
       noncoplanarityOverride_ >= 0.0 ? noncoplanarityOverride_
-                                     : fp.noncoplanarityThreshold;
+                                     : thresholds.noncoplanarityThreshold;
   result.nonCoplanar = result.minEigenvalueMm >= noncoplanarity;
   if (!result.nonCoplanar) {
     result.failReason = "vis_coplanar";
@@ -412,17 +414,16 @@ VisibilityResult TrackerVisibilityChecker::isPoseVisible(
   result.logDetFim = metrics.logDeterminant;
   result.gdop = metrics.gdop;
 
-  const VisibilityQuality& quality = fp.visibility;
-  if (quality.fimEnabled) {
-    if (metrics.rank < quality.minRank) {
+  if (thresholds.fimEnabled) {
+    if (metrics.rank < thresholds.minRank) {
       result.failReason = "vis_rank";
       return result;
     }
-    if (!(metrics.logDeterminant >= quality.logDetFimMin)) {
+    if (!(metrics.logDeterminant >= thresholds.logDetFimMin)) {
       result.failReason = "vis_fim";
       return result;
     }
-    if (!(metrics.gdop <= quality.gdopMax)) {
+    if (!(metrics.gdop <= thresholds.gdopMax)) {
       result.failReason = "vis_gdop";
       return result;
     }
@@ -440,6 +441,8 @@ VisibilityResult TrackerVisibilityChecker::isPoseVisible(
 VisibilityFilterReport TrackerVisibilityChecker::filterCandidatesDetailed(
     const PoseVec& poses, const Scene& scene, const FidelityProfile& fp) const {
   VisibilityFilterReport report;
+  report.effectiveThresholds = ResolveThresholds(fp);
+  report.warnings = report.effectiveThresholds.warnings;
   for (std::size_t i = 0; i < poses.size(); ++i) {
     const VisibilityResult verdict = isPoseVisible(poses[i], scene, fp);
     if (verdict.ok) {
@@ -482,7 +485,8 @@ FidelityProfile MakeFidelityFromConfig(const std::string& fidelityJsonText,
   const nlohmann::json* levels = detail::FindJsonPath(fidelity, "levels");
   INSPECT_CHECK(levels != nullptr && levels->is_object(),
                 ErrorCode::kConfigInvalid, "fidelity.json has no levels object");
-  FidelityProfile profile = FidelityProfile::FromConfig(*levels, level);
+  FidelityProfile profile =
+      ConfigLoader::ResolveFidelityProfile(fidelity, level);
 
   const nlohmann::json* qualityNode =
       detail::FindJsonPath(fidelity, "simulation_assumptions.visibility_quality");
@@ -492,17 +496,26 @@ FidelityProfile MakeFidelityFromConfig(const std::string& fidelityJsonText,
     if (enabled != nullptr && enabled->is_boolean()) {
       profile.visibility.fimEnabled = enabled->get<bool>();
     }
-    profile.visibility.logDetFimMin = detail::NumberWithFallback(
-        *qualityNode, nlohmann::json::object(), "log_det_fim_min", 0.0, sink,
-        "tracker");
-    profile.visibility.minRank = detail::IntWithFallback(
-        *qualityNode, nlohmann::json::object(), "min_rank", 3, sink, "tracker");
-    profile.visibility.gdopMax = detail::NumberWithFallback(
-        *qualityNode, nlohmann::json::object(), "gdop_max", 1e6, sink,
-        "tracker");
-    profile.visibility.probabilisticVisibilityMin = detail::NumberWithFallback(
-        *qualityNode, nlohmann::json::object(), "probabilistic_visibility_min",
-        0.0, sink, "tracker");
+    const nlohmann::json* logDet =
+        detail::FindJsonPath(*qualityNode, "log_det_fim_min");
+    if (detail::IsFiniteNumber(logDet)) {
+      profile.visibility.logDetFimMin = logDet->get<double>();
+    }
+    const nlohmann::json* minRank =
+        detail::FindJsonPath(*qualityNode, "min_rank");
+    if (minRank != nullptr && minRank->is_number_integer()) {
+      profile.visibility.minRank = minRank->get<int>();
+    }
+    const nlohmann::json* gdop =
+        detail::FindJsonPath(*qualityNode, "gdop_max");
+    if (detail::IsFiniteNumber(gdop)) {
+      profile.visibility.gdopMax = gdop->get<double>();
+    }
+    const nlohmann::json* probability = detail::FindJsonPath(
+        *qualityNode, "probabilistic_visibility_min");
+    if (detail::IsFiniteNumber(probability)) {
+      profile.visibility.probabilisticVisibilityMin = probability->get<double>();
+    }
   }
   const nlohmann::json* assumptions =
       detail::FindJsonPath(fidelity, "simulation_assumptions");

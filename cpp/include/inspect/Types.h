@@ -175,11 +175,13 @@ class RngFactory {
 /// visibility. T03 implements the estimators; T02 only freezes the data shape
 /// so downstream interfaces do not change later (research §2.2 ideas 3 & 4).
 struct VisibilityQuality {
-  bool fimEnabled = false;
-  double logDetFimMin = 0.0;
+  // Verification gates fail closed. These defaults match the documented
+  // simulation assumptions and are deliberately not permissive sentinels.
+  bool fimEnabled = true;
+  double logDetFimMin = 2.0;
   int minRank = 3;
-  double gdopMax = std::numeric_limits<double>::infinity();
-  double probabilisticVisibilityMin = 0.0;
+  double gdopMax = 100.0;
+  double probabilisticVisibilityMin = 0.5;
 
   nlohmann::json Serialize() const {
     nlohmann::json out;
@@ -319,7 +321,7 @@ struct FidelityProfile {
   bool occlusionEnabled = true;
   bool occlusionRayCast = true;
   double occlusionMarginMm = 0.0;
-  bool opticalDegradation = false;
+  bool opticalDegradation = true;
   std::string reflectanceModel = kTodoConfirm;
   double opticalIntensity = 0.0;
   double ambientLight = 0.0;
@@ -327,7 +329,7 @@ struct FidelityProfile {
   double calibrationError = 0.0;      // translation, mm
   double calibrationRotationSigma = 0.0;  // rad
   int trackerNMin = 4;
-  double noncoplanarityThreshold = 0.0;
+  double noncoplanarityThreshold = 1.0;
   double coverageTolerance = 1e-6;
 
   VisibilityQuality visibility;
@@ -363,6 +365,78 @@ struct FidelityProfile {
   }
 };
 
-}  // namespace inspect_studio
+/// Thresholds actually consumed by a visibility decision. Keeping this as a
+/// value object prevents the checker and its diagnostic report from resolving
+/// the same profile independently.
+struct EffectiveThresholds {
+  int trackerNMin = 4;
+  double noncoplanarityThreshold = 1.0;
+  bool fimEnabled = true;
+  double logDetFimMin = 2.0;
+  int minRank = 3;
+  double gdopMax = 100.0;
+  double probabilisticVisibilityMin = 0.5;
+  bool occlusionEnabled = true;
+  bool occlusionRayCast = true;
+  bool opticalDegradation = true;
+  StringVec warnings;
 
-#endif  // INSPECT_TYPES_H_
+  nlohmann::json Serialize() const {
+    return {{"tracker_n_min", trackerNMin},
+            {"noncoplanarity_threshold", noncoplanarityThreshold},
+            {"fim_enabled", fimEnabled},
+            {"log_det_fim_min", logDetFimMin},
+            {"min_rank", minRank},
+            {"gdop_max", gdopMax},
+            {"probabilistic_visibility_min", probabilisticVisibilityMin},
+            {"occlusion_enabled", occlusionEnabled},
+            {"occlusion_ray_cast", occlusionRayCast},
+            {"optical_degradation", opticalDegradation}};
+  }
+};
+
+/// Resolve the effective gate values once per decision path. Explicitly
+/// disabled gates remain disabled, but produce an auditable warning.
+inline EffectiveThresholds ResolveThresholds(const FidelityProfile& profile) {
+  EffectiveThresholds result;
+  result.trackerNMin = profile.trackerNMin;
+  result.noncoplanarityThreshold = profile.noncoplanarityThreshold;
+  result.fimEnabled = profile.visibility.fimEnabled;
+  result.logDetFimMin = profile.visibility.logDetFimMin;
+  result.minRank = profile.visibility.minRank;
+  result.gdopMax = profile.visibility.gdopMax;
+  result.probabilisticVisibilityMin =
+      profile.visibility.probabilisticVisibilityMin;
+  result.occlusionEnabled = profile.occlusionEnabled;
+  result.occlusionRayCast = profile.occlusionRayCast;
+  result.opticalDegradation = profile.opticalDegradation;
+  if (result.trackerNMin <= 0) {
+    result.warnings.push_back("quality_gate_disabled:tracker_n_min");
+  }
+  if (!(result.noncoplanarityThreshold > 0.0)) {
+    result.warnings.push_back(
+        "quality_gate_disabled:noncoplanarity_threshold");
+  }
+  if (!result.fimEnabled) {
+    result.warnings.push_back("quality_gate_disabled:fim");
+  }
+  if (!(result.logDetFimMin > 0.0)) {
+    result.warnings.push_back("quality_gate_disabled:log_det_fim_min");
+  }
+  if (!(result.gdopMax > 0.0) || !std::isfinite(result.gdopMax)) {
+    result.warnings.push_back("quality_gate_disabled:gdop_max");
+  }
+  if (!(result.probabilisticVisibilityMin > 0.0)) {
+    result.warnings.push_back(
+        "quality_gate_disabled:probabilistic_visibility_min");
+  }
+  if (!result.occlusionEnabled) {
+    result.warnings.push_back("quality_gate_disabled:occlusion");
+  } else if (!result.occlusionRayCast) {
+    result.warnings.push_back("quality_gate_disabled:occlusion_ray_cast");
+  }
+  if (!result.opticalDegradation) {
+    result.warnings.push_back("quality_gate_disabled:optical_degradation");
+  }
+  return result;
+}

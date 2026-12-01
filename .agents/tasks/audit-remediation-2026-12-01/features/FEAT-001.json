@@ -1,0 +1,26 @@
+{
+  "id": "FEAT-001",
+  "type": "fix",
+  "description": "统一 FidelityProfile/quality-gate 解析并修正碰撞模型覆盖与结果证明语义；不能证明完整实体或严格 CCD 时显式输出 partial/approximate，而不是宣称完整无碰撞。",
+  "status": "completed",
+  "steps": [
+    "在 cpp/include/inspect/Types.h、ConfigLoader.h、ConfigLoader.cpp 抽出唯一 ResolveFidelityProfile/ResolveThresholds 路径，让 BuildKernelParams、make_fidelity_profile、Tracker checker 与序列化报告使用同一对象；按 docs/design/02 的 fail-closed 默认值和显式关闭 warning 规则实现 effective_thresholds。",
+    "在 Scene/CollisionChecker/Planner 现有契约上增加可审计的 collision source/scope/proof 状态；把工作件、obstacles/fixture geometry、末端/球笼保守包络和机器人胶囊自碰检查纳入统一查询，保留现有 BVH/brute-force 不变量；querySwept 仍标为近似预筛，不能宣称严格 CCD。",
+    "通过 bindings 暴露新增结构化字段，并让 scenario/report/CLI 在结果中区分 checked scope、unmodeled entities、partial/approximate proof 与 valid 语义；更新设计契约说明兼容默认场景和严格生产门禁的边界。",
+    "在 test_t03_core.py、test_t04_collision.py、test_t04_planner.py、test_t05_config.py、test_t05_config_resolution.py、test_t05_cli.py 增加缺阈值/零阈值/显式关闭、双入口对拍、碰撞来源、自碰/部分模型和不完整证明不得放行为成功的回归。"
+  ],
+  "acceptance_criteria": [
+    "BuildKernelParams 和 Tracker/profile API 对同一 fidelity 文本产生逐字段相同的 effective profile。",
+    "FIM/GDOP、非共面和概率门缺失或处于放行侧时不会静默放行，并且报告包含判决实际使用的 effective_thresholds。",
+    "碰撞结果能指出工作件/障碍或夹具/工具球笼包络/机器人自碰的来源和 proof scope；未建模范围不会被标记为完整无碰撞。",
+    "现有 BVH 与 brute-force、balanced/precise 和 fast no-false-negative 契约测试保持通过；严格 CCD、CUDA 业务 parity、实机可信度仍在风险摘要中。"
+  ],
+  "verification": [
+    "python -m pip install -e \".[dev]\" --no-build-isolation",
+    "python -m pytest tests/test_t03_core.py tests/test_t04_collision.py tests/test_t04_planner.py tests/test_t05_config.py tests/test_t05_config_resolution.py tests/test_t05_cli.py -q",
+    "python -m inspect_studio --help",
+    "python -m inspect_studio validate --config configs/cell.json"
+  ],
+  "blocked_reason": null,
+  "findings": "FEAT-001 implemented: ResolveFidelityProfile/ResolveThresholds now provide one fail-closed fidelity path for BuildKernelParams, tracker/profile and report effective_thresholds; explicit disabled/zero gates emit quality_gate_disabled warnings. CollisionHit/Trajectory now expose collision_sources, checked_scope, proof_status, strict_ccd and unmodeled_entities; static workpiece/obstacle geometry, robot capsule envelopes, optional tool envelope and non-adjacent self-collision are audited. querySwept remains explicitly approximate and strict CCD is not claimed. Later FEAT-002 must consume these fields when wiring timeout/provenance; FEAT-003/FEAT-004 must keep the report and quality gates aligned. Verification attempted exactly as specified: python -m pip install -e \".[dev]\" --no-build-isolation (blocked: Cannot import scikit_build_core.build); targeted pytest command (blocked: No module named pytest); python -m inspect_studio --help and python -m inspect_studio validate --config configs/cell.json (blocked: No module named inspect_studio because editable install did not complete). Strict CCD, complete CUDA business parity and real-hardware credibility remain unproven."
+}

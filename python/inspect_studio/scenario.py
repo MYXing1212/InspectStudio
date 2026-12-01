@@ -1078,6 +1078,8 @@ def build_scenario(
     scene = core.Scene()
     scene.workpiece = workpiece
     scene.obstacles = obstacles
+    scene.workpiece_geometry_complete = bool(workpiece.triangles)
+    scene.obstacle_geometry_complete = all(bool(mesh.triangles) for mesh in obstacles)
     scene.ball_cage_markers = markers
     scene.active_fidelity = resolved_profile
     # The scene keeps every configured axis (including workpiece-side ones) as

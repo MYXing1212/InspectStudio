@@ -493,7 +493,25 @@ PYBIND11_MODULE(inspect_core, m) {
       .def("serialize_json",
            [](const VisibilityQuality& q) { return q.Serialize().dump(); });
 
-  py::class_<FidelityProfile>(m, "FidelityProfile")
+  py::class_<EffectiveThresholds>(m, "EffectiveThresholds")
+      .def(py::init<>())
+      .def_readwrite("tracker_n_min", &EffectiveThresholds::trackerNMin)
+      .def_readwrite("noncoplanarity_threshold",
+                     &EffectiveThresholds::noncoplanarityThreshold)
+      .def_readwrite("fim_enabled", &EffectiveThresholds::fimEnabled)
+      .def_readwrite("log_det_fim_min", &EffectiveThresholds::logDetFimMin)
+      .def_readwrite("min_rank", &EffectiveThresholds::minRank)
+      .def_readwrite("gdop_max", &EffectiveThresholds::gdopMax)
+      .def_readwrite("probabilistic_visibility_min",
+                     &EffectiveThresholds::probabilisticVisibilityMin)
+      .def_readwrite("occlusion_enabled", &EffectiveThresholds::occlusionEnabled)
+      .def_readwrite("occlusion_ray_cast", &EffectiveThresholds::occlusionRayCast)
+      .def_readwrite("optical_degradation", &EffectiveThresholds::opticalDegradation)
+      .def_readwrite("warnings", &EffectiveThresholds::warnings)
+      .def("serialize_json", [](const EffectiveThresholds& value) {
+        return value.Serialize().dump();
+      });
+
       .def(py::init<>())
       .def_readwrite("level", &FidelityProfile::level)
       .def_readwrite("noise_sigma", &FidelityProfile::noiseSigma)
@@ -607,6 +625,12 @@ PYBIND11_MODULE(inspect_core, m) {
       .def_readwrite("ball_cage_markers", &Scene::ballCageMarkers)
       .def_readwrite("tracker_extrinsic", &Scene::trackerExtrinsic)
       .def_readwrite("cameras", &Scene::cameras)
+      .def_readwrite("workpiece_geometry_complete",
+                     &Scene::workpieceGeometryComplete)
+      .def_readwrite("obstacle_geometry_complete",
+                     &Scene::obstacleGeometryComplete)
+      .def_readwrite("unmodeled_collision_entities",
+                     &Scene::unmodeledCollisionEntities)
       .def_readwrite("active_fidelity", &Scene::activeFidelity)
       .def("validate", &Scene::Validate);
 
@@ -742,6 +766,7 @@ PYBIND11_MODULE(inspect_core, m) {
       .def_readwrite("backend", &KernelConfig::backend)
       .def_readwrite("fidelity_level", &KernelConfig::fidelityLevel)
       .def_readwrite("fidelity", &KernelConfig::fidelity)
+      .def_readwrite("effective_thresholds", &KernelConfig::effectiveThresholds)
       .def_readwrite("sampling_density_per_mm2", &KernelConfig::samplingDensityPerMm2)
       .def_readwrite("brep_triangulation_tolerance_mm",
                      &KernelConfig::brepTriangulationToleranceMm)
@@ -1216,6 +1241,7 @@ PYBIND11_MODULE(inspect_core, m) {
       .def_readwrite("gdop", &VisibilityResult::gdop)
       .def_readwrite("min_eigenvalue_mm", &VisibilityResult::minEigenvalueMm)
       .def_readwrite("backend_name", &VisibilityResult::backendName)
+      .def_readwrite("effective_thresholds", &VisibilityResult::effectiveThresholds)
       .def("to_json",
            [](const VisibilityResult& value) { return value.ToJson().dump(); });
 
@@ -1226,6 +1252,10 @@ PYBIND11_MODULE(inspect_core, m) {
                      &VisibilityFilterReport::rejectedReasons)
       .def_readwrite("rejected_indices",
                      &VisibilityFilterReport::rejectedIndices)
+      .def_readwrite("reason_counts", &VisibilityFilterReport::reasonCounts)
+      .def_readwrite("effective_thresholds",
+                     &VisibilityFilterReport::effectiveThresholds)
+      .def_readwrite("warnings", &VisibilityFilterReport::warnings)
       .def_readwrite("dispatch_log_json",
                      &VisibilityFilterReport::dispatchLogJson)
       .def("to_json", [](const VisibilityFilterReport& value) {
@@ -1460,6 +1490,12 @@ PYBIND11_MODULE(inspect_core, m) {
       .def_readwrite("link_index", &CollisionHit::linkIndex)
       .def_readwrite("mesh_index", &CollisionHit::meshIndex)
       .def_readwrite("triangle_index", &CollisionHit::triangleIndex)
+      .def_readwrite("self_collision", &CollisionHit::selfCollision)
+      .def_readwrite("proof_status", &CollisionHit::proofStatus)
+      .def_readwrite("collision_sources", &CollisionHit::collisionSources)
+      .def_readwrite("checked_scope", &CollisionHit::checkedScope)
+      .def_readwrite("unmodeled_entities", &CollisionHit::unmodeledEntities)
+      .def_readwrite("strict_ccd", &CollisionHit::strictCcd)
       .def("to_json",
            [](const CollisionHit& hit) { return hit.ToJson().dump(); });
 
@@ -1598,6 +1634,11 @@ PYBIND11_MODULE(inspect_core, m) {
       .def_readwrite("ordering_method", &Trajectory::orderingMethod)
       .def_readwrite("ik_solve_count", &Trajectory::ikSolveCount)
       .def_readwrite("collision_query_count", &Trajectory::collisionQueryCount)
+      .def_readwrite("collision_proof_status", &Trajectory::collisionProofStatus)
+      .def_readwrite("collision_sources", &Trajectory::collisionSources)
+      .def_readwrite("collision_scope", &Trajectory::collisionScope)
+      .def_readwrite("collision_unmodeled_entities",
+                     &Trajectory::collisionUnmodeledEntities)
       // Serialised as a JSON string (same convention as every other
       // `to_json()` in this module) so the byte-reproducibility acceptance
       // item can compare strings directly.

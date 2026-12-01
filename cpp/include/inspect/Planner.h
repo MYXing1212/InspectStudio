@@ -634,6 +634,10 @@ class Planner {
   double sensorOffsetMm_ = 0.0;
   /// Mutable because the query path is const but must accumulate counters.
   mutable PlanTiming timing_;
+  mutable StringVec collisionSources_;
+  mutable StringVec collisionScope_;
+  mutable StringVec collisionUnmodeledEntities_;
+  mutable std::string collisionProofStatus_ = "partial";
 };
 
 }  // namespace inspect_studio

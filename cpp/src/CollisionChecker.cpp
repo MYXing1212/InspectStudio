@@ -565,9 +565,92 @@ CollisionChecker::CapsuleHit CollisionChecker::QueryCapsuleBruteForce(
   return result;
 }
 
-// ---------------------------------------------------------------------------
-// Query validation and public entry points
-// ---------------------------------------------------------------------------
+void CollisionChecker::AddSelfCollision(const CollisionQuery& query,
+                                         CollisionHit* hit) const {
+  for (std::size_t i = 0; i < query.capsules.size(); ++i) {
+    for (std::size_t j = i + 1; j < query.capsules.size(); ++j) {
+      const LinkCapsule& first = query.capsules[i];
+      const LinkCapsule& second = query.capsules[j];
+      if (std::abs(first.linkIndex - second.linkIndex) <= 1) continue;
+      const double distance = geom::SegmentSegmentDistance(
+          first.a, first.b, second.a, second.b) - first.radiusMm -
+          second.radiusMm;
+      if (distance <= query.safetyMarginMm &&
+          (distance < hit->minDistanceMm || !hit->selfCollision)) {
+        hit->collided = true;
+        hit->selfCollision = true;
+        hit->minDistanceMm = distance;
+        hit->linkIndex = first.linkIndex;
+        hit->meshIndex = -2;
+        hit->triangleIndex = second.linkIndex;
+      }
+    }
+  }
+}
+
+void CollisionChecker::FinalizeProof(CollisionHit* hit, bool swept,
+                                      const CollisionQuery* query) const {
+  hit->collisionSources.clear();
+  hit->checkedScope.clear();
+  hit->unmodeledEntities.clear();
+  if (scene_.workpieceGeometryComplete && !scene_.workpiece.IsEmpty()) {
+    hit->collisionSources.push_back("workpiece");
+    hit->checkedScope.push_back("workpiece_geometry");
+  } else {
+    hit->unmodeledEntities.push_back("workpiece_geometry");
+  }
+  if (!scene_.obstacles.empty() && scene_.obstacleGeometryComplete) {
+    hit->collisionSources.push_back("obstacles_or_fixtures");
+    hit->checkedScope.push_back("obstacles_or_fixtures_geometry");
+  } else if (!scene_.obstacles.empty()) {
+    hit->unmodeledEntities.push_back("obstacles_or_fixtures_geometry");
+  }
+  for (const std::string& entity : scene_.unmodeledCollisionEntities) {
+    hit->unmodeledEntities.push_back(entity);
+  }
+  if (query != nullptr && !query->capsules.empty()) {
+    hit->collisionSources.push_back("robot_capsules");
+    hit->checkedScope.push_back("robot_link_capsule_envelopes");
+  }
+  bool hasSelfCollisionPairs = false;
+  if (query != nullptr) {
+    for (std::size_t i = 0; i < query->capsules.size(); ++i) {
+      for (std::size_t j = i + 1; j < query->capsules.size(); ++j) {
+        if (std::abs(query->capsules[i].linkIndex -
+                    query->capsules[j].linkIndex) > 1) {
+          hasSelfCollisionPairs = true;
+        }
+      }
+    }
+  }
+  if (hasSelfCollisionPairs) {
+    hit->collisionSources.push_back("robot_self_collision");
+    hit->checkedScope.push_back("non_adjacent_capsule_pairs");
+  }
+  bool hasToolEnvelope = false;
+  if (query != nullptr) {
+    for (const LinkCapsule& capsule : query->capsules) {
+      if (capsule.linkIndex == scene_.robot.dof) {
+        hasToolEnvelope = true;
+        break;
+      }
+    }
+  }
+  if (hasToolEnvelope) {
+    hit->collisionSources.push_back("tool_ball_cage_envelope");
+    hit->checkedScope.push_back("tool_ball_cage_conservative_envelope");
+  }
+  hit->strictCcd = false;
+  if (swept) {
+    hit->proofStatus = "approximate";
+    hit->unmodeledEntities.push_back("strict_swept_ccd");
+  } else if (hit->unmodeledEntities.empty()) {
+    hit->proofStatus = "complete";
+  } else {
+    hit->proofStatus = "partial";
+  }
+}
+
 
 void CollisionChecker::ValidateQuery(const CollisionQuery& query) const {
   if (!IsValidCollisionMode(query.mode)) {
@@ -621,6 +704,8 @@ CollisionHit CollisionChecker::query(const CollisionQuery& query) const {
     }
   }
   if (hit.minDistanceMm <= query.safetyMarginMm) hit.collided = true;
+  AddSelfCollision(query, &hit);
+  FinalizeProof(&hit, false, &query);
   return hit;
 }
 
@@ -646,6 +731,8 @@ CollisionHit CollisionChecker::queryBruteForce(const CollisionQuery& query) cons
     }
   }
   if (hit.minDistanceMm <= query.safetyMarginMm) hit.collided = true;
+  AddSelfCollision(query, &hit);
+  FinalizeProof(&hit, false, &query);
   return hit;
 }
 
@@ -721,6 +808,8 @@ CollisionHit CollisionChecker::querySwept(const CollisionQuery& prev,
     }
   }
   if (hit.minDistanceMm <= margin) hit.collided = true;
+  AddSelfCollision(curr, &hit);
+  FinalizeProof(&hit, true, &curr);
   return hit;
 }
 

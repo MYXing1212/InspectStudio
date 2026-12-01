@@ -126,8 +126,12 @@ struct Trajectory {
   std::string orderingMethod;      // "held_karp" | "nearest_neighbor+2opt"
   int ikSolveCount = 0;
   int collisionQueryCount = 0;
-
-  nlohmann::json ToJson() const {
+  /// Aggregate collision proof for all checks used by this trajectory. A
+  /// sampled capsule result is not a strict swept-CCD proof.
+  std::string collisionProofStatus = "partial";
+  StringVec collisionSources;
+  StringVec collisionScope;
+  StringVec collisionUnmodeledEntities;
     nlohmann::json waypointJson = nlohmann::json::array();
     for (const Waypoint& waypoint : waypoints) {
       waypointJson.push_back(waypoint.ToJson());
@@ -148,7 +152,11 @@ struct Trajectory {
             {"planner_name", plannerName},
             {"ordering_method", orderingMethod},
             {"ik_solve_count", ikSolveCount},
-            {"collision_query_count", collisionQueryCount}};
+            {"collision_query_count", collisionQueryCount},
+            {"collision_proof_status", collisionProofStatus},
+            {"collision_sources", collisionSources},
+            {"collision_scope", collisionScope},
+            {"collision_unmodeled_entities", collisionUnmodeledEntities}};
   }
 };
 

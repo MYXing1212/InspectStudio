@@ -147,6 +147,12 @@ struct Scene {
   Isometry3d trackerExtrinsic = Isometry3d::Identity();
   TrackerCameraVec cameras;
 
+  /// Collision-model provenance. Geometry containers remain the source of
+  /// truth; these flags make incomplete scene assembly explicit to reports.
+  bool workpieceGeometryComplete = true;
+  bool obstacleGeometryComplete = true;
+  StringVec unmodeledCollisionEntities;
+
   /// Populated by FidelityProfile::ApplyTo; never mutates geometry.
   FidelityProfile activeFidelity;
   VisibilityQuality visibilityQuality;

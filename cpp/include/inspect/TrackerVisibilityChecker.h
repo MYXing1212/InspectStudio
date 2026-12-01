@@ -39,6 +39,7 @@ struct VisibilityResult {
   double gdop = 0.0;             // sqrt(trace(FIM^-1))
   double minEigenvalueMm = 0.0;  // sqrt of smallest covariance eigenvalue
   std::string backendName = "none";
+  EffectiveThresholds effectiveThresholds;
 
   nlohmann::json ToJson() const {
     nlohmann::json ids = nlohmann::json::array();
@@ -53,7 +54,9 @@ struct VisibilityResult {
             {"log_det_fim", logDetFim},
             {"gdop", gdop},
             {"min_eigenvalue_mm", minEigenvalueMm},
-            {"backend", backendName}};
+            {"backend", backendName},
+            {"effective_thresholds", effectiveThresholds.Serialize()},
+            {"warnings", effectiveThresholds.warnings}};
   }
 };
 
@@ -64,6 +67,8 @@ struct VisibilityFilterReport {
   StringVec rejectedReasons;  // one per input pose; "" when accepted
   IntVec rejectedIndices;
   nlohmann::json reasonCounts = nlohmann::json::object();
+  EffectiveThresholds effectiveThresholds;
+  StringVec warnings;
   std::string dispatchLogJson = "{}";
 
   nlohmann::json ToJson() const {
@@ -72,6 +77,8 @@ struct VisibilityFilterReport {
     return {{"visible_count", visible.size()},
             {"rejected_reasons", reasons},
             {"reason_counts", reasonCounts},
+            {"effective_thresholds", effectiveThresholds.Serialize()},
+            {"warnings", warnings},
             {"dispatch", nlohmann::json::parse(dispatchLogJson)}};
   }
 };

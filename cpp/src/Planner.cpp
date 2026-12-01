@@ -102,6 +102,14 @@ std::string FormatCollisionProbe(double t, const CollisionHit& hit) {
   return out.str();
 }
 
+void AppendUnique(StringVec* values, const StringVec& additions) {
+  for (const std::string& value : additions) {
+    if (std::find(values->begin(), values->end(), value) == values->end()) {
+      values->push_back(value);
+    }
+  }
+}
+
 /// One station IK attempt, accepted purely on kinematics: converged, inside the
 /// joint limits, and actually at the requested pose. The last check matters
 /// because a damped least-squares solve can converge to a *different* pose -- the
@@ -1094,6 +1102,15 @@ CollisionHit Planner::QueryConfiguration(const VecXd& q,
   } else {
     timing_.validatePassQueries += 1;
   }
+  if (hit.proofStatus == "approximate") {
+    collisionProofStatus_ = "approximate";
+  } else if (hit.proofStatus == "partial" &&
+             collisionProofStatus_ == "complete") {
+    collisionProofStatus_ = "partial";
+  }
+  AppendUnique(&collisionSources_, hit.collisionSources);
+  AppendUnique(&collisionScope_, hit.checkedScope);
+  AppendUnique(&collisionUnmodeledEntities_, hit.unmodeledEntities);
   return hit;
 }
 
@@ -2045,6 +2062,10 @@ Trajectory Planner::plan(const std::vector<DetectionTarget>& targets,
                          PlannerPolicy& policy) {
   // Reset attribution counters for this run only (design 03 §3 item 8).
   timing_ = PlanTiming{};
+  collisionSources_.clear();
+  collisionScope_.clear();
+  collisionUnmodeledEntities_.clear();
+  collisionProofStatus_ = "complete";
   // A policy may hold sampling state (RlPolicy's epsilon-greedy RNG). Without
   // this hook that state carried over between plan() calls, so the same input
   // and the same policy produced a different station set the second time --
@@ -3049,7 +3070,9 @@ Trajectory Planner::plan(const std::vector<DetectionTarget>& targets,
 
   trajectory.valid = allSegmentsFree && coverageOk && coverageProven &&
                      !stationDropped && stationConfigurationFree &&
-                     trajectory.measurementStationCount > 0;
+                     trajectory.measurementStationCount > 0 &&
+                     settings_.requireCollisionFree &&
+                     collisionUnmodeledEntities_.empty();
 
   // --- E6/E8: `valid=true` must never be vacuous --------------------------
   // `valid` means "this trajectory is collision free". There are two states in
@@ -3064,22 +3087,36 @@ Trajectory Planner::plan(const std::vector<DetectionTarget>& targets,
   // lines a consumer reading `valid` alone cannot tell a verified trajectory from
   // an unchecked one -- a fail-open default, which is the same defect class as
   // §2.0's "verification thresholds must not collapse into tautologies".
-  if (trajectory.valid && !settings_.requireCollisionFree) {
+  if (!settings_.requireCollisionFree) {
     trajectory.warnings.push_back(
         "collision_check_disabled: valid=true was computed with collision "
         "checking off (require_collision_free=false); the trajectory is not "
         "certified collision free");
   }
-  if (trajectory.valid && collisionTriangleCount() == 0) {
+  if (collisionTriangleCount() == 0) {
     trajectory.warnings.push_back(
         "no_collision_geometry: the scene contains 0 collision triangles, so "
         "collision_free=true is vacuous (valid is not a collision certificate)");
+  }
+  if (!collisionUnmodeledEntities_.empty()) {
+    trajectory.warnings.push_back(
+        "collision_proof_partial: unmodeled collision entities prevent a "
+        "complete no-collision proof");
   }
 
   trajectory.ikSolveCount = ikSolveCount;
   // Every collision query issued during plan() flows through QueryConfiguration,
   // which increments timing_.collisionQueryCalls exactly once per query.
   trajectory.collisionQueryCount = timing_.collisionQueryCalls;
+  trajectory.collisionProofStatus = collisionProofStatus_;
+  trajectory.collisionSources = collisionSources_;
+  trajectory.collisionScope = collisionScope_;
+  trajectory.collisionUnmodeledEntities = collisionUnmodeledEntities_;
+  if (!settings_.requireCollisionFree) {
+    trajectory.collisionProofStatus = "partial";
+    trajectory.collisionUnmodeledEntities.push_back(
+        "collision_check_disabled_by_settings");
+  }
   return trajectory;
 }
 

@@ -146,7 +146,7 @@ FidelityProfile FidelityProfile::FromConfig(const nlohmann::json& levels,
   profile.occlusionMarginMm = NumberOr(tier, "occlusion.margin_mm", 0.0);
   profile.opticalDegradation =
       tier.value("optical_degradation", nlohmann::json::object())
-          .value("enabled", false);
+          .value("enabled", true);
   profile.reflectanceModel =
       StringOr(tier, "optical_degradation.reflectance_model", kTodoConfirm);
   profile.opticalIntensity =
@@ -164,6 +164,59 @@ FidelityProfile FidelityProfile::FromConfig(const nlohmann::json& levels,
   profile.noncoplanarityThreshold =
       NumberOr(tier, "noncoplanarity_threshold", 0.0);
   profile.coverageTolerance = NumberOr(tier, "coverage_tolerance", 1e-6);
+  return profile;
+}
+
+FidelityProfile ConfigLoader::ResolveFidelityProfile(
+    const nlohmann::json& fidelity, const std::string& level) {
+  const nlohmann::json* levels = FindPath(fidelity, "levels");
+  if (levels == nullptr || !levels->is_object()) {
+    throw InspectError(ErrorCode::kConfigInvalid,
+                       "fidelity.json has no levels object",
+                       nlohmann::json{{"field", "levels"}});
+  }
+  FidelityProfile profile = FidelityProfile::FromConfig(*levels, level);
+  const nlohmann::json* tier = FindPath(*levels, level);
+  const nlohmann::json* assumptions =
+      FindPath(fidelity, "simulation_assumptions");
+  const nlohmann::json sim = assumptions != nullptr ? *assumptions
+                                                    : nlohmann::json::object();
+  const nlohmann::json* quality =
+      FindPath(sim, "visibility_quality");
+  if (quality != nullptr && quality->is_object()) {
+    const nlohmann::json* enabled = FindPath(*quality, "fim_enabled");
+    if (enabled != nullptr && enabled->is_boolean()) {
+      profile.visibility.fimEnabled = enabled->get<bool>();
+    }
+    profile.visibility.logDetFimMin = NumberOr(
+        *quality, "log_det_fim_min", profile.visibility.logDetFimMin);
+    profile.visibility.minRank =
+        IntOr(*quality, "min_rank", profile.visibility.minRank);
+    profile.visibility.gdopMax =
+        NumberOr(*quality, "gdop_max", profile.visibility.gdopMax);
+    profile.visibility.probabilisticVisibilityMin = NumberOr(
+        *quality, "probabilistic_visibility_min",
+        profile.visibility.probabilisticVisibilityMin);
+  }
+  const auto tierNumberOrAssumption = [&](const std::string& tierPath,
+                                           const std::string& assumptionPath,
+                                           double fallback) {
+    const double tierValue = NumberOr(
+        tier != nullptr ? *tier : nlohmann::json::object(), tierPath,
+        std::numeric_limits<double>::quiet_NaN());
+    if (std::isfinite(tierValue)) return tierValue;
+    return NumberOr(sim, assumptionPath, fallback);
+  };
+  const int tierNMin = IntOr(
+      tier != nullptr ? *tier : nlohmann::json::object(), "tracker_n_min", -1);
+  profile.trackerNMin = tierNMin >= 0
+                            ? tierNMin
+                            : IntOr(sim, "tracker_n_min", profile.trackerNMin);
+  profile.noncoplanarityThreshold = tierNumberOrAssumption(
+      "noncoplanarity_threshold", "noncoplanarity_threshold_mm",
+      profile.noncoplanarityThreshold);
+  profile.coverageTolerance = tierNumberOrAssumption(
+      "coverage_tolerance", "coverage_tolerance", profile.coverageTolerance);
   return profile;
 }
 
@@ -552,11 +605,8 @@ KernelConfig ConfigLoader::BuildKernelParams(const LoadedConfigs& configs,
   params.seed = static_cast<std::uint64_t>(
       IntOr(configs.cell, "seed", static_cast<int>(kDefaultSeed)));
   params.fidelityLevel = StringOr(configs.fidelity, "default_level", "mid");
-
-  const nlohmann::json* levels = FindPath(configs.fidelity, "levels");
-  params.fidelity = (levels != nullptr && levels->is_object())
-                        ? FidelityProfile::FromConfig(*levels, params.fidelityLevel)
-                        : FidelityProfile();
+  params.fidelity = ResolveFidelityProfile(configs.fidelity, params.fidelityLevel);
+  params.effectiveThresholds = ResolveThresholds(params.fidelity);
 
   params.backend = "cpu";
   params.samplingDensityPerMm2 =
@@ -573,16 +623,10 @@ KernelConfig ConfigLoader::BuildKernelParams(const LoadedConfigs& configs,
              NumberOr(*dimensions, "height_mm", 200.0));
   }
 
-  params.trackerNMin = IntOr(configs.fidelity,
-                             "levels." + params.fidelityLevel + ".tracker_n_min",
-                             IntOr(configs.cell, "ball_cage.n_min", 4));
-  params.noncoplanarityThreshold = NumberOr(
-      configs.fidelity,
-      "levels." + params.fidelityLevel + ".noncoplanarity_threshold",
-      NumberOr(configs.cell, "tracker.noncoplanarity_threshold", 0.0));
-  params.coverageTolerance = NumberOr(
-      configs.fidelity, "levels." + params.fidelityLevel + ".coverage_tolerance",
-      1e-6);
+  params.trackerNMin = params.fidelity.trackerNMin;
+  params.noncoplanarityThreshold =
+      params.fidelity.noncoplanarityThreshold;
+  params.coverageTolerance = params.fidelity.coverageTolerance;
   return params;
 }
 

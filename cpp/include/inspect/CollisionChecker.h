@@ -136,8 +136,14 @@ struct CollisionHit {
   /// in every tier.
   double minDistanceMm = std::numeric_limits<double>::infinity();
   int linkIndex = -1;
-  int meshIndex = -1;      ///< -1 = workpiece, >= 0 = obstacles[meshIndex]
+  int meshIndex = -1;      ///< -1 = workpiece, >= 0 = obstacles[meshIndex], -2 = robot self-collision
   int triangleIndex = -1;  ///< triangle index inside that mesh
+  bool selfCollision = false;
+  std::string proofStatus = "partial";  ///< complete | partial | approximate
+  StringVec collisionSources;
+  StringVec checkedScope;
+  StringVec unmodeledEntities;
+  bool strictCcd = false;
 
   nlohmann::json ToJson() const {
     nlohmann::json out;
@@ -152,6 +158,12 @@ struct CollisionHit {
     out["link_index"] = linkIndex;
     out["mesh_index"] = meshIndex;
     out["triangle_index"] = triangleIndex;
+    out["self_collision"] = selfCollision;
+    out["proof_status"] = proofStatus;
+    out["collision_sources"] = collisionSources;
+    out["checked_scope"] = checkedScope;
+    out["unmodeled_entities"] = unmodeledEntities;
+    out["strict_ccd"] = strictCcd;
     return out;
   }
 };
@@ -299,6 +311,9 @@ class CollisionChecker {
   CapsuleHit QueryCapsuleBruteForce(const LinkCapsule& capsule,
                                     double marginMm, CollisionMode mode) const;
   void ValidateQuery(const CollisionQuery& query) const;
+  void AddSelfCollision(const CollisionQuery& query, CollisionHit* hit) const;
+  void FinalizeProof(CollisionHit* hit, bool swept,
+                      const CollisionQuery* query = nullptr) const;
 
   const Scene& scene_;
   DoubleVec linkRadii_;

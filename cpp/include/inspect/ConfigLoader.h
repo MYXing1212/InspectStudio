@@ -29,6 +29,7 @@ struct KernelConfig {
   std::string backend = "cpu";
   std::string fidelityLevel = "mid";
   FidelityProfile fidelity;
+  EffectiveThresholds effectiveThresholds;
 
   double samplingDensityPerMm2 = 0.0;
   double brepTriangulationToleranceMm = 0.02;
@@ -65,6 +66,9 @@ class ConfigLoader {
   static void ValidateRuntimeReady(const LoadedConfigs& configs);
 
   // --- Derivation ----------------------------------------------------------
+  /// The single fidelity/profile resolver used by all kernel entry points.
+  static FidelityProfile ResolveFidelityProfile(
+      const nlohmann::json& fidelity, const std::string& level);
   static KernelConfig BuildKernelParams(const LoadedConfigs& configs,
                                         bool requireRuntimeReady = false);
 
