@@ -15,8 +15,14 @@
 
 namespace inspect_studio {
 
-/// Compile-time registration flag, true only in a CUDA build with our kernel.
+/// Compile-time registration flag for the legacy primitive elementwise kernel.
+/// This is intentionally separate from semantic scanner stage availability.
 bool CudaKernelsCompiledIn() noexcept;
+
+/// True only when StageKind-specific semantic CUDA kernels are compiled in.
+/// The current CUDA bridge contains primitives only, so this remains false
+/// until a real semantic implementation and parity evidence are delivered.
+bool CudaSemanticKernelsCompiledIn() noexcept;
 
 /// Runs the three-enum elementwise kernel. Never falls back to CPU: any CUDA
 /// API failure throws InspectError(kBackendMismatch) with structured details.

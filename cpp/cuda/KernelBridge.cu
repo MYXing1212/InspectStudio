@@ -74,6 +74,11 @@ struct DeviceBuffers {
 
 bool CudaKernelsCompiledIn() noexcept { return true; }
 
+// The bridge currently implements only the legacy primitive elementwise API.
+// Do not advertise those kernels as semantic scanner stages: RunStage must
+// fail closed until StageKind-specific CUDA kernels and parity evidence exist.
+bool CudaSemanticKernelsCompiledIn() noexcept { return false; }
+
 void RunInspectElementwise(ComputeKernel kernel, const DoubleVec& primary,
                            double threshold,
                            std::vector<std::uint8_t>* flags,

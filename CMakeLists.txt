@@ -53,7 +53,27 @@ pybind11_add_module(inspect_core
         cpp/src/Planner.cpp
         cpp/src/RlPolicy.cpp
         cpp/src/TimeParameterization.cpp
-        cpp/src/WorkpieceAxisTransform.cpp)
+        cpp/src/WorkpieceAxisTransform.cpp
+        # GPU-first scanner design: capability contract, effective FOV and the
+        # FIPS 180-4 digest used by every kernel content hash.
+        cpp/src/Sha256.cpp
+        cpp/src/ScannerCapability.cpp
+        cpp/src/EffectiveFov.cpp
+        cpp/bindings/scanner_bindings.cpp
+        # Measurability chain + heat-map model (design §6).
+        cpp/src/Measurability.cpp
+        cpp/src/HeatmapDataset.cpp
+        cpp/bindings/measurability_bindings.cpp
+        # Plan fingerprint + fail-closed export gate (design §7.2, §10.4).
+        cpp/src/ExportGate.cpp
+        cpp/bindings/plan_bindings.cpp
+        # Layered stage kernels: SoA batches, chunking, CPU reference + parity
+        # (design §9.2-§9.5).
+        cpp/src/StageKernels.cpp
+        cpp/bindings/stage_bindings.cpp
+        # Deterministic simulation timeline + simulation gate (design §8).
+        cpp/src/Simulation.cpp
+        cpp/bindings/simulation_bindings.cpp)
 
 target_include_directories(inspect_core PRIVATE
         "${INSPECT_INCLUDE_DIR}"
@@ -97,15 +117,23 @@ if(USE_CUDA)
         # Dynamic cudart only: static would bundle proprietary binaries into
         # the wheel, which the licence ledger forbids.
         target_link_libraries(inspect_core PRIVATE CUDA::cudart)
-        target_compile_definitions(inspect_core PRIVATE INSPECT_USE_CUDA=1)
-        message(STATUS "[inspect_core] CUDA compiler found: ${CMAKE_CUDA_COMPILER}; sm_89 kernel compiled in.")
+        target_compile_definitions(inspect_core PRIVATE
+                INSPECT_USE_CUDA=1
+                # The current .cu bridge exposes primitive elementwise kernels
+                # only; semantic StageKind kernels remain fail-closed.
+                INSPECT_SEMANTIC_CUDA=0)
+        message(STATUS "[inspect_core] CUDA compiler found: ${CMAKE_CUDA_COMPILER}; primitive kernels compiled, semantic stage kernels unavailable.")
     else()
-        target_compile_definitions(inspect_core PRIVATE INSPECT_USE_CUDA=0)
-        message(WARNING "[inspect_core] USE_CUDA=ON but no CUDA compiler was found; falling back to the CPU-only branch.")
+        target_compile_definitions(inspect_core PRIVATE
+                INSPECT_USE_CUDA=0
+                INSPECT_SEMANTIC_CUDA=0)
+        message(WARNING "[inspect_core] USE_CUDA=ON but no CUDA compiler was found; semantic and primitive CUDA paths are unavailable.")
     endif()
 else()
-    target_compile_definitions(inspect_core PRIVATE INSPECT_USE_CUDA=0)
-    message(STATUS "[inspect_core] CPU-only branch (USE_CUDA=OFF).")
+    target_compile_definitions(inspect_core PRIVATE
+            INSPECT_USE_CUDA=0
+            INSPECT_SEMANTIC_CUDA=0)
+    message(STATUS "[inspect_core] CPU-only branch (USE_CUDA=OFF); semantic stage kernels unavailable.")
 endif()
 
 # --- Install -----------------------------------------------------------------

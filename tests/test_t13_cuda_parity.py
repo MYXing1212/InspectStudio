@@ -1,6 +1,11 @@
 # Copyright (c) 2026 InspectStudio Team. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""T13 B: self-built CUDA kernel parity and wheel licence gate."""
+"""T13 B: primitive CUDA parity and wheel licence gate.
+
+The CUDA checks in this module cover only the legacy elementwise primitive API.
+They are deliberately separate from semantic StageKind parity and business
+parity; primitive success must not open production GPU export.
+"""
 
 from __future__ import annotations
 
