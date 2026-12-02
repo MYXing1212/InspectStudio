@@ -403,6 +403,7 @@ def coverage_section(outcome: PlanningOutcome) -> Dict[str, Any]:
     Returns:
         A JSON-serialisable dict: verbatim kernel coverage plus four keys.
     """
+    payload = json.loads(outcome.coverage.to_json())
     native = getattr(outcome, "native_measurability", None)
     if native is None:
         payload.update({
