@@ -149,7 +149,18 @@ def plan_summary_from_payload(
     coverage = _mapping(payload.get("coverage_payload"))
     trajectory = _mapping(payload.get("trajectory_payload"))
     timing = _mapping(payload.get("motion_timing"))
+    fingerprint = _mapping(payload.get("input_fingerprint"))
+    heatmap = _mapping(payload.get("heatmap")) or _mapping(coverage.get("heatmap"))
+    classification = _mapping(coverage.get("classification"))
+    class_counts = _mapping(classification.get("class_counts"))
     covered = coverage.get("per_point_covered")
+    if isinstance(heatmap.get("classification"), Sequence):
+        classes = [str(item) for item in heatmap.get("classification", ())]
+        best_count = sum(item == "best_measurable" for item in classes)
+        degraded_count = sum(item == "measurable_degraded" for item in classes)
+    else:
+        best_count = int(class_counts.get("best_measurable", 0) or 0)
+        degraded_count = int(class_counts.get("measurable_degraded", 0) or 0)
     uncovered = (
         sum(1 for item in covered if not item) if isinstance(covered, Sequence) else 0
     )
@@ -158,11 +169,14 @@ def plan_summary_from_payload(
         len(waypoints) if isinstance(waypoints, Sequence) else 0
     )
     return PlanSummary(
-        plan_version=str(plan_version),
+        plan_version=str(_mapping(payload.get("export_gate")).get("plan_version") or plan_version),
         generation_id=int(generation_id),
-        global_coverage=_number(coverage.get("global_coverage")),
-        best_count=0,
-        degraded_count=0,
+        fingerprint_digest=str(fingerprint.get("digest") or ""),
+        global_coverage=_number(
+            heatmap.get("global_coverage", coverage.get("global_coverage"))
+        ),
+        best_count=best_count,
+        degraded_count=degraded_count,
         unmeasurable_count=uncovered,
         path_length_mm=_number(trajectory.get("total_travel_mm")),
         estimated_time_s=_number(timing.get("total_duration_s")),
@@ -346,12 +360,27 @@ class StudioViewModel:
             # Nothing was planned (empty payload): staying in NO_PLAN is the
             # truth; publishing a zero-station "ready" plan would not be.
             return
-        self._controller.set_active_fingerprint(None)
-        generation = self._controller.request_replan(None)
-        self._controller.commit(generation, snapshot_digest=None, summary=summary)
-        self._classification_available = bool(
-            _mapping(payload.get("coverage_payload")).get("classification_available", False)
+        fingerprint = _mapping(payload.get("input_fingerprint"))
+        fingerprint_digest = str(fingerprint.get("digest") or "") or None
+        self._controller.set_active_fingerprint(fingerprint_digest)
+        generation = self._controller.request_replan(fingerprint_digest)
+        self._controller.commit(
+            generation,
+            snapshot_digest=fingerprint_digest,
+            summary=summary,
         )
+        classification = _mapping(_mapping(payload.get("coverage_payload")).get("classification"))
+        self._classification_available = bool(classification.get("available", False))
+        gate = payload.get("export_gate")
+        if isinstance(gate, Mapping):
+            self.set_gate(gate)
+        simulation = _mapping(payload.get("simulation"))
+        if simulation.get("status") in {"passed", "failed", "passed_approximate"}:
+            self.set_simulation_verdict(
+                str(simulation["status"]),
+                failures=tuple(simulation.get("failures") or ()),
+                timeline_digest=str(simulation.get("timeline_digest") or ""),
+            )
         self.install_timeline(payload)
 
     def set_gate(self, gate: Any) -> None:
@@ -360,8 +389,12 @@ class StudioViewModel:
         Only an explicit ``allowed=True`` opens the button; anything else is
         reported as blocked with the gate's own reasons.
         """
-        allowed = bool(getattr(gate, "allowed", False))
-        reasons = [str(item) for item in (getattr(gate, "blocking_reasons", []) or [])]
+        if isinstance(gate, Mapping):
+            allowed = bool(gate.get("allowed", False))
+            reasons = [str(item) for item in (gate.get("blocking_reasons") or [])]
+        else:
+            allowed = bool(getattr(gate, "allowed", False))
+            reasons = [str(item) for item in (getattr(gate, "blocking_reasons", []) or [])]
         self._host_gate = {"allowed": allowed, "blocking_reasons": reasons}
         if reasons:
             self._controller.record_export(blocked=True, reasons=reasons)

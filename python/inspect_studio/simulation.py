@@ -103,11 +103,14 @@ def build_timeline(
     from inspect_studio.fingerprint import plan_version_for
 
     trajectory = outcome.trajectory
-    timing = _motion_timing(outcome)
     version = plan_version or (plan_version_for(fingerprint) if fingerprint is not None else "")
+    timing = _motion_timing(outcome)
+    context = getattr(outcome, "simulation_context", None)
+    if timing is None:
+        timing = _skipped_timing(trajectory)
     spec = core.TimelineSpec(version, _fingerprint_text(fingerprint), int(sample_count),
                              timing is not None)
-    context = getattr(outcome, "simulation_context", None)
+
     if context is None:
         scenario = getattr(outcome, "scenario", None)
         chain = getattr(scenario, "chain", None)
@@ -121,8 +124,6 @@ def build_timeline(
                 context.has_scanner = True
                 context.scanner = capability
             context.scene_fingerprint = _fingerprint_text(fingerprint)
-    if timing is None:
-        timing = _skipped_timing()
     if context is not None:
         return core.build_simulation_timeline(trajectory, timing, spec, context)
     return core.build_simulation_timeline(trajectory, timing, spec)
@@ -136,14 +137,19 @@ def _fingerprint_text(fingerprint: Any) -> str:
     return digest() if callable(digest) else ""
 
 
-def _skipped_timing() -> Any:
-    """A ``MotionTiming`` that says "no duration known", for the normalized path."""
+def _skipped_timing(trajectory: Any) -> Any:
+    """Builds deterministic normalized waypoint coordinates without claiming seconds."""
     import inspect_core as core
 
     timing = core.MotionTiming()
-    timing.method = "off"
-    timing.status = "skipped"
-    timing.skip_reason = "no time law requested"
+    timing.method = "normalized"
+    timing.status = "ok"
+    count = len(getattr(trajectory, "waypoints", ()) or ())
+    timing.total_duration_s = 1.0
+    timing.waypoint_times_s = [
+        float(index) / float(count - 1) for index in range(count)
+    ] if count > 1 else ([0.0] if count == 1 else [])
+    timing.skip_reason = "physical motion limits unavailable; normalized playback only"
     return timing
 
 
@@ -181,12 +187,19 @@ def build_timeline_payload(
 
     timing_data = dict(motion_timing or {})
     timing = core.MotionTiming()
-    timing.method = str(timing_data.get("method", "off"))
-    timing.status = str(timing_data.get("status", "skipped"))
-    timing.total_duration_s = float(timing_data.get("total_duration_s", 0.0) or 0.0)
-    timing.waypoint_times_s = [
-        float(value) for value in timing_data.get("waypoint_times_s", [])
-    ]
+    has_physical_timing = str(timing_data.get("status", "")) == "ok" and bool(
+        timing_data.get("waypoint_times_s")
+    )
+    if has_physical_timing:
+        timing.method = str(timing_data.get("method", "off"))
+        timing.status = "ok"
+        timing.total_duration_s = float(timing_data.get("total_duration_s", 0.0) or 0.0)
+        timing.waypoint_times_s = [
+            float(value) for value in timing_data.get("waypoint_times_s", [])
+        ]
+    else:
+        timing = _skipped_timing(trajectory)
+
     spec = core.TimelineSpec(
         str(plan_version), str(input_fingerprint), int(sample_count),
         timing.status == "ok",

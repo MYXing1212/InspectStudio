@@ -2476,6 +2476,13 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             dpg.add_text("最近操作：—", tag="diag_action")
             dpg.add_text("可扫描区域：—", tag="diag_scan", wrap=self._wrap())
             dpg.add_text("遮挡判定：—", tag="diag_scan_reason", wrap=self._wrap())
+            dpg.add_text("Scanner：—", tag="diag_scanner", wrap=self._wrap())
+            dpg.add_text("热图证据：—", tag="diag_heatmap", wrap=self._wrap())
+            dpg.add_text("仿真门禁：—", tag="diag_simulation", wrap=self._wrap())
+            dpg.add_text("当前帧证据：—", tag="diag_frame_evidence", wrap=self._wrap())
+            dpg.add_text("热图证据：—", tag="diag_heatmap", wrap=self._wrap())
+            dpg.add_text("仿真门禁：—", tag="diag_simulation", wrap=self._wrap())
+            dpg.add_text("当前帧证据：—", tag="diag_frame_evidence", wrap=self._wrap())
             dpg.add_separator()
             dpg.add_text("界面", tag="diag_ui_header")
             dpg.add_text("窗口：—", tag="diag_window")
@@ -4980,6 +4987,37 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             )
         dpg.set_value("diag_scan", scan_text)
         dpg.set_value("diag_scan_reason", reason_text)
+        contract = self.payload.get("scanner_contract") or {}
+        dpg.set_value(
+            "diag_scanner",
+            "Scanner：{} · 状态 {} · 校准 {}".format(
+                contract.get("id") or self.payload.get("sensor") or "—",
+                contract.get("status") or "—",
+                contract.get("calibration_status") or "unverified",
+            ),
+        )
+        native = self.payload.get("native_measurability") or {}
+        heatmap = self.payload.get("heatmap") or native.get("heatmap") or {}
+        counts = native.get("classification_counts") or {}
+        dpg.set_value(
+            "diag_heatmap",
+            "热图证据：{} samples · coverage_count={} · class={} · backend={}/{}".format(
+                len(heatmap.get("sample_ids") or []),
+                max(heatmap.get("coverage_count") or [0], default=0),
+                counts or "—",
+                (native.get("backend") or {}).get("requested", "—"),
+                (native.get("backend") or {}).get("effective", "—"),
+            ),
+        )
+        simulation = self.payload.get("simulation") or {}
+        gate = self.payload.get("export_gate") or {}
+        dpg.set_value(
+            "diag_simulation",
+            f"仿真门禁：{simulation.get('status', 'not_run')} · 导出 {'允许' if gate.get('allowed') else '阻断'}",
+        )
+        frame = getattr(self, "_timeline_frame", None) or {}
+        evidence = frame.get("evidence") if isinstance(frame, Mapping) else None
+        dpg.set_value("diag_frame_evidence", f"当前帧证据：{evidence or '—'}")
         dpg.set_value("urdf_path_text", self.state.urdf_path or "未加载")
         dpg.set_value("urdf_link_text", f"link 数：{self.state.urdf_link_count}")
         dpg.set_value(

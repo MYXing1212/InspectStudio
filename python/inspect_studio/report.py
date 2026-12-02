@@ -152,6 +152,8 @@ class PlanningOutcome:
     scanner_contract: Optional[Dict[str, Any]] = None
     native_measurability: Optional[Dict[str, Any]] = None
     simulation_verdict: Optional[str] = None
+    calibration_verified: bool = False
+    current_fingerprint: Any = None
     plan_state: str = "PLAN_READY"
 
 
@@ -292,7 +294,9 @@ def _plan_gate_section(
     coverage = json.loads(outcome.coverage.to_json())
 
     gate = core.ExportGateInput()
-    gate.current_fingerprint = fingerprint
+    gate.current_fingerprint = (
+        getattr(outcome, "current_fingerprint", None) or fingerprint
+    )
     gate.result_fingerprint = fingerprint
     gate.plan_state = str(getattr(outcome, "plan_state", "PLAN_READY"))
     if gate.plan_state == "PLAN_READY" and not bool(outcome.trajectory.valid):
@@ -321,7 +325,10 @@ def _plan_gate_section(
         or getattr(outcome, "backend_parity", "not_evaluated")
     )
     gate.backend_parity_required = True
-    gate.calibration_verified = bool(getattr(outcome, "calibration_verified", False))
+    gate.calibration_verified = bool(
+        getattr(outcome, "calibration_verified", False)
+        or contract.get("calibration_status") == "calibrated"
+    )
     decision = core.evaluate_export_gate(gate)
 
     return {

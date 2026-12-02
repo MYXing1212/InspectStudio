@@ -227,12 +227,18 @@ SimulationTimeline BuildSimulationTimeline(const Trajectory& trajectory,
   timeline.proofLimits = trajectory.collisionUnmodeledEntities;
   timeline.sampleTimesS.reserve(std::max<std::size_t>(spec.sampleCount, 2));
 
-  const bool hasTime =
-      spec.useTimeLawS && timing.status == "ok" && timing.method != "off" &&
-      timing.totalDurationS > 0.0 && std::isfinite(timing.totalDurationS) &&
+  const bool hasWaypointTimes =
+      timing.status == "ok" && timing.totalDurationS > 0.0 &&
+      std::isfinite(timing.totalDurationS) &&
       timing.waypointTimesS.size() == trajectory.waypoints.size();
-  timeline.totalTimeS = hasTime ? timing.totalDurationS : 1.0;
-  timeline.timeBasis = hasTime ? "complete" : "normalized";
+  // Normalized timing is an interpolation coordinate, not a physical duration.
+  // It still supplies waypoint times so playback traverses the planned path,
+  // while the timeline remains explicitly marked as normalized.
+  const bool hasPhysicalTime =
+      spec.useTimeLawS && hasWaypointTimes && timing.method != "off" &&
+      timing.method != "normalized";
+  timeline.totalTimeS = hasPhysicalTime ? timing.totalDurationS : 1.0;
+  timeline.timeBasis = hasPhysicalTime ? "complete" : "normalized";
 
   const std::size_t count = std::max<std::size_t>(spec.sampleCount, 2);
   timeline.sampleTimesS.resize(count);

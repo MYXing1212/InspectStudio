@@ -70,6 +70,7 @@ from .config import (
 )
 from .report import (
     PlanningOutcome,
+    _coverage_threshold,
     build_report,
     dumps,
     write_artifacts,
@@ -583,12 +584,41 @@ def build_parser() -> argparse.ArgumentParser:
     )
     quality.add_argument("--out", default=None, metavar="PATH", help="write the JSON result to a file")
 
-    subparsers.add_parser(
-        "schema",
-        help="print the Agent tool contract (JSON Schema, contract only)",
-        description="Prints the function-calling tool schemas reserved by "
-        "decision D12. No executor is provided in this build.",
+    scanner = subparsers.add_parser(
+        "scanner-template",
+        help="manage schema-2 Scanner capability templates",
+        description="Create, edit, copy, save, import, export, and list the "
+        "audited Scanner template library.",
     )
+    scanner_sub = scanner.add_subparsers(dest="scanner_action", required=True)
+    scanner_list = scanner_sub.add_parser("list", help="list the template library")
+    scanner_list.add_argument("--directory", default=None, metavar="PATH")
+    scanner_new = scanner_sub.add_parser("new", help="create a draft or preset copy")
+    scanner_new.add_argument("--base-preset", default=None)
+    scanner_new.add_argument("--template-id", default=None)
+    scanner_new.add_argument("--sensor-type", choices=list(SENSOR_TYPES), default=None)
+    scanner_new.add_argument("--out", required=True, metavar="PATH")
+    scanner_copy = scanner_sub.add_parser("copy", help="copy an existing template")
+    scanner_copy.add_argument("--source", required=True, metavar="PATH")
+    scanner_copy.add_argument("--new-id", required=True)
+    scanner_copy.add_argument("--out", required=True, metavar="PATH")
+    scanner_edit = scanner_sub.add_parser("edit", help="apply a JSON patch object")
+    scanner_edit.add_argument("--source", required=True, metavar="PATH")
+    scanner_edit.add_argument("--patch", required=True, metavar="PATH")
+    scanner_edit.add_argument("--actor", default="user")
+    scanner_edit.add_argument("--out", required=True, metavar="PATH")
+    scanner_import = scanner_sub.add_parser("import", help="import and normalize a template")
+    scanner_import.add_argument("--source", required=True, metavar="PATH")
+    scanner_import.add_argument("--sensor-key", default=None)
+    scanner_import.add_argument("--out", required=True, metavar="PATH")
+    scanner_export = scanner_sub.add_parser("export", help="export a stored template")
+    scanner_export.add_argument("--source", required=True, metavar="PATH")
+    scanner_export.add_argument("--out", required=True, metavar="PATH")
+    scanner_save = scanner_sub.add_parser("save", help="save into a template library")
+    scanner_save.add_argument("--source", required=True, metavar="PATH")
+    scanner_save.add_argument("--directory", required=True, metavar="PATH")
+    scanner_save.add_argument("--overwrite", action="store_true")
+
     return parser
 
 
@@ -653,15 +683,20 @@ def _resolve_backend(name: str) -> str:
     if name == "cpu":
         return "cpu"
     build_info = core.build_info()
-    if "cuda=OFF" in build_info:
-        raise CliError(
-            "BACKEND_MISMATCH",
-            "the installed inspect_core was built with USE_CUDA=OFF; "
-            "--backend cuda cannot be honoured",
-            {"requested": name, "build_info": build_info},
-        )
-    backend = core.make_backend("cuda")
-    return str(backend.name())
+    # The CUDA bridge currently exposes primitive probes only; no semantic
+    # scanner stage is implemented.  Reject explicit requests rather than
+    # letting legacy coverage produce CPU values under a CUDA label.
+    raise CliError(
+        "BACKEND_MISMATCH",
+        "semantic Scanner CUDA stages are unavailable; explicit --backend cuda "
+        "cannot be honoured until a matching stage kernel runs",
+        {
+            "requested": name,
+            "effective": "none",
+            "semantic_stage_available": False,
+            "build_info": build_info,
+        },
+    )
 
 
 def _evaluator_for(scenario: Scenario, backend: str = "cpu") -> Any:
@@ -852,6 +887,10 @@ def _render_visualization(
     motion_timing: Optional[Mapping[str, Any]] = None,
     input_fingerprint: Any = None,
     simulation_context: Any = None,
+    scanner_contract: Optional[Mapping[str, Any]] = None,
+    native_measurability: Optional[Mapping[str, Any]] = None,
+    simulation: Optional[Mapping[str, Any]] = None,
+    export_gate: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Produces the visualization block for the report.
 
@@ -902,6 +941,7 @@ def _render_visualization(
         payload = _studio_payload(
             args, config, scenario, trajectory, coverage, marker_visibility,
             fidelity_level, motion_timing, input_fingerprint, simulation_context,
+            scanner_contract, native_measurability, simulation, export_gate,
         )
         result = studio_gui.run_studio(
             payload,
@@ -1137,10 +1177,32 @@ def _native_measurability(
     poses = core.PoseBatch()
     poses.ids = [f"station-{index:04d}" for index in range(len(waypoints))]
     poses.scanner_to_base = [item.sensor_pose.to_isometry() for item in waypoints]
-    poses.ik_reachable = [1] * len(waypoints)
-    poses.axis_reachable = [1] * len(waypoints)
-    collision_free = all(bool(item.collision_free) for item in trajectory.segments)
-    poses.collision_free = [1 if collision_free else 0] * len(waypoints)
+    ik_flags: List[int] = []
+    axis_flags: List[int] = []
+    collision_flags: List[int] = []
+    chain = getattr(scenario, "chain", None)
+    for waypoint_index, waypoint in enumerate(waypoints):
+        if chain is None:
+            ik_flags.append(-1)
+        else:
+            try:
+                ik_flags.append(1 if chain.within_limits(np.asarray(waypoint.q, dtype=float)) else 0)
+            except (TypeError, ValueError, RuntimeError):
+                ik_flags.append(-1)
+        # External-axis feasibility is not evaluated by the native planner
+        # adapter yet; unknown is safer than claiming every axis is reachable.
+        axis_flags.append(1 if not list(getattr(waypoint, "external_axis_values", ())) else -1)
+        incident = [
+            segment for segment in trajectory.segments
+            if int(getattr(segment, "start_waypoint", -1)) == waypoint_index
+            or int(getattr(segment, "end_waypoint", -1)) == waypoint_index
+        ]
+        collision_flags.append(
+            -1 if not incident else (1 if all(bool(segment.collision_free) for segment in incident) else 0)
+        )
+    poses.ik_reachable = ik_flags
+    poses.axis_reachable = axis_flags
+    poses.collision_free = collision_flags
     poses.validate()
     policy = core.MeasurabilityPolicy()
     result = core.evaluate_measurability_batch(
@@ -1170,6 +1232,7 @@ def _native_measurability(
     return {
         "result": result,
         "heatmap": json.loads(heatmap.to_json()),
+        "sample_ids": list(sample_ids),
         "heatmap_digest": str(heatmap.digest()),
         "target_spec_digest": target_digest,
         "sampling_digest": sampling_digest,
@@ -1198,7 +1261,27 @@ def _enrich_plan_with_scanner(
     native = _native_measurability(
         scenario, planned["trajectory"], capability, backend=backend
     )
-    from .fingerprint import fingerprint_from_run
+    if native is not None:
+        # Once the native chain has run, its aggregate is the report/gate
+        # authority.  Keep legacy CoverageReport keys, but replace their
+        # values with the immutable heatmap evidence instead of publishing two
+        # contradictory coverage results.
+        heatmap = native.get("heatmap") or {}
+        covered = [int(value) > 0 for value in heatmap.get("coverage_count", [])]
+        coverage = planned.get("coverage")
+        if coverage is not None and len(covered) == len(getattr(coverage, "per_point_covered", ())):
+            coverage.per_point_covered = covered
+            coverage.per_point_best_quality = [
+                float(value) for value in heatmap.get("quality_score", [])
+            ]
+            coverage.uncovered_point_ids = [
+                sample_id for sample_id, is_covered in zip(native.get("sample_ids", []), covered)
+                if not is_covered
+            ]
+            coverage.global_coverage = (
+                float(sum(covered)) / float(len(covered)) if covered else 0.0
+            )
+
     fingerprint = fingerprint_from_run(
         scenario,
         config,
@@ -1218,6 +1301,8 @@ def _enrich_plan_with_scanner(
         "scanner_contract": contract,
         "native_measurability": native,
         "input_fingerprint": fingerprint,
+        "current_fingerprint": fingerprint,
+        "calibration_verified": contract.get("calibration_status") == "calibrated",
         "simulation_context": context,
     })
     return planned
@@ -1431,45 +1516,21 @@ def _replan_payload(args: argparse.Namespace, level: str) -> Optional[Dict[str, 
     planned = _plan_core(args, config)
     scenario = planned["scenario"]
     trajectory = planned["trajectory"]
-    first = trajectory.waypoints[0].q if trajectory.waypoints else None
-    return {
-        "scene_dataset": scenario.dataset,
-        "coverage_payload": json.loads(planned["coverage"].to_json()),
-        "trajectory_payload": json.loads(trajectory.to_json()),
-        "marker_visibility": planned["marker_visibility"],
-        "link_frames": scenario.link_frames(first),
-        "station_link_frames": _station_link_frames(scenario, trajectory),
-        "station_joint_angles": _station_joint_angles(trajectory),
-        # CoverageReport has no fidelity field; the tier is named explicitly so
-        # the viewer never falls back to a hard-coded default after a switch.
-        "fidelity_level": config.fidelity_level,
-        # The scan-coverage overlay builds its own sensor instance from these
-        # two texts so it evaluates with the same predicate and tier the plan
-        # just used (T19).
-        "sensors_json": config.sensors_json(),
-        "fidelity_json": config.fidelity_json(),
-        # The flange→sensor offset the kernel's FK already applied to
-        # ``link_frames``; the Studio needs it for its own URDF FK path.
-        "flange_to_sensor": _flange_to_sensor_payload(config),
-        "motion_timing": dict(_build_motion_timing(args, config, trajectory) or {}),
-        "simulation_timeline": simulation_pipeline.build_timeline_payload(
-            trajectory,
-            _build_motion_timing(args, config, trajectory),
-            input_fingerprint=str(planned["input_fingerprint"].digest()),
-            context=planned.get("simulation_context"),
-        ),
-        "input_fingerprint": (
-            json.loads(planned["input_fingerprint"].to_json())
-            if planned.get("input_fingerprint") is not None else None
-        ),
-        "scanner_capability": {
-            "id": (planned.get("scanner_contract") or {}).get("id"),
-            "digest": (planned.get("scanner_contract") or {}).get("digest"),
-            "status": (planned.get("scanner_contract") or {}).get("status"),
-            "compatibility_mode": bool((planned.get("scanner_contract") or {}).get("compat_mode", False)),
-        },
-        "heatmap": (planned.get("native_measurability") or {}).get("heatmap"),
-    }
+    motion_timing = _build_motion_timing(args, config, trajectory)
+    return _studio_payload(
+        args,
+        config,
+        scenario,
+        trajectory,
+        planned["coverage"],
+        planned["marker_visibility"],
+        config.fidelity_level,
+        motion_timing,
+        planned.get("input_fingerprint"),
+        planned.get("simulation_context"),
+        planned.get("scanner_contract"),
+        planned.get("native_measurability"),
+    )
 
 
 def _load_studio() -> Any:
@@ -1493,8 +1554,12 @@ def _studio_payload(
     motion_timing: Optional[Mapping[str, Any]] = None,
     input_fingerprint: Any = None,
     simulation_context: Any = None,
+    scanner_contract: Optional[Mapping[str, Any]] = None,
+    native_measurability: Optional[Mapping[str, Any]] = None,
+    simulation: Optional[Mapping[str, Any]] = None,
+    export_gate: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
-    first = trajectory.waypoints[0].q if trajectory.waypoints else None
+
     profile_payload = build_fidelity_profile(config, fidelity_level)[1]
     sensor = getattr(args, "sensor", None) or "area_structured_light"
     # The ribbon edits these four values and sends them back on replan. Without
@@ -1522,9 +1587,29 @@ def _studio_payload(
     except Exception as exc:
         simulation_timeline = None
         _log(f"simulation timeline unavailable: {type(exc).__name__}: {exc}")
+    coverage_payload = json.loads(coverage.to_json())
+    native_payload = dict(native_measurability or {})
+    native_heatmap = native_payload.get("heatmap")
+    if isinstance(native_heatmap, Mapping):
+        coverage_payload.update({
+            "classification": {
+                "available": True,
+                "class_counts": dict(native_payload.get("classification_counts") or {}),
+                "reason_counts": dict(native_payload.get("reason_counts") or {}),
+            },
+            "heatmap": dict(native_heatmap),
+            "measurability_backend": dict(native_payload.get("backend") or {}),
+        })
+    contract_payload = {
+        key: value for key, value in dict(scanner_contract or {}).items()
+        if key != "capability"
+    }
+    native_view = {
+        key: value for key, value in native_payload.items()
+        if key not in {"result", "verdicts"}
+    }
     return {
-        "scene_dataset": scenario.dataset,
-        "coverage_payload": json.loads(coverage.to_json()),
+        "coverage_payload": coverage_payload,
         "trajectory_payload": json.loads(trajectory.to_json()),
         "marker_visibility": dict(marker_visibility),
         "link_frames": scenario.link_frames(first),
@@ -1541,6 +1626,16 @@ def _studio_payload(
         # is the honest "no timing" answer and makes the panel say so.
         "motion_timing": dict(motion_timing or {}),
         "simulation_timeline": simulation_timeline,
+        "input_fingerprint": (
+            json.loads(input_fingerprint.to_json())
+            if input_fingerprint is not None and callable(getattr(input_fingerprint, "to_json", None))
+            else None
+        ),
+        "scanner_contract": contract_payload,
+        "native_measurability": native_view,
+        "heatmap": native_view.get("heatmap"),
+        "simulation": dict(simulation or {}),
+        "export_gate": dict(export_gate or {}),
     }
 
 
@@ -1659,14 +1754,8 @@ def _command_run(args: argparse.Namespace) -> int:
     if png_path is None and out_dir is not None and (args.headless or not args.visualize):
         png_path = out_dir / "scene.png"
 
-    visualization = _render_visualization(
-        args, scenario, trajectory, coverage, marker_visibility, png_path,
-        fidelity_level=config.fidelity_level, config=config,
-        motion_timing=motion_timing,
-        input_fingerprint=planned.get("input_fingerprint"),
-        simulation_context=planned.get("simulation_context"),
-    )
-
+    # Build the immutable run evidence before opening Studio so the GUI cannot
+    # replay a payload that is missing the validator/gate decision.
     outcome = PlanningOutcome(
         config=config,
         scenario=scenario,
@@ -1677,14 +1766,48 @@ def _command_run(args: argparse.Namespace) -> int:
         coverage=coverage,
         timing=timing,
         cuda_verification=verification,
-        visualization=visualization,
+        visualization=None,
         backend_probe_skipped=probe_skipped,
         motion_timing=motion_timing,
         input_fingerprint=planned.get("input_fingerprint"),
+        current_fingerprint=planned.get("current_fingerprint"),
         scanner_contract=planned.get("scanner_contract"),
         native_measurability=planned.get("native_measurability"),
+        calibration_verified=bool(planned.get("calibration_verified", False)),
         plan_state="PLAN_READY" if bool(trajectory.valid) else "NO_PLAN",
     )
+    try:
+        simulation_preview = simulation_pipeline.simulate(
+            outcome,
+            fingerprint=planned.get("input_fingerprint"),
+            coverage_threshold=_coverage_threshold(scenario),
+        )
+    except Exception as exc:  # report the failure; do not certify replay
+        simulation_preview = {
+            "status": "not_run",
+            "code": "SIMULATION_FAILED",
+            "error": f"{type(exc).__name__}: {exc}",
+            "timeline_digest": "",
+        }
+    from .report import _plan_gate_section
+    gate_preview = _plan_gate_section(
+        outcome, planned.get("input_fingerprint"), simulation_preview
+    )["export_gate"]
+
+    visualization = _render_visualization(
+        args, scenario, trajectory, coverage, marker_visibility, png_path,
+        fidelity_level=config.fidelity_level, config=config,
+        motion_timing=motion_timing,
+        input_fingerprint=planned.get("input_fingerprint"),
+        simulation_context=planned.get("simulation_context"),
+        scanner_contract=planned.get("scanner_contract"),
+        native_measurability=planned.get("native_measurability"),
+        simulation=simulation_preview,
+        export_gate=gate_preview,
+    )
+    outcome.visualization = visualization
+    outcome.simulation_verdict = str(simulation_preview.get("status", "not_run"))
+
     report = build_report(outcome)
 
     extra_files: Dict[str, bytes] = {}
@@ -1866,6 +1989,66 @@ def _command_quality(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _command_scanner_template(args: argparse.Namespace) -> int:
+    """Manage the audited schema-2 Scanner template library."""
+    action = str(args.scanner_action)
+    if action == "list":
+        summaries = scanner_templates.TemplateStore(args.directory).list()
+        _emit({"status": "ok", "action": action, "templates": summaries})
+        return EXIT_OK
+
+    if action == "new":
+        template = scanner_templates.new_template(
+            base_preset=args.base_preset,
+            template_id=args.template_id,
+            sensor_type=args.sensor_type,
+        )
+        path = scanner_templates.export_template(template, args.out)
+        _emit({"status": "ok", "action": action, "path": str(path), "template_id": template["template_id"]})
+        return EXIT_OK
+
+    if action == "copy":
+        template = scanner_templates.copy_template(
+            scanner_templates.import_template(args.source), args.new_id
+        )
+        path = scanner_templates.export_template(template, args.out)
+        _emit({"status": "ok", "action": action, "path": str(path), "template_id": args.new_id})
+        return EXIT_OK
+
+    if action == "edit":
+        template = scanner_templates.import_template(args.source)
+        patch = json.loads(Path(args.patch).read_text(encoding="utf-8"))
+        updated, change_set = scanner_templates.edit_template(template, patch, actor=args.actor)
+        path = scanner_templates.export_template(updated, args.out)
+        _emit({"status": "ok", "action": action, "path": str(path), "change_set": change_set})
+        return EXIT_OK
+
+    if action == "import":
+        template = scanner_templates.import_template(args.source, sensor_key=args.sensor_key)
+        path = scanner_templates.export_template(template, args.out)
+        _emit({
+            "status": "ok", "action": action, "path": str(path),
+            "template_id": template.get("template_id"),
+            "compatibility_mode": bool(template.get("audit", {}).get("imported_from_schema_version") == "0.1"),
+        })
+        return EXIT_OK
+
+    if action == "export":
+        source = Path(args.source)
+        template = scanner_templates.import_template(source)
+        path = scanner_templates.export_template(template, args.out)
+        _emit({"status": "ok", "action": action, "path": str(path), "template_id": template.get("template_id")})
+        return EXIT_OK
+
+    if action == "save":
+        template = scanner_templates.import_template(args.source)
+        path = scanner_templates.save_template(template, args.directory, overwrite=args.overwrite)
+        _emit({"status": "ok", "action": action, "path": str(path), "template_id": template.get("template_id")})
+        return EXIT_OK
+
+    raise CliError("CONFIG_INVALID", f"unknown scanner-template action {action!r}")
+
+
 # ---------------------------------------------------------------------------
 # Entry point
 # ---------------------------------------------------------------------------
@@ -1900,6 +2083,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return _command_calibrate(args)
         if args.command == "quality":
             return _command_quality(args)
+        if args.command == "scanner-template":
+            return _command_scanner_template(args)
         return _emit_error("INTERNAL", f"unknown subcommand {args.command!r}")
     except ConfigError as exc:
         _log(f"configuration error: {exc.message}")
