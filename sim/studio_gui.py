@@ -40,6 +40,7 @@ from sim import (  # noqa: E402
     sensor_views,
     studio_layout,
     studio_state,
+    studio_view,
     tool_gizmo,
     trajectory_model,
     urdf_visual,
@@ -105,6 +106,7 @@ _DAMAGE_RETRY_TICKS = 6
 _SCAN_SETTLE_S = 0.25
 _TAB_TAGS = {
     "规划": "tab_planning",
+    "仿真": "tab_simulation",
     "视图": "tab_view",
     "取图": "tab_capture",
     "URDF": "tab_urdf",
@@ -397,13 +399,14 @@ def _scene_camera_up(yaw: float, pitch: float) -> np.ndarray:
     return up / length
 
 
-class _StudioWorkspace:
+class _StudioWorkspace(studio_view.StudioViewMixin):
     def __init__(
         self,
         payload: Mapping[str, Any],
         on_replan: Optional[Callable[[Dict[str, Any]], Optional[Dict[str, Any]]]],
         urdf_path: str,
         initial_views: Sequence[str] = (),
+        view_model: Optional[Any] = None,
     ) -> None:
         import dearpygui.dearpygui as dpg
         import open3d as o3d
@@ -415,6 +418,10 @@ class _StudioWorkspace:
         self.payload = dict(payload)
         self.on_replan = on_replan
         self._replans = 0
+        # The view model owns plan/gate/playback state; the workspace only
+        # renders it. Seeded from the payload below so the banner tells the
+        # truth about the plan already on screen.
+        self._init_view_model(view_model)
         self._urdf: Optional[urdf_visual.UrdfRobotVisual] = None
         self._robot_kin: Optional[robot_kinematics.RobotKinematics] = None
         self._yaw = -0.85
@@ -612,6 +619,14 @@ class _StudioWorkspace:
             f"URDF {'已加载' if urdf_path else '未加载（线框骨架）'}",
             source="studio",
         )
+        if self.view_model is None:
+            from inspect_studio.studio_view_model import StudioViewModel
+
+            self.view_model = StudioViewModel()
+        if self.view_model.to_dict().get("state") == "no_plan":
+            # The scene on screen *is* a plan; starting in NO_PLAN would show a
+            # banner that contradicts the 3D view on the very first frame.
+            self.view_model.seed_plan(self.payload)
 
     # ------------------------------------------------------------------
     # Console log
@@ -769,6 +784,10 @@ class _StudioWorkspace:
             no_move=True,
             no_scrollbar=True,
         ):
+            # Plan/gate banner sits above the body: the operator must see
+            # "规划已失效" without opening a tab.  It has to live inside the
+            # window — a group created at viewport scope is invalid.
+            self._build_status_banner()
             with dpg.group(horizontal=True):
                 with dpg.child_window(
                     label="3D 场景",
@@ -843,6 +862,7 @@ class _StudioWorkspace:
                     ):
                         with dpg.tab_bar(tag="studio_tabs"):
                             self._build_planning_tab()
+                            self._build_simulation_tab()
                             self._build_view_tab()
                             self._build_capture_tab()
                             self._build_urdf_tab()
@@ -2865,6 +2885,11 @@ class _StudioWorkspace:
     # Rendering
     # ------------------------------------------------------------------
     def _current_frames(self, payload: Optional[Mapping[str, Any]] = None) -> List[Any]:
+        frame = getattr(self, "_timeline_frame", None)
+        if isinstance(frame, Mapping):
+            frames = frame.get("link_frames") or []
+            if isinstance(frames, Sequence) and frames:
+                return [list(item) for item in frames]
         # Teaching mode drives both the 3D arm and the tool-mounted cameras.
         kin = getattr(self, "_robot_kin", None)
         if kin is not None and len(self.state.joint_angles) == kin.dof:
@@ -3542,10 +3567,11 @@ class _StudioWorkspace:
         layers = frozenset(
             name for name, enabled in self.state.layers.items() if enabled
         )
-        imported = self._imported_mesh
+        imported = getattr(self, "_imported_mesh", None)
         imported_id = id(imported) if imported is not None else 0
-        if self._imported_bounds is not None:
-            low, high = self._imported_bounds
+        imported_bounds = getattr(self, "_imported_bounds", None)
+        if imported_bounds is not None:
+            low, high = imported_bounds
             bounds_key: Tuple[Any, ...] = (
                 tuple(float(v) for v in np.asarray(low).reshape(-1)),
                 tuple(float(v) for v in np.asarray(high).reshape(-1)),
@@ -3865,8 +3891,11 @@ class _StudioWorkspace:
 
     def _scene_focus(self) -> np.ndarray:
         """Workpiece centre used to aim the tool-mounted scanner."""
-        if self._imported_bounds is not None:
-            low, high = self._imported_bounds
+        # getattr: bare workspaces built by tests skip __init__, and every
+        # lazy attribute read on that path has to tolerate its absence.
+        bounds = getattr(self, "_imported_bounds", None)
+        if bounds is not None:
+            low, high = bounds
             return (np.asarray(low) + np.asarray(high)) / 2.0
         workpiece = (self.payload.get("scene_dataset") or {}).get("workpiece") or {}
         vertices = np.asarray(workpiece.get("vertices") or [], dtype=float).reshape(-1, 3)
@@ -5079,7 +5108,12 @@ class _StudioWorkspace:
     def _apply(self, action: Mapping[str, Any]) -> None:
         studio_state.apply_action(self.state, action)
         kind = action.get("kind")
-        if kind == "station":
+        if getattr(self, "view_model", None) is not None and kind is not None:
+            # Display-only kinds (station, joint, layer, view) are not edits and
+            # must not invalidate the plan; DIRTY_KIND_DOMAINS holds the six
+            # semantic ribbon controls.
+            self._vm_queue_change(str(kind))
+        if kind in ("station", "station_index"):
             # With a URDF loaded the arm is posed from joint_angles, not from the
             # station link frames, so a station change has to write the station's
             # joints back or the 3D arm simply does not move.
@@ -5089,14 +5123,14 @@ class _StudioWorkspace:
             "teach_save", "teach_recall", "teach_clear", "ik", "traj_recall",
         )
         if kind in (
-            "layer", "station", "fidelity", "sensor", "tree_visibility",
+            "layer", "station", "station_index", "fidelity", "sensor", "tree_visibility",
             "tree_group", "joint_limits", "joint", "joint_vector", "joint_home",
             "teach_recall", "ik", "traj_recall", "traj_add", "traj_insert",
             "traj_remove", "traj_clear", "traj_group_new", "traj_group_select",
             "traj_group_remove", "gizmo_mode", "gizmo_toggle",
         ):
             self._scene_dirty = True
-            if kind in ("station", "tree_visibility", "tree_group"):
+            if kind in ("station", "station_index", "tree_visibility", "tree_group"):
                 self._queue_previews()
         if kind in kinematics_kinds:
             # A slider drag already shows the new value; do not fight the user
@@ -5256,6 +5290,12 @@ class _StudioWorkspace:
         self._pump_keys()
         self._pump_commands()
         self._pump_active_tab()
+        # Plan banner, export gate and playback live in the view model; the
+        # pump is the only place their widgets are written.  Guarded like every
+        # other step: the pump tests drive a bare object.
+        pump_view = getattr(self, "_pump_view_model", None)
+        if pump_view is not None:
+            pump_view()
         self._pump_window_state()
         self._pump_layout()
         self._pump_drag()
@@ -5327,6 +5367,10 @@ class _StudioWorkspace:
             self._refresh_labels()
             return
         failure = ""
+        # Announced before the work starts so the banner reads "规划中…" for the
+        # whole synchronous replan instead of jumping straight to the result.
+        if getattr(self, "view_model", None) is not None:
+            self._vm_queue(("plan_started", {}))
         try:
             replacement = self.on_replan(self.state.to_dict())
         except Exception as exc:  # replan failures must not close the viewer
@@ -5337,6 +5381,8 @@ class _StudioWorkspace:
             if not failure:
                 failure = "回调返回空结果"
                 self.state.last_action = "replan:rejected:empty"
+            if getattr(self, "view_model", None) is not None:
+                self._vm_queue(("plan_failed", {"message": failure}))
             # Do NOT confirm. Confirming clears ``dirty_parameters`` and makes the
             # status bar say "已同步", but nothing was applied -- the scene is
             # still the previous plan. Keeping the dirty flag is the honest state
@@ -5363,6 +5409,10 @@ class _StudioWorkspace:
         self.state.last_action = "replan:applied"
         self._status_hint = f"重新规划已应用（第 {self._replans} 次）"
         self._scene_dirty = True
+        # The view model is told about the *accepted* payload only: a queued
+        # plan_applied is what clears the dirty flags and re-arms the timeline.
+        if getattr(self, "view_model", None) is not None:
+            self._vm_queue(("plan_applied", {"payload": dict(replacement)}))
         # Fidelity / sensor may have changed: the measurability predicate is
         # built from those, so the overlay has to be rebuilt, not just refreshed.
         self._reset_scan_overlay()
@@ -5706,9 +5756,13 @@ class _StudioWorkspace:
         self._refresh_labels()
 
     def snapshot(self) -> Dict[str, Any]:
+        view_model = self.view_model_snapshot()
         return {
             "status": "rendered",
             "interaction": self.state.to_dict(),
+            # §10.6 view model: a headless snapshot must be able to prove what
+            # the banner said and why the export was closed.
+            "view_model": view_model,
             "views_open": sorted(name for name, shown in self.view_windows.items() if shown),
             "urdf_links": self.state.urdf_link_count,
             "replans": self._replans,
@@ -5787,6 +5841,7 @@ def run_studio(
     urdf_path: str = "",
     initial_views: Sequence[str] = (),
     part_path: str = "",
+    view_model: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """Opens the ribbon workspace and blocks until the viewport is closed."""
     available, reason = studio_available()
@@ -5802,7 +5857,9 @@ def run_studio(
     dpg.create_context()
     workspace: Optional[_StudioWorkspace] = None
     try:
-        workspace = _StudioWorkspace(payload, on_replan, urdf_path, initial_views)
+        workspace = _StudioWorkspace(
+            payload, on_replan, urdf_path, initial_views, view_model=view_model
+        )
         if part_path:
             # Called from the main flow (not a DPG event callback), so the
             # B-rep triangulation and GPU upload happen on the render thread.

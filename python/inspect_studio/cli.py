@@ -59,6 +59,7 @@ import inspect_core as core
 from . import __version__
 from . import agent as agent_contract
 from . import scanner_templates
+from . import simulation as simulation_pipeline
 from .config import (
     FIDELITY_LEVELS,
     SENSOR_TYPES,
@@ -849,6 +850,8 @@ def _render_visualization(
     fidelity_level: str = "mid",
     config: Optional[LoadedConfig] = None,
     motion_timing: Optional[Mapping[str, Any]] = None,
+    input_fingerprint: Any = None,
+    simulation_context: Any = None,
 ) -> Dict[str, Any]:
     """Produces the visualization block for the report.
 
@@ -898,7 +901,7 @@ def _render_visualization(
             return {"status": "unavailable", "reason": str(exc)}
         payload = _studio_payload(
             args, config, scenario, trajectory, coverage, marker_visibility,
-            fidelity_level, motion_timing,
+            fidelity_level, motion_timing, input_fingerprint, simulation_context,
         )
         result = studio_gui.run_studio(
             payload,
@@ -1204,10 +1207,18 @@ def _enrich_plan_with_scanner(
         sampling_digest=native["sampling_digest"] if native else None,
         backend_semantic_version=("cpu-ref-v1" if backend == "cpu" else f"{backend}-semantic-v1"),
     )
+    context = core.SimulationContext()
+    context.has_robot = True
+    context.robot = scenario.chain
+    if capability is not None:
+        context.has_scanner = True
+        context.scanner = capability
+    context.scene_fingerprint = str(fingerprint.digest())
     planned.update({
         "scanner_contract": contract,
         "native_measurability": native,
         "input_fingerprint": fingerprint,
+        "simulation_context": context,
     })
     return planned
 
@@ -1441,6 +1452,12 @@ def _replan_payload(args: argparse.Namespace, level: str) -> Optional[Dict[str, 
         # ``link_frames``; the Studio needs it for its own URDF FK path.
         "flange_to_sensor": _flange_to_sensor_payload(config),
         "motion_timing": dict(_build_motion_timing(args, config, trajectory) or {}),
+        "simulation_timeline": simulation_pipeline.build_timeline_payload(
+            trajectory,
+            _build_motion_timing(args, config, trajectory),
+            input_fingerprint=str(planned["input_fingerprint"].digest()),
+            context=planned.get("simulation_context"),
+        ),
         "input_fingerprint": (
             json.loads(planned["input_fingerprint"].to_json())
             if planned.get("input_fingerprint") is not None else None
@@ -1474,6 +1491,8 @@ def _studio_payload(
     marker_visibility: Mapping[str, Any],
     fidelity_level: str,
     motion_timing: Optional[Mapping[str, Any]] = None,
+    input_fingerprint: Any = None,
+    simulation_context: Any = None,
 ) -> Dict[str, Any]:
     first = trajectory.waypoints[0].q if trajectory.waypoints else None
     profile_payload = build_fidelity_profile(config, fidelity_level)[1]
@@ -1490,6 +1509,19 @@ def _studio_payload(
         "occlusion": bool(profile_payload.get("occlusion_enabled", True)),
         "sensor": str(sensor),
     }
+    try:
+        fingerprint_text = (
+            str(input_fingerprint.digest())
+            if input_fingerprint is not None and callable(getattr(input_fingerprint, "digest", None))
+            else ""
+        )
+        simulation_timeline = simulation_pipeline.build_timeline_payload(
+            trajectory, motion_timing, input_fingerprint=fingerprint_text,
+            context=simulation_context,
+        )
+    except Exception as exc:
+        simulation_timeline = None
+        _log(f"simulation timeline unavailable: {type(exc).__name__}: {exc}")
     return {
         "scene_dataset": scenario.dataset,
         "coverage_payload": json.loads(coverage.to_json()),
@@ -1508,6 +1540,7 @@ def _studio_payload(
         # then scrubs real seconds instead of a normalised axis.  An empty dict
         # is the honest "no timing" answer and makes the panel say so.
         "motion_timing": dict(motion_timing or {}),
+        "simulation_timeline": simulation_timeline,
     }
 
 
@@ -1630,6 +1663,8 @@ def _command_run(args: argparse.Namespace) -> int:
         args, scenario, trajectory, coverage, marker_visibility, png_path,
         fidelity_level=config.fidelity_level, config=config,
         motion_timing=motion_timing,
+        input_fingerprint=planned.get("input_fingerprint"),
+        simulation_context=planned.get("simulation_context"),
     )
 
     outcome = PlanningOutcome(

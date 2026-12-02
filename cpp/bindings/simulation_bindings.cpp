@@ -5,6 +5,7 @@
 
 #include "inspect/Simulation.h"
 
+#include <pybind11/eigen.h>
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 
@@ -54,6 +55,19 @@ void BindSimulation(py::module_& m) {
       .def_readonly("reachability_reason", &SimulationFrame::reachabilityReason)
       .def_readonly("max_incidence_rad", &SimulationFrame::maxIncidenceRad)
       .def_readonly("worst_sample_id", &SimulationFrame::worstSampleId)
+      .def_readonly("sensor_pose_status", &SimulationFrame::sensorPoseStatus)
+      .def_property_readonly("link_frames", [](const SimulationFrame& frame) {
+        std::vector<Eigen::Matrix4d> values;
+        values.reserve(frame.linkFrames.size());
+        for (const auto& link : frame.linkFrames) values.push_back(link.matrix());
+        return values;
+      })
+      .def_property_readonly("fov_geometry_json", [](const SimulationFrame& frame) {
+        return Dump(frame.fovGeometry);
+      })
+      .def_property_readonly("evidence_json", [](const SimulationFrame& frame) {
+        return Dump(frame.evidence);
+      })
       .def("to_json", [](const SimulationFrame& frame) { return Dump(frame.ToJson()); });
 
   py::class_<TimelineSpec>(m, "TimelineSpec")
@@ -65,6 +79,21 @@ void BindSimulation(py::module_& m) {
       .def_readwrite("sample_count", &TimelineSpec::sampleCount)
       .def_readwrite("use_time_law_s", &TimelineSpec::useTimeLawS)
       .def("to_json", [](const TimelineSpec& spec) { return Dump(spec.ToJson()); });
+
+  py::class_<SimulationContext>(m, "SimulationContext")
+      .def(py::init<>())
+      .def_readwrite("has_robot", &SimulationContext::hasRobot)
+      .def_readwrite("robot", &SimulationContext::robot)
+      .def_readwrite("has_scanner", &SimulationContext::hasScanner)
+      .def_readwrite("scanner", &SimulationContext::scanner)
+      .def_readwrite("scene_fingerprint", &SimulationContext::sceneFingerprint)
+      .def_property("scene_evidence_json",
+                    [](const SimulationContext& context) {
+                      return Dump(context.sceneEvidence);
+                    },
+                    [](SimulationContext& context, const std::string& text) {
+                      context.sceneEvidence = nlohmann::json::parse(text);
+                    });
 
   py::class_<SimulationTimeline>(m, "SimulationTimeline")
       .def_readonly("schema_version", &SimulationTimeline::schemaVersion)
@@ -117,11 +146,22 @@ void BindSimulation(py::module_& m) {
       .def("passed", &SimulationVerdict::Passed)
       .def("to_json", [](const SimulationVerdict& verdict) { return Dump(verdict.ToJson()); });
 
-  m.def("build_simulation_timeline", &BuildSimulationTimeline,
+  m.def("build_simulation_timeline",
+        [](const Trajectory& trajectory, const MotionTiming& timing,
+           const TimelineSpec& spec) {
+          return BuildSimulationTimeline(trajectory, timing, spec);
+        },
         py::arg("trajectory"), py::arg("timing"), py::arg("spec"),
-        "Deterministic fixed sampling of the planned motion. Endpoints are "
-        "exact, sample times are strictly increasing, and no value depends on "
-        "wall-clock time.");
+        "Deterministic fixed sampling without optional derivation context.");
+  m.def("build_simulation_timeline",
+        [](const Trajectory& trajectory, const MotionTiming& timing,
+           const TimelineSpec& spec, const SimulationContext& context) {
+          return BuildSimulationTimeline(trajectory, timing, spec, context);
+        },
+        py::arg("trajectory"), py::arg("timing"), py::arg("spec"),
+        py::arg("context"),
+        "Deterministic sampling with immutable robot/scanner context; all "
+        "frame transforms and FOV metadata are derived before rendering.");
   m.def("validate_simulation_timeline", &ValidateSimulationTimeline,
         py::arg("timeline"), py::arg("requirements"), py::arg("plan_input_fingerprint"),
         "Simulation gate (§8.4). Best honest result with a sampled collision "
