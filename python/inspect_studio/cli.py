@@ -26,11 +26,16 @@ Exit codes (distinct on purpose, see :func:`exit_code_for`)
 -----------------------------------------------------------
 ===  ============================================================
   0  success
-  2  parameter / configuration error (``CONFIG_INVALID``)
-  3  the scenario is infeasible (coverage shortfall, collision,
-     unreachable IK, or nothing visible)
-  4  backend mismatch (``--backend cuda`` without a CUDA build)
-  5  internal error (``INTERNAL``)
+  2  parameter / configuration error (``CONFIG_INVALID``,
+     ``CONFIG_INCOMPLETE``, ``VERSION_UNSUPPORTED``, ``TEMPLATE_*``,
+     ``TARGET_INVALID``, ``CALIBRATION_UNVERIFIED``)
+  3  the scenario is infeasible or a gate refused to deliver
+     (coverage shortfall, collision, unreachable IK, nothing visible,
+     ``PROOF_INCOMPLETE``, ``SIMULATION_FAILED``, ``EXPORT_BLOCKED``,
+     ``PLAN_STALE``/``PLAN_REQUIRED``)
+  4  backend failure (``--backend cuda`` without a CUDA build,
+     ``GPU_OUT_OF_MEMORY``, ``GPU_TIMEOUT``, ``BACKEND_PARITY_FAILED``)
+  5  internal error (``INTERNAL``, ``DETERMINISM_VIOLATION``)
 ===  ============================================================
 
 "参数错误" and "不可行" are deliberately different codes: a typo in a config
@@ -47,10 +52,13 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
+import numpy as np
+
 import inspect_core as core
 
 from . import __version__
 from . import agent as agent_contract
+from . import scanner_templates
 from .config import (
     FIDELITY_LEVELS,
     SENSOR_TYPES,
@@ -102,8 +110,43 @@ INFEASIBLE_CODES = frozenset(
         "IK_UNREACHABLE",
         "INFEASIBLE",
         "PLANNING_TIMEOUT",
+        # GPU-first scanner design §10.5: a gate refused to deliver a result.
+        # The request was well formed; the evidence is not sufficient.
+        "PROOF_INCOMPLETE",
+        "SIMULATION_FAILED",
+        "EXPORT_BLOCKED",
+        "PLAN_STALE",
+        "PLAN_REQUIRED",
     }
 )
+
+#: Design §10.5: the user can fix these by correcting an input; they must
+#: never be reported as "infeasible".
+CONFIG_CODES = frozenset(
+    {
+        "CONFIG_INVALID",
+        "CONFIG_INCOMPLETE",
+        "VERSION_UNSUPPORTED",
+        "TEMPLATE_CONFLICT",
+        "TEMPLATE_IO_ERROR",
+        "TARGET_INVALID",
+        "CALIBRATION_UNVERIFIED",
+    }
+)
+
+#: Design §10.5: the compute backend failed, the scenario is not at fault.
+BACKEND_CODES = frozenset(
+    {
+        "BACKEND_MISMATCH",
+        "GPU_OUT_OF_MEMORY",
+        "GPU_TIMEOUT",
+        "BACKEND_PARITY_FAILED",
+    }
+)
+
+#: Design §10.5: a development/system error that must never be downgraded
+#: to "feasible" by retrying.
+INTERNAL_CODES = frozenset({"INTERNAL", "DETERMINISM_VIOLATION"})
 
 _LOG_PREFIX = "[inspect_studio.cli]"
 
@@ -165,11 +208,11 @@ def exit_code_for(code: str) -> int:
     Returns:
         The process exit code; see the module docstring for the table.
     """
-    if code == "CONFIG_INVALID":
+    if code in CONFIG_CODES:
         return EXIT_CONFIG
     if code in INFEASIBLE_CODES:
         return EXIT_INFEASIBLE
-    if code == "BACKEND_MISMATCH":
+    if code in BACKEND_CODES:
         return EXIT_BACKEND
     return EXIT_INTERNAL
 
@@ -290,6 +333,14 @@ def _add_config_arguments(parser: argparse.ArgumentParser) -> None:
         default=None,
         metavar="PATH",
         help="sensor configuration path (default: sensors.json next to --config)",
+    )
+    parser.add_argument(
+        "--scanner-template",
+        dest="scanner_template",
+        default=None,
+        metavar="PATH",
+        help="schema-2 Scanner capability template; when omitted, a shipped "
+        "preset is selected only if --sensors is not explicitly supplied",
     )
     parser.add_argument(
         "--fidelity-file",
@@ -414,6 +465,15 @@ def build_parser() -> argparse.ArgumentParser:
         dest="time_law_assume",
         action="store_true",
         help="with --time-law, use explicit simulation assumptions for null limits",
+    )
+    run.add_argument(
+        "--require-exportable",
+        dest="require_exportable",
+        action="store_true",
+        help="treat a refused export gate as a hard failure (EXPORT_BLOCKED, "
+        "exit 3). Artefacts are still written: report.json explains exactly "
+        "which evidence was missing. Without this flag the run reports the "
+        "gate verdict but exits 0, so a diagnostic run stays possible.",
     )
     run.add_argument(
         "--out",
@@ -788,6 +848,7 @@ def _render_visualization(
     png_path: Optional[Path],
     fidelity_level: str = "mid",
     config: Optional[LoadedConfig] = None,
+    motion_timing: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Produces the visualization block for the report.
 
@@ -837,7 +898,7 @@ def _render_visualization(
             return {"status": "unavailable", "reason": str(exc)}
         payload = _studio_payload(
             args, config, scenario, trajectory, coverage, marker_visibility,
-            fidelity_level
+            fidelity_level, motion_timing,
         )
         result = studio_gui.run_studio(
             payload,
@@ -946,6 +1007,211 @@ def _command_schema(_args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _scanner_contract(args: argparse.Namespace, scenario: Scenario) -> Dict[str, Any]:
+    """Resolve one schema-2 capability or explicitly mark legacy compatibility."""
+    template = None
+    compat_mode = False
+    source = "legacy_sensors"
+    path = getattr(args, "scanner_template", None)
+    if path:
+        template = scanner_templates.import_template(path, sensor_key=scenario.sensor_type)
+        source = "scanner_template"
+    elif getattr(args, "sensors", None) is None:
+        preset = scanner_templates.default_scanner_dir() / f"{scenario.sensor_type}.json"
+        template = scanner_templates.import_template(preset, sensor_key=scenario.sensor_type)
+        source = "scanner_preset"
+    else:
+        # An explicit sensors.json is intentionally compatibility-only.  Do not
+        # silently replace its unknown hardware values with a shipped preset.
+        compat_mode = True
+
+    if template is None:
+        return {
+            "template": None,
+            "capability": None,
+            "digest": None,
+            "id": scenario.sensor_type,
+            "source": source,
+            "compat_mode": compat_mode,
+            "status": "legacy_compatibility",
+            "calibration_status": "unverified",
+            "production_ready": False,
+        }
+    if template.get("sensor_type") != scenario.sensor_type:
+        raise CliError(
+            "CONFIG_INVALID",
+            "scanner template sensor_type does not match the selected sensor",
+            {"field": "scanner_template.sensor_type", "expected": scenario.sensor_type,
+             "actual": template.get("sensor_type")},
+        )
+    try:
+        capability = scanner_templates.kernel_capability(template)
+        capability.validate(core.CapabilityValidation.REQUIRED)
+    except core.InspectRuntimeError as exc:
+        code, message, details = _core_error_payload(exc)
+        raise CliError(code, f"scanner capability is not ready: {message}", details) from exc
+    except (ConfigError, ValueError) as exc:
+        raise CliError(
+            getattr(exc, "code", "CONFIG_INCOMPLETE"),
+            f"scanner capability is not ready: {exc}",
+            {"field": "scanner_template", "template_id": template.get("template_id")},
+        ) from exc
+    return {
+        "template": template,
+        "capability": capability,
+        "digest": str(capability.digest()),
+        "id": str(template.get("template_id") or scenario.sensor_type),
+        "source": source,
+        "compat_mode": False,
+        "status": core.capability_status_to_string(capability.status),
+        "calibration_status": core.calibration_status_to_string(capability.calibration_status),
+        "production_ready": bool(capability.is_production_ready()),
+    }
+
+
+def _sensor_from_capability(scenario: Scenario, capability: Any) -> Optional[Any]:
+    """Adapt native capability values to the existing C++ planner sensor API."""
+    if scenario.sensor_type == "area_structured_light":
+        if float(capability.fov_horizontal_deg) <= 0.0 or float(capability.fov_vertical_deg) <= 0.0:
+            return None
+        params = core.AreaSensorParams()
+        params.fov_width_deg = float(capability.fov_horizontal_deg)
+        params.fov_height_deg = float(capability.fov_vertical_deg)
+        params.dof_min_mm = float(capability.dof_mm.min)
+        params.dof_max_mm = float(capability.dof_mm.max)
+        params.working_distance_mm = float(capability.best_working_distance_mm)
+        params.max_incidence_deg = float(capability.max_incidence_deg)
+        params.accuracy_mm = float(capability.resolution.depth_resolution_mm or 0.0)
+        params.frame_width_mm = float(capability.reference_footprint_mm.width)
+        params.frame_height_mm = float(capability.reference_footprint_mm.height)
+        params.projector_baseline_mm = float(capability.projector_baseline_mm)
+        params.dof_from_config = True
+        params.swath_from_config = True
+        return core.AreaStructuredLightSensor(params)
+    if scenario.sensor_type == "multi_line_structured_light":
+        footprint = capability.reference_footprint_mm
+        params = core.MultiLineSensorParams()
+        params.dof_min_mm = float(capability.dof_mm.min)
+        params.dof_max_mm = float(capability.dof_mm.max)
+        params.working_distance_mm = float(capability.best_working_distance_mm)
+        params.max_incidence_deg = float(capability.max_incidence_deg)
+        params.accuracy_mm = float(capability.resolution.depth_resolution_mm or 0.0)
+        params.frame_width_mm = float(footprint.width)
+        params.frame_height_mm = float(footprint.height)
+        params.dof_from_config = True
+        return core.MultiLineStructuredLightSensor(params)
+    return None
+
+
+def _native_measurability(
+    scenario: Scenario,
+    trajectory: Any,
+    capability: Any,
+    *,
+    backend: str,
+) -> Optional[Dict[str, Any]]:
+    """Run the native verdict chain once and return its immutable heatmap view."""
+    if capability is None:
+        return None
+    target_rows = list(scenario.dataset.get("targets", []))
+    sample_ids: List[str] = []
+    positions: List[Any] = []
+    normals: List[Any] = []
+    for target in target_rows:
+        sample_ids.extend(str(item) for item in target.get("point_ids", []))
+        positions.extend(target.get("positions", []))
+        normals.extend(target.get("normals", []))
+    waypoints = [item for item in trajectory.waypoints if getattr(item, "is_measurement", True)]
+    if not sample_ids or not waypoints:
+        return None
+
+    samples = core.SampleBatch()
+    samples.ids = sample_ids
+    samples.positions_world_mm = [np.asarray(item, dtype=float) for item in positions]
+    samples.normals_world = [np.asarray(item, dtype=float) for item in normals]
+    samples.weights = [1.0] * len(sample_ids)
+    samples.validate()
+    poses = core.PoseBatch()
+    poses.ids = [f"station-{index:04d}" for index in range(len(waypoints))]
+    poses.scanner_to_base = [item.sensor_pose.to_isometry() for item in waypoints]
+    poses.ik_reachable = [1] * len(waypoints)
+    poses.axis_reachable = [1] * len(waypoints)
+    collision_free = all(bool(item.collision_free) for item in trajectory.segments)
+    poses.collision_free = [1 if collision_free else 0] * len(waypoints)
+    poses.validate()
+    policy = core.MeasurabilityPolicy()
+    result = core.evaluate_measurability_batch(
+        samples, poses, capability, scenario.scene, policy
+    )
+    heatmap = core.HeatmapDataset.from_batch(samples, result)
+    from .fingerprint import canonical_digest
+    target_digest = canonical_digest(target_rows)
+    sampling_payload = {
+        "source": [target.get("sampling_density_source", "") for target in target_rows],
+        "version": "scenario-sampling-v1",
+        "sample_ids": sample_ids,
+        "positions": positions,
+        "normals": normals,
+    }
+    sampling_digest = canonical_digest(sampling_payload)
+    heatmap.target_spec_digest = target_digest
+    heatmap.sampling_source = (
+        str(target_rows[0].get("source_kind") or target_rows[0].get("kind") or "reference_only")
+        if target_rows else "reference_only"
+    )
+    heatmap.sampling_version = "scenario-sampling-v1"
+    heatmap.backend_requested = backend
+    heatmap.backend_effective = str(result.backend_name)
+    heatmap.backend_parity = "not_evaluated"
+    heatmap.validate()
+    return {
+        "result": result,
+        "heatmap": json.loads(heatmap.to_json()),
+        "heatmap_digest": str(heatmap.digest()),
+        "target_spec_digest": target_digest,
+        "sampling_digest": sampling_digest,
+        "classification_counts": json.loads(result.classification_counts),
+        "reason_counts": json.loads(result.reason_counts),
+        "effective_thresholds": json.loads(result.effective_thresholds_json),
+        "verdicts": [json.loads(item.to_json()) for item in result.verdicts],
+        "backend": {
+            "requested": backend,
+            "effective": str(result.backend_name),
+            "parity": "not_evaluated",
+        },
+    }
+
+
+def _enrich_plan_with_scanner(
+    args: argparse.Namespace, config: LoadedConfig, planned: Dict[str, Any], backend: str
+) -> Dict[str, Any]:
+    scenario = planned["scenario"]
+    contract = planned.get("scanner_contract") or _scanner_contract(args, scenario)
+    capability = contract["capability"]
+    if capability is not None:
+        adapted = _sensor_from_capability(scenario, capability)
+        if adapted is not None:
+            scenario._sensor_instance = adapted
+    native = _native_measurability(
+        scenario, planned["trajectory"], capability, backend=backend
+    )
+    from .fingerprint import fingerprint_from_run
+    fingerprint = fingerprint_from_run(
+        scenario,
+        config,
+        scanner_capability_digest=contract["digest"],
+        target_spec_digest=native["target_spec_digest"] if native else None,
+        sampling_digest=native["sampling_digest"] if native else None,
+        backend_semantic_version=("cpu-ref-v1" if backend == "cpu" else f"{backend}-semantic-v1"),
+    )
+    planned.update({
+        "scanner_contract": contract,
+        "native_measurability": native,
+        "input_fingerprint": fingerprint,
+    })
+    return planned
+
+
 def _plan_core(
     args: argparse.Namespace, config: LoadedConfig, backend: str = "cpu"
 ) -> Dict[str, Any]:
@@ -973,11 +1239,18 @@ def _plan_core(
         target_spec_path=getattr(args, "target_spec", None),
     )
     deadline.check("scenario_complete")
+    # Resolve the scanner contract before coverage so the existing C++ planner
+    # sensor adapter consumes the selected schema-2 values when representable.
+    scanner_contract = _scanner_contract(args, scenario)
+    if scanner_contract["capability"] is not None:
+        adapted_sensor = _sensor_from_capability(scenario, scanner_contract["capability"])
+        if adapted_sensor is not None:
+            scenario._sensor_instance = adapted_sensor
 
     # Workpiece-side axes move the target geometry, not the sensor. The sliced
     # path returns exactly the same seven keys, so report export stays untouched.
     if has_object_axes(scenario.scene):
-        return plan_object_axes(
+        planned = plan_object_axes(
             {
                 "args": args,
                 "config": config,
@@ -986,6 +1259,8 @@ def _plan_core(
                 "deadline": deadline,
             }
         )
+        planned["scanner_contract"] = scanner_contract
+        return _enrich_plan_with_scanner(args, config, planned, backend)
 
     # 1. Tracker visibility hard pruning, before any coverage work.
     deadline.check("visibility_start")
@@ -1051,7 +1326,7 @@ def _plan_core(
 
     trajectory = planner.plan(scenario.targets, visible_poses, scenario.scene, policy)
     deadline.check("planner_complete")
-    return {
+    planned = {
         "policies": [policy],
         "scenario": scenario,
         "filter_report": filter_report,
@@ -1061,6 +1336,7 @@ def _plan_core(
         "timing": dict(planner.last_timing()),
         "marker_visibility": _marker_visibility(checker, scenario, trajectory.waypoints),
     }
+    return _enrich_plan_with_scanner(args, config, planned, backend)
 
 
 def _station_link_frames(scenario: Scenario, trajectory: Any) -> List[Any]:
@@ -1164,6 +1440,18 @@ def _replan_payload(args: argparse.Namespace, level: str) -> Optional[Dict[str, 
         # The flange→sensor offset the kernel's FK already applied to
         # ``link_frames``; the Studio needs it for its own URDF FK path.
         "flange_to_sensor": _flange_to_sensor_payload(config),
+        "motion_timing": dict(_build_motion_timing(args, config, trajectory) or {}),
+        "input_fingerprint": (
+            json.loads(planned["input_fingerprint"].to_json())
+            if planned.get("input_fingerprint") is not None else None
+        ),
+        "scanner_capability": {
+            "id": (planned.get("scanner_contract") or {}).get("id"),
+            "digest": (planned.get("scanner_contract") or {}).get("digest"),
+            "status": (planned.get("scanner_contract") or {}).get("status"),
+            "compatibility_mode": bool((planned.get("scanner_contract") or {}).get("compat_mode", False)),
+        },
+        "heatmap": (planned.get("native_measurability") or {}).get("heatmap"),
     }
 
 
@@ -1185,6 +1473,7 @@ def _studio_payload(
     coverage: Any,
     marker_visibility: Mapping[str, Any],
     fidelity_level: str,
+    motion_timing: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
     first = trajectory.waypoints[0].q if trajectory.waypoints else None
     profile_payload = build_fidelity_profile(config, fidelity_level)[1]
@@ -1215,6 +1504,10 @@ def _studio_payload(
         "sensors_json": config.sensors_json(),
         "fidelity_json": config.fidelity_json(),
         "flange_to_sensor": _flange_to_sensor_payload(config),
+        # Wall-clock waypoint times when a time law ran: the simulation panel
+        # then scrubs real seconds instead of a normalised axis.  An empty dict
+        # is the honest "no timing" answer and makes the panel say so.
+        "motion_timing": dict(motion_timing or {}),
     }
 
 
@@ -1336,6 +1629,7 @@ def _command_run(args: argparse.Namespace) -> int:
     visualization = _render_visualization(
         args, scenario, trajectory, coverage, marker_visibility, png_path,
         fidelity_level=config.fidelity_level, config=config,
+        motion_timing=motion_timing,
     )
 
     outcome = PlanningOutcome(
@@ -1351,6 +1645,10 @@ def _command_run(args: argparse.Namespace) -> int:
         visualization=visualization,
         backend_probe_skipped=probe_skipped,
         motion_timing=motion_timing,
+        input_fingerprint=planned.get("input_fingerprint"),
+        scanner_contract=planned.get("scanner_contract"),
+        native_measurability=planned.get("native_measurability"),
+        plan_state="PLAN_READY" if bool(trajectory.valid) else "NO_PLAN",
     )
     report = build_report(outcome)
 
@@ -1383,6 +1681,29 @@ def _command_run(args: argparse.Namespace) -> int:
     if bool(trajectory.valid):
         if written:
             _log(f"artefacts written to {out_dir}")
+        # Design §10.4/§11.2: an export may never be granted by a run whose own
+        # report says the gate refused it. ``--require-exportable`` is the
+        # machine-checkable form of that rule for CI: the artefacts are already
+        # on disk (the report *is* the explanation), but the exit code says the
+        # result is not deliverable.
+        gate = report.get("export_gate") or {}
+        if getattr(args, "require_exportable", False) and not bool(gate.get("allowed")):
+            reasons = [str(item) for item in gate.get("blocking_reasons", [])]
+            raise CliError(
+                "EXPORT_BLOCKED",
+                "the export gate refused this result: "
+                + (", ".join(reasons) if reasons else "no reason reported"),
+                {
+                    "blocking_reasons": reasons,
+                    "gate_code": gate.get("code"),
+                    "warnings": [str(item) for item in gate.get("warnings", [])],
+                    "plan_version": report.get("plan_version"),
+                    "artifacts": {
+                        name: f"{out_dir.name}/{path.name}"
+                        for name, path in sorted(written.items())
+                    } if written else {},
+                },
+            )
         _emit(report)
         return EXIT_OK
 

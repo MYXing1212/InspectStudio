@@ -30,9 +30,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+
+from inspect_studio.fingerprint import fingerprint_from_run
 
 __all__ = [
     "ARTIFACT_COVERAGE",
@@ -46,6 +49,7 @@ __all__ = [
     "SCHEMA_VERSION",
     "artifact_paths",
     "build_report",
+    "coverage_section",
     "dumps",
     "render_markdown",
     "write_artifacts",
@@ -61,6 +65,12 @@ ARTIFACT_UNCOVERED = "uncovered_points.json"
 ARTIFACT_TIMING = "timing.json"
 ARTIFACT_MOTION_TIMING = "motion_timing.json"
 ARTIFACT_SUMMARY = "summary.md"
+
+#: Schema of the appended coverage keys (design §10.4). Kept equal to
+#: ``HeatmapDataset``'s own version so the appended fields and the heat-map
+#: artefact can never claim different generations of the same contract.
+MEASURABILITY_CLASSIFICATION_SCHEMA = "1.0"
+HEATMAP_SCHEMA_VERSION = "1.0"
 
 #: Artefacts whose bytes are guaranteed stable for identical inputs.
 DETERMINISTIC_ARTIFACTS: Tuple[str, ...] = (
@@ -137,6 +147,12 @@ class PlanningOutcome:
     backend_probe_skipped: Optional[str] = None
     #: T14 independent time-law payload; None means the default off path.
     motion_timing: Optional[Dict[str, Any]] = None
+    #: FEAT-002 immutable scanner/run snapshot and native evidence.
+    input_fingerprint: Any = None
+    scanner_contract: Optional[Dict[str, Any]] = None
+    native_measurability: Optional[Dict[str, Any]] = None
+    simulation_verdict: Optional[str] = None
+    plan_state: str = "PLAN_READY"
 
 
 # ---------------------------------------------------------------------------
@@ -214,6 +230,123 @@ def _visibility_summary(outcome: PlanningOutcome) -> Dict[str, Any]:
     }
 
 
+def _coverage_threshold(scenario: Any) -> float:
+    """Returns the coverage acceptance threshold this run was judged against.
+
+    The threshold belongs to the detection target's tolerance block
+    (``scenario.py``), not to ``LoadedConfig``: a primary target carries its own
+    ``coverage_threshold`` and the dataset mirror keeps the same number. Reading
+    it from the mirror first keeps the report and the artefact consistent even
+    for a legacy dataset written before tolerances were configurable.
+
+    Args:
+        scenario: The scenario the plan was built from.
+
+    Returns:
+        The threshold in ``(0, 1]``; ``1.0`` when nothing declares one, which is
+        the strictest value and therefore never lets a weak plan through.
+    """
+    dataset = getattr(scenario, "dataset", None) or {}
+    for target in dataset.get("targets", []) or []:
+        value = target.get("coverage_threshold")
+        if value is not None:
+            threshold = float(value)
+            if math.isfinite(threshold) and 0.0 < threshold <= 1.0:
+                return threshold
+    for target in getattr(scenario, "targets", []) or []:
+        tolerance = getattr(target, "tolerance", None)
+        value = getattr(tolerance, "coverage_threshold", None)
+        if value is not None:
+            threshold = float(value)
+            if math.isfinite(threshold) and 0.0 < threshold <= 1.0:
+                return threshold
+    return 1.0
+
+
+def _plan_gate_section(
+    outcome: PlanningOutcome,
+    fingerprint: Any = None,
+    simulation: Optional[Mapping[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Plan version, input fingerprint, capability status and the export gate.
+
+    Design §10.4. Everything here is derived from what this run actually
+    produced: the gate is evaluated, not assumed, and a run that cannot prove
+    its evidence reports ``allowed: false`` with the reason. The report itself
+    is always written - it is the diagnostic artefact that explains why an
+    export was refused.
+    """
+    import inspect_core as core
+
+    from inspect_studio.fingerprint import fingerprint_from_run, plan_version_for
+
+    if fingerprint is None:
+        fingerprint = getattr(outcome, "input_fingerprint", None)
+    if fingerprint is None:
+        fingerprint = fingerprint_from_run(
+            outcome.scenario, outcome.config,
+            scanner_capability_digest=getattr(outcome, "scanner_capability_digest", None),
+        )
+    contract = getattr(outcome, "scanner_contract", None) or {}
+    collision = _collision_summary(outcome.trajectory)
+    coverage = json.loads(outcome.coverage.to_json())
+
+    gate = core.ExportGateInput()
+    gate.current_fingerprint = fingerprint
+    gate.result_fingerprint = fingerprint
+    gate.plan_state = str(getattr(outcome, "plan_state", "PLAN_READY"))
+    if gate.plan_state == "PLAN_READY" and not bool(outcome.trajectory.valid):
+        gate.plan_state = "NO_PLAN"
+    gate.plan_version = plan_version_for(fingerprint)
+    # The gate sees the simulation's *real* verdict: "not_run" when no timeline
+    # could be built, otherwise whatever the simulation gate concluded - which
+    # for a sampled collision proof is at best "passed_approximate".
+    gate.simulation_verdict = str(
+        (simulation or {}).get("status")
+        or getattr(outcome, "simulation_verdict", "not_run")
+    )
+    gate.global_coverage = float(coverage.get("global_coverage", 0.0))
+    gate.coverage_threshold = _coverage_threshold(outcome.scenario)
+    gate.collision_proof_status = str(collision.get("proof_status", "unknown"))
+    gate.strict_swept_ccd = bool(collision.get("strict_ccd", False))
+    gate.unmodeled_entities = list(collision.get("unmodeled_entities", []))
+    gate.scanner_capability_status = str(
+        contract.get("status") or getattr(outcome, "scanner_capability_status", "legacy_compatibility")
+    )
+    gate.scanner_production_ready = bool(
+        contract.get("production_ready", getattr(outcome, "scanner_production_ready", False))
+    )
+    gate.backend_parity = str(
+        (getattr(outcome, "native_measurability", None) or {}).get("backend", {}).get("parity")
+        or getattr(outcome, "backend_parity", "not_evaluated")
+    )
+    gate.backend_parity_required = True
+    gate.calibration_verified = bool(getattr(outcome, "calibration_verified", False))
+    decision = core.evaluate_export_gate(gate)
+
+    return {
+        "plan_version": gate.plan_version,
+        "plan_state": gate.plan_state,
+        "input_fingerprint": json.loads(fingerprint.to_json()),
+        "scanner_capability": {
+            "id": str(contract.get("id") or getattr(outcome, "scanner_capability_id", "")) or None,
+            "digest": fingerprint.scanner_capability_digest or None,
+            "status": gate.scanner_capability_status,
+            "calibration_status": contract.get("calibration_status", "unverified"),
+            "production_ready": gate.scanner_production_ready,
+            "source": contract.get("source", "legacy_sensors"),
+            "compatibility_mode": bool(contract.get("compat_mode", not fingerprint.scanner_capability_digest)),
+        },
+        "planner": {
+            "version": fingerprint.planner_version,
+            "backend_semantic_version": fingerprint.backend_semantic_version,
+            "seed": fingerprint.seed,
+            "effective_candidate_count": len(outcome.visible_indices),
+        },
+        "export_gate": json.loads(decision.to_json()),
+    }
+
+
 def _collision_summary(trajectory: Any) -> Dict[str, Any]:
     """Summarises sampled collision feasibility and proof limits per segment."""
     segments = list(trajectory.segments)
@@ -245,6 +378,119 @@ def _collision_summary(trajectory: Any) -> Dict[str, Any]:
         "unmodeled_entities": unmodeled_entities,
         "strict_ccd": strict_ccd,
     }
+
+
+def coverage_section(outcome: PlanningOutcome) -> Dict[str, Any]:
+    """Returns the exported coverage payload: kernel fields plus §10.4 additions.
+
+    ``CoverageReport.to_json()`` stays the authority for ``global_coverage``,
+    ``per_point_best_quality`` and the rest of the frozen field set. The unified
+    measurability chain's additions are appended here, in one place, so
+    ``report["coverage"]`` and ``coverage.json`` are the same bytes and no
+    consumer can see a different coverage schema depending on which artefact it
+    reads.
+
+    The three new keys are declared **unavailable** rather than omitted or
+    derived: design §10.4 forbids inferring the three-level classification from
+    the legacy per-point quality, and an absent key would let a consumer fall
+    back to exactly that inference. ``available: false`` plus a reason says "this
+    run did not compute it", which is the only honest answer while the planner
+    still scores points with the pre-§6.3 path.
+
+    Args:
+        outcome: The completed run.
+
+    Returns:
+        A JSON-serialisable dict: verbatim kernel coverage plus four keys.
+    """
+    native = getattr(outcome, "native_measurability", None)
+    if native is None:
+        payload.update({
+            "classification": {
+                "available": False,
+                "schema_version": MEASURABILITY_CLASSIFICATION_SCHEMA,
+                "class_counts": {},
+                "reason_counts": {},
+                "reason": "legacy compatibility mode did not run the native "
+                          "Scanner measurability chain",
+            },
+            "reason_mask_u64": {
+                "available": False,
+                "schema_version": MEASURABILITY_CLASSIFICATION_SCHEMA,
+                "reason": "no native MeasurabilityVerdict was produced for this run",
+            },
+            "threshold_evidence": {
+                "available": False,
+                "schema_version": MEASURABILITY_CLASSIFICATION_SCHEMA,
+                "reason": "no native MeasurabilityVerdict was produced for this run",
+            },
+            "heatmap_schema_version": HEATMAP_SCHEMA_VERSION,
+        })
+        return payload
+
+    heatmap = dict(native["heatmap"])
+    payload.update({
+        "classification": {
+            "available": True,
+            "schema_version": MEASURABILITY_CLASSIFICATION_SCHEMA,
+            "class_counts": dict(native["classification_counts"]),
+            "reason_counts": dict(native["reason_counts"]),
+        },
+        "reason_mask_u64": {
+            "available": True,
+            "schema_version": MEASURABILITY_CLASSIFICATION_SCHEMA,
+            "values": list(heatmap.get("reason_mask_u64", [])),
+            "primary_reason": list(heatmap.get("primary_reason", [])),
+        },
+        "threshold_evidence": {
+            "available": True,
+            "schema_version": MEASURABILITY_CLASSIFICATION_SCHEMA,
+            "effective_thresholds": dict(native["effective_thresholds"]),
+            "verdicts": list(native["verdicts"]),
+        },
+        "heatmap_schema_version": HEATMAP_SCHEMA_VERSION,
+        "heatmap": heatmap,
+        "measurability_backend": dict(native["backend"]),
+    })
+    return payload
+
+
+def _simulation_section(outcome: PlanningOutcome, fingerprint: Any) -> Dict[str, Any]:
+    """Simulation timeline verdict (design §8.4).
+
+    The section is always present, and its ``status`` is whatever the gate
+    actually concluded. A run without a time law produces a *normalized*
+    timeline (``time_basis = "normalized"``) rather than a fabricated duration,
+    and a sampled collision proof can only reach ``passed_approximate``.
+
+    Args:
+        outcome: The completed run.
+        fingerprint: The kernel fingerprint of the run.
+
+    Returns:
+        A JSON-serialisable dict; on a build error it reports the failure
+        instead of pretending the simulation ran.
+    """
+    from inspect_studio.simulation import simulate
+
+    try:
+        payload = simulate(
+            outcome,
+            fingerprint=fingerprint,
+            coverage_threshold=_coverage_threshold(outcome.scenario),
+        )
+    except Exception as exc:  # noqa: BLE001 - the report must survive this
+        # A missing timeline is itself a gate result: report it, do not crash the
+        # export that explains it.
+        return {
+            "status": "not_run",
+            "code": "SIMULATION_FAILED",
+            "error": f"{type(exc).__name__}: {exc}",
+            "timeline_digest": "",
+            "frame_count": 0,
+            "note": "no simulation timeline could be built for this run",
+        }
+    return payload
 
 
 def build_report(outcome: PlanningOutcome) -> Dict[str, Any]:
@@ -341,6 +587,43 @@ def build_report(outcome: PlanningOutcome) -> Dict[str, Any]:
         report["cuda_verification_skipped"] = outcome.backend_probe_skipped
     if outcome.visualization is not None:
         report["visualization"] = dict(outcome.visualization)
+    # One immutable fingerprint is produced by the CLI orchestration and reused
+    # by simulation, the export gate, and this report.  The fallback keeps
+    # direct report callers backward compatible.
+    fingerprint = getattr(outcome, "input_fingerprint", None)
+    if fingerprint is None:
+        fingerprint = fingerprint_from_run(
+            outcome.scenario, outcome.config,
+            scanner_capability_digest=getattr(outcome, "scanner_capability_digest", None),
+        )
+    report["simulation"] = _simulation_section(outcome, fingerprint)
+    # Design §10.4: plan version, input fingerprint, capability status and the
+    # export gate. Appended after the frozen sections so no existing consumer
+    # sees a changed field.
+    report.update(_plan_gate_section(outcome, fingerprint, report["simulation"]))
+    report["coverage"] = coverage_section(outcome)
+    gate = report["export_gate"]
+    simulation_status = str(report["simulation"].get("status", "not_run"))
+    if report.get("plan_state") == "STALE":
+        report["status"] = "stale"
+    elif report["status"] == "infeasible":
+        pass
+    elif simulation_status in {"failed", "not_run"}:
+        report["status"] = "simulation_failed"
+    elif not bool(gate.get("allowed")):
+        # A diagnostic run may still exit zero, but it must not claim an
+        # exportable/production result through status=ok.
+        report["status"] = "blocked"
+    else:
+        report["status"] = "ok"
+    native = getattr(outcome, "native_measurability", None)
+    if native is not None:
+        report["measurability"] = {
+            "backend": dict(native["backend"]),
+            "heatmap_digest": native["heatmap_digest"],
+            "target_spec_digest": native["target_spec_digest"],
+            "sampling_digest": native["sampling_digest"],
+        }
     if outcome.motion_timing is not None:
         report["motion_timing"] = dict(outcome.motion_timing)
         report["reproducibility"]["deterministic_artifacts"] = list(DETERMINISTIC_ARTIFACTS)
@@ -766,7 +1049,7 @@ def write_artifacts(
     write_text_lf(
         paths["trajectory"], dumps(json.loads(outcome.trajectory.to_json()))
     )
-    write_text_lf(paths["coverage"], dumps(json.loads(outcome.coverage.to_json())))
+    write_text_lf(paths["coverage"], dumps(payload["coverage"]))
     write_text_lf(
         paths["uncovered_points"],
         dumps(

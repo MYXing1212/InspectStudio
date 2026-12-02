@@ -887,6 +887,13 @@ def build_targets(
         "sampling_density_per_mm2": density_value,
         "configured_sampling_density_per_mm2": density,
         "sampling_density_source": density_source,
+        "sampling_version": "reference-grid-v1",
+        "source_kind": "reference_only",
+        "tolerance": {
+            "position_tol_mm": float(tolerance.position_tol_mm),
+            "angular_tol_rad": float(tolerance.angular_tol_rad),
+            "coverage_threshold": float(tolerance.coverage_threshold),
+        },
     }
     return [target], [dataset]
 

@@ -342,6 +342,12 @@ def build_targets_from_spec(
                 "positions": [list(p) for p in samples.positions],
                 "normals": [list(n) for n in samples.normals],
                 "coverage_threshold": float(target.tolerance.coverage_threshold),
+                "tolerance": {
+                    "position_tol_mm": float(target.tolerance.position_tol_mm),
+                    "angular_tol_rad": float(target.tolerance.angular_tol_rad),
+                    "coverage_threshold": float(target.tolerance.coverage_threshold),
+                },
+                "sampling_version": TARGET_SPEC_SCHEMA_VERSION,
             }
         )
         targets.append(target)

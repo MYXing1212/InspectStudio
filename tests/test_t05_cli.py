@@ -110,8 +110,11 @@ def test_closed_loop_exits_zero_and_prints_parseable_json(closed_loop):
     assert result.returncode == EXIT_OK, result.stderr
     payload = parse(result)
 
-    assert payload["status"] == "ok"
-    assert payload["backend"] == "cpu"
+    assert payload["status"] == "blocked"
+    assert payload["scanner_capability"]["digest"].startswith("sha256:")
+    assert payload["scanner_capability"]["compatibility_mode"] is False
+    assert payload["coverage"]["classification"]["available"] is True
+    assert payload["coverage"]["heatmap"]["schema_version"] == "1.0"
     assert payload["fidelity"]["level"] == "mid"
     assert payload["seed"] == 42
 
@@ -399,7 +402,7 @@ def test_tracker_threshold_override_is_scoped_to_its_tier():
     )
     assert result.returncode == EXIT_OK, result.stderr
     payload = parse(result)
-    assert payload["status"] == "ok"
+    assert payload["status"] == "blocked"
     assert payload["fidelity"]["level"] == "mid"
     assert payload["fidelity"]["profile"]["tracker_n_min"] == 4
 
@@ -513,7 +516,7 @@ def test_runs_from_an_unrelated_working_directory(tmp_path):
     assert result.returncode == EXIT_OK, result.stderr
     payload = parse(result)
 
-    assert payload["status"] == "ok"
+    assert payload["status"] == "blocked"
     # Visualization must not silently degrade just because cwd changed.
     assert payload["visualization"]["status"] in {"rendered", "degraded"}
     assert screenshot.is_file()
@@ -663,3 +666,106 @@ def test_render_refuses_to_claim_success_on_an_empty_scene(tmp_path):
     assert result.status == "degraded"
     assert "nothing to draw" in result.reason
     assert not (tmp_path / "empty.png").exists()
+
+
+# ---------------------------------------------------------------------------
+# 12. The export gate cannot be bypassed by a successful run
+# ---------------------------------------------------------------------------
+def test_report_records_an_honest_export_gate(tmp_path):
+    """A run whose evidence is incomplete says so instead of implying success."""
+    out = tmp_path / "gate"
+    result = run_cli(
+        "run", "--config", str(ROOT / "configs" / "cell.json"),
+        "--fidelity", "mid", "--backend", "cpu",
+        "--out", str(out), "--headless",
+    )
+    assert result.returncode == EXIT_OK, result.stderr
+    payload = parse(result)
+    gate = payload["export_gate"]
+    assert gate["allowed"] is False
+    # Each reason names the evidence that is actually missing for this run.
+    reasons = set(gate["blocking_reasons"])
+    assert {"collision_scope_incomplete", "calibration_unverified"} <= reasons
+    assert "scanner_capability_unverified" in reasons  # legacy sensors block
+    assert "backend_parity_not_proven" in reasons
+    assert gate["code"] in {"SIMULATION_FAILED", "CALIBRATION_UNVERIFIED", "PROOF_INCOMPLETE"}
+    # The gate reads the simulation's own verdict, which for a sampled collision
+    # proof is "passed_approximate" - never "passed".
+    simulation = payload["simulation"]
+    assert simulation["status"] == "passed_approximate"
+    assert simulation["proof_status"] in {"approximate", "partial"}
+    assert simulation["time_basis"] in {"normalized", "complete"}
+    assert simulation["frame_count"] >= 2
+    assert simulation["timeline_digest"].startswith("sha256:")
+    if simulation["status"] == "passed_approximate":
+        # An approximate pass still cannot export, and the gate says why.
+        assert gate["allowed"] is False
+    # The gate is not a warning: report.json and coverage.json agree with it.
+    on_disk = json.loads((out / "report.json").read_text(encoding="utf-8"))
+    assert on_disk["export_gate"] == gate
+    assert payload["plan_version"] == on_disk["plan_version"]
+    assert payload["input_fingerprint"]["schema_version"] == "1.0"
+
+
+def test_explicit_legacy_sensors_are_compatibility_only(tmp_path):
+    out = tmp_path / "legacy"
+    result = run_cli(
+        "run", "--config", str(ROOT / "configs" / "cell.json"),
+        "--robot", str(ROOT / "configs" / "robot.json"),
+        "--sensors", str(ROOT / "configs" / "sensors.json"),
+        "--fidelity", "mid", "--backend", "cpu", "--headless",
+        "--out", str(out),
+    )
+    assert result.returncode == EXIT_OK, result.stderr
+    payload = parse(result)
+    assert payload["scanner_capability"]["compatibility_mode"] is True
+    assert payload["scanner_capability"]["digest"] is None
+    assert payload["coverage"]["classification"]["available"] is False
+    assert payload["export_gate"]["allowed"] is False
+
+
+
+    """CI needs a hard signal, and the artefacts must still exist to explain it."""
+    out = tmp_path / "refused"
+    result = run_cli(
+        "run", "--config", str(ROOT / "configs" / "cell.json"),
+        "--fidelity", "mid", "--backend", "cpu",
+        "--out", str(out), "--headless", "--require-exportable",
+    )
+    assert result.returncode == EXIT_INFEASIBLE, result.stdout
+    payload = parse(result)
+    assert payload["status"] == "error"
+    assert payload["code"] == "EXPORT_BLOCKED"
+    details = payload["details"]
+    assert details["blocking_reasons"]
+    assert details["plan_version"].startswith("plan-")
+    # The report that explains the refusal was still written.
+    assert (out / "report.json").is_file()
+    assert set(details["artifacts"]) >= {"report", "coverage", "trajectory"}
+    on_disk = json.loads((out / "report.json").read_text(encoding="utf-8"))
+    assert on_disk["export_gate"]["allowed"] is False
+
+
+def test_plan_version_and_fingerprint_are_stable_across_runs(tmp_path):
+    """Identical inputs give an identical plan version and fingerprint."""
+    versions = []
+    for name in ("a", "b"):
+        out = tmp_path / name
+        result = run_cli(
+            "run", "--config", str(ROOT / "configs" / "cell.json"),
+            "--fidelity", "mid", "--backend", "cpu",
+            "--out", str(out), "--headless",
+        )
+        assert result.returncode == EXIT_OK, result.stderr
+        payload = parse(result)
+        versions.append((payload["plan_version"], payload["input_fingerprint"]))
+    assert versions[0] == versions[1]
+    # A different semantic input must produce a different version. A fidelity
+    # tier change is one: it changes thresholds, not just display settings.
+    other = run_cli(
+        "run", "--config", str(ROOT / "configs" / "cell.json"),
+        "--fidelity", "high", "--backend", "cpu",
+        "--out", str(tmp_path / "c"), "--headless",
+    )
+    assert other.returncode == EXIT_OK, other.stderr
+    assert parse(other)["plan_version"] != versions[0][0]
