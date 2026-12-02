@@ -154,6 +154,7 @@ class PlanningOutcome:
     simulation_verdict: Optional[str] = None
     calibration_verified: bool = False
     current_fingerprint: Any = None
+    simulation_context: Any = None
     plan_state: str = "PLAN_READY"
 
 
@@ -397,12 +398,10 @@ def coverage_section(outcome: PlanningOutcome) -> Dict[str, Any]:
     consumer can see a different coverage schema depending on which artefact it
     reads.
 
-    The three new keys are declared **unavailable** rather than omitted or
-    derived: design §10.4 forbids inferring the three-level classification from
-    the legacy per-point quality, and an absent key would let a consumer fall
-    back to exactly that inference. ``available: false`` plus a reason says "this
-    run did not compute it", which is the only honest answer while the planner
-    still scores points with the pre-§6.3 path.
+    The native chain is now the planner authority for Scanner-capable runs;
+    legacy ``sensors.json`` remains an explicit compatibility path. Formal
+    target tolerances and sampling provenance are carried alongside the native
+    verdict so they cannot be mistaken for a second Python geometry rule set.
 
     Args:
         outcome: The completed run.
@@ -459,6 +458,9 @@ def coverage_section(outcome: PlanningOutcome) -> Dict[str, Any]:
         "heatmap_schema_version": HEATMAP_SCHEMA_VERSION,
         "heatmap": heatmap,
         "measurability_backend": dict(native["backend"]),
+        "target_tolerances": list(native.get("target_tolerances") or []),
+        "sampling_provenance": dict(native.get("sampling_provenance") or {}),
+        "authority": str(native.get("authority") or "native_measurability"),
     })
     return payload
 

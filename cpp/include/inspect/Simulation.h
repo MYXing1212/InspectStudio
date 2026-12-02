@@ -25,7 +25,9 @@
 #define INSPECT_SIMULATION_H_
 
 #include "inspect/KinematicChain.h"
+#include "inspect/Measurability.h"
 #include "inspect/ScannerCapability.h"
+#include "inspect/Scene.h"
 #include "inspect/TimeParameterization.h"
 #include "inspect/Trajectory.h"
 #include "inspect/Types.h"
@@ -77,6 +79,11 @@ struct SimulationContext {
   KinematicChain robot;
   bool hasScanner = false;
   ScannerCapability scanner;
+  bool hasScene = false;
+  Scene scene;
+  bool hasScannerSamples = false;
+  SampleBatch scannerSamples;
+  MeasurabilityPolicy scannerPolicy;
   std::string sceneFingerprint;
   nlohmann::json sceneEvidence = nlohmann::json::object();
 };
@@ -166,6 +173,9 @@ struct SimulationRequirements {
   StringVec acceptedProofStatuses = {"complete"};
   /// Upper bound on tolerated unresolved unmeasurable samples; -1 disables.
   int maxUnmeasurableSamples = -1;
+  /// Scanner-capable simulation must carry evaluated per-frame evidence. Legacy
+  /// timelines keep this false for replay compatibility and remain diagnostic.
+  bool requireScannerEvidence = false;
 
   nlohmann::json ToJson() const;
 };

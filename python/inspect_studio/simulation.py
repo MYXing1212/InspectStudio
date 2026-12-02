@@ -258,6 +258,10 @@ def simulate(
     requirements = core.SimulationRequirements()
     requirements.coverage_threshold = float(coverage_threshold)
     requirements.measurement_only = bool(measurement_only)
+    context = getattr(outcome, "simulation_context", None)
+    requirements.require_scanner_evidence = bool(
+        context is not None and getattr(context, "has_scanner", False)
+    )
     verdict = core.validate_simulation_timeline(timeline, requirements, _fingerprint_text(fingerprint))
     timeline_payload = timeline_view_model(timeline)
     return {

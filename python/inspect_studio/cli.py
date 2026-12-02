@@ -1146,15 +1146,26 @@ def _sensor_from_capability(scenario: Scenario, capability: Any) -> Optional[Any
     return None
 
 
-def _native_measurability(
+def _native_measurability_for_poses(
     scenario: Scenario,
-    trajectory: Any,
     capability: Any,
+    pose_objects: Sequence[Any],
+    pose_ids: Sequence[str],
+    joint_vectors: Sequence[Sequence[float]],
     *,
     backend: str,
+    collision_flags: Optional[Sequence[int]] = None,
+    axis_flags: Optional[Sequence[int]] = None,
+    scope: str = "trajectory",
 ) -> Optional[Dict[str, Any]]:
-    """Run the native verdict chain once and return its immutable heatmap view."""
-    if capability is None:
+    """Evaluate one immutable native sample/pose batch.
+
+    The planner and the final trajectory deliberately share this adapter.  The
+    planner uses the scanner geometry before station selection; the final pass
+    supplies the incident collision and external-axis flags that are only known
+    after a trajectory exists.
+    """
+    if capability is None or not pose_objects:
         return None
     target_rows = list(scenario.dataset.get("targets", []))
     sample_ids: List[str] = []
@@ -1164,8 +1175,7 @@ def _native_measurability(
         sample_ids.extend(str(item) for item in target.get("point_ids", []))
         positions.extend(target.get("positions", []))
         normals.extend(target.get("normals", []))
-    waypoints = [item for item in trajectory.waypoints if getattr(item, "is_measurement", True)]
-    if not sample_ids or not waypoints:
+    if not sample_ids:
         return None
 
     samples = core.SampleBatch()
@@ -1175,34 +1185,21 @@ def _native_measurability(
     samples.weights = [1.0] * len(sample_ids)
     samples.validate()
     poses = core.PoseBatch()
-    poses.ids = [f"station-{index:04d}" for index in range(len(waypoints))]
-    poses.scanner_to_base = [item.sensor_pose.to_isometry() for item in waypoints]
-    ik_flags: List[int] = []
-    axis_flags: List[int] = []
-    collision_flags: List[int] = []
+    poses.ids = [str(item) for item in pose_ids]
+    poses.scanner_to_base = [item.to_isometry() for item in pose_objects]
     chain = getattr(scenario, "chain", None)
-    for waypoint_index, waypoint in enumerate(waypoints):
+    ik_flags: List[int] = []
+    for q in joint_vectors:
         if chain is None:
             ik_flags.append(-1)
-        else:
-            try:
-                ik_flags.append(1 if chain.within_limits(np.asarray(waypoint.q, dtype=float)) else 0)
-            except (TypeError, ValueError, RuntimeError):
-                ik_flags.append(-1)
-        # External-axis feasibility is not evaluated by the native planner
-        # adapter yet; unknown is safer than claiming every axis is reachable.
-        axis_flags.append(1 if not list(getattr(waypoint, "external_axis_values", ())) else -1)
-        incident = [
-            segment for segment in trajectory.segments
-            if int(getattr(segment, "start_waypoint", -1)) == waypoint_index
-            or int(getattr(segment, "end_waypoint", -1)) == waypoint_index
-        ]
-        collision_flags.append(
-            -1 if not incident else (1 if all(bool(segment.collision_free) for segment in incident) else 0)
-        )
+            continue
+        try:
+            ik_flags.append(1 if chain.within_limits(np.asarray(q, dtype=float)) else 0)
+        except (TypeError, ValueError, RuntimeError):
+            ik_flags.append(-1)
     poses.ik_reachable = ik_flags
-    poses.axis_reachable = axis_flags
-    poses.collision_free = collision_flags
+    poses.axis_reachable = list(axis_flags or [1] * len(pose_objects))
+    poses.collision_free = list(collision_flags or [1] * len(pose_objects))
     poses.validate()
     policy = core.MeasurabilityPolicy()
     result = core.evaluate_measurability_batch(
@@ -1217,6 +1214,7 @@ def _native_measurability(
         "sample_ids": sample_ids,
         "positions": positions,
         "normals": normals,
+        "tolerances": [dict(target.get("tolerance") or {}) for target in target_rows],
     }
     sampling_digest = canonical_digest(sampling_payload)
     heatmap.target_spec_digest = target_digest
@@ -1236,6 +1234,11 @@ def _native_measurability(
         "heatmap_digest": str(heatmap.digest()),
         "target_spec_digest": target_digest,
         "sampling_digest": sampling_digest,
+        "target_tolerances": [dict(target.get("tolerance") or {}) for target in target_rows],
+        "sampling_provenance": {
+            "source": [target.get("sampling_density_source", "") for target in target_rows],
+            "version": "scenario-sampling-v1",
+        },
         "classification_counts": json.loads(result.classification_counts),
         "reason_counts": json.loads(result.reason_counts),
         "effective_thresholds": json.loads(result.effective_thresholds_json),
@@ -1245,7 +1248,102 @@ def _native_measurability(
             "effective": str(result.backend_name),
             "parity": "not_evaluated",
         },
+        "authority": "native_measurability",
+        "scope": scope,
     }
+
+
+def _native_coverage_report(
+    scenario: Scenario,
+    capability: Any,
+    pose_objects: Sequence[Any],
+    joint_vectors: Sequence[Sequence[float]],
+    *,
+    backend: str,
+) -> Optional[Any]:
+    """Adapt the native scanner aggregate to the planner's frozen report API."""
+    native = _native_measurability_for_poses(
+        scenario, capability, pose_objects,
+        [f"candidate-{index:04d}" for index in range(len(pose_objects))],
+        joint_vectors, backend=backend, scope="planner_preview",
+    )
+    if native is None:
+        return None
+    result = native["result"]
+    heatmap = native["heatmap"]
+    report = core.CoverageReport()
+    report.selected_pose_indices = list(range(len(pose_objects)))
+    report.selected_poses = list(pose_objects)
+    report.per_pose_gain = [
+        float(sum(1.0 for row in result.all_pose_verdicts if index < len(row) and row[index].measurable))
+        for index in range(len(pose_objects))
+    ]
+    covered = [int(value) > 0 for value in heatmap.get("coverage_count", [])]
+    report.per_point_covered = covered
+    report.per_point_best_quality = [float(value) for value in heatmap.get("quality_score", [])]
+    report.per_point_best_sigma_mm = [0.0] * len(covered)
+    report.per_point_worst_failure = [0] * len(covered)
+    report.uncovered_point_ids = [
+        sample_id for sample_id, is_covered in zip(native["sample_ids"], covered)
+        if not is_covered
+    ]
+    report.global_coverage = float(sum(covered)) / float(len(covered)) if covered else 0.0
+    report.per_target_coverage = []
+    offset = 0
+    for target in scenario.dataset.get("targets", []):
+        count = len(target.get("point_ids", []))
+        values = covered[offset:offset + count]
+        report.per_target_coverage.append(float(sum(values)) / float(count) if values else 0.0)
+        offset += count
+    report.backend_name = str(result.backend_name)
+    report.dispatch_log_json = str(getattr(result, "dispatch_json", "{}"))
+    report.diagnostic = "native_measurability_authoritative:collision_pending"
+    return report
+
+
+def _native_measurability(
+    scenario: Scenario,
+    trajectory: Any,
+    capability: Any,
+    *,
+    backend: str,
+) -> Optional[Dict[str, Any]]:
+    """Run the native verdict chain once and return its immutable heatmap view."""
+    waypoints = [
+        (index, item) for index, item in enumerate(trajectory.waypoints)
+        if getattr(item, "is_measurement", True)
+    ]
+    if not waypoints:
+        return None
+    pose_ids = [f"station-{index:04d}" for index in range(len(waypoints))]
+    ik_flags: List[int] = []
+    axis_flags: List[int] = []
+    collision_flags: List[int] = []
+    for original_index, waypoint in waypoints:
+        incident = [
+            segment for segment in trajectory.segments
+            if int(getattr(segment, "start_waypoint", -1)) == original_index
+            or int(getattr(segment, "end_waypoint", -1)) == original_index
+        ]
+        axis_flags.append(1 if not list(getattr(waypoint, "external_axis_values", ())) else -1)
+        collision_flags.append(
+            -1 if not incident else (1 if all(bool(segment.collision_free) for segment in incident) else 0)
+        )
+        try:
+            ik_flags.append(
+                1 if getattr(scenario, "chain", None) is not None and
+                scenario.chain.within_limits(np.asarray(waypoint.q, dtype=float)) else 0
+            )
+        except (TypeError, ValueError, RuntimeError):
+            ik_flags.append(-1)
+    result = _native_measurability_for_poses(
+        scenario, capability, [item.sensor_pose for _, item in waypoints], pose_ids,
+        [item.q for _, item in waypoints], backend=backend,
+        collision_flags=collision_flags, axis_flags=axis_flags, scope="trajectory",
+    )
+    if result is not None:
+        result["ik_flags"] = ik_flags
+    return result
 
 
 def _enrich_plan_with_scanner(
@@ -1296,6 +1394,26 @@ def _enrich_plan_with_scanner(
     if capability is not None:
         context.has_scanner = True
         context.scanner = capability
+        context.has_scene = True
+        context.scene = scenario.scene
+        if native is not None:
+            target_rows = list(scenario.dataset.get("targets", []))
+            context.scanner_samples = core.SampleBatch()
+            context.scanner_samples.ids = list(native.get("sample_ids", []))
+            context.scanner_samples.positions_world_mm = [
+                np.asarray(item, dtype=float)
+                for target in target_rows for item in target.get("positions", [])
+            ]
+            context.scanner_samples.normals_world = [
+                np.asarray(item, dtype=float)
+                for target in target_rows for item in target.get("normals", [])
+            ]
+            context.scanner_samples.weights = [
+                1.0 for _ in context.scanner_samples.ids
+            ]
+            context.scanner_samples.validate()
+            context.has_scanner_samples = True
+            context.scanner_policy = core.MeasurabilityPolicy()
     context.scene_fingerprint = str(fingerprint.digest())
     planned.update({
         "scanner_contract": contract,
@@ -1373,16 +1491,28 @@ def _plan_core(
     ]
     visible_poses = [scenario.candidate_poses[index] for index in visible_indices]
 
-    # 2. Coverage over the survivors only (numerator rule, contract §2.2).
+    # 2. Scanner-capable runs build the planner report from the native
+    # measurability aggregate. Legacy coverage is evaluated only when the run
+    # is explicitly compatibility-only or no Scanner template was selected.
     deadline.check("coverage_start")
-    evaluator = _evaluator_for(scenario, backend)
-    coverage = evaluator.evaluate(
-        scenario.targets,
+    native_coverage = _native_coverage_report(
+        scenario,
+        scanner_contract.get("capability"),
         visible_poses,
-        _sensor_for(scenario),
-        scenario.scene,
-        scenario.profile,
+        [scenario.candidate_joint_angles[index] for index in visible_indices],
+        backend=backend,
     )
+    if native_coverage is None:
+        evaluator = _evaluator_for(scenario, backend)
+        coverage = evaluator.evaluate(
+            scenario.targets,
+            visible_poses,
+            _sensor_for(scenario),
+            scenario.scene,
+            scenario.profile,
+        )
+    else:
+        coverage = native_coverage
     deadline.check("coverage_complete")
 
     # 3. Planning with the single collision configuration (contract §2.3).
@@ -1517,6 +1647,41 @@ def _replan_payload(args: argparse.Namespace, level: str) -> Optional[Dict[str, 
     scenario = planned["scenario"]
     trajectory = planned["trajectory"]
     motion_timing = _build_motion_timing(args, config, trajectory)
+    outcome = PlanningOutcome(
+        config=config,
+        scenario=scenario,
+        backend="cpu",
+        visibility=planned["filter_report"],
+        visible_indices=list(planned["visible_indices"]),
+        trajectory=trajectory,
+        coverage=planned["coverage"],
+        timing=dict(planned.get("timing") or {}),
+        motion_timing=motion_timing,
+        input_fingerprint=planned.get("input_fingerprint"),
+        current_fingerprint=planned.get("current_fingerprint"),
+        simulation_context=planned.get("simulation_context"),
+        scanner_contract=planned.get("scanner_contract"),
+        native_measurability=planned.get("native_measurability"),
+        calibration_verified=bool(planned.get("calibration_verified", False)),
+        plan_state="PLAN_READY" if bool(trajectory.valid) else "NO_PLAN",
+    )
+    try:
+        simulation_preview = simulation_pipeline.simulate(
+            outcome,
+            fingerprint=planned.get("input_fingerprint"),
+            coverage_threshold=_coverage_threshold(scenario),
+        )
+    except Exception as exc:
+        simulation_preview = {
+            "status": "not_run",
+            "code": "SIMULATION_FAILED",
+            "error": f"{type(exc).__name__}: {exc}",
+            "timeline_digest": "",
+        }
+    from .report import _plan_gate_section
+    gate_preview = _plan_gate_section(
+        outcome, planned.get("input_fingerprint"), simulation_preview
+    )["export_gate"]
     return _studio_payload(
         args,
         config,
@@ -1530,6 +1695,8 @@ def _replan_payload(args: argparse.Namespace, level: str) -> Optional[Dict[str, 
         planned.get("simulation_context"),
         planned.get("scanner_contract"),
         planned.get("native_measurability"),
+        simulation_preview,
+        gate_preview,
     )
 
 
@@ -1599,6 +1766,9 @@ def _studio_payload(
             },
             "heatmap": dict(native_heatmap),
             "measurability_backend": dict(native_payload.get("backend") or {}),
+            "target_tolerances": list(native_payload.get("target_tolerances") or []),
+            "sampling_provenance": dict(native_payload.get("sampling_provenance") or {}),
+            "authority": str(native_payload.get("authority") or "native_measurability"),
         })
     contract_payload = {
         key: value for key, value in dict(scanner_contract or {}).items()
@@ -1771,6 +1941,7 @@ def _command_run(args: argparse.Namespace) -> int:
         motion_timing=motion_timing,
         input_fingerprint=planned.get("input_fingerprint"),
         current_fingerprint=planned.get("current_fingerprint"),
+        simulation_context=planned.get("simulation_context"),
         scanner_contract=planned.get("scanner_contract"),
         native_measurability=planned.get("native_measurability"),
         calibration_verified=bool(planned.get("calibration_verified", False)),

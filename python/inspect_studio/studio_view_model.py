@@ -440,9 +440,9 @@ class StudioViewModel:
         paths = (str(path),) if path else ()
         return self._controller.mark_dirty(resolved, changed_paths=paths)
 
-    def _dispatch_plan_started(self) -> bool:
+    def _dispatch_plan_started(self, *, snapshot_digest: Optional[str] = None, **_: Any) -> bool:
         try:
-            generation = self._controller.request_replan(None)
+            generation = self._controller.request_replan(snapshot_digest)
         except ConfigError:
             # PLAN_BUSY: a second submit while one is in flight is refused, and
             # the running generation keeps ownership of the result.
@@ -451,19 +451,31 @@ class StudioViewModel:
         return True
 
     def _dispatch_plan_applied(self, *, payload: Mapping[str, Any], **_: Any) -> bool:
+        fingerprint = _mapping(payload.get("input_fingerprint"))
+        snapshot_digest = str(fingerprint.get("digest") or "") or None
         generation = self._pending_generation
         if generation is None:
             # A host that never announced the start still gets a truthful
-            # capture: open a generation now rather than committing unversioned.
-            generation = self._controller.request_replan(None)
+            # capture: open a generation for the replacement snapshot.
+            generation = self._controller.request_replan(snapshot_digest)
         summary = plan_summary_from_payload(payload, generation_id=generation)
         outcome = self._controller.commit(
-            generation, snapshot_digest=None, summary=summary
+            generation, snapshot_digest=snapshot_digest, summary=summary
         )
         self._pending_generation = None
         if not outcome.committed:
             self._controller.fail(generation, f"commit rejected: {outcome.reason}")
             return False
+        gate = payload.get("export_gate")
+        if isinstance(gate, Mapping):
+            self.set_gate(gate)
+        simulation = _mapping(payload.get("simulation"))
+        if simulation.get("status") in {"passed", "failed", "passed_approximate"}:
+            self.set_simulation_verdict(
+                str(simulation["status"]),
+                failures=tuple(simulation.get("failures") or ()),
+                timeline_digest=str(simulation.get("timeline_digest") or ""),
+            )
         self.install_timeline(payload)
         return True
 

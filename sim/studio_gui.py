@@ -4040,6 +4040,11 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         is quantised to 0.1 mm, which keeps a drag to ~20 evaluations/s while
         the colours still track the arm.
         """
+        if getattr(self, "_timeline_frame", None) is not None:
+            # Native timeline evidence is immutable and authoritative. The
+            # legacy overlay remains compatibility-only and must not diverge.
+            self._scan_trace("native-timeline-authoritative", getattr(self, "_scan", None))
+            return False
         overlay = getattr(self, "_scan", None)
         if overlay is None or not self._scan_active():
             self._scan_trace("inactive", overlay)
@@ -5405,10 +5410,9 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             self._refresh_labels()
             return
         failure = ""
-        # Announced before the work starts so the banner reads "规划中…" for the
-        # whole synchronous replan instead of jumping straight to the result.
-        if getattr(self, "view_model", None) is not None:
-            self._vm_queue(("plan_started", {}))
+        # The worker result supplies the replacement fingerprint, so the
+        # queued plan-start action is emitted only after that result exists.
+        # This keeps controller and payload snapshots identical.
         try:
             replacement = self.on_replan(self.state.to_dict())
         except Exception as exc:  # replan failures must not close the viewer
@@ -5431,10 +5435,26 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             )
             self._refresh_labels()
             return
+        fingerprint = replacement.get("input_fingerprint") or {}
+        snapshot_digest = str(fingerprint.get("digest") or "") or None
+        if getattr(self, "view_model", None) is not None:
+            # Commit the immutable replacement before changing the rendered
+            # scene or clearing the dirty marker.
+            self._vm_queue(
+                ("plan_started", {"snapshot_digest": snapshot_digest}),
+                ("plan_applied", {"payload": dict(replacement)}),
+            )
+            self._status_hint = "重新规划完成，正在提交证据…"
+            self._refresh_labels()
+            return
+        self._apply_committed_replan(replacement)
+
+    def _apply_committed_replan(self, replacement: Mapping[str, Any]) -> None:
+        """Installs a replacement only after the controller accepted it."""
         new_level = replacement.get("fidelity_level")
         if new_level in studio_state.FIDELITY_LEVELS:
             self.state.fidelity = str(new_level)
-        self.payload.update(replacement)
+        self.payload.update(dict(replacement))
         # A replan mutates the payload in place, so its ``id`` (part of the
         # scene signature) is unchanged. Invalidate explicitly to avoid
         # serving stale geometry from the cache.
@@ -5447,10 +5467,6 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         self.state.last_action = "replan:applied"
         self._status_hint = f"重新规划已应用（第 {self._replans} 次）"
         self._scene_dirty = True
-        # The view model is told about the *accepted* payload only: a queued
-        # plan_applied is what clears the dirty flags and re-arms the timeline.
-        if getattr(self, "view_model", None) is not None:
-            self._vm_queue(("plan_applied", {"payload": dict(replacement)}))
         # Fidelity / sensor may have changed: the measurability predicate is
         # built from those, so the overlay has to be rebuilt, not just refreshed.
         self._reset_scan_overlay()

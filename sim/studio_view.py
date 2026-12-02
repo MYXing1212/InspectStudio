@@ -237,7 +237,11 @@ class StudioViewMixin:
         if pending:
             self._vm_pending = None
             for action, kwargs in pending:
-                self._vm_apply(action, kwargs)
+                accepted = self._vm_apply(action, kwargs)
+                if action == "plan_applied" and accepted:
+                    apply_committed = getattr(self, "_apply_committed_replan", None)
+                    if apply_committed is not None:
+                        apply_committed(kwargs.get("payload") or {})
         state = getattr(view_model, "simulation", None)
         if state is not None and state.playing:
             now = time.monotonic()
@@ -253,14 +257,15 @@ class StudioViewMixin:
         self._sync_simulation_pose(hud)
         self._sync_view_widgets(hud)
 
-    def _vm_apply(self, action: str, kwargs: Mapping[str, Any]) -> None:
+    def _vm_apply(self, action: str, kwargs: Mapping[str, Any]) -> bool:
         view_model = getattr(self, "view_model", None)
         if view_model is None:
-            return
+            return False
         try:
-            view_model.dispatch(action, **dict(kwargs))
+            return bool(view_model.dispatch(action, **dict(kwargs)))
         except Exception as exc:  # a rejected action must not close the viewer
             self._status_hint = f"{action} 被拒绝：{type(exc).__name__}: {exc}"
+            return False
 
     def _sync_simulation_pose(self, hud: Mapping[str, Any]) -> None:
         """Renders the selected immutable timeline frame.

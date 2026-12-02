@@ -147,7 +147,8 @@ nlohmann::json SimulationRequirements::ToJson() const {
   return {{"coverage_threshold", coverageThreshold},
           {"measurement_only", measurementOnly},
           {"accepted_proof_statuses", acceptedProofStatuses},
-          {"max_unmeasurable_samples", maxUnmeasurableSamples}};
+          {"max_unmeasurable_samples", maxUnmeasurableSamples},
+          {"require_scanner_evidence", requireScannerEvidence}};
 }
 
 namespace {
@@ -265,6 +266,8 @@ SimulationTimeline BuildSimulationTimeline(const Trajectory& trajectory,
   EffectiveFov effectiveFov;
   if (context.hasScanner) effectiveFov = MakeEffectiveFov(context.scanner);
 
+  std::vector<std::uint8_t> scannerCovered(
+      context.hasScannerSamples ? context.scannerSamples.Size() : 0U, 0U);
   double previousCoverage = 0.0;
   for (std::size_t index = 0; index < count; ++index) {
     const double timeS = timeline.sampleTimesS[index];
@@ -281,7 +284,6 @@ SimulationTimeline BuildSimulationTimeline(const Trajectory& trajectory,
     const Waypoint& source = trajectory.waypoints[waypoint];
     const std::size_t next = std::min(waypoint + 1, trajectory.waypoints.size() - 1);
     const Waypoint& destination = trajectory.waypoints[next];
-    frame.externalAxisValues = source.externalAxisValues;
     frame.measurementActive = source.isMeasurement;
     const double t0 = timing.waypointTimesS.size() > waypoint
                           ? timing.waypointTimesS[waypoint]
@@ -292,6 +294,17 @@ SimulationTimeline BuildSimulationTimeline(const Trajectory& trajectory,
     const double alpha = (next == waypoint || !(t1 > t0))
                              ? 0.0
                              : std::clamp((timeS - t0) / (t1 - t0), 0.0, 1.0);
+    if (source.externalAxisValues.size() == destination.externalAxisValues.size()) {
+      frame.externalAxisValues.resize(source.externalAxisValues.size());
+      for (std::size_t axis = 0; axis < frame.externalAxisValues.size(); ++axis) {
+        frame.externalAxisValues[axis] =
+            source.externalAxisValues[axis] + alpha *
+            (destination.externalAxisValues[axis] - source.externalAxisValues[axis]);
+      }
+    } else {
+      frame.externalAxisValues = source.externalAxisValues;
+      frame.evidence["external_axes"] = "unknown:length_mismatch";
+    }
     frame.cumulativeCoverage =
         source.cumulativeCoverage + alpha *
             (destination.cumulativeCoverage - source.cumulativeCoverage);
@@ -331,10 +344,77 @@ SimulationTimeline BuildSimulationTimeline(const Trajectory& trajectory,
     } else {
       frame.evidence["fov"] = "unknown:scanner_context_missing";
     }
-    frame.evidence["incidence"] = {{"status", "unknown"},
+    IntVec frameMeasurability{-1, -1, -1};
+    if (context.hasScanner && context.hasScannerSamples &&
+        frame.sensorPoseStatus != "unknown") {
+      const EffectiveFov frameFov = MakeEffectiveFov(context.scanner);
+      std::int8_t collisionFlag = -1;
+      if (frame.segmentIndex >= 0 &&
+          static_cast<std::size_t>(frame.segmentIndex) < trajectory.segments.size()) {
+        collisionFlag = trajectory.segments[static_cast<std::size_t>(frame.segmentIndex)].collisionFree ? 1 : 0;
+      }
+      const std::int8_t axisFlag = frame.externalAxisValues.empty() ? 1 : -1;
+      std::size_t best = 0;
+      std::size_t degraded = 0;
+      std::size_t unmeasurable = 0;
+      double worstIncidence = 0.0;
+      std::string worstSample;
+      for (std::size_t sample = 0; sample < context.scannerSamples.Size(); ++sample) {
+        const MeasurabilityVerdict verdict = EvaluateMeasurability(
+            context.scannerSamples.positionsWorldMm[sample],
+            context.scannerSamples.normalsWorld[sample],
+            frame.sensorPose, context.scanner, frameFov,
+            context.hasScene ? &context.scene : nullptr, context.scannerPolicy,
+            context.hasRobot ? (frame.reachabilityState == 1 ? 0 : 1) : -1,
+            axisFlag, collisionFlag,
+            context.scannerSamples.ids[sample]);
+        if (verdict.classification == MeasurabilityClass::kBestMeasurable) {
+          ++best;
+          scannerCovered[sample] = 1U;
+        } else if (verdict.classification == MeasurabilityClass::kDegradedMeasurable) {
+          ++degraded;
+          scannerCovered[sample] = 1U;
+        } else {
+          ++unmeasurable;
+        }
+        for (const ThresholdEvidence& evidence : verdict.evidence) {
+          if (evidence.name == "incidence_rad" ||
+              evidence.name == "projector_incidence_rad") {
+            if (evidence.actual >= worstIncidence) {
+              worstIncidence = evidence.actual;
+              worstSample = verdict.sampleId;
+            }
+          }
+        }
+      }
+      frameMeasurability = {static_cast<int>(best), static_cast<int>(degraded),
+                            static_cast<int>(unmeasurable)};
+      frame.maxIncidenceRad = worstIncidence;
+      frame.worstSampleId = worstSample;
+      frame.evidence["incidence"] = {
+          {"status", "evaluated"}, {"max_rad", worstIncidence},
+          {"worst_sample_id", worstSample}};
+      frame.evidence["measurability"] = {
+          {"status", "evaluated"}, {"best", best}, {"degraded", degraded},
+          {"unmeasurable", unmeasurable}};
+      const std::size_t coveredCount = static_cast<std::size_t>(
+          std::count(scannerCovered.begin(), scannerCovered.end(), 1U));
+      frame.cumulativeCoverage = context.scannerSamples.Size() == 0U
+                                     ? 0.0
+                                     : static_cast<double>(coveredCount) /
+                                           static_cast<double>(context.scannerSamples.Size());
+    } else {
+      frame.evidence["incidence"] = {{"status", "unknown"},
                                       {"reason", "surface_samples_missing"}};
-    frame.evidence["coverage"] = {{"status", "trajectory_interpolation"},
-                                    {"cumulative", frame.cumulativeCoverage}};
+      frame.evidence["measurability"] =
+          {{"status", "unknown"}, {"reason", "scanner_evidence_missing"}};
+    }
+    frame.cumulativeCoverage = std::clamp(frame.cumulativeCoverage, 0.0, 1.0);
+    frame.cumulativeCoverageDelta = frame.cumulativeCoverage - previousCoverage;
+    previousCoverage = frame.cumulativeCoverage;
+    frame.evidence["coverage"] = {
+        {"status", frameMeasurability[0] >= 0 ? "native_aggregate" : "unknown"},
+        {"cumulative", frame.cumulativeCoverage}};
 
     if (frame.segmentIndex >= 0 &&
         static_cast<std::size_t>(frame.segmentIndex) < trajectory.segments.size()) {
@@ -368,7 +448,7 @@ SimulationTimeline BuildSimulationTimeline(const Trajectory& trajectory,
     timeline.collisionState.push_back(frame.collisionState);
     timeline.reachabilityState.push_back(frame.reachabilityState);
     timeline.maxIncidenceRad.push_back(frame.maxIncidenceRad);
-    timeline.measurabilitySummary.push_back(IntVec{-1, -1, -1});
+    timeline.measurabilitySummary.push_back(frameMeasurability);
     timeline.frames.push_back(std::move(frame));
   }
   return timeline;
@@ -448,6 +528,14 @@ SimulationVerdict ValidateSimulationTimeline(
     }
     const bool relevant = !requirements.measurementOnly || frame.measurementActive;
     if (!relevant) continue;
+    if (requirements.requireScannerEvidence) {
+      const auto evidence = frame.evidence.find("measurability");
+      if (evidence == frame.evidence.end() || !evidence->is_object() ||
+          evidence->value("status", "") != "evaluated") {
+        fail("scanner_evidence_missing_at_frame_" + std::to_string(index),
+             "SIMULATION_FAILED");
+      }
+    }
     if (frame.collisionState >= 2) {
       verdict.hardFailureFrames += 1;
       fail("collision_at_frame_" + std::to_string(index), "SIMULATION_FAILED");
@@ -461,10 +549,14 @@ SimulationVerdict ValidateSimulationTimeline(
     }
   }
   if (requirements.maxUnmeasurableSamples >= 0) {
-    const auto& last = timeline.measurabilitySummary.empty()
-                           ? IntVec{}
-                           : timeline.measurabilitySummary.back();
-    if (last.size() == 3 && last[2] > requirements.maxUnmeasurableSamples) {
+    int maximum = 0;
+    bool observed = false;
+    for (const auto& summary : timeline.measurabilitySummary) {
+      if (summary.size() != 3 || summary[2] < 0) continue;
+      maximum = std::max(maximum, summary[2]);
+      observed = true;
+    }
+    if (observed && maximum > requirements.maxUnmeasurableSamples) {
       fail("too_many_unmeasurable_samples", "SIMULATION_FAILED");
     }
   }

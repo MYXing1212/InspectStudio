@@ -86,6 +86,11 @@ void BindSimulation(py::module_& m) {
       .def_readwrite("robot", &SimulationContext::robot)
       .def_readwrite("has_scanner", &SimulationContext::hasScanner)
       .def_readwrite("scanner", &SimulationContext::scanner)
+      .def_readwrite("has_scene", &SimulationContext::hasScene)
+      .def_readwrite("scene", &SimulationContext::scene)
+      .def_readwrite("has_scanner_samples", &SimulationContext::hasScannerSamples)
+      .def_readwrite("scanner_samples", &SimulationContext::scannerSamples)
+      .def_readwrite("scanner_policy", &SimulationContext::scannerPolicy)
       .def_readwrite("scene_fingerprint", &SimulationContext::sceneFingerprint)
       .def_property("scene_evidence_json",
                     [](const SimulationContext& context) {
@@ -131,6 +136,8 @@ void BindSimulation(py::module_& m) {
                      &SimulationRequirements::acceptedProofStatuses)
       .def_readwrite("max_unmeasurable_samples",
                      &SimulationRequirements::maxUnmeasurableSamples)
+      .def_readwrite("require_scanner_evidence",
+                     &SimulationRequirements::requireScannerEvidence)
       .def("to_json",
            [](const SimulationRequirements& requirements) { return Dump(requirements.ToJson()); });
 
