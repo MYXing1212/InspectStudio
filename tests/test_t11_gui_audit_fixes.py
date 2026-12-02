@@ -40,6 +40,8 @@ class _FakeDpg:
     def __init__(self) -> None:
         self.values: dict = {}
         self.slider_tags: list = []
+        self.slider_kwargs: dict = {}
+        self.configured: dict = {}
         self.text_tags: list = []
         self.deleted: list = []
         self.mouse_pos = (100.0, 100.0)
@@ -55,6 +57,7 @@ class _FakeDpg:
 
     def configure_item(self, tag, **kwargs):
         self.values[f"{tag}:items"] = kwargs.get("items")
+        self.configured.setdefault(tag, {}).update(kwargs)
 
     def does_item_exist(self, _tag):
         return True
@@ -69,6 +72,7 @@ class _FakeDpg:
     def add_slider_float(self, *args, **kwargs):
         if kwargs.get("tag"):
             self.slider_tags.append(kwargs["tag"])
+            self.slider_kwargs[kwargs["tag"]] = dict(kwargs)
 
     def show_item(self, _tag):
         pass
@@ -645,3 +649,56 @@ def test_playback_without_urdf_dirties_scene_for_skeleton_refresh():
     ws._scene_dirty = False
     ws._playback_step()
     assert ws._scene_dirty is True, "no-URDF skeleton must repaint on station change"
+
+
+# ---------------------------------------------------------------------------
+# Joint limits must reach the teach surface, not just the planner
+# ---------------------------------------------------------------------------
+
+
+def test_slider_ranges_follow_the_state_joint_limits():
+    ws = _gui_workspace()
+    tight = [(-3.14, 3.14), (-2.5, 2.5), (-2.5, 2.5),
+             (-3.14, 3.14), (-2.0, 2.0), (-6.28, 6.28)]
+    ws.state.joint_limits = list(tight)
+    ws._add_joint_slider_rows()
+    for index, pair in enumerate(tight):
+        kwargs = ws.dpg.slider_kwargs[f"kin_joint_{index}"]
+        assert kwargs["min_value"] == pytest.approx(np.degrees(pair[0]))
+        assert kwargs["max_value"] == pytest.approx(np.degrees(pair[1]))
+
+
+def test_sync_kinematics_updates_the_slider_tracks_after_limits_change():
+    ws = _gui_workspace()
+    ws.state.joint_limits = [(-1.0, 1.0)] * 6
+    studio_gui._StudioWorkspace._sync_kinematics(ws, sync_sliders=True)
+    configured = ws.dpg.configured["kin_joint_0"]
+    assert configured["min_value"] == pytest.approx(np.degrees(-1.0))
+    assert configured["max_value"] == pytest.approx(np.degrees(1.0))
+
+
+def test_urdf_import_does_not_widen_configured_limits():
+    ws = _gui_workspace()
+    ws.state.joint_limits = [(-1.0, 1.0)] * 6
+    ws._load_urdf(str(DEMO))
+    assert ws.state.joint_limits == [(-1.0, 1.0)] * 6
+
+
+def test_demo_urdf_agrees_with_the_planning_joint_limits():
+    from inspect_studio import scenario
+    from inspect_studio.config import load_config
+
+    expected = [tuple(pair) for pair in scenario._joint_limits(load_config())]
+    ws = _gui_workspace()
+    ws._load_urdf(str(DEMO))
+    # The demo URDF declares the same envelope for the tightened axes.
+    for index in (1, 2, 4):
+        assert ws.state.joint_limits[index] == pytest.approx(expected[index], abs=1e-4)
+
+
+def test_teach_recall_clamps_the_saved_pose():
+    ws = _gui_workspace()
+    ws.state.joint_limits = [(-1.0, 1.0)] * 6
+    ws.state.teach_points = [[9.0] * 6]
+    studio_state.apply_action(ws.state, {"kind": "teach_recall", "index": 0})
+    assert ws.state.joint_angles == [1.0] * 6

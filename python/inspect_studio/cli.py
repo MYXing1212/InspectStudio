@@ -80,6 +80,7 @@ from .object_axis_plan import has_object_axes, plan_object_axes
 from .policies import collect_transitions, make_policy
 from .scenario import (
     Scenario,
+    _joint_limits,
     build_fidelity_profile,
     build_scenario,
     probe_kernel_params,
@@ -1762,6 +1763,10 @@ def _studio_payload(
         "tracker_n_min": int(profile_payload.get("tracker_n_min") or 4),
         "occlusion": bool(profile_payload.get("occlusion_enabled", True)),
         "sensor": str(sensor),
+        # The teach sliders must expose the *same* limits the planner assumes;
+        # otherwise the operator can jog into a self-colliding pose that no
+        # candidate station would ever use.
+        "joint_limits": [list(pair) for pair in _joint_limits(config)],
     }
     try:
         fingerprint_text = (
@@ -1954,6 +1959,7 @@ def _run_studio_workbench(args: argparse.Namespace, config: LoadedConfig) -> int
         "tracker_n_min": int(tier.get("tracker_n_min") or 4),
         "occlusion": bool(tier.get("occlusion_enabled", True)),
         "sensor": str(sensor),
+        "joint_limits": [list(pair) for pair in _joint_limits(config)],
     }
     payload: Dict[str, Any] = {
         # Geometry is authoritative even with no plan: the operator must see

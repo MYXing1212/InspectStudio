@@ -778,11 +778,19 @@ def _tracker_cameras(config: LoadedConfig) -> Tuple[List[Dict[str, Any]], str]:
             _quaternion_component(rotation, "qy", 0.0, field_path),
             _quaternion_component(rotation, "qz", 0.0, field_path),
         ]
+        # The kernel visibility checker treats the camera's local +Z as the
+        # optical axis, while every Open3D/DearPyGui preview looks along -Z.
+        # Publish a *separate* preview pose rotated 180 deg about the local Y
+        # axis (q * Ry(pi)); the original quaternion still drives the 3D body
+        # and the planner's visibility verdict, so no convention is mixed.
+        w, x, y, z = quaternion
+        preview_quaternion = [-y, -z, w, x]
         cameras.append(
             {
                 "id": str(camera.get("id") or f"camera_{index}"),
                 "position_mm": position,
                 "quaternion_wxyz": quaternion,
+                "preview_quaternion_wxyz": preview_quaternion,
                 "fov_deg": _positive_fov(camera, field_path),
                 "attached_to_arm": bool(camera.get("attached_to_arm", False)),
             }

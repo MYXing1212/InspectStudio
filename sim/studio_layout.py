@@ -72,8 +72,8 @@ PREVIEW_ORDER: Tuple[str, ...] = (
     "scanner_pointcloud",
 )
 
-WINDOW_PAD = 10          # dpg.mvStyleVar_WindowPadding
-GAP = 8                  # dpg.mvStyleVar_ItemSpacing
+WINDOW_PAD = 12          # dpg.mvStyleVar_WindowPadding
+GAP = 10                 # dpg.mvStyleVar_ItemSpacing
 MENU_ALLOWANCE = 40      # viewport menu bar + slack above the workspace
 #: Fallback height of the viewport menu bar when the live height is unknown.
 #: DearPyGui draws every window inside one OS window, so a workspace placed at
@@ -92,13 +92,13 @@ MIN_PANEL_W = 400
 MIN_BODY_H = 460
 MIN_WINDOW_W = MIN_SCENE_W + MIN_TREE_W + MIN_PANEL_W + 2 * WINDOW_PAD + 2 * GAP
 
-TREE_RATIO = 0.16
-PANEL_RATIO = 0.26
-MAX_TREE_W = 420
+TREE_RATIO = 0.15
+PANEL_RATIO = 0.25
+MAX_TREE_W = 380
 #: The parameter rows are a fixed 404 px wide (176 px label + 220 px field),
 #: so a panel much wider than this is dead space rather than room for controls.
 #: The extra width goes to the 3D view, which is what the operator is looking at.
-MAX_PANEL_W = 470
+MAX_PANEL_W = 450
 #: Smallest workspace that still shows a usable 3D view next to a side wall.
 MIN_DOCKED_APP_W = 1180
 #: Gap kept between a floating preview and the viewport edge.
@@ -113,7 +113,7 @@ SCREEN_MARGIN = 8
 # workspace removes the z-order dependency entirely -- a child can never be
 # hidden behind its own parent.
 #: Smallest preview that still shows a readable image and controls.
-DOCK_MIN_PREVIEW_W = 150
+DOCK_MIN_PREVIEW_W = 170
 #: A single preview must not grow to a 2000 px wall when the other three are
 #: closed: the dock keeps its normal thumb size and leaves the rest empty.
 DOCK_MAX_PREVIEW_W = 520

@@ -512,7 +512,11 @@ def apply_action(state: StudioState, action: Mapping[str, Any]) -> str:
         index = int(action.get("index", -1))
         if not (0 <= index < len(state.teach_points)):
             return "ignored:teach_recall"
-        state.joint_angles = list(state.teach_points[index])
+        limits = getattr(state, "joint_limits", None) or [(-math.pi, math.pi)] * len(state.joint_angles)
+        state.joint_angles = [
+            _clamp(float(value), *pair)
+            for value, pair in zip(state.teach_points[index], limits)
+        ]
         state.kinematics_mode = "manual"
         description = f"teach_recall:{index + 1}"
     elif kind == "teach_clear":

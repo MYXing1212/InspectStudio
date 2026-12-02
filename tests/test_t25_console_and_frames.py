@@ -193,6 +193,10 @@ class _FakeRenderer:
     def __init__(self, frames):
         self._frames = list(frames)
         self.reads = 0
+        self.camera_setups = []
+
+    def setup_camera(self, *args, **kwargs):
+        self.camera_setups.append((args, kwargs))
 
     def render_to_image(self):
         self.reads += 1
@@ -375,3 +379,34 @@ def test_the_overlay_normals_point_out_of_the_standin_box():
     outward = points - np.array([320.0, -130.0, 0.0])
     dots = np.einsum("ij,ij->i", outward, normals)
     assert np.all(dots > 0.0), "a normal pointing into the box would cull the lit side"
+
+
+def _preview_workspace(frames):
+    ws = _render_workspace(frames)
+    ws._hide_props = lambda prefix: []
+    ws._restore_props = lambda hidden: None
+    return ws
+
+
+def test_a_torn_preview_read_is_retried_before_it_is_published():
+    """Tracker/scanner previews must use the canvas' torn-frame guard too."""
+    ws = _preview_workspace([_torn(), _frame(40)])
+    out = ws._render_camera_frame(
+        {"position_mm": [0.0, 0.0, 1000.0], "quaternion_wxyz": [1.0, 0.0, 0.0, 0.0]},
+        60.0,
+    )
+    assert out is not None
+    rgb, _depth = out
+    assert rgb.shape == (studio_gui._PREVIEW_H, studio_gui._PREVIEW_W, 3)
+    assert ws._preview_damaged == 1
+    assert ws._preview_retries == 1
+
+
+def test_a_persistently_torn_preview_keeps_the_previous_frame():
+    ws = _preview_workspace([_torn(), _torn()])
+    assert ws._render_camera_frame(
+        {"position_mm": [0.0, 0.0, 1000.0], "quaternion_wxyz": [1.0, 0.0, 0.0, 0.0]},
+        60.0,
+    ) is None
+    assert ws._preview_damaged == 2
+    assert ws._renderer_rebuilds == 0

@@ -580,14 +580,25 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             station_count=stations,
             station_index=0 if stations else -1,
             urdf_path=urdf_path,
+            joint_limits=[
+                (float(pair[0]), float(pair[1]))
+                for pair in (initial.get("joint_limits") or [])
+                if isinstance(pair, (list, tuple)) and len(pair) == 2
+            ] or [(-math.pi, math.pi)] * 6,
         )
         # Optional initial joint vector (degrees) for kiosk/automated runs.
+        # Go through the same clamped action as a slider drag: an out-of-range
+        # kiosk pose must not bypass the limits and self-collide.
         joint_env = os.environ.get("INSPECT_STUDIO_Q", "").strip()
         if joint_env:
             try:
                 values = [math.radians(float(part)) for part in joint_env.split(",")]
-                if len(values) == 6:
-                    self.state.joint_angles = values
+                if len(values) == len(self.state.joint_angles):
+                    # The UI does not exist yet in __init__: clamp through the
+                    # state action directly, without the pump-side repaint.
+                    studio_state.apply_action(
+                        self.state, {"kind": "joint_vector", "value": values}
+                    )
             except (TypeError, ValueError):
                 pass
         if os.environ.get("INSPECT_STUDIO_DEMO", "").strip().lower() in ("1", "true", "yes"):
@@ -663,11 +674,26 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         try:
             with dpg.theme(tag="studio_theme") as theme:
                 with dpg.theme_component(dpg.mvAll):
-                    dpg.add_theme_style(dpg.mvStyleVar_WindowPadding, 10, 8)
-                    dpg.add_theme_style(dpg.mvStyleVar_FramePadding, 7, 5)
-                    dpg.add_theme_style(dpg.mvStyleVar_ItemSpacing, 8, 6)
-                    dpg.add_theme_style(dpg.mvStyleVar_ItemInnerSpacing, 5, 4)
-                    dpg.add_theme_style(dpg.mvStyleVar_GrabMinSize, 13)
+                    dpg.add_theme_style(dpg.mvStyleVar_WindowPadding, 12, 10)
+                    dpg.add_theme_style(dpg.mvStyleVar_FramePadding, 8, 6)
+                    dpg.add_theme_style(dpg.mvStyleVar_ItemSpacing, 10, 8)
+                    dpg.add_theme_style(dpg.mvStyleVar_ItemInnerSpacing, 6, 5)
+                    dpg.add_theme_style(dpg.mvStyleVar_GrabMinSize, 16)
+                    # Rounded frames and visible panel borders turn the dense
+                    # ribbon from a flat grid into distinguishable groups.
+                    # Enum names differ between DPG builds: skip a style if
+                    # this one does not expose it rather than losing the theme.
+                    for style_name, style_value in (
+                        ("mvStyleVar_WindowRounding", 6),
+                        ("mvStyleVar_FrameRounding", 4),
+                        ("mvStyleVar_ChildRounding", 4),
+                        ("mvStyleVar_GrabRounding", 6),
+                        ("mvStyleVar_ScrollbarRounding", 4),
+                        ("mvStyleVar_WindowBorderSize", 1),
+                    ):
+                        enum = getattr(dpg, style_name, None)
+                        if enum is not None:
+                            dpg.add_theme_style(enum, style_value)
                     dpg.add_theme_color(dpg.mvThemeCol_FrameBg, (30, 36, 47, 255))
                     dpg.add_theme_color(dpg.mvThemeCol_FrameBgHovered, (40, 48, 62, 255))
                     dpg.add_theme_color(dpg.mvThemeCol_Button, (26, 86, 140, 255))
@@ -679,6 +705,19 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                     dpg.add_theme_color(dpg.mvThemeCol_TabHovered, (232, 118, 42, 255))
                     dpg.add_theme_color(dpg.mvThemeCol_SliderGrab, (240, 138, 44, 255))
                     dpg.add_theme_color(dpg.mvThemeCol_SliderGrabActive, (255, 164, 66, 255))
+                    for colour_name, colour_value in (
+                        ("mvThemeCol_WindowBg", (18, 22, 30, 255)),
+                        ("mvThemeCol_ChildBg", (22, 27, 36, 255)),
+                        ("mvThemeCol_Border", (45, 54, 68, 255)),
+                        ("mvThemeCol_Text", (226, 232, 240, 255)),
+                        ("mvThemeCol_TextDisabled", (130, 140, 155, 255)),
+                        ("mvThemeCol_Separator", (45, 54, 68, 255)),
+                        ("mvThemeCol_Tab", (30, 38, 50, 255)),
+                        ("mvThemeCol_ScrollbarGrab", (70, 82, 100, 255)),
+                    ):
+                        enum = getattr(dpg, colour_name, None)
+                        if enum is not None:
+                            dpg.add_theme_color(enum, colour_value)
             dpg.bind_theme(theme)
             # Disabled look: DPG's enabled=False only ignores input, so a dead
             # control keeps the accent blue until a grey theme is bound to it.
@@ -723,8 +762,13 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                 _SCENE_W, _SCENE_H, default_value=blank, tag="studio_scene_tex"
             )
             for name in studio_state.VIEW_NAMES:
+                # Seed with the scene background, not pure black: a never-rendered
+                # texture and a failed black frame must not look identical.
                 preview = _texture_data(
-                    np.zeros((_PREVIEW_H, _PREVIEW_W, 3), dtype=np.uint8)
+                    np.tile(
+                        np.asarray(_SCENE_BG_RGB, dtype=np.uint8).reshape(1, 1, 3),
+                        (_PREVIEW_H, _PREVIEW_W, 1),
+                    )
                 )
                 dpg.add_dynamic_texture(
                     _PREVIEW_W, _PREVIEW_H, default_value=preview, tag=f"tex_{name}"
@@ -2063,7 +2107,7 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         # The slider takes whatever the control panel can spare after the "J1"
         # caption and the degree readout, so a wider panel is not wasted and a
         # narrow one still shows the whole track.
-        slider_w = max(170, min(420, self._geometry().panel_w - 200))
+        slider_w = max(170, min(450, self._geometry().panel_w - 150))
         for index in range(self._joint_dof()):
             kwargs: Dict[str, Any] = {
                 "horizontal": True,
@@ -2071,12 +2115,14 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             }
             if parent is not None:
                 kwargs["parent"] = parent
+            limits = getattr(self.state, "joint_limits", None) or []
+            pair = limits[index] if index < len(limits) else (-math.pi, math.pi)
             with group(**kwargs):
                 dpg.add_text(f"J{index + 1}")
                 dpg.add_slider_float(
                     tag=f"kin_joint_{index}",
-                    min_value=-180.0,
-                    max_value=180.0,
+                    min_value=math.degrees(float(pair[0])),
+                    max_value=math.degrees(float(pair[1])),
                     default_value=math.degrees(
                         float(self.state.joint_angles[index])
                     ) if index < len(self.state.joint_angles) else 0.0,
@@ -2140,17 +2186,19 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                 self._add_joint_slider_rows()
             dpg.add_separator()
             with dpg.group(horizontal=True):
-                dpg.add_button(label="回零", callback=self._on_joint_home, width=112)
-                dpg.add_button(label="随机位姿", callback=self._on_joint_random, width=122)
-                dpg.add_button(label="记录示教点", callback=self._on_teach_save, width=140)
+                dpg.add_button(label="回零", callback=self._on_joint_home, width=120)
+                dpg.add_spacer(width=6)
+                dpg.add_button(label="随机位姿", callback=self._on_joint_random, width=120)
+                dpg.add_spacer(width=6)
+                dpg.add_button(label="记录示教点", callback=self._on_teach_save, width=120)
             with dpg.group(horizontal=True):
-                dpg.add_button(label="演示运动", tag="btn_kin_demo", callback=self._toggle_kin_demo, width=112)
+                dpg.add_button(label="演示运动", tag="btn_kin_demo", callback=self._toggle_kin_demo, width=120)
                 dpg.add_text("关节按正弦轨迹循环", tag="kin_demo_hint")
             dpg.add_separator()
             self._build_gizmo_rows()
             dpg.add_separator()
             dpg.add_text("外部轴 · 工件转台")
-            turntable_w = max(170, min(420, self._geometry().panel_w - 200))
+            turntable_w = max(170, min(450, self._geometry().panel_w - 150))
             with dpg.group(horizontal=True):
                 dpg.add_checkbox(
                     label="启用转台",
@@ -2173,7 +2221,7 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             with dpg.group(horizontal=True):
                 dpg.add_button(
                     label="-90°",
-                    width=100,
+                    width=110,
                     callback=lambda: self._apply(
                         {
                             "kind": "turntable",
@@ -2185,7 +2233,7 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                 )
                 dpg.add_button(
                     label="+90°",
-                    width=100,
+                    width=110,
                     callback=lambda: self._apply(
                         {
                             "kind": "turntable",
@@ -2197,7 +2245,7 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                 )
                 dpg.add_button(
                     label="转台回零",
-                    width=112,
+                    width=110,
                     callback=lambda: self._apply({"kind": "turntable", "value": 0.0}),
                 )
             with dpg.group(horizontal=True):
@@ -2205,15 +2253,15 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                 # so an empty list shows a placeholder and the buttons are
                 # disabled (see _sync_kinematics).
                 dpg.add_combo(
-                    tag="kin_teach_combo", items=[_NO_TEACH_POINTS], width=206
+                    tag="kin_teach_combo", items=[_NO_TEACH_POINTS], width=200
                 )
                 dpg.add_button(
                     label="调用", tag="btn_teach_recall",
-                    callback=self._on_teach_recall, width=78,
+                    callback=self._on_teach_recall, width=80,
                 )
                 dpg.add_button(
                     label="清空", tag="btn_teach_clear",
-                    callback=self._on_teach_clear, width=78,
+                    callback=self._on_teach_clear, width=80,
                 )
             dpg.add_separator()
             dpg.add_text("笛卡尔 IK 目标（mm / deg）")
@@ -3892,8 +3940,12 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             # A different chain (new URDF, a station with another DOF) or a
             # different frame convention invalidates the transform table:
             # rebuild once instead of moving links with a table that no longer
-            # describes them.
+            # describes them.  pump() clears _scene_dirty *before* calling
+            # render_scene(), so clearing the cache alone freezes the arm on
+            # the old pose for this tick and every tick after it -- the flag
+            # has to be re-armed or the rebuild never happens.
             self._scene_signature_cache = None
+            self._scene_dirty = True
             return 0
         moved = 0
         for name, index in bindings:
@@ -3902,8 +3954,10 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                 setter(name, delta)
             except Exception:
                 # A bound name that is gone from the scene means the cache no
-                # longer describes the scene; drop it so the next frame rebuilds.
+                # longer describes the scene; drop it and re-arm the repaint
+                # (pump() already cleared the flag for this tick).
                 self._scene_signature_cache = None
+                self._scene_dirty = True
                 return moved
             moved += 1
         self._pose_moved = moved
@@ -4381,17 +4435,19 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
 
         DPG callbacks must never touch the GPU renderer: teardown flushes
         queued callbacks on an unadopted thread.  Deferring here keeps every
-        ``render_to_image`` call inside :meth:`pump`.  The queue is a set so a
-        burst of pose events coalesces into one slice per open window.
+        ``render_to_image`` call inside :meth:`pump`.  The queue is an ordered
+        list so a burst of pose events coalesces into one slice per open
+        window, and the two Tracker feeds are always painted first -- the
+        operator needs those to judge a pose change, not the point cloud.
         """
         self._previews_dirty = True
         pending = getattr(self, "_previews_pending", None)
         if pending is None:
-            pending = self._previews_pending = set()
+            pending = self._previews_pending = []
         view_windows = getattr(self, "view_windows", {}) or {}
         for name in studio_state.VIEW_NAMES:
-            if view_windows.get(name):
-                pending.add(name)
+            if view_windows.get(name) and name not in pending:
+                pending.append(name)
 
     def _render_camera_frame(
         self,
@@ -4418,16 +4474,37 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         forward = -rotation[:, 2]
         up = rotation[:, 1]
         hidden = self._hide_props(hide_prefix)
+        rendered: Optional[np.ndarray] = None
         try:
             self.renderer.setup_camera(
                 float(fov_deg), eye + forward * 1000.0, eye, up, _NEAR_MM, _FAR_MM
             )
-            rendered = np.asarray(self.renderer.render_to_image())[:, :, :3].copy()
-            if self._blank_frame(rendered):
-                # A bad camera frame must not poison the shared renderer; force
-                # the main canvas to rebuild on the next pump iteration.
-                self._scene_dirty = True
-                raise RuntimeError("blank camera frame")
+            # The same Filament read-back defect that damages the main canvas
+            # also damages preview reads.  The old check only caught a fully
+            # black buffer: a half-written band lifted the mean above its
+            # threshold, and the torn frame was uploaded as if it were real --
+            # the "part of the Tracker image is black" report.  Reuse the
+            # canvas' torn-frame guard, with the same bounded retry budget.
+            # Never rebuild the renderer here; a damaged read is a driver
+            # artefact, not a scene-state change.
+            for attempt in range(1, _RENDER_ATTEMPTS + 1):
+                try:
+                    raw_image = self.renderer.render_to_image()
+                except Exception:
+                    raw_image = None
+                if raw_image is None:
+                    continue
+                candidate = np.asarray(raw_image)[:, :, :3].copy()
+                problem = self._frame_problem(candidate)
+                if not problem:
+                    rendered = candidate
+                    if attempt > 1:
+                        self._preview_retries = (
+                            getattr(self, "_preview_retries", 0) + 1
+                        )
+                    break
+                self._preview_damaged = getattr(self, "_preview_damaged", 0) + 1
+                self._last_preview_problem = problem
         except Exception:  # pragma: no cover - environmental renderer failure
             # Returning None keeps the *previous* frame on screen.  A black
             # fallback here is what produced the intermittent black previews:
@@ -4435,6 +4512,11 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             return None
         finally:
             self._restore_props(hidden)
+        if rendered is None:
+            # A failed read must not publish a fresh CPU depth taken at the
+            # *new* pose against a stale GPU image -- that mismatch is what
+            # tears the fringe pattern apart while the camera moves.
+            return None
         rgb = rendered
         from PIL import Image
 
@@ -4455,7 +4537,22 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             pattern = 0.78 + 0.22 * np.cos(
                 2.0 * math.pi * np.arange(_PREVIEW_W) / 18.0
             )
-            factor = np.where(depth > 0.0, pattern[None, :], 1.0)
+            # Hard `depth > 0` gating paints stripes over pixels the GPU never
+            # drew and stops them abruptly one pixel inside the silhouette --
+            # the jagged fringe edges seen while moving the scanner.  Feather
+            # the CPU mask with a 3x3 box filter: one-pixel softness, no new
+            # dependency, and the pattern follows the rendered surface.
+            mask = (depth > 0.0).astype(np.float32)
+            if mask.any():
+                padded = np.pad(mask, 1, mode="edge")
+                soft = (
+                    padded[:-2, :-2] + padded[:-2, 1:-1] + padded[:-2, 2:]
+                    + padded[1:-1, :-2] + padded[1:-1, 1:-1] + padded[1:-1, 2:]
+                    + padded[2:, :-2] + padded[2:, 1:-1] + padded[2:, 2:]
+                ) / 9.0
+            else:
+                soft = mask
+            factor = 1.0 - soft * (1.0 - pattern[None, :])
             rgb = np.clip(
                 rgb.astype(np.float32) * factor[:, :, None], 0.0, 255.0
             ).astype(np.uint8)
@@ -4763,8 +4860,12 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         )
         # The Tracker heads are *fixed*: use the recorded camera pose verbatim
         # so the preview matches the visibility the planner evaluated.  The
-        # look_at re-aim fallback only serves hand-built payloads that carry no
-        # orientation (unit tests), never a real station.
+        # kernel checks visibility along local +Z but every offscreen camera
+        # here looks along -Z, so scenario.py publishes a dedicated
+        # ``preview_quaternion_wxyz`` (q * Ry(pi)) at the data boundary.  Never
+        # flip ``quaternion_wxyz`` itself: the 3D body still has to match the
+        # kernel frame.  The look_at fallback only serves hand-built payloads
+        # that carry no orientation (unit tests), never a real station.
         focus = self._scene_focus()
         cameras_2d: List[Dict[str, Any]] = []
         for index in range(2):
@@ -4774,7 +4875,9 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                 "fov_deg": 60.0,
             }
             camera = dict(source)
-            quaternion = camera.get("quaternion_wxyz")
+            quaternion = camera.get("preview_quaternion_wxyz") or camera.get(
+                "quaternion_wxyz"
+            )
             finite_quat = (
                 quaternion is not None
                 and len(quaternion) == 4
@@ -4784,7 +4887,8 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                 aimed = sensor_views.look_at_camera_pose(
                     camera.get("position_mm", [0.0, 0.0, 1200.0]), focus
                 )
-                camera["quaternion_wxyz"] = aimed["quaternion_wxyz"]
+                quaternion = aimed["quaternion_wxyz"]
+            camera["quaternion_wxyz"] = quaternion
             camera["fov_deg"] = float(camera.get("fov_deg") or 60.0)
             cameras_2d.append(camera)
         self.detections = camera_sim.stereo_detections(
@@ -4839,6 +4943,28 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             "station_index": resolved_station_index,
         }
 
+    def _requeue_failed_preview(self, name: str) -> None:
+        """Re-arm one preview after a damaged GPU read, with a hard cap.
+
+        Previously a failed read just returned: the stale frame stayed on
+        screen and no further attempt happened until the next pose event.  A
+        bounded requeue lets a transient Filament hiccup recover on the next
+        tick without turning a persistent renderer failure into a loop.
+        """
+        pending = getattr(self, "_previews_pending", None)
+        if pending is None:
+            return
+        streaks = getattr(self, "_preview_retry_streak", None)
+        if streaks is None:
+            streaks = self._preview_retry_streak = {}
+        count = min(3, int(streaks.get(name, 0)) + 1)
+        streaks[name] = count
+        if count > 2:
+            return
+        if name not in pending:
+            pending.append(name)
+        self._previews_dirty = True
+
     def _render_preview_view(self, name: str, context: Dict[str, Any]) -> None:
         """Renders exactly one preview window from a pose snapshot."""
         cameras_2d = context["cameras_2d"]
@@ -4856,6 +4982,7 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                 hide_prefix="tracker_",
             )
             if rendered is None:
+                self._requeue_failed_preview(name)
                 return  # keep the previous frame; never paint black
             rgb, depth = rendered
             rgb = camera_sim.lens_effects(
@@ -4871,6 +4998,7 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                 hide_prefix="scanner_",
             )
             if rendered is None:
+                self._requeue_failed_preview(name)
                 return
             rgb, depth = rendered
             if fov_w is not None and fov_h is not None:
@@ -4878,6 +5006,14 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             rgb = camera_sim.lens_effects(
                 rgb, self._seed_for(name, station_index)
             )
+            if not np.any(np.asarray(depth) > 0.0):
+                # The render is honest but unhelpful on its own: when the tool
+                # points away from the part (the default teaching pose does),
+                # the feed is a featureless surface. Say so instead of leaving
+                # the operator to guess whether the camera broke.
+                sensor_views._draw_text(
+                    rgb, "NO SURFACE IN FOV", 12, 12, (255, 128, 128)
+                )
             self.frames[name] = camera_sim.ViewFrame(
                 rgb, pose=scanner_pose, fov_deg=render_fov, depth_mm=depth, label=name
             )
@@ -4903,22 +5039,55 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                 rgb, pose=scanner_pose, fov_deg=render_fov, depth_mm=depth, label=name
             )
         self._paint_preview(name)
+        streak = getattr(self, "_preview_retry_streak", None)
+        if streak is not None:
+            streak.pop(name, None)
+        # Same offscreen-acceptance convention as INSPECT_STUDIO_SNAPSHOT:
+        # export the *rendered* preview so a black feed can be diagnosed from
+        # the frame itself instead of a screenshot of the whole window.
+        snapshot_dir = os.environ.get("INSPECT_STUDIO_VIEW_SNAPSHOT_DIR", "").strip()
+        if snapshot_dir:
+            try:
+                from PIL import Image
+                from pathlib import Path
+
+                target = Path(snapshot_dir) / f"view_{name}.png"
+                target.parent.mkdir(parents=True, exist_ok=True)
+                Image.fromarray(
+                    np.asarray(self.frames[name].rgb, dtype=np.uint8)
+                ).save(str(target))
+            except Exception:
+                pass  # a diagnostic export must never break the live preview
 
     def refresh_previews(self) -> None:
-        """Repaints the open preview windows for the current pose.
+        """Repaints the open preview windows for one pose snapshot.
 
-        Time-sliced while a pose is changing: one full-scene camera render per
-        pump tick (the offscreen renderer always draws at 1440x900), so four
-        previews cost four frames instead of one 4x-long frame.  The operator
-        keeps ~15 fps per window during a drag and a full refresh when idle --
-        the trade that removes the drag stutter.
+        While a pose is changing the two Tracker eyes are painted together,
+        in the *same* tick and from the *same* snapshot.  One-window-per-tick
+        round-robin made the left eye lag a full frame behind the right and
+        took four ticks to show a pose change -- the reported "obvious delay".
+        A pair costs one extra camera read per tick but keeps stereo frames
+        consistent, which matters more for judging a scan pose.
+
+        All windows in a batch share one ``_preview_context()`` snapshot; four
+        separate snapshots used to show four different arm poses mid-drag.
         """
         view_windows = getattr(self, "view_windows", {}) or {}
         pending = getattr(self, "_previews_pending", None)
         if pending:
-            name = pending.pop()
-            if view_windows.get(name):
-                self._render_preview_view(name, self._preview_context())
+            context = self._preview_context()
+            batch: List[str] = []
+            # The stereo pair is always first and always together.
+            for name in ("tracker_left", "tracker_right"):
+                if name in pending and view_windows.get(name):
+                    pending.remove(name)
+                    batch.append(name)
+            while len(batch) < 2 and pending:
+                name = pending.pop(0)
+                if view_windows.get(name):
+                    batch.append(name)
+            for name in batch:
+                self._render_preview_view(name, context)
             return
         context = self._preview_context()
         for name in studio_state.VIEW_NAMES:
@@ -5601,10 +5770,27 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         self._urdf = robot
         try:
             self._robot_kin = robot_kinematics.RobotKinematics(robot)
-            limits = [
-                [joint.lower_rad, joint.upper_rad]
+            urdf_limits = [
+                [float(joint.lower_rad), float(joint.upper_rad)]
                 for joint in self._robot_kin.joints
             ]
+            current = list(getattr(self.state, "joint_limits", None) or [])
+            if len(current) == len(urdf_limits):
+                # Intersect, never widen: an uncalibrated demo URDF declaring
+                # +/-180 deg must not undo the tighter planning assumptions.
+                limits = [
+                    [
+                        max(float(urdf[0]), float(current[index][0])),
+                        min(float(urdf[1]), float(current[index][1])),
+                    ]
+                    for index, urdf in enumerate(urdf_limits)
+                ]
+                limits = [
+                    pair if pair[0] < pair[1] else [float(current[index][0]), float(current[index][1])]
+                    for index, pair in enumerate(limits)
+                ]
+            else:
+                limits = urdf_limits
             studio_state.apply_action(
                 self.state, {"kind": "joint_limits", "value": limits}
             )
@@ -5640,10 +5826,21 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             return has_item is None or bool(has_item(tag))
 
         # R2: mirror every axis, not just the first six (non-6-DOF URDFs).
+        configure = getattr(dpg, "configure_item", None)
         for index, value in enumerate(q):
             if present(f"kin_angle_{index}"):
                 dpg.set_value(f"kin_angle_{index}", f"{math.degrees(float(value)):.1f}°")
             if sync_sliders and present(f"kin_joint_{index}"):
+                limits = getattr(self.state, "joint_limits", None) or []
+                pair = limits[index] if index < len(limits) else (-math.pi, math.pi)
+                if configure is not None:
+                    # Limits can change on URDF import; the track must follow
+                    # them or the operator can drag into a self-collision.
+                    configure(
+                        f"kin_joint_{index}",
+                        min_value=math.degrees(float(pair[0])),
+                        max_value=math.degrees(float(pair[1])),
+                    )
                 dpg.set_value(f"kin_joint_{index}", math.degrees(float(value)))
         mode = getattr(self.state, "kinematics_mode", "manual")
         if present("kin_mode"):
@@ -5716,7 +5913,18 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         if last and (now - last) < 0.04:
             return
         self._last_kin_demo_tick = now
-        low, high = kin.lower_limits, kin.upper_limits
+        # Drive the demo inside the *effective* teach limits. Using the raw
+        # URDF limits here made the arm swing into a pose the sliders could
+        # never command, i.e. straight through the self-collision envelope.
+        limits = [
+            list(pair)
+            for pair in (getattr(self.state, "joint_limits", None) or [])[: kin.dof]
+        ]
+        while len(limits) < kin.dof:
+            index = len(limits)
+            limits.append([kin.lower_limits[index], kin.upper_limits[index]])
+        low = np.asarray([pair[0] for pair in limits], dtype=float)
+        high = np.asarray([pair[1] for pair in limits], dtype=float)
         amplitude = np.minimum(1.2, (high - low) * 0.35)
         centre = (low + high) * 0.5
         q = centre + amplitude * np.sin(

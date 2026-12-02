@@ -200,11 +200,12 @@ def test_populate_scene_draws_cage_when_joint_moves():
     assert np.linalg.norm(offset) == pytest.approx(
         scene_props.DEFAULT_CAGE_RADIUS_MM, abs=1e-6
     )
-    # And it must sit on a lattice node, not on the ideal sphere somewhere
-    # between two ribs: a ball floating in a window is the failure mode here.
-    nodes, _ribs = scene_props.ball_cage_lattice(scene_props.DEFAULT_CAGE_RADIUS_MM)
+    # And it must sit on one of the cluster seats, not float on the ideal
+    # sphere between ribs: a ball in the middle of a cage window is the
+    # failure mode here.
+    seats = scene_props.cluster_marker_nodes(scene_props.DEFAULT_CAGE_RADIUS_MM)
     local = tool[:3, :3].T @ offset
-    assert float(np.min(np.linalg.norm(nodes - local, axis=1))) < 1e-6
+    assert float(np.min(np.linalg.norm(seats - local, axis=1))) < 1e-6
 
 
 def test_visual_defaults_stay_large_enough_to_be_seen():
@@ -307,18 +308,17 @@ def test_the_cage_is_a_truncated_icosahedron_lattice():
     assert lengths.min() > 20.0 and lengths.max() < 95.0
 
 
-def test_marker_count_is_capped_by_the_lattice_nodes():
-    """Every target ball needs a node to sit on, so 60 is the ceiling.
+def test_marker_count_is_capped_by_the_cluster_seats():
+    """Every target ball needs a seat, so the pod layout is the ceiling.
 
     The cap is asserted rather than silent: a config asking for 500 balls gets
-    60 and the caller can see why, instead of the extra balls floating in the
-    middle of a window.
+    the full pod sequence and the caller can see why, instead of extra balls
+    floating in the middle of a window.
     """
     o3d = pytest.importorskip("open3d")
     props = scene_props.build_scanner_prop(o3d, _frame(), focus=None, marker_count=500)
-    assert len(_beads(props)) == 60
-    nodes, _ribs = scene_props.ball_cage_lattice(scene_props.DEFAULT_CAGE_RADIUS_MM)
-    assert len(_beads(props)) == len(nodes)
+    seats = scene_props.cluster_marker_nodes(scene_props.DEFAULT_CAGE_RADIUS_MM)
+    assert len(_beads(props)) == len(seats) == scene_props.DEFAULT_CAGE_MARKER_COUNT
 
 
 def test_the_cage_is_bolted_to_the_scanner_head():

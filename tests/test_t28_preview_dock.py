@@ -103,7 +103,10 @@ def _workspace() -> studio_gui._StudioWorkspace:
 def test_dock_splits_the_row_and_caps_a_single_preview():
     four = studio_layout.docked_preview_width(1900, 4)
     one = studio_layout.docked_preview_width(1900, 1)
-    assert four == min(studio_layout.DOCK_MAX_PREVIEW_W, (1900 - 8 * 5) // 4)
+    assert four == min(
+        studio_layout.DOCK_MAX_PREVIEW_W,
+        (1900 - studio_layout.GAP * 5) // 4,
+    )
     # A lone preview must not become a 1900 px wall.
     assert one == studio_layout.DOCK_MAX_PREVIEW_W
     assert four >= studio_layout.DOCK_MIN_PREVIEW_W

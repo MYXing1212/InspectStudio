@@ -315,6 +315,19 @@ def build_link_meshes(
     return meshes
 
 
+#: Joint-indexed demo limits (radians), matching the tighter planning envelope
+#: in ``configs/robot.json``. Without these the teach sliders allowed the arm
+#: to fold straight through itself while the planner never proposed such a pose.
+_DEMO_JOINT_LIMITS = {
+    1: (-3.14159, 3.14159),
+    2: (-2.5, 2.5),
+    3: (-2.5, 2.5),
+    4: (-3.14159, 3.14159),
+    5: (-2.0, 2.0),
+    6: (-6.28318, 6.28318),
+}
+
+
 def demo_urdf_text() -> str:
     """Returns a self-contained 6-axis URDF for the reference cell.
 
@@ -469,7 +482,12 @@ def demo_urdf_text() -> str:
         lines.append('    <axis xyz="{}"/>'.format(
             " ".join(f"{value:g}" for value in axis)
         ))
-        lines.append('    <limit lower="-3.14159" upper="3.14159" effort="100" velocity="2"/>')
+        # Mirrors configs/robot.json::simulation_assumptions.joint_limits_rad;
+        # test_demo_urdf_text_is_stable pins the generated text to that file.
+        low, high = _DEMO_JOINT_LIMITS.get(index, (-3.14159, 3.14159))
+        lines.append(
+            f'    <limit lower="{low}" upper="{high}" effort="100" velocity="2"/>'
+        )
         lines.append("  </joint>")
     lines.append("</robot>")
     return "\n".join(lines) + "\n"

@@ -243,14 +243,14 @@
     <child link="link_2"/>
     <origin xyz="0.300000 0.000000 0.000000" rpy="1.570796 0.000000 0.000000"/>
     <axis xyz="0 0 1"/>
-    <limit lower="-3.14159" upper="3.14159" effort="100" velocity="2"/>
+    <limit lower="-2.5" upper="2.5" effort="100" velocity="2"/>
   </joint>
   <joint name="joint_3" type="revolute">
     <parent link="link_2"/>
     <child link="link_3"/>
     <origin xyz="0.000000 0.100000 0.000000" rpy="0.000000 0.000000 1.570796"/>
     <axis xyz="0 0 1"/>
-    <limit lower="-3.14159" upper="3.14159" effort="100" velocity="2"/>
+    <limit lower="-2.5" upper="2.5" effort="100" velocity="2"/>
   </joint>
   <joint name="joint_4" type="revolute">
     <parent link="link_3"/>
@@ -264,13 +264,13 @@
     <child link="link_5"/>
     <origin xyz="0.000000 0.000000 0.000000" rpy="-1.570796 0.000000 0.000000"/>
     <axis xyz="0 1 0"/>
-    <limit lower="-3.14159" upper="3.14159" effort="100" velocity="2"/>
+    <limit lower="-2.0" upper="2.0" effort="100" velocity="2"/>
   </joint>
   <joint name="joint_6" type="revolute">
     <parent link="link_5"/>
     <child link="tool0"/>
     <origin xyz="0.000000 0.000000 0.220000" rpy="0.000000 0.000000 0.000000"/>
     <axis xyz="0 0 1"/>
-    <limit lower="-3.14159" upper="3.14159" effort="100" velocity="2"/>
+    <limit lower="-6.28318" upper="6.28318" effort="100" velocity="2"/>
   </joint>
 </robot>

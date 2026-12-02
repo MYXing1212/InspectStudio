@@ -2,6 +2,7 @@
 
 import math
 import sys
+import types
 from pathlib import Path
 
 import numpy as np
@@ -96,6 +97,31 @@ def test_manual_joint_takes_over_a_frozen_timeline_frame():
     assert not np.allclose(after[3], before[3]), "the rendered arm must move"
     expected = ws._robot_kin.link_frames(np.array(ws.state.joint_angles))
     assert np.allclose(after[-1], expected[-1])
+
+
+def test_stale_transform_table_rearms_the_3d_repaint():
+    """A frame-convention switch must not leave the arm frozen on the old pose.
+
+    pump() clears ``_scene_dirty`` before it calls ``render_scene()``. When the
+    transform table turns out to describe a different convention, dropping the
+    signature cache alone means neither this tick nor the next one rebuilds.
+    """
+    ws = _workspace()
+    ws.state.joint_angles = [0.0] * 6
+    frames = ws._current_frames()
+    ws.scene = types.SimpleNamespace(set_geometry_transform=lambda *args: None)
+    ws._pose_ref_frames = frames
+    ws._pose_ref_inverse = [np.linalg.inv(np.asarray(frame)) for frame in frames]
+    ws._pose_bindings = [("arm_joint_1", 1)]
+    ws._pose_ref_source = "payload"
+    ws._timeline_frame = None
+    ws._scene_signature_cache = object()
+    ws._scene_dirty = False
+
+    assert ws._pose_frame_source() == "kinematics"
+    assert ws._update_pose_transforms() == 0
+    assert ws._scene_signature_cache is None
+    assert ws._scene_dirty, "the rebuild must be armed for the next pump tick"
 
 
 def test_current_frames_follow_the_teaching_model():

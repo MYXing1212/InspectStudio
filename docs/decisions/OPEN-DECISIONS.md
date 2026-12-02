@@ -622,3 +622,35 @@ eye-to-hand 精确；异常样本可被识别并剔除。
 **可见性实测**：以球笼中心为 look-at 目标扫描多组位置——负 Y 侧会被工件完全遮挡（`vis_occluded=28`），+X 侧 (600,0,1200) 为 28/28 可见、0 拒绝、覆盖 8/9 不变（优于原 22/28）。
 
 **验收**：快照 `results/verify_tracker_final.png` 确认横杆双目（红色镜头环、中央绿色面板）、三脚架三腿、银色球笼均完整在画面内。全量 **1300 passed / 7 skipped**。更新 T10 几何断言、T05 拒绝数断言（新配置 0 拒绝为正确结果）、T18 四元数测试（改为直接验证 `_quaternion_component` 保留显式 0.0）。
+
+### 2026-12-03：五项现场问题的根因修复（Tracker 黑屏 / 位姿冻结 / 布局 / Scanner 画面 / 标志点）
+
+**Tracker 双目小窗全黑 —— 光轴约定冲突（确定性根因）**：`configs/cell.json` 的相机四元数是内核 `TrackerVisibilityChecker` 的 local **+Z** 前向约定（`pCamera.z()>0`），而 `sensor_views.project_points` / `camera_sim.depth_from_geometry` / 离屏渲染全部按 local **−Z** 前向。数值复算：原四元数双目检出 **0/0**，按 `q ⊗ Ry(π)` 变换后 **8/8**。修复放在数据边界：`scenario._tracker_cameras` 额外发布 `preview_quaternion_wxyz`，`studio_gui._preview_context` 优先取它；原 `quaternion_wxyz` 继续驱动 3D 机身与规划可见性，两套约定不混用。手构造 payload 的测试相机（无该字段、−Z 约定）行为不变。
+
+**关节/Gizmo 位姿冻结**：`_update_pose_transforms()` 在帧源或 DOF 不匹配、以及 setter 失败的两条失效分支里只清 `_scene_signature_cache`，而 `pump()` 在调用 `render_scene()` **之前**已清 `_scene_dirty` —— 于是这一 tick 既不更新变换也不重建，下一 tick 直接跳过，机械臂永久停在上一个位姿。两处补 `self._scene_dirty = True`。另把四路预览队列由 `set` 改为按 `VIEW_NAMES` 排序的 `list`，Tracker 两窗先刷；预览空帧不再强制重建 1440×900 主画布（曾与黑屏叠加放大卡顿）；初始 texture 用场景背景色而非纯黑，区分「未渲染」与「坏帧」。
+
+**Tracker 位置**：横杆中点 `(600,0,1200)` → **`(900,0,1000)`**（再远 300 mm、再矮 200 mm），镜头 x=1080/720（基线 360 mm），按内核 +Z 约定重算 look-at 四元数。十组候选实测均为 28/28 可见、0 拒绝、覆盖 8/9 不变；负 Y 侧仍被工件完全遮挡。
+
+**Scanner 画面**：变换链核对无误（URDF 末端只组合一次 `flange_to_sensor`，`_sensor_camera_flip` 只翻一次）。默认关节角全零时 sensor 朝 −Y 而工件在 +Y/−Z，确实没有表面在视场里——渲染是诚实的，但一片灰白容易被误判为故障。现在 `scanner_camera` 在无有效深度时叠加 `NO SURFACE IN FOV`，与点云窗的 `NO POINTS IN FOV` 一致；**不**偷改被测试钉住的默认关节角。新增 `INSPECT_STUDIO_VIEW_SNAPSHOT_DIR` 诊断导出钩子，用真实 GUI 渲染路径落盘四个小窗图像，纳入离屏验收。
+
+**球笼标志点簇状化**：`scene_props.cluster_marker_nodes()` 用 Fibonacci 簇中心 + 簇内黄金角小螺旋生成 6 簇 × 6 = 36 个座位，替代原来的「最远点采样 20 球」（均匀分散）。`build_scanner_prop` 与 `cage_marker_world_positions` 复用同一生成器，3D 场景与 Tracker 预览不漂移。60 节点 / 90 筋条的碳纤维骨架保持不变，避免无谓破坏拓扑契约。规划侧 8 点仍由 `simulation_assumptions.ball_cage` 控制（未标定假设），不随视觉造型改动。
+
+**验收**：全量 **1303 passed / 7 skipped**（基线 1300，新增 3 条回归）；`results/verify_five_fixes.png` 确认主视图布局；`results/view_snapshots/` 四个视图导出确认 Tracker 双目有场景画面、Scanner 有明确诊断提示。新增 `tests/test_tracker_preview_convention.py` 锁定四元数边界，T09 新增失效分支复绘测试，T23 改为验证预览顺序。
+
+### 2026-12-03 晚：撕裂帧/条纹/Tracker 顺拐/关节自碰撞/UI 精细化
+
+用户现场反馈五点：Scanner 条纹在移动视角时撕裂并出现底部纯黑块；Tracker 双目偶发局部黑块且更新延迟；Tracker 横杆看起来"顺拐"；机械臂可拖进自碰撞姿态；界面控件粗糙。
+
+**预览路径补读回必验帧（黑块同源）**：`_render_camera_frame()` 原先用 `_blank_frame()`（整图均值 < 1.5）判坏帧，而主画布用 `_frame_problem()` 的 `_unlit_fraction() > 1%` 检出"顶部半幅未写回"的撕裂帧（历史实测 torn 22%~77%）。局部黑带把均值抬高，预览于是把撕裂帧当作正常帧上传——Tracker 局部黑块与 Scanner 底部黑块是同一根因。现在预览复用 `_frame_problem()` 并用 `_RENDER_ATTEMPTS` 有界重试；仍失败则返回 `None` 保留上一帧，**不重建 renderer、不强制重建主画布**。
+
+**条纹撕裂三因**：① 上述坏帧；② `depth > 0` 硬门控把条纹贴到 GPU 未绘制的像素、并在轮廓处硬切；③ 坏帧时若仍发布新位姿的 CPU depth，会与旧 RGB 错配。修复：条纹 mask 过 3×3 box 羽化（一像素软边，无新依赖），且 `_render_camera_frame` 失败时连 depth 一起不发布，保证 RGB/depth 同帧同姿态。
+
+**预览延迟**：`refresh_previews()` 每个 pump tick 只 `pop(0)` 一个窗口，四窗需四 tick，且每次重算 `_preview_context()` —— 两眼显示不同时刻的位姿。现在 Tracker 左右眼在同一 tick、共用一份姿态快照成对刷新，其余两窗下一 tick；失败预览按名字有界重排（最多 2 次），成功清零。
+
+**Tracker "顺拐"**：旧基线沿 X（镜头 x=1080/720），而光轴 look-at 球笼，导致光轴与横杆仅差 26.6°/39.0°，两个镜筒一个朝杆内、一个朝杆外。基线改为沿 **Y**（`(900,±180,1000)`），光轴与横杆点积 < 0.5、两光轴夹角 > 0.8；28/28 可见、0 拒绝、覆盖 8/9 不变。新增 `tests/test_tracker_preview_convention.py` 锁定横杆几何契约。
+
+**关节限位贯通**：`robot.json::simulation_assumptions.joint_limits_rad`（J2/J3 ±2.5、J5 ±2.0）此前只约束 planner 候选，`StudioState` 用默认 ±π、滑块硬编码 ±180°，URDF 导入又把 ±π 写回 —— 用户能拖进规划永不采用的折叠自碰撞姿态。现在 CLI 两处 payload 发布 `joint_limits`，`StudioState` 构造接收，滑块 min/max 由 state 派生并在 `_sync_kinematics()` 用 `configure_item` 跟进；URDF 导入与已有限位**取交集而非放宽**；`teach_recall` 与 `INSPECT_STUDIO_Q` 改走 clamp；演示/随机姿态在有效限位内生成。`configs/demo_arm.urdf` 与 `sim/urdf_visual.py::demo_urdf_text()` 同步为同一组限位（T07 文本稳定性测试钉住二者一致）。
+
+**UI 精细化**：`_bind_theme()` 补 Window/Child/Border/Text/Tab/Scrollbar 颜色与圆角（枚举缺失时逐项跳过，不整块失效）；`studio_layout.py` 的 pad/gap 10/8→12/10、树/面板宽度上限收紧、预览最小宽度 150→170；关节按钮宽度统一 120、转台 110、示教 combo 200+80+80；关节滑杆宽度随面板放大。DPG `add_text` 不接受 `width`，已改为不传该参数（真实 DPG 构造测试钉住）。
+
+**验收**：全量 **1312 passed / 7 skipped**（基线 1303，新增 9 条回归）。`results/verify_five_issues.png` 确认 Tracker 横杆姿态自然、机械臂无穿插；`results/view_snapshots2/` 左右目无局部黑块与撕裂。Scanner 在默认位姿仍无表面（`NO SURFACE IN FOV`），属真实物理状态；条纹羽化由 T25 撕裂帧守卫测试与代码契约锁定，现场条纹画面的逐帧复现受内核/GUI 双运动学约定差异限制，未做成自动用例。

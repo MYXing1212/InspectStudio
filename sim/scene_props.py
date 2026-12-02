@@ -77,7 +77,11 @@ COLOR_TRAJECTORY_IDLE: Tuple[float, float, float] = (0.00, 0.32, 0.48)
 #: valid config value still overrides these. Marker beads are drawn unlit so
 #: their saturated amber never washes out under the scene's strong key light.
 DEFAULT_CAGE_RADIUS_MM = 95.0
-DEFAULT_CAGE_MARKER_COUNT = 20
+#: Six dense pods of six reflective balls, matching the reference ring scanner
+#: (groups of 5-8 balls seated together instead of an even dispersion).
+DEFAULT_CAGE_CLUSTER_COUNT = 6
+DEFAULT_CAGE_PER_CLUSTER = 6
+DEFAULT_CAGE_MARKER_COUNT = DEFAULT_CAGE_CLUSTER_COUNT * DEFAULT_CAGE_PER_CLUSTER
 DEFAULT_CAGE_MARKER_RADIUS_MM = 7.0
 #: Cage centre in tool-frame-local coordinates (matches the scanner body).
 _CAGE_CENTRE_LOCAL = (0.0, 0.0, 100.0)
@@ -292,21 +296,18 @@ def cage_marker_world_positions(
     """World centres of the target balls shown on the tool-mounted cage.
 
     Mirrors exactly the beads :func:`build_scanner_prop` places in the 3D
-    scene (same lattice, same farthest-point pick, same frame transform), so
-    the Tracker previews project the same markers the operator sees on the
-    arm -- not a second, drifting copy of them.
+    scene (same cluster layout, same frame transform), so the Tracker previews
+    project the same markers the operator sees on the arm -- not a second,
+    drifting copy of them.
     """
     cage_radius = float(radius) if radius and radius > 0 else DEFAULT_CAGE_RADIUS_MM
     bead_count = int(count) if count and count > 0 else DEFAULT_CAGE_MARKER_COUNT
     frame = np.asarray(tool_frame, dtype=float).reshape(4, 4)
-    lattice = ball_cage_lattice(cage_radius)
-    nodes = lattice[0]
-    directions = nodes / float(cage_radius)
-    chosen = _farthest_point_indices(directions, np.arange(len(nodes)), bead_count)
+    seats = cluster_marker_nodes(cage_radius)[:bead_count]
     centre = np.asarray(centre_local, dtype=float).reshape(3)
     world: List[List[float]] = []
-    for index in chosen:
-        local = nodes[index] + centre
+    for node in seats:
+        local = node + centre
         point = frame[:3, :3] @ local + frame[:3, 3]
         world.append([float(value) for value in point])
     return world
@@ -534,6 +535,64 @@ def _farthest_point_indices(
     return chosen
 
 
+def cluster_marker_nodes(
+    radius: float,
+    cluster_count: int | None = None,
+    per_cluster: int | None = None,
+) -> np.ndarray:
+    """Ball seats grouped into dense pods, as on the reference ring scanner.
+
+    The product photo shows clusters of reflective balls seated close together
+    around the ring and its crossarm -- not the previous even, maximally
+    separated point set.  Fibonacci distributes the pod centres deterministically;
+    a small golden-angle spiral inside each pod keeps the balls distinct while
+    still reading as one group from a distance.  Everything is analytic, so
+    screenshots stay diffable across builds.
+    """
+    clusters = (
+        int(cluster_count)
+        if cluster_count and cluster_count > 0
+        else DEFAULT_CAGE_CLUSTER_COUNT
+    )
+    per = (
+        int(per_cluster)
+        if per_cluster and per_cluster > 0
+        else DEFAULT_CAGE_PER_CLUSTER
+    )
+    golden = math.pi * (3.0 - math.sqrt(5.0))
+    centres: List[np.ndarray] = []
+    for index in range(clusters):
+        y = 1.0 - (2.0 * index) / max(1, clusters - 1) if clusters > 1 else 0.0
+        ring = math.sqrt(max(0.0, 1.0 - y * y))
+        theta = golden * index
+        centres.append(
+            np.array([ring * math.cos(theta), y, ring * math.sin(theta)])
+        )
+    spread = 0.21
+    seats: List[np.ndarray] = []
+    for centre in centres:
+        helper = (
+            np.array([0.0, 0.0, 1.0])
+            if abs(float(centre[2])) < 0.9
+            else np.array([1.0, 0.0, 0.0])
+        )
+        e1 = np.cross(centre, helper)
+        e1 /= np.linalg.norm(e1)
+        e2 = np.cross(centre, e1)
+        for step in range(per):
+            if step == 0:
+                direction = centre
+            else:
+                distance = spread * math.sqrt(step / max(1, per - 1))
+                angle = golden * step
+                direction = centre + distance * (
+                    math.cos(angle) * e1 + math.sin(angle) * e2
+                )
+                direction /= np.linalg.norm(direction)
+            seats.append(float(radius) * direction)
+    return np.asarray(seats, dtype=float)
+
+
 class _MeshAccumulator:
     """Concatenates many primitives into one ``TriangleMesh``.
 
@@ -752,12 +811,11 @@ def build_scanner_prop(
     60..480 mm.  ``focus`` keeps the legacy re-aim behaviour for callers that
     still want the cone pointed at a world point.
 
-    A carbon-fibre ball cage (see :func:`ball_cage_lattice`) is mounted on the
-    same tool frame, with 360° target balls seated on its nodes -- the same
-    arrangement the HyperScan product uses, so the operator can see the tracked
-    target move with the arm.  ``marker_count`` is capped at the 60 lattice
-    nodes: every ball has to sit on a node, and there is nowhere else to put
-    one.  A request above that is served with one ball per node.
+    A carbon-fibre cage (see :func:`ball_cage_lattice`) is mounted on the same
+    tool frame.  Reflective balls are seated in dense pods around it
+    (see :func:`cluster_marker_nodes`) instead of being spread evenly, matching
+    the reference ring scanner where several balls sit together in each pod.
+    ``marker_count`` truncates the pod sequence for callers that need fewer.
     """
     radius = float(cage_radius_mm) if cage_radius_mm and cage_radius_mm > 0 else DEFAULT_CAGE_RADIUS_MM
     count = int(marker_count) if marker_count and marker_count > 0 else DEFAULT_CAGE_MARKER_COUNT
@@ -799,11 +857,10 @@ def build_scanner_prop(
         props.append((f"scanner_lens_{eye}", lens, COLOR_SCANNER_LENS, "defaultLit"))
 
     # Tool-mounted carbon cage: ribs, node pads and mounting spokes as one
-    # solid mesh, with target balls seated on selected lattice nodes. All of it
+    # solid mesh, with target balls seated in dense pods around it. All of it
     # is transformed by ``frame`` so the assembly follows every joint.
     cage_centre = np.asarray(_CAGE_CENTRE_LOCAL, dtype=float)
     lattice = ball_cage_lattice(radius)
-    nodes = lattice[0]
     cage = _ball_cage(o3d, radius, cage_centre, lattice)
     cage.transform(frame)
     props.append(("scanner_cage_frame", cage, COLOR_CAGE_FRAME, "defaultLit"))
@@ -825,8 +882,8 @@ def build_scanner_prop(
     flange = flange_parts.build(o3d)
     flange.transform(frame)
     props.append(("scanner_cage_flange", flange, COLOR_CAGE_FRAME, "defaultLit"))
-    directions = nodes / float(radius)
-    for index, node in enumerate(nodes[_farthest_point_indices(directions, np.arange(len(nodes)), count)]):
+    seats = cluster_marker_nodes(radius)[:count]
+    for index, node in enumerate(seats):
         bead_mesh = o3d.geometry.TriangleMesh.create_sphere(
             radius=bead, resolution=12
         )

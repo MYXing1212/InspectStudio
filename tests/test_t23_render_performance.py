@@ -38,7 +38,7 @@ class _PumpWorkspace:
         self.frames = {}
         self.detections = {}
         self._previews_dirty = False
-        self._previews_pending = set()
+        self._previews_pending = []
         self._scene_dirty = False
         self._last_scene_paint = 0.0
         self._kin_demo = False
@@ -69,6 +69,7 @@ class _PumpWorkspace:
         for name in (
             "pump",
             "_queue_previews",
+            "_requeue_failed_preview",
             "refresh_previews",
             "_scene_signature",
             "_add_material",
@@ -87,20 +88,20 @@ def test_queue_previews_coalesces_into_one_slice_per_open_window():
     ws._queue_previews()
     ws._queue_previews()
     assert ws._previews_dirty is True
-    assert ws._previews_pending == set(studio_state.VIEW_NAMES)
+    assert ws._previews_pending == list(studio_state.VIEW_NAMES)
 
 
-def test_refresh_previews_renders_one_window_per_call_while_pending():
+def test_refresh_previews_paints_stereo_pair_in_one_slice():
     ws = _PumpWorkspace()
     ws._queue_previews()
     ws.refresh_previews()
-    assert len(ws._preview_renders) == 1
-    assert ws._previews_pending == set(studio_state.VIEW_NAMES) - {ws._preview_renders[0]}
-    # A full refresh only happens once the queue drains.
-    for _ in range(3):
-        ws.refresh_previews()
+    # Both Tracker eyes are painted together, from the same pose snapshot.
+    assert ws._preview_renders == ["tracker_left", "tracker_right"]
+    assert ws._previews_pending == list(studio_state.VIEW_NAMES)[2:]
+    # One more slice drains the remaining two windows.
+    ws.refresh_previews()
     assert not ws._previews_pending
-    assert sorted(ws._preview_renders[:4]) == sorted(studio_state.VIEW_NAMES)
+    assert ws._preview_renders == list(studio_state.VIEW_NAMES)
     ws.refresh_previews()  # idle call: all four at once
     assert len(ws._preview_renders) == 8
 
@@ -108,10 +109,9 @@ def test_refresh_previews_renders_one_window_per_call_while_pending():
 def test_pump_drains_the_preview_queue_across_ticks():
     ws = _PumpWorkspace()
     ws._queue_previews()
-    for _ in range(3):
-        ws.pump()
-        assert ws._previews_dirty is True  # still armed while slices remain
-    ws.pump()  # fourth slice drains the queue
+    ws.pump()
+    assert ws._previews_dirty is True  # scanner slice still armed
+    ws.pump()  # second slice drains the queue
     assert ws._previews_dirty is False  # queue settled
 
 
@@ -389,3 +389,13 @@ def test_restoring_a_hidden_prop_reapplies_its_pose():
 
     assert ("add", "scanner_body") in ws.scene.rebuilds
     assert ws.scene.transforms["scanner_body"][0, 3] == pytest.approx(75.0)
+
+
+def test_failed_preview_is_requeued_with_a_hard_cap():
+    ws = _PumpWorkspace()
+    ws._queue_previews()
+    for _ in range(5):
+        studio_gui._StudioWorkspace._requeue_failed_preview(ws, "tracker_left")
+    assert ws._previews_pending.count("tracker_left") == 1
+    assert ws._preview_retry_streak["tracker_left"] == 3
+    assert ws._previews_dirty is True
