@@ -97,7 +97,7 @@ SENSOR_TYPES: Tuple[str, ...] = (
     "multi_line_structured_light",
 )
 #: The scene tree is a permanently visible right-hand panel, not a ribbon tab.
-RIBBON_TABS: Tuple[str, ...] = ("规划", "视图", "URDF", "运动学", "诊断")
+RIBBON_TABS: Tuple[str, ...] = ("规划", "仿真", "视图", "取图", "URDF", "运动学", "诊断")
 VIEW_NAMES: Tuple[str, ...] = (
     "tracker_left",
     "tracker_right",
@@ -297,7 +297,7 @@ def apply_action(state: StudioState, action: Mapping[str, Any]) -> str:
     """Applies one ribbon action and returns a stable description of it.
 
     Supported actions (``kind`` key): ``tab``, ``layer``, ``view``,
-    ``station``, ``playback_speed``, ``fidelity``, ``sensor``,
+    ``station``, ``station_index``, ``playback_speed``, ``fidelity``, ``sensor``,
     ``target_coverage``, ``safety_margin``, ``tracker_n_min``,
     ``occlusion``, ``urdf``, ``view_mode``, ``detections``, ``select``,
     ``tree_visibility``, ``tree_group``, ``joint_limits``, ``joint``,
@@ -341,6 +341,16 @@ def apply_action(state: StudioState, action: Mapping[str, Any]) -> str:
         index = (current + step) % count
         state.station_index = index
         description = f"station:{index}"
+    elif kind == "station_index":
+        # Absolute jump for the simulation timeline: a frame *is* a station.
+        # Kept separate from the relative "station" action so a dropped frame
+        # can never accumulate into a drift the way repeated deltas would.
+        count = state.station_count
+        if count <= 0:
+            state.station_index = -1
+            return "station:none"
+        state.station_index = max(0, min(_as_int(action.get("value"), 0), count - 1))
+        description = f"station:{state.station_index}"
     elif kind == "playback_speed":
         state.playback_speed = _clamp(action.get("value", 1.0), 0.25, 4.0)
         description = f"playback_speed:{state.playback_speed:g}"

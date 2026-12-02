@@ -152,8 +152,8 @@
           "attached_to_arm": false,
           "fov_deg": 60.0,
           "extrinsic": {
-            "translation_mm": {"x": 250.0, "y": 0.0, "z": 1500.0},
-            "rotation_quat": {"qx": 0.0, "qy": 1.0, "qz": 0.0, "qw": 0.0}
+            "translation_mm": {"x": 780.0, "y": 0.0, "z": 1200.0},
+            "rotation_quat": {"qx": 0.740317286829267, "qy": -0.5402355570634045, "qz": -0.23584466225253786, "qw": 0.3231921301534616}
           }
         },
         {
@@ -161,8 +161,8 @@
           "attached_to_arm": false,
           "fov_deg": 60.0,
           "extrinsic": {
-            "translation_mm": {"x": -250.0, "y": 0.0, "z": 1500.0},
-            "rotation_quat": {"qx": 0.0, "qy": 1.0, "qz": 0.0, "qw": 0.0}
+            "translation_mm": {"x": 420.0, "y": 0.0, "z": 1200.0},
+            "rotation_quat": {"qx": 0.863196144872248, "qy": -0.43783483102311255, "qz": -0.11371559043603643, "qw": 0.22419152685245475}
           }
         }
       ]
@@ -190,6 +190,7 @@
     "tracker.deployment": "D4 固定式双目；接口预留 arm_mounted | multi_camera，不得在本文件写成随臂。",
     "tracker.n_min": "可见标志点数下限；与 ball_cage.n_min 二选一回填，最终以 fidelity.json 对应档位为准。",
     "tracker.noncoplanarity_threshold": "非共面判据阈值（协方差最小特征值 / 四面体体积），Q5 待确认。",
+    "simulation_assumptions.tracker.cameras": "仿真假设：横杆式固定双目，横杆中点 (600, 0, 1200) mm —— 离机械臂基座 600 mm、相机高度由 1500 降到 1200 mm；左右镜头 x=780/420 mm（基线 360 mm），光轴 look-at 球笼世界中心 (140, -205, 577) mm。实测 28/28 标志点双目可见、0 拒绝，覆盖 8/9 不变；负 Y 方向会被工件遮挡故置于 +X 侧。仍是未标定假设值，实机须用标定回填。",
     "tracker.cameras": "恰好 2 项对应固定式双目（D4）；后续多目扩展追加元素即可，不改结构。",
     "tracker.cameras[].attached_to_arm": "D4 固定式 => false；预留随臂时置 true。",
     "tracker.cameras[].intrinsic": "fx/fy 焦距像素，cx/cy 主点像素，k1/k2 径向畸变；Q5 待确认。",

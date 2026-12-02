@@ -1,0 +1,7 @@
+{
+  "task_id": "task-gpu-scanner-feature-2026-12-01",
+  "task_description": "Audit and repair the existing GPU-first Scanner implementation without reverting existing user changes; keep strict CCD, complete CUDA business parity, and real hardware credibility explicitly unverified until proven.",
+  "status": "pending",
+  "feature_order": ["FEAT-001", "FEAT-002", "FEAT-003", "FEAT-004"],
+  "blocked_reason": null
+}

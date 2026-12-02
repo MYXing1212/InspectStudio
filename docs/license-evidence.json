@@ -3,18 +3,62 @@
   "project": "inspect-studio",
   "status": "release-blocked",
   "direct_dependencies": [
-    {"name": "numpy", "version": "2.x", "license": "BSD-3-Clause", "evidence": "pyproject.toml", "status": "green"},
-    {"name": "open3d", "version": "0.20.0", "license": "MIT", "evidence": "pyproject.toml", "status": "green"},
-    {"name": "urdf-parser-py", "version": "0.0.4", "license": "BSD-3-Clause", "evidence": "pyproject.toml", "status": "green"},
-    {"name": "cadquery-ocp-novtk", "version": "7.9.3.1.1", "license": "Apache-2.0 + OCCT LGPL-2.1 with exception", "evidence": "docs/许可证审查记录.md", "status": "yellow"},
-    {"name": "dearpygui", "version": "2.3.1", "license": "MIT", "evidence": "pyproject.toml", "status": "green"},
-    {"name": "Pillow", "version": "11.3.0", "license": "MIT", "evidence": "pyproject.toml", "status": "green"}
+    {
+      "name": "numpy",
+      "version": "2.x",
+      "license": "BSD-3-Clause",
+      "evidence": "pyproject.toml",
+      "status": "green"
+    },
+    {
+      "name": "open3d",
+      "version": "0.20.0",
+      "license": "MIT",
+      "evidence": "pyproject.toml",
+      "status": "green"
+    },
+    {
+      "name": "urdf-parser-py",
+      "version": "0.0.4",
+      "license": "BSD-3-Clause",
+      "evidence": "pyproject.toml",
+      "status": "green"
+    },
+    {
+      "name": "cadquery-ocp-novtk",
+      "version": "7.9.3.1.1",
+      "license": "Apache-2.0 + OCCT LGPL-2.1 with exception",
+      "evidence": "docs/许可证审查记录.md",
+      "status": "yellow"
+    },
+    {
+      "name": "dearpygui",
+      "version": "2.3.1",
+      "license": "MIT",
+      "evidence": "pyproject.toml",
+      "status": "green"
+    },
+    {
+      "name": "Pillow",
+      "version": "11.3.0",
+      "license": "MIT",
+      "evidence": "pyproject.toml",
+      "status": "green"
+    }
   ],
   "occt": {
     "status": "pending",
-    "obligations": ["prominent notice", "corresponding source or valid retrieval method", "user-replaceable dynamic library", "publish OCCT modifications under LGPL"],
+    "obligations": [
+      "prominent notice",
+      "corresponding source or valid retrieval method",
+      "user-replaceable dynamic library",
+      "publish OCCT modifications under LGPL"
+    ],
     "evidence": "docs/许可证审查记录.md",
-    "missing": ["release package source/retrieval bundle", "distribution-time dynamic replacement test"]
+    "missing": [
+      "release package source/retrieval bundle",
+      "distribution-time dynamic replacement test"
+    ]
   },
   "cuda": {
     "status": "build-time-only",
@@ -24,7 +68,45 @@
   "internal_assets": {
     "status": "pending",
     "evidence": "docs/内部资产复用授权记录.md",
-    "missing": ["signed authorization from rights holder"]
+    "missing": [
+      "signed authorization from rights holder"
+    ]
   },
-  "release_gate": {"unknown_red_pending_fail": true}
+  "release_gate": {
+    "unknown_red_pending_fail": true
+  },
+  "native_dependencies": [
+    {
+      "name": "eigen",
+      "version": "3.4.0",
+      "license": "MPL-2.0 (LGPL modules excluded via EIGEN_MPL2_ONLY)",
+      "evidence": "third_party/eigen-3.4.0/COPYING.MPL2",
+      "ledger": "docs/许可证审查记录.md",
+      "usage": "header-only linear algebra in the C++ kernel; vendored, unmodified",
+      "obligations": [
+        "keep Eigen's MPL-2.0 notices with the distributed source",
+        "publish modifications to Eigen files under MPL-2.0 (none exist today)",
+        "file-level copyleft only: InspectStudio sources are not derived works"
+      ],
+      "status": "yellow"
+    },
+    {
+      "name": "nlohmann/json",
+      "version": "3.11.3",
+      "license": "MIT",
+      "evidence": "third_party/nlohmann/LICENSE.MIT",
+      "ledger": "docs/许可证审查记录.md",
+      "usage": "single-header JSON in the C++ kernel; vendored, unmodified",
+      "status": "green"
+    },
+    {
+      "name": "pybind11",
+      "version": "3.1.0",
+      "license": "BSD-3-Clause",
+      "evidence": "python -c \"import pybind11; print(pybind11.__version__)\"",
+      "ledger": "docs/许可证审查记录.md",
+      "usage": "Python bindings of the C++ kernel (build-time + header-only in the extension)",
+      "status": "green"
+    }
+  ]
 }

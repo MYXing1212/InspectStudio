@@ -419,6 +419,11 @@ class Planner {
     /// constraint 7).
     bool reportSetIsSubset = false;
     bool policyStoppedEarly = false;    ///< the policy returned -1 early
+    /// Report stations with non-positive marginal gain that the greedy policy
+    /// cannot select but the coverage claim still needs. They are replayed as
+    /// certificate stations (design 03 §2 constraint 7), never as policy
+    /// decisions; the count is emitted as an audit warning.
+    std::size_t certificateStationsAppended = 0;
     /// DISTINCT pose indices the policy selected. Distinct, not
     /// `stations.size()`: with an enabled external axis one pose index expands
     /// into several (pose, axis) candidates, and counting those twice would make

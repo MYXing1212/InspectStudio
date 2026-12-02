@@ -530,3 +530,95 @@ eye-to-hand 精确；异常样本可被识别并剔除。
   在画布内拖拽改变相机角度后四路仍在原位，没有再被遮挡。
 - 取舍：预览不再是可独立拖到屏幕任意位置的浮动窗，换来任何分辨率下都不会丢失。
   取图结果仍走主画布冻结显示，与实时预览互不干扰。
+
+## GPU-first Scanner 实施（2026-12-02）：已完成边界与未验证项
+
+本轮按 `.agents/tasks/gpu-scanner-feature-2026-12-01/GPU_FIRST_SCANNER_DESIGN.md` 实施阶段 1–3、阶段 4 的 stage kernel 框架，以及阶段 5 的无头与 GUI 部分。
+测试基线 **1107 → 1284 passed / 6 skipped**（6 skip 仍是 CPU-only 下的 CUDA 对拍）。
+
+已落地（均有测试背书）：
+
+| 阶段 | 交付 | 证据 |
+|---|---|---|
+| 1 | `ScannerCapability`/`EffectiveFov`/`Sha256` 内核契约、schema 0.1→2.0 迁移、两套预设 digest、15 个 §10.5 错误码 + CLI 退出码集合 | `tests/test_scanner_capability.py`、`test_scanner_templates.py` |
+| 2 | 统一可检测性判定链（64-bit reason mask、主因顺序、三级分类、ThresholdEvidence、SoA 批、`HeatmapDataset` 1.0） | `tests/test_measurability_chain.py`（23 条） |
+| 3 | `PlanInputFingerprint` + `ExportGate` + report 新字段 + 重规划状态机与内核门禁桥接 + CLI `--require-exportable` | `tests/test_export_gate.py`、`test_replan_invalidation.py`、`test_t05_cli.py` |
+| 4 | 分层 stage kernel（Transform/FOV-WD-DOF/Incidence/HeatmapReduce）、SoA 分块、固定顺序归约、预算/OOM/超时 fail-closed、CPU fallback、stage parity 比较 | `tests/test_stage_kernels.py`（58 条） |
+| 5（无头） | `SimulationTimeline` 确定性采样 + `SimulationValidator` + `SimulationState` 播放状态 + report `simulation` 段 | `tests/test_simulation.py` |
+| 5（GUI） | `StudioViewModel`（§10.6 十一字段 + banner/export_gate）、状态横幅、导出按钮门禁灰化、时间轴控制面板（播放/步进/站点跳转/倍速/循环/视角）、`station_index` 绝对跳站、`snapshot()["view_model"]` 离屏验收、CLI 传递 `motion_timing` 让时间轴用真实秒 | `tests/test_studio_view_model.py`（21 条）、`tests/test_studio_view_panel.py`（13 条，含真实 DearPyGui 无窗口用例） |
+
+**未完成、且不得被当成已完成的部分：**
+
+| 项目 | 当前状态 | 为什么不能宣称完成 |
+|---|---|---|
+| 严格 swept CCD（§8.4、阶段 6 独立里程碑） | 仍是采样/近似查询，`proof_status` 恒为 `approximate`/`partial` | 端点胶囊+中轨迹近似只能预筛；改名成 `complete` 会让所有导出证据失效 |
+| CUDA 业务 parity（§9.5 第 3 级） | 本机 `USE_CUDA=OFF`，`stage_cuda_available()` 为 false，`--backend cuda` 走 `BACKEND_MISMATCH` | 没有真实 RTX job 的 stage/business parity，GPU 只能 benchmark，不允许生产 export |
+| 阶段 6 文档/许可/CI 证据（design 02/03/06、hash log、implementation-plan、`docs/license-evidence.json` 新增条目） | 仅本文件记录 | 需要与发布门禁一起提交，避免出现"文档说已通过、证据缺失" |
+| 生产导出路径接入 GUI 按钮 | 按钮按门禁灰化，点击只写审计与状态提示；产物仍由 CLI `--out` / `--require-exportable` 写出 | GUI 没有 report 构建上下文（fingerprint/标定/CUDA parity），在无证据时自行写盘会绕过 fail-closed |
+| `coverage.json` 三段分类落地 | `classification_available=false`，GUI 的 `best_count/degraded_count` 保持 0 并显式声明不可用 | 内核尚未产出逐点三级分类；在 Python 侧按 quality 阈值推算就是复制判定链 |
+| 机器人自碰撞实体化、完整碰撞实体范围 | 仍是 opt-in 且默认关闭，关闭期间写入 `unmodeled_entities`，证明保持 partial | 与严格 CCD 同属"完整连续证明"前提 |
+
+### 2026-12-02 下午：内核 pyd 过期导致的「假绿」与当前回归状态
+
+本日早些时候汇报的 **1284 passed / 6 skipped 是过期 pyd 上的假绿**：`cpp/bindings/` 与 `cpp/src/` 在 10:54 有改动，
+而 `build/skbuild/Release/` 和 site-packages 的 `inspect_core.cp313-win_amd64.pyd` 停留在 07:58。
+用户双击 `启动InspectStudio.bat` 直接触发 `AttributeError: all_pose_verdicts`，才暴露该问题。
+重编并同步后，全量回归为 **1256 passed / 7 skipped / 31 failed**（`results/gpu_scanner/after_rebuild3.log`）。
+
+| 待决项 | 当前状态 | 需要用户决策 |
+|---|---|---|
+| 默认场景在 target=1.0 下仍不可行 | 用户选择 B+C：规划器已补访报告中的零增益站点，覆盖率重新成为可证明下界（p02 的真实否决是 `below_min_scan_distance`）；GUI 以诊断模式打开、导出仍 fail-closed。A（调默认配置/目标）**未采纳**，golden SHA256 与规划语义未改 | 已决议：保持 target=1.0 的不可行判决；需要 100% 覆盖须换硬件/标定或显式降低目标 |
+| 构建产物同步 | 沙箱拦截 `cl.exe`，必须用 `python -m cmake --build build/skbuild --config Release --target inspect_core` 后手动 `cp .pyd` 到 site-packages；原 `scripts/build_core.sh` 失败即退出且不同步 | 是否把绕过路径固化进 `scripts/build_core.sh`，或调整安全策略让原脚本可用 |
+| `coverage.json` 三级分类 | 重编后内核已产出 `classification.class_counts` / `reason_counts`，CLI 报告显示 `available=true`；早前"仅 `classification_available=false`"的记录已过时 | 需要把分类数值纳入黄金基准与 GUI 展示契约（GUI 目前仍保守取 0） |
+
+### 2026-12-02 晚：B + C 已实施（用户决策）
+
+- **B（规划器覆盖证据）**：`Planner::SelectStations` 在策略因零边际增益停止后，按报告顺序补访
+  `selected_pose_indices` 中尚未访问、且 `gain <= 0` 的站点，记入 `Selection::certificateStationsAppended`
+  并输出 `coverage_certificate_stations_appended` 审计警告。`reportSetIsSubset` 恢复 →
+  `global_coverage` 重新是**可证明下界**，`coverage_unverified: selection_not_superset` 消失。
+  自定义策略主动拒绝**正增益**站点时不被"修复"，仍报 `selection_not_superset`（`test_t04_planner.py` 钉住）。
+  默认场景现在是 `COVERAGE_SHORTFALL`（p02 `below_min_scan_distance`，8/9 < 1.0），这是真实硬件约束，不是规划器缺陷。
+- **C（诊断模式）**：CLI 在启动 Studio **之前**构造 `plan_diagnostic`（code/message/规划器原始警告/覆盖率/目标），
+  经 `_studio_payload` 进入 view model。`StudioViewModel` 1.1 增加 `diagnostic` 字段：
+  横幅显示 `规划不可行（诊断模式：<code>）`，导出门禁无条件加入 `PLAN_INFEASIBLE`；
+  脏编辑优先显示「规划已失效」，下一次可行重规划会清除诊断。退出码 3 与报告状态不变。
+- **顺带修复**：`sim/studio_gui.py` 的「诊断」页签有一组重复 `diag_heatmap/diag_simulation/diag_frame_evidence`
+  标签，真实 DearPyGui 直接以 "Alias already exists" 拒绝构建窗口（假 DPG 测不出）；已去重，并由真实 DPG 无窗口用例守住。
+  `StudioViewModel.set_simulation_verdict` 缺 `PlanState` 导入（NameError 路径）已补。
+  CLI `schema` 子命令的 parser 注册丢失（dispatch 仍在）已恢复。
+- **测试**：B 两个新用例；C 四个 view-model 用例 + 两个 CLI 载荷用例；
+  受新 capability 影响的 CLI 测试夹具显式声明其契约（能力测试显式 `--scanner-template`，
+  其余用 `--sensors configs/sensors.json` 保持原有语义），并更新已过时的 `status/backend/gate code` 断言。
+  全量 **1295 passed / 7 skipped**（`results/gpu_scanner/after_bc_final.log`）。
+
+### 2026-12-02 夜：主视图 Tracker / 工件缺失、关节角不联动（用户现场反馈）
+
+用户从 `启动InspectStudio.bat` 进入后报告：主视图看不到固定双目 Tracker、看不到被测件实体（只剩一个线框箱体），拖动关节角时机械臂位姿不更新。逐条定位后确认是**两条**根因链，与红色诊断横幅无关（横幅只写文本与导出门禁，不参与场景构建）。
+
+| 现象 | 根因 | 处置 |
+|---|---|---|
+| Tracker 不见 + 工件只剩线框 | `_studio_payload()` 在 Scanner 证据整合时丢了 `scene_dataset`；主视图的相机列表与 `workpiece.triangles` 都只从这一个字段读取，拿到 `{}` 就静默跳过两类几何。底部 dock 用合成假相机兜底，所以"dock 里有、主视图没有" | `_studio_payload()` 恢复 `"scene_dataset": scenario.dataset`（与 `render_interactive`/`render` 同源）；反转原先"不序列化 scene_dataset"的过时断言 |
+| 关节角变化但臂不动 | `_sync_simulation_pose()` 装入的 timeline 帧被 `_current_frames()` 无条件优先返回，且 `_timeline_frame` 全项目无清除点；手动示教只改 `state.joint_angles`，渲染仍拿旧帧算 `frame_now @ inv(frame_built) = I` | 手动示教动作（`joint`/`joint_vector`/`joint_home`/`ik`/`teach_recall`/`traj_recall` 等）显式清除 `_timeline_frame`，播放在下次光标变化时重新接管；`_pose_frame_source()` 改为返回**实际**帧源而非按 DOF 猜测，堵住内核 `R(q)@T_origin` 与 GUI 标准 URDF 跨约定组合 |
+
+**验收**：离屏快照 `results/verify_tracker_workpiece.png` 中白色实体工件（带标志点）与两根紫色 Tracker 立柱均已出现；黄色线框是 Scanner 视场，属正常。全量 **1297 passed / 7 skipped**（较基线 +2 条回归：`test_manual_joint_takes_over_a_frozen_timeline_frame`、`test_infeasible_still_delivers_a_renderable_workcell`）。
+
+**未改动**：`_scene_signature()` 的 URDF 分支仍不含关节向量，姿态变化继续走纯变换表（`~0.16 ms`），没有退回逐帧重建；`_safe_render()` 的读回验帧逻辑保持不变。
+
+### 2026-12-02 深夜：Tracker / 球笼按参考图重做 + 启动不自动规划（用户现场反馈）
+
+用户给出产品参考图（横杆式固定双目 Tracker 立于三脚架 + 碳纤维球笼带银色反光标志球），指出当前建模（两根独立紫色立柱 + 琥珀色标志点）与实物差距过大；并要求软件启动时不自动规划，待用户指定目标后点「开始规划」再执行。
+
+**Tracker 建模**（`sim/scene_props.py::build_tracker_props` 重写）：两台固定相机现在是一根横杆的两端（而非两根独立立柱），中央有绿色状态面板，共用一个三脚架（中央立柱 + 三条 120° 支腿 + 脚垫）。镜头按内核 `TrackerVisibilityChecker` 的 local +Z 光轴约定放置在相机头正面——旧实现误按 viewer 的 -Z 注释把镜头放到头后面。场景 tag 保留 `tracker_body_<i>` / `tracker_lens_<i>_…` / `tracker_stand_0` / `tracker_base_<i>` 以维持可见性分组与快照兼容。
+
+**球笼**（`sim/scene_props.py::build_scanner_prop`）：标志球由琥珀色改为银白反光色（贴合参考图的镀铬球），底部补一个带六个螺栓孔的法兰盘（`scanner_cage_flange`，纯视觉，不改标志点布局与可见性）。
+
+**Tracker 位置**（`configs/cell.json::simulation_assumptions.tracker.cameras`）：横杆中点由 (0,0,1500) 移到 (600,0,1200)——离机械臂基座 600 mm、相机高度降 300 mm；左右镜头 x=780/420（基线 360 mm），光轴 look-at 球笼世界中心 (140,-205,577)。这是未标定仿真假设值，实机须用标定回填。
+
+**取景**：`_CENTER` 由 (250,-150,350) 改为 (350,-60,520)，默认/预设距离 1650→2250 mm，否则 1200 mm 高的横杆会被裁出画面顶部。
+
+**启动不规划**（`python/inspect_studio/cli.py`）：`--studio` 默认进入只读工作台（`NO_PLAN`），不执行 `_plan_core`；新增 `--plan-on-start` 作为脚本化显式入口。规划页文案改为「指定目标后点『开始规划并应用』（F5）」。未规划时导出继续 fail-closed。
+
+**可见性实测**：以球笼中心为 look-at 目标扫描多组位置——负 Y 侧会被工件完全遮挡（`vis_occluded=28`），+X 侧 (600,0,1200) 为 28/28 可见、0 拒绝、覆盖 8/9 不变（优于原 22/28）。
+
+**验收**：快照 `results/verify_tracker_final.png` 确认横杆双目（红色镜头环、中央绿色面板）、三脚架三腿、银色球笼均完整在画面内。全量 **1300 passed / 7 skipped**。更新 T10 几何断言、T05 拒绝数断言（新配置 0 拒绝为正确结果）、T18 四元数测试（改为直接验证 `_quaternion_component` 保留显式 0.0）。

@@ -30,6 +30,8 @@ def run_args():
             "--config", str(ROOT / "configs" / "cell.json"),
             "--fidelity", "mid",
             "--backend", "cpu",
+            "--sensors", str(ROOT / "configs" / "sensors.json"),
+            "--target-coverage", "0.85",
             "--visualize",
         ]
     )
@@ -54,10 +56,17 @@ def test_replan_payload_returns_all_viewer_keys_and_honours_tier(run_args):
     payload = cli._replan_payload(run_args, "low")
     assert payload is not None
     for key in (
-        "scene_dataset", "coverage_payload", "trajectory_payload",
-        "marker_visibility", "link_frames", "station_link_frames",
+        "coverage_payload", "trajectory_payload", "marker_visibility",
+        "link_frames", "station_link_frames", "motion_timing",
+        "export_gate", "plan_diagnostic",
     ):
         assert key in payload
+    # The Studio renderer reads camera / workpiece / obstacle geometry only
+    # from scene_dataset. Losing it blanks the fixed Tracker heads and the
+    # part while all visibility layers remain on.
+    dataset = payload["scene_dataset"]
+    assert dataset["cameras"], "the two fixed Tracker cameras must be present"
+    assert dataset["workpiece"]["triangles"], "the part must be a real mesh"
     assert payload["fidelity_level"] == "low"
     assert payload["station_link_frames"]
     # The payload must be plain data: the viewer replays it as JSON-shaped maps.

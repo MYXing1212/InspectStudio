@@ -34,6 +34,7 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 from inspect_studio.config import ConfigError
 from inspect_studio.replanning import (
     DirtyDomain,
+    PlanState,
     PlanSummary,
     ReplanController,
     TopStatus,
@@ -54,8 +55,9 @@ __all__ = [
     "timeline_from_payload",
 ]
 
-#: Wire version of :meth:`StudioViewModel.to_dict`.
-STUDIO_VIEW_SCHEMA_VERSION = "1.0"
+#: Wire version of :meth:`StudioViewModel.to_dict`. 1.1 adds the optional
+#: ``diagnostic`` block for the infeasible-plan (diagnostic mode) path.
+STUDIO_VIEW_SCHEMA_VERSION = "1.1"
 
 #: Severities the GUI maps to a theme colour.
 BANNER_SEVERITIES: Tuple[str, ...] = ("ok", "info", "warn", "error")
@@ -307,6 +309,10 @@ class StudioViewModel:
         self._pending_generation: Optional[int] = None
         self._host_gate: Optional[Dict[str, Any]] = None
         self._classification_available = False
+        # Fail-closed diagnostic context. An infeasible plan may still be put
+        # on screen so the operator can inspect it, but it can never become a
+        # deliverable result: the gate stays closed while this is populated.
+        self._diagnostic: Dict[str, Any] = {}
 
     # -- accessors ---------------------------------------------------------
     @property
@@ -348,13 +354,25 @@ class StudioViewModel:
         self._time_basis = basis
         return True
 
+    def install_diagnostic(self, payload: Mapping[str, Any]) -> None:
+        """Publishes the host's infeasibility evidence for the banner.
+
+        The payload is authored by the CLI from the *real* trajectory verdict;
+        nothing is inferred here. An empty/absent block means "no infeasibility
+        verdict was supplied", which leaves the normal banner in charge.
+        """
+        raw = payload.get("plan_diagnostic")
+        self._diagnostic = dict(raw) if isinstance(raw, Mapping) else {}
+
     def seed_plan(self, payload: Mapping[str, Any], *, plan_version: str = "") -> None:
         """Publishes the initial (already rendered) plan without a replan cycle.
 
         Used once at startup: the scene on screen *is* a plan, so the banner must
         not claim ``NO_PLAN``.  The gate still opens only through
-        :meth:`StudioViewModel.set_gate`.
+        :meth:`StudioViewModel.set_gate`. An infeasible result is seeded too, but
+        with an explicit diagnostic banner and a closed gate.
         """
+        self.install_diagnostic(payload)
         summary = plan_summary_from_payload(payload, plan_version=plan_version)
         if summary.station_count <= 0 and not _mapping(payload.get("coverage_payload")):
             # Nothing was planned (empty payload): staying in NO_PLAN is the
@@ -458,6 +476,7 @@ class StudioViewModel:
             # A host that never announced the start still gets a truthful
             # capture: open a generation for the replacement snapshot.
             generation = self._controller.request_replan(snapshot_digest)
+        self.install_diagnostic(payload)
         summary = plan_summary_from_payload(payload, generation_id=generation)
         outcome = self._controller.commit(
             generation, snapshot_digest=snapshot_digest, summary=summary
@@ -610,6 +629,12 @@ class StudioViewModel:
         if host is not None:
             allowed = allowed and bool(host["allowed"])
             reasons = _unique(reasons + list(host["blocking_reasons"]))
+        if bool(self._diagnostic.get("infeasible")):
+            # Diagnostic mode is strictly read-only. Even a host that reports
+            # an allowed export gate cannot open the button for an infeasible
+            # plan: there is no valid result to deliver.
+            allowed = False
+            reasons = _unique(reasons + ["PLAN_INFEASIBLE"])
         if self._simulation is not None and "SIM_NOT_PASSED" not in reasons and not allowed:
             # The GUI only replays; it never certifies.  Say so explicitly
             # instead of showing an empty reason list.
@@ -691,14 +716,33 @@ class StudioViewModel:
             detail.append("时间轴为归一化基准（未加载运动学时序）")
         if not self._classification_available:
             detail.append("三段分类未由内核提供（classification_available=False）")
+        infeasible = bool(self._diagnostic.get("infeasible"))
+        if infeasible:
+            # The scene on screen is a real planner output, but its verdict was
+            # infeasible. Say so instead of pretending a usable plan exists, and
+            # quote the planner's own warnings rather than inventing a cause.
+            warnings = [str(item) for item in self._diagnostic.get("warnings") or ()]
+            detail.insert(0, "诊断模式：仅查看场景，不能导出")
+            detail.extend(warnings[:3])
+            if len(warnings) > 3:
+                detail.append(f"…另有 {len(warnings) - 3} 条规划诊断")
         # While a generation is in flight the *result* is stale by definition,
         # but "规划中" is what the operator needs to read: the old scene is
-        # still on screen and must not look like a fresh verdict.
+        # still on screen and must not look like a fresh verdict. A stale edit
+        # likewise outranks the old infeasibility verdict; re-planning is the
+        # operator's next action in that case.
+        if planning:
+            severity, text = "info", "规划中…（场景仍为旧结果）"
+        elif status == TopStatus.STALE:
+            severity, text = "warn", _HEADLINE[status]
+        elif infeasible:
+            code = str(self._diagnostic.get("code") or "INFEASIBLE")
+            severity, text = "error", f"规划不可行（诊断模式：{code}）"
+        else:
+            severity, text = _SEVERITY.get(status, "warn"), _HEADLINE.get(status, status.value)
         return {
-            "severity": "info" if planning else _SEVERITY.get(status, "warn"),
-            "text": (
-                "规划中…（场景仍为旧结果）" if planning else _HEADLINE.get(status, status.value)
-            ),
+            "severity": severity,
+            "text": text,
             "status": status.name,
             "status_label": status.value,
             "planning": planning,
@@ -769,6 +813,7 @@ class StudioViewModel:
             "planning": bool(plan.get("planning")),
             "planning_progress": plan.get("planning_progress") or {},
             "classification_available": self._classification_available,
+            "diagnostic": dict(self._diagnostic),
         }
 
 

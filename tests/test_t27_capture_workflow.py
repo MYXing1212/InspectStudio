@@ -280,6 +280,7 @@ def test_station_preview_uses_aligned_verdict_and_resolved_seed_index():
     )
 
 
+def test_capture_from_current_pose_freezes_a_depth_frame(monkeypatch):
     ws = _workspace()
     rgb = np.full((8, 8, 3), 70, dtype=np.uint8)
     depth = np.full((8, 8), 480.0, dtype=np.float32)

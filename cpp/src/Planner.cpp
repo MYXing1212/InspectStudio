@@ -2063,7 +2063,62 @@ Planner::Selection Planner::SelectStations(
 
   selection.policyStoppedEarly = !remaining.empty();
 
-  // Compare the policy's choice with the report's station set.
+  // A greedy policy stops as soon as no remaining candidate has positive
+  // marginal gain (RuleBasedPolicy and RlPolicy both use `gain > 0`). The T03
+  // report can nevertheless score zero-gain stations -- ties, per-target
+  // contributions, or a newly narrowed capability FOV all leave such entries
+  // in `selected_pose_indices`. Design 03 §2 constraint 7 only lets the report
+  // certify this trajectory when EVERY scored station actually runs, and L1 is
+  // forbidden from re-running the evaluator to re-score a smaller set. The
+  // only honest repair is to visit those stations: travel is observable, while
+  // skipping them silently retracts the coverage proof.
+  //
+  // This deliberately does NOT repair a custom policy that declines a
+  // POSITIVE-gain candidate: that is a real decision, and `selection_not_superset`
+  // must keep reporting it. Certificate stations are recorded separately and
+  // announced in the trajectory warnings so the audit trail still shows which
+  // stops were the policy's and which were the report's.
+  IntVec reportIndices = report_.selectedPoseIndices;
+  std::sort(reportIndices.begin(), reportIndices.end());
+  reportIndices.erase(std::unique(reportIndices.begin(), reportIndices.end()),
+                      reportIndices.end());
+  if (selection.policyStoppedEarly) {
+    for (int reportPose : reportIndices) {
+      if (std::find(visited.begin(), visited.end(), reportPose) != visited.end()) {
+        continue;  // already selected by the policy
+      }
+      int certificatePosition = -1;
+      for (std::size_t i = 0; i < remaining.size(); ++i) {
+        const Station& station =
+            all[static_cast<std::size_t>(remaining[i])];
+        if (station.poseIndex == reportPose) {
+          certificatePosition = static_cast<int>(i);
+          break;
+        }
+      }
+      if (certificatePosition < 0) continue;  // not a candidate: IK/axis filtered
+      const Station& certificate =
+          all[static_cast<std::size_t>(remaining[static_cast<std::size_t>(certificatePosition)])];
+      if (certificate.gain > 0.0) continue;  // a scored gain the policy declined
+      selection.stations.push_back(certificate);
+      selection.gainSum += certificate.gain;
+      visited.push_back(certificate.poseIndex);
+      ++selection.certificateStationsAppended;
+      // Mutual exclusion: one pose index may contribute only one station,
+      // regardless of how many external-axis values remain for it.
+      IntVec kept;
+      kept.reserve(remaining.size());
+      for (int position : remaining) {
+        if (all[static_cast<std::size_t>(position)].poseIndex != reportPose) {
+          kept.push_back(position);
+        }
+      }
+      remaining.swap(kept);
+    }
+  }
+
+  // Compare the policy's choice (plus certificate stations) with the report's
+  // station set.
   IntVec chosenIndices;
   chosenIndices.reserve(selection.stations.size());
   for (const Station& station : selection.stations) {
@@ -2072,10 +2127,6 @@ Planner::Selection Planner::SelectStations(
   std::sort(chosenIndices.begin(), chosenIndices.end());
   chosenIndices.erase(std::unique(chosenIndices.begin(), chosenIndices.end()),
                       chosenIndices.end());
-  IntVec reportIndices = report_.selectedPoseIndices;
-  std::sort(reportIndices.begin(), reportIndices.end());
-  reportIndices.erase(std::unique(reportIndices.begin(), reportIndices.end()),
-                      reportIndices.end());
   selection.sameSetAsReport = chosenIndices == reportIndices;
   // Design 03 §2 constraint 7: the report's globalCoverage is a proven lower
   // bound for this trajectory only when every report station is actually
@@ -2216,6 +2267,15 @@ Trajectory Planner::plan(const std::vector<DetectionTarget>& targets,
   if (selection.policyStoppedEarly) {
     trajectory.warnings.push_back(
         "policy_stopped_early: decide() returned -1 while candidates remained");
+  }
+  if (selection.certificateStationsAppended > 0) {
+    std::ostringstream certificate;
+    certificate << "coverage_certificate_stations_appended: count="
+                << selection.certificateStationsAppended
+                << " (zero-gain report stations replayed so the coverage "
+                   "report's global_coverage remains a proven lower bound; "
+                   "these were policy refusals, not new decisions)";
+    trajectory.warnings.push_back(certificate.str());
   }
   // --- L2 ordering --------------------------------------------------------
   std::vector<Station> ordered = selection.stations;
@@ -3123,10 +3183,15 @@ Trajectory Planner::plan(const std::vector<DetectionTarget>& targets,
   // absent. Those limitations remain explicit in collisionProofStatus,
   // collisionUnmodeledEntities and the warnings below, so callers cannot treat
   // a feasible sampled plan as a complete continuous no-collision certificate.
+  //
+  // `requireCollisionFree` is NOT a term here on purpose: with the check
+  // switched off, `true` is the correct answer to the question that was asked
+  // (the E6/E8 block below says out loud that it is not a certificate).
+  // Folding the flag into the conjunction made every opt-out plan
+  // `valid=false` and contradicted the comment it shipped with.
   trajectory.valid = allSegmentsFree && coverageOk && coverageProven &&
                      !stationDropped && stationConfigurationFree &&
-                     trajectory.measurementStationCount > 0 &&
-                     settings_.requireCollisionFree;
+                     trajectory.measurementStationCount > 0;
 
   // --- E6/E8: `valid=true` must never be vacuous --------------------------
   // `valid` means "this trajectory is collision free". There are two states in

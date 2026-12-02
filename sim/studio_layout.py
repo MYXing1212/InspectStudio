@@ -53,6 +53,12 @@ __all__ = [
     "wall_size",
     "strip_size",
     "plan_viewport",
+    "DOCK_MIN_PREVIEW_W",
+    "DOCK_MAX_PREVIEW_W",
+    "DOCK_CHROME_H",
+    "PREVIEW_ASPECT",
+    "docked_preview_width",
+    "docked_preview_geometry",
 ]
 
 #: Sensor preview window size (a 640x400 image plus title/controls chrome).
@@ -98,6 +104,26 @@ MIN_DOCKED_APP_W = 1180
 #: Gap kept between a floating preview and the viewport edge.
 SCREEN_MARGIN = 8
 
+# ---------------------------------------------------------------------------
+# Docked preview strip (inside the main workspace window)
+# ---------------------------------------------------------------------------
+# Floating preview windows used to be re-z-ordered behind ``studio_main`` the
+# moment the operator clicked the 3D canvas: the previews vanished even though
+# DPG still reported them visible. Docking them as child windows of the main
+# workspace removes the z-order dependency entirely -- a child can never be
+# hidden behind its own parent.
+#: Smallest preview that still shows a readable image and controls.
+DOCK_MIN_PREVIEW_W = 150
+#: A single preview must not grow to a 2000 px wall when the other three are
+#: closed: the dock keeps its normal thumb size and leaves the rest empty.
+DOCK_MAX_PREVIEW_W = 520
+#: Source title row + mode row + HUD text + padding around the image.
+#: A docked child window has no title bar, so the source name is drawn as a
+#: text row inside the cell and needs its own vertical allowance.
+DOCK_CHROME_H = 98
+#: Native preview texture aspect (``camera_sim`` renders 640x400).
+PREVIEW_ASPECT = 640.0 / 400.0
+
 
 def _clamp(value: float, low: float, high: float) -> int:
     return int(max(low, min(high, value)))
@@ -140,6 +166,7 @@ def compute_geometry(
     window_w: int,
     window_h: int,
     preview_size: Tuple[int, int] = PREVIEW_WINDOW,
+    preview_dock_h: int = 0,
 ) -> StudioGeometry:
     """Column split and 3D canvas size for one client area.
 
@@ -147,12 +174,20 @@ def compute_geometry(
     width from the side columns first and only then from the scene, so nothing
     is ever pushed outside the window (which is what used to clip the control
     panel and the status bar).
+
+    ``preview_dock_h`` is the height of the preview strip docked *inside* the
+    workspace. It is subtracted from the body so the 3D canvas never grows
+    over the strip; the default zero keeps every existing caller unchanged.
     """
+    preview_dock_h = max(0, int(preview_dock_h))
     window_w = max(MIN_WINDOW_W, int(window_w))
-    window_h = max(MIN_BODY_H + STATUS_HEIGHT + MENU_ALLOWANCE, int(window_h))
+    window_h = max(
+        MIN_BODY_H + STATUS_HEIGHT + MENU_ALLOWANCE + preview_dock_h,
+        int(window_h),
+    )
     inner_w = window_w - 2 * WINDOW_PAD
 
-    body_h = window_h - MENU_ALLOWANCE - STATUS_HEIGHT
+    body_h = window_h - MENU_ALLOWANCE - STATUS_HEIGHT - preview_dock_h
 
     tree_w = _clamp(inner_w * TREE_RATIO, MIN_TREE_W, MAX_TREE_W)
     panel_w = _clamp(inner_w * PANEL_RATIO, MIN_PANEL_W, MAX_PANEL_W)
@@ -279,6 +314,41 @@ def preview_row(
         )
         for index, name in enumerate(names)
     }
+
+
+def docked_preview_width(
+    available_w: int,
+    count: int,
+    gap: int = GAP,
+) -> int:
+    """Width of one preview in the in-workspace dock.
+
+    All open previews share one row and split the available width evenly. The
+    floor keeps the mode combo and buttons usable on a small laptop; the dock
+    then scrolls horizontally instead of collapsing the thumbnails to nothing.
+    """
+    count = max(1, int(count))
+    usable = int(available_w) - gap * (count + 1)
+    even = max(DOCK_MIN_PREVIEW_W, usable // count)
+    return min(DOCK_MAX_PREVIEW_W, even)
+
+
+def docked_preview_geometry(
+    available_w: int,
+    count: int,
+    gap: int = GAP,
+) -> Tuple[int, int, int]:
+    """``(cell_width, image_height, dock_height)`` for the preview dock.
+
+    The image keeps the native 640x400 aspect so a square workpiece stays
+    square; ``dock_height`` is what :func:`compute_geometry` must reserve.
+    """
+    if int(count) <= 0:
+        return 0, 0, 0
+    width = docked_preview_width(available_w, count, gap)
+    image_w = max(80, width - 2 * WINDOW_PAD)
+    image_h = max(60, int(round(image_w / PREVIEW_ASPECT)))
+    return width, image_h, image_h + DOCK_CHROME_H
 
 
 def fit_preview_on_screen(

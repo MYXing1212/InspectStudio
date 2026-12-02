@@ -1,5 +1,19 @@
 {
+  "collision_proof_status": "approximate",
   "collision_query_count": 1,
+  "collision_scope": [
+    "workpiece_geometry",
+    "robot_link_capsule_envelopes"
+  ],
+  "collision_sources": [
+    "workpiece",
+    "robot_capsules"
+  ],
+  "collision_unmodeled_entities": [
+    "robot_self_collision",
+    "tool_ball_cage_conservative_envelope",
+    "strict_swept_ccd"
+  ],
   "coverage": {
     "backend": "cpu",
     "diagnostic": "ok",
@@ -78,7 +92,9 @@
   "segments": [],
   "total_travel_mm": 0.0,
   "valid": true,
-  "warnings": [],
+  "warnings": [
+    "collision_proof_partial: unmodeled collision entities prevent a complete no-collision proof"
+  ],
   "waypoints": [
     {
       "coverage_gain": 8.413969932800333,

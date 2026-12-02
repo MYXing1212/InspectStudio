@@ -56,6 +56,13 @@ def _q(delta=0.0, joint=0):
 
 
 def run_cli(*args, cwd=ROOT, timeout=300.0):
+    # An explicit feasible target keeps these timing tests independent of the
+    # shipped scanner capability, which certifies 8/9 reference points.
+    if args and args[0] == "run" and "--target-coverage" not in args:
+        if "--sensors" not in args and "--scanner-template" not in args:
+            args = (*args, "--sensors", str(ROOT / "configs" / "sensors.json"))
+        if "--target-coverage" not in args:
+            args = (*args, "--target-coverage", "0.85")
     environment = dict(os.environ)
     environment.pop("PYTHONPATH", None)
     environment["PYTHONIOENCODING"] = "utf-8"
@@ -79,7 +86,8 @@ def _test_config(tmp_path, mutate=None):
 def test_golden_four_piece_untouched():
     stored = json.loads((ROOT / "tests" / "data" / "golden_trajectory.json").read_text(encoding="utf-8"))
     payload = _payload([_q(0.0), _q(1.5)])
-    assert len(stored) == 13
+    # 13 frozen keys + 4 appended collision-proof keys (tests/proof_keys.py).
+    assert len(stored) == 17
     assert len(stored["waypoints"][0]) == 8
     assert all(len(segment) == 7 for segment in stored["segments"])
     assert "motion_timing" not in payload

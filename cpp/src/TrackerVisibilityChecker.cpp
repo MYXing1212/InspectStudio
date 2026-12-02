@@ -498,26 +498,24 @@ FidelityProfile MakeFidelityFromConfig(const std::string& fidelityJsonText,
     if (enabled != nullptr && enabled->is_boolean()) {
       profile.visibility.fimEnabled = enabled->get<bool>();
     }
-    const nlohmann::json* logDet =
-        detail::FindJsonPath(*qualityNode, "log_det_fim_min");
-    if (detail::IsFiniteNumber(logDet)) {
-      profile.visibility.logDetFimMin = logDet->get<double>();
-    }
-    const nlohmann::json* minRank =
-        detail::FindJsonPath(*qualityNode, "min_rank");
-    if (minRank != nullptr && minRank->is_number_integer()) {
-      profile.visibility.minRank = minRank->get<int>();
-    }
-    const nlohmann::json* gdop =
-        detail::FindJsonPath(*qualityNode, "gdop_max");
-    if (detail::IsFiniteNumber(gdop)) {
-      profile.visibility.gdopMax = gdop->get<double>();
-    }
-    const nlohmann::json* probability = detail::FindJsonPath(
-        *qualityNode, "probabilistic_visibility_min");
-    if (detail::IsFiniteNumber(probability)) {
-      profile.visibility.probabilisticVisibilityMin = probability->get<double>();
-    }
+    // Every threshold lookup goes back through the resolution log: the bare
+    // FindJsonPath reads below were silent, which dropped four
+    // `tracker.*` rows from `value_sources` and made the gate thresholds
+    // unauditable. The fallback is the struct default the remediation chose
+    // (VisibilityQuality), so the resolved VALUES are unchanged; only the
+    // provenance rows come back.
+    profile.visibility.logDetFimMin = detail::NumberWithFallback(
+        *qualityNode, nlohmann::json::object(), "log_det_fim_min",
+        profile.visibility.logDetFimMin, sink, "tracker");
+    profile.visibility.minRank = detail::IntWithFallback(
+        *qualityNode, nlohmann::json::object(), "min_rank",
+        profile.visibility.minRank, sink, "tracker");
+    profile.visibility.gdopMax = detail::NumberWithFallback(
+        *qualityNode, nlohmann::json::object(), "gdop_max",
+        profile.visibility.gdopMax, sink, "tracker");
+    profile.visibility.probabilisticVisibilityMin = detail::NumberWithFallback(
+        *qualityNode, nlohmann::json::object(), "probabilistic_visibility_min",
+        profile.visibility.probabilisticVisibilityMin, sink, "tracker");
   }
   const nlohmann::json* assumptions =
       detail::FindJsonPath(fidelity, "simulation_assumptions");

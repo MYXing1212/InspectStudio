@@ -20,6 +20,7 @@ from inspect_studio.cli import _plan_core
 from inspect_studio.config import ConfigError, load_config
 from inspect_studio.object_axis_merge import merge_coverage
 from inspect_studio.object_axis_plan import axis_grid
+from proof_keys import PRE_PROOF_SHA256, strip_proof_keys
 from test_t04_external_axis import (
     CURRENT_SHA256,
     P0C_STRIPPED_SHA256,
@@ -38,7 +39,13 @@ MOUNT = {
 
 def _args() -> argparse.Namespace:
     return argparse.Namespace(
-        sensor=None, target_spec=None, target_coverage=0.1
+        sensor=None,
+        target_spec=None,
+        target_coverage=0.1,
+        # Axis behaviour is tested against the legacy sensor contract; the
+        # shipped capability adds a min-scan-distance veto that would remove
+        # the reference corner point and leave no axis sample to inspect.
+        sensors=str(ROOT / "configs" / "sensors.json"),
     )
 
 
@@ -170,7 +177,10 @@ def test_default_golden_unchanged():
     text = trajectory.to_json()
     stripped = text.replace('"external_axis_values":[],', "")
     assert hashlib.sha256(stripped.encode("utf-8")).hexdigest() == CURRENT_SHA256
-    before_a3 = stripped
+    # Attribution of the appended proof keys (13 -> 17), see tests/proof_keys.py.
+    before_a3 = strip_proof_keys(stripped)
+    assert (hashlib.sha256(before_a3.encode("utf-8")).hexdigest()
+            == PRE_PROOF_SHA256)
     for key in REPORT_KEYS:
         before_a3 = before_a3.replace(key, "")
     assert (

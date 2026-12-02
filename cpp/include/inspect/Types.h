@@ -80,6 +80,22 @@ enum class ErrorCode {
   kBackendMismatch,
   kPlanningTimeout,
   kInternal,
+  // --- GPU-first scanner design §10.5 (appended: existing values frozen) ---
+  kConfigIncomplete,        // CONFIG_INCOMPLETE
+  kVersionUnsupported,      // VERSION_UNSUPPORTED
+  kTemplateConflict,        // TEMPLATE_CONFLICT
+  kTemplateIoError,         // TEMPLATE_IO_ERROR
+  kTargetInvalid,           // TARGET_INVALID
+  kProofIncomplete,         // PROOF_INCOMPLETE
+  kPlanStale,               // PLAN_STALE
+  kPlanRequired,            // PLAN_REQUIRED
+  kGpuOutOfMemory,          // GPU_OUT_OF_MEMORY
+  kGpuTimeout,              // GPU_TIMEOUT
+  kBackendParityFailed,     // BACKEND_PARITY_FAILED
+  kSimulationFailed,        // SIMULATION_FAILED
+  kExportBlocked,           // EXPORT_BLOCKED
+  kCalibrationUnverified,   // CALIBRATION_UNVERIFIED
+  kDeterminismViolation,    // DETERMINISM_VIOLATION
 };
 
 /// Stable string form for the wire protocol. Keep in sync with the CLI JSON
@@ -94,6 +110,21 @@ inline const char* ErrorCodeToString(ErrorCode code) noexcept {
     case ErrorCode::kBackendMismatch: return "BACKEND_MISMATCH";
     case ErrorCode::kPlanningTimeout: return "PLANNING_TIMEOUT";
     case ErrorCode::kInternal: return "INTERNAL";
+    case ErrorCode::kConfigIncomplete: return "CONFIG_INCOMPLETE";
+    case ErrorCode::kVersionUnsupported: return "VERSION_UNSUPPORTED";
+    case ErrorCode::kTemplateConflict: return "TEMPLATE_CONFLICT";
+    case ErrorCode::kTemplateIoError: return "TEMPLATE_IO_ERROR";
+    case ErrorCode::kTargetInvalid: return "TARGET_INVALID";
+    case ErrorCode::kProofIncomplete: return "PROOF_INCOMPLETE";
+    case ErrorCode::kPlanStale: return "PLAN_STALE";
+    case ErrorCode::kPlanRequired: return "PLAN_REQUIRED";
+    case ErrorCode::kGpuOutOfMemory: return "GPU_OUT_OF_MEMORY";
+    case ErrorCode::kGpuTimeout: return "GPU_TIMEOUT";
+    case ErrorCode::kBackendParityFailed: return "BACKEND_PARITY_FAILED";
+    case ErrorCode::kSimulationFailed: return "SIMULATION_FAILED";
+    case ErrorCode::kExportBlocked: return "EXPORT_BLOCKED";
+    case ErrorCode::kCalibrationUnverified: return "CALIBRATION_UNVERIFIED";
+    case ErrorCode::kDeterminismViolation: return "DETERMINISM_VIOLATION";
   }
   return "INTERNAL";
 }
@@ -445,3 +476,7 @@ inline EffectiveThresholds ResolveThresholds(const FidelityProfile& profile) {
   }
   return result;
 }
+
+}  // namespace inspect_studio
+
+#endif  // INSPECT_TYPES_H_

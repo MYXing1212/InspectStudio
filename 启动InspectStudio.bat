@@ -16,6 +16,7 @@ rem The compiled kernel pyd is cp313-specific and needs open3d / dearpygui /
 rem urdf_parser_py. Probe each candidate with a real import check instead of
 rem blindly trusting whatever "python" happens to be first on PATH.
 set "PYEXE="
+set "PYFAIL="
 
 if defined INSPECT_STUDIO_PYTHON call :probe "%INSPECT_STUDIO_PYTHON%"
 if not defined PYEXE if exist "%~dp0.venv\Scripts\python.exe" call :probe "%~dp0.venv\Scripts\python.exe"
@@ -28,6 +29,7 @@ if not defined PYEXE call :probe "C:\Python312\python.exe"
 if not defined PYEXE goto :no_python
 
 echo  [OK] Python: !PYEXE!
+echo  [OK] Kernel contract: measurability / stage / simulation bindings present.
 
 rem Run with "check" argument to verify the environment without opening the GUI.
 if /i "%~1"=="check" (
@@ -49,7 +51,11 @@ echo.
 set "RC=!errorlevel!"
 
 echo.
-if !RC! neq 0 (
+if !RC! equ 3 (
+    echo  [PLAN] Exit 3: the plan is infeasible or a gate refused delivery.
+    echo          This is a planning verdict, not a crash. Check the JSON report's
+    echo          blocking_reasons and trajectory_warnings before re-planning.
+) else if !RC! neq 0 (
     echo  [ERROR] Program exited with code !RC!. See messages above.
 ) else (
     echo  [OK] Program exited normally.
@@ -62,16 +68,32 @@ exit /b !RC!
 rem ---------- Subroutine: probe interpreter dependencies ----------
 :probe
 set "CAND=%~1"
-%CAND% -c "import inspect_core, open3d, dearpygui, urdf_parser_py" >nul 2>&1
-if !errorlevel! equ 0 set "PYEXE=%CAND%"
+rem Import success is not enough: a stale .pyd imports fine but lacks the
+rem post-phase-2 bindings, and the GUI then dies deep inside the CLI with
+rem AttributeError. Check the contract up front and report which candidate
+rem failed and why.
+%CAND% -c "import inspect_core as c, open3d, dearpygui, urdf_parser_py; r = c.MeasurabilityBatchResult(); assert hasattr(r, 'all_pose_verdicts') and hasattr(r, 'classification_counts'), 'stale kernel: measurability'; assert hasattr(c, 'run_stage'), 'stale kernel: stage'; assert hasattr(c, 'build_simulation_timeline'), 'stale kernel: simulation'" >nul 2>&1
+if !errorlevel! equ 0 (
+    set "PYEXE=%CAND%"
+    set "PYFAIL="
+) else (
+    set "PYFAIL=!PYFAIL!  !CAND!"
+)
 exit /b 0
 
 
 :no_python
 echo  [ERROR] No usable Python environment found.
 echo          Requires Python 3.13 with: inspect_core, open3d==0.20.0,
-echo          dearpygui==2.3.1, urdf_parser_py.
-echo          Install from the project root with:
+echo          dearpygui==2.3.1, urdf_parser_py, and a kernel built from the
+echo          current C++ sources.
+if defined PYFAIL echo          Rejected candidates ^(missing packages or stale kernel^):!PYFAIL!
+echo.
+echo          A common cause is an inspect_core .pyd older than cpp/:
+echo            1^) build: python -m cmake --build build\skbuild --config Release --target inspect_core
+echo            2^) copy build\skbuild\Release\inspect_core.cp313-win_amd64.pyd
+echo               into the interpreter's Lib\site-packages
+echo          Then install the Python packages from the project root with:
 echo            pip install -e . --no-build-isolation
 echo.
 pause

@@ -42,6 +42,8 @@ import pytest
 
 import inspect_core as core
 
+from proof_keys import PRE_PROOF_SHA256, strip_proof_keys
+
 from test_t04_planner import (  # noqa: I001  (test helpers live next to us)
     ROBOT,
     box,
@@ -108,8 +110,10 @@ P0B_SHA256 = (
     "733889646008c358afd326f016a3a98a6f87393a5d04e9f0400e278c9d2e1501")
 P0C_STRIPPED_SHA256 = (
     "748b3a6a077955f95884d0f8b6c7cba20a0298e6e2a5638aa705900c48e64b88")
+#: 17-key trajectory (proof bookkeeping appended). Strip with
+#: proof_keys.strip_proof_keys to recover PRE_PROOF_SHA256.
 CURRENT_SHA256 = (
-    "8e2ee5511d501d0ebf5ae8590cb410cf93f12d2b54669ea27afe2ec66ddcdba7")
+    "5f342cfa7475960307d98e3870ea650647c920a51432b2bba08985ec95cf1e0a")
 AXIS_KEY = "external_axis_values"
 
 
@@ -248,13 +252,20 @@ def test_axis_free_trajectory_matches_the_t04_2b_baseline():
     digest = hashlib.sha256(stripped.encode("utf-8")).hexdigest()
     assert digest == CURRENT_SHA256
 
+    # Attribution: the only difference to the pre-proof baseline is the four
+    # appended proof keys plus the partial-proof warning. Everything else must
+    # be byte-identical to the 13-key payload.
+    before_proof = strip_proof_keys(stripped)
+    assert (hashlib.sha256(before_proof.encode("utf-8")).hexdigest()
+            == PRE_PROOF_SHA256)
+
     # P2 hard gate: the five report keys are still the ONLY added keys, but
     # their values now come from the radiometric chain. Stripping them must
     # reproduce the P2 stripped baseline; the older baselines are attribution
     # records in docs/design/03, not reachable by byte stripping any more.
     for key in REPORT_KEYS:
         assert text.count(key) == 1
-    before_a3 = stripped
+    before_a3 = before_proof
     for key in REPORT_KEYS:
         before_a3 = before_a3.replace(key, "")
     assert (hashlib.sha256(before_a3.encode("utf-8")).hexdigest()

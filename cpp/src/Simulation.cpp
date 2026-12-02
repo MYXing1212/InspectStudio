@@ -363,7 +363,10 @@ SimulationTimeline BuildSimulationTimeline(const Trajectory& trajectory,
         const MeasurabilityVerdict verdict = EvaluateMeasurability(
             context.scannerSamples.positionsWorldMm[sample],
             context.scannerSamples.normalsWorld[sample],
-            frame.sensorPose, context.scanner, frameFov,
+            // §6.2 evaluates in the robot-base frame: the chain takes an
+            // Isometry3d so occlusion rays share the samples' frame.  A Pose
+            // is only the serialisable form of that transform.
+            frame.sensorPose.ToIsometry(), context.scanner, frameFov,
             context.hasScene ? &context.scene : nullptr, context.scannerPolicy,
             context.hasRobot ? (frame.reachabilityState == 1 ? 0 : 1) : -1,
             axisFlag, collisionFlag,

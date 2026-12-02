@@ -36,6 +36,15 @@
 namespace py = pybind11;
 using namespace inspect_studio;
 
+/// Defined in scanner_bindings.cpp (GPU-first scanner design §5).
+void BindScannerCapability(py::module_& m);
+/// Defined in measurability_bindings.cpp (design §6).
+void BindMeasurability(py::module_& m);
+void BindStageKernels(py::module_& m);
+void BindSimulation(py::module_& m);
+/// Defined in plan_bindings.cpp (design §7.2, §10.4).
+void BindPlanGate(py::module_& m);
+
 namespace {
 
 #ifndef INSPECT_CORE_VERSION_MAJOR
@@ -449,6 +458,22 @@ PYBIND11_MODULE(inspect_core, m) {
       .value("BACKEND_MISMATCH", ErrorCode::kBackendMismatch)
       .value("PLANNING_TIMEOUT", ErrorCode::kPlanningTimeout)
       .value("INTERNAL", ErrorCode::kInternal)
+      // GPU-first scanner design §10.5: appended, existing values frozen.
+      .value("CONFIG_INCOMPLETE", ErrorCode::kConfigIncomplete)
+      .value("VERSION_UNSUPPORTED", ErrorCode::kVersionUnsupported)
+      .value("TEMPLATE_CONFLICT", ErrorCode::kTemplateConflict)
+      .value("TEMPLATE_IO_ERROR", ErrorCode::kTemplateIoError)
+      .value("TARGET_INVALID", ErrorCode::kTargetInvalid)
+      .value("PROOF_INCOMPLETE", ErrorCode::kProofIncomplete)
+      .value("PLAN_STALE", ErrorCode::kPlanStale)
+      .value("PLAN_REQUIRED", ErrorCode::kPlanRequired)
+      .value("GPU_OUT_OF_MEMORY", ErrorCode::kGpuOutOfMemory)
+      .value("GPU_TIMEOUT", ErrorCode::kGpuTimeout)
+      .value("BACKEND_PARITY_FAILED", ErrorCode::kBackendParityFailed)
+      .value("SIMULATION_FAILED", ErrorCode::kSimulationFailed)
+      .value("EXPORT_BLOCKED", ErrorCode::kExportBlocked)
+      .value("CALIBRATION_UNVERIFIED", ErrorCode::kCalibrationUnverified)
+      .value("DETERMINISM_VIOLATION", ErrorCode::kDeterminismViolation)
       .export_values();
 
   py::class_<InspectError>(m, "InspectError")
@@ -1516,6 +1541,9 @@ PYBIND11_MODULE(inspect_core, m) {
            py::arg("safety_margin_mm"))
       .def("safety_margin_mm", &CollisionChecker::safetyMarginMm)
       .def("tool_envelope_length_mm", &CollisionChecker::toolEnvelopeLengthMm)
+      .def("self_collision_enabled", &CollisionChecker::selfCollisionEnabled)
+      .def("set_self_collision_enabled",
+           &CollisionChecker::setSelfCollisionEnabled, py::arg("enabled"))
       .def("set_tool_envelope_length_mm", &CollisionChecker::setToolEnvelopeLengthMm,
            py::arg("length_mm"))
       .def("set_default_mode", &CollisionChecker::setDefaultMode,
@@ -1601,6 +1629,8 @@ PYBIND11_MODULE(inspect_core, m) {
       .def_readwrite("status", &MotionTiming::status)
       .def_readwrite("skip_reason", &MotionTiming::skipReason)
       .def_readwrite("source", &MotionTiming::source)
+      .def_readwrite("total_duration_s", &MotionTiming::totalDurationS)
+      .def_readwrite("waypoint_times_s", &MotionTiming::waypointTimesS)
       .def("to_json", [](const MotionTiming& value) { return value.ToJson().dump(); });
   m.def("compute_time_law", &ComputeTimeLaw, py::arg("trajectory"), py::arg("method"),
         py::arg("velocity_max_rad_s"), py::arg("acceleration_max_rad_s2"),
@@ -1836,4 +1866,13 @@ PYBIND11_MODULE(inspect_core, m) {
            },
            "Performance attribution for the most recent plan() call. "
            "queries_by_mode is indexed [fast, balanced, precise].");
+
+  // GPU-first scanner design §5: capability contract + effective FOV.
+  BindScannerCapability(m);
+  // GPU-first scanner design §6: unified measurability chain + heat map.
+  BindMeasurability(m);
+  BindStageKernels(m);
+  BindSimulation(m);
+  // GPU-first scanner design §7.2/§10.4: fingerprint + export gate.
+  BindPlanGate(m);
 }

@@ -68,6 +68,7 @@ from .config import (
     default_config_dir,
     load_config,
 )
+from .fingerprint import fingerprint_from_run
 from .report import (
     PlanningOutcome,
     _coverage_threshold,
@@ -497,7 +498,14 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument(
         "--studio",
         action="store_true",
-        help="open the ribbon Studio workspace (takes precedence over --visualize)",
+        help="open the ribbon Studio workspace (takes precedence over --visualize); "
+        "opens with NO plan -- the operator starts planning from the ribbon",
+    )
+    run.add_argument(
+        "--plan-on-start",
+        action="store_true",
+        help="with --studio, keep the legacy behaviour of planning before the "
+        "workspace opens (scripted runs only; the interactive default is no plan)",
     )
     run.add_argument(
         "--urdf",
@@ -540,6 +548,14 @@ def build_parser() -> argparse.ArgumentParser:
         "documents without planning.",
     )
     _add_config_arguments(validate)
+
+    subparsers.add_parser(
+        "schema",
+        help="print the reserved function-calling tool contract",
+        description="Prints the JSON schema of the Agent tools reserved by "
+        "decision D12; the command only reports the contract, it does not "
+        "execute any tool.",
+    )
 
     calibrate = subparsers.add_parser(
         "calibrate",
@@ -891,6 +907,7 @@ def _render_visualization(
     native_measurability: Optional[Mapping[str, Any]] = None,
     simulation: Optional[Mapping[str, Any]] = None,
     export_gate: Optional[Mapping[str, Any]] = None,
+    plan_diagnostic: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Produces the visualization block for the report.
 
@@ -942,6 +959,7 @@ def _render_visualization(
             args, config, scenario, trajectory, coverage, marker_visibility,
             fidelity_level, motion_timing, input_fingerprint, simulation_context,
             scanner_contract, native_measurability, simulation, export_gate,
+            plan_diagnostic,
         )
         result = studio_gui.run_studio(
             payload,
@@ -1725,9 +1743,13 @@ def _studio_payload(
     native_measurability: Optional[Mapping[str, Any]] = None,
     simulation: Optional[Mapping[str, Any]] = None,
     export_gate: Optional[Mapping[str, Any]] = None,
+    plan_diagnostic: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
 
     profile_payload = build_fidelity_profile(config, fidelity_level)[1]
+    # The ribbon needs one concrete pose to draw the flange/sensor link frames;
+    # an empty trajectory has none and gets an honest None, not an invented zero.
+    first = trajectory.waypoints[0].q if trajectory.waypoints else None
     sensor = getattr(args, "sensor", None) or "area_structured_light"
     # The ribbon edits these four values and sends them back on replan. Without
     # seeding the panel from the values the first plan actually ran with, the
@@ -1782,6 +1804,10 @@ def _studio_payload(
         "coverage_payload": coverage_payload,
         "trajectory_payload": json.loads(trajectory.to_json()),
         "marker_visibility": dict(marker_visibility),
+        # The Studio renderer reads camera/workpiece/obstacle/marker geometry
+        # exclusively from this dataset. Dropping it silently blanks the fixed
+        # Tracker heads and the part while every visibility layer stays on.
+        "scene_dataset": scenario.dataset,
         "link_frames": scenario.link_frames(first),
         "station_link_frames": _station_link_frames(scenario, trajectory),
         "station_joint_angles": _station_joint_angles(trajectory),
@@ -1806,6 +1832,9 @@ def _studio_payload(
         "heatmap": native_view.get("heatmap"),
         "simulation": dict(simulation or {}),
         "export_gate": dict(export_gate or {}),
+        # Diagnostic mode: an infeasible plan is still worth inspecting in the
+        # GUI, but the view model keeps the banner red and the export closed.
+        "plan_diagnostic": dict(plan_diagnostic or {}),
     }
 
 
@@ -1891,10 +1920,95 @@ def _build_motion_timing(
     return result
 
 
+def _run_studio_workbench(args: argparse.Namespace, config: LoadedConfig) -> int:
+    """Opens the Studio ribbon with **no plan** and no deliverable evidence.
+
+    The scene is built from configuration exactly as a planned run would build
+    it, so the operator can inspect the workcell while choosing the target.
+    Planning, simulation validation and export are deferred until the operator
+    presses 开始规划 (F5); the queued ``on_replan`` callback then performs the
+    same ``_plan_core`` pipeline a headless run uses, with no second copy.
+    """
+    try:
+        studio_gui = _load_studio()
+    except Exception as exc:  # a missing GUI must fail before any planning
+        _log(f"studio workspace unavailable: {type(exc).__name__}: {exc}")
+        return 1
+
+    profile, profile_payload = build_fidelity_profile(config, config.fidelity_level)
+    scenario = build_scenario(
+        config,
+        args.sensor,
+        profile=profile,
+        profile_payload=profile_payload,
+        target_spec_path=getattr(args, "target_spec", None),
+    )
+    dof = int(scenario.chain.dof())
+    identity = [[1.0 if row == col else 0.0 for col in range(4)] for row in range(4)]
+    level = config.fidelity_level
+    sensor = getattr(args, "sensor", None) or "area_structured_light"
+    tier = build_fidelity_profile(config, level)[1]
+    parameters = {
+        "target_coverage": float(getattr(args, "target_coverage", 1.0)),
+        "safety_margin_mm": float(config.safety_margin_mm()),
+        "tracker_n_min": int(tier.get("tracker_n_min") or 4),
+        "occlusion": bool(tier.get("occlusion_enabled", True)),
+        "sensor": str(sensor),
+    }
+    payload: Dict[str, Any] = {
+        # Geometry is authoritative even with no plan: the operator must see
+        # the real workcell while choosing target parameters.
+        "scene_dataset": scenario.dataset,
+        # An EMPTY coverage mapping is deliberate: StudioViewModel.seed_plan
+        # treats a non-empty coverage with zero stations as a ready plan.
+        "coverage_payload": {},
+        "trajectory_payload": {
+            "waypoints": [], "segments": [], "measurement_station_count": 0,
+        },
+        "marker_visibility": {},
+        "link_frames": [[row[:] for row in identity] for _ in range(dof + 1)],
+        "station_link_frames": [],
+        "station_joint_angles": [],
+        "fidelity_level": level,
+        "sensor": sensor,
+        "parameters": parameters,
+        "sensors_json": config.sensors_json(),
+        "fidelity_json": config.fidelity_json(),
+        "flange_to_sensor": _flange_to_sensor_payload(config),
+        "motion_timing": {},
+        "simulation_timeline": None,
+        "input_fingerprint": None,
+        "scanner_contract": {},
+        "native_measurability": {},
+        "heatmap": None,
+        "simulation": {},
+        "export_gate": {"allowed": False, "blocking_reasons": ["PLAN_REQUIRED"]},
+        "plan_diagnostic": {},
+    }
+    result = studio_gui.run_studio(
+        payload,
+        on_replan=lambda params: _studio_replan(args, params),
+        urdf_path=str(getattr(args, "urdf", None) or ""),
+        initial_views=tuple(getattr(args, "views", []) or []),
+        part_path=str(getattr(args, "part", None) or ""),
+    )
+    return 0 if result.get("status") != "degraded" else 2
+
+
 def _command_run(args: argparse.Namespace) -> int:
     """``run``: the complete closed loop."""
     config = _load(args)
     backend = _resolve_backend(args.backend)
+
+    # The Studio is an interactive workbench: opening it must never silently
+    # plan a target the operator has not selected. Scripted users can opt back
+    # into the legacy behaviour with --plan-on-start.
+    if (
+        getattr(args, "studio", False)
+        and not args.headless
+        and not getattr(args, "plan_on_start", False)
+    ):
+        return _run_studio_workbench(args, config)
 
     if not 0.0 < float(args.target_coverage) <= 1.0:
         raise CliError(
@@ -1965,6 +2079,25 @@ def _command_run(args: argparse.Namespace) -> int:
         outcome, planned.get("input_fingerprint"), simulation_preview
     )["export_gate"]
 
+    # Diagnostic mode (C): an infeasible run still opens the workbench so the
+    # operator can inspect the scene and the planner's own warnings. The view
+    # model turns this into a red banner and a permanently closed export gate;
+    # the report/exit code below stay unchanged. This must be emitted BEFORE
+    # the visualization call -- that call is what starts the GUI.
+    infeasible = not bool(trajectory.valid)
+    infeasible_code, infeasible_message = (
+        _infeasibility(trajectory, len(visible_indices)) if infeasible else ("", "")
+    )
+    plan_diagnostic: Dict[str, Any] = {
+        "infeasible": infeasible,
+        "code": infeasible_code,
+        "message": infeasible_message,
+        "warnings": [str(item) for item in trajectory.warnings],
+        "global_coverage": float(coverage.global_coverage),
+        "target_coverage": float(args.target_coverage),
+        "plan_state": "NO_PLAN" if infeasible else "PLAN_READY",
+    }
+
     visualization = _render_visualization(
         args, scenario, trajectory, coverage, marker_visibility, png_path,
         fidelity_level=config.fidelity_level, config=config,
@@ -1975,6 +2108,7 @@ def _command_run(args: argparse.Namespace) -> int:
         native_measurability=planned.get("native_measurability"),
         simulation=simulation_preview,
         export_gate=gate_preview,
+        plan_diagnostic=plan_diagnostic,
     )
     outcome.visualization = visualization
     outcome.simulation_verdict = str(simulation_preview.get("status", "not_run"))
@@ -2037,7 +2171,9 @@ def _command_run(args: argparse.Namespace) -> int:
         return EXIT_OK
 
     # Infeasible: the run is well formed, the requirement is not satisfiable.
-    code, message = _infeasibility(trajectory, len(visible_indices))
+    # The code was already computed for the GUI diagnostic payload; emit the
+    # same verdict here so the screen and the JSON cannot disagree.
+    code, message = infeasible_code, infeasible_message
     details: Dict[str, Any] = {
         "trajectory_warnings": list(trajectory.warnings),
         "global_coverage": coverage_value,
@@ -2054,6 +2190,15 @@ def _command_run(args: argparse.Namespace) -> int:
             "profile": dict(scenario.profile_payload),
         },
         "infeasible": True,
+        # Proves whether an operator could actually see the scene while this
+        # verdict was produced. A headless CI run reports false honestly.
+        "diagnostic_mode": bool(
+            plan_diagnostic["infeasible"]
+            and getattr(args, "studio", False)
+            and not args.headless
+            and visualization.get("status") == "rendered"
+        ),
+        "visualization_status": str(visualization.get("status") or ""),
     }
     if written:
         details["artifacts"] = {

@@ -45,7 +45,9 @@ def _workspace():
 
 def test_kinematics_tab_is_part_of_the_ribbon():
     assert "运动学" in studio_state.RIBBON_TABS
-    assert len(studio_state.RIBBON_TABS) == 5
+    # 取图 is the dedicated pose/trajectory capture workspace added in the UI/UX round.
+    # 7 since the simulation panel landed (§8.3); the list must mirror the UI.
+    assert len(studio_state.RIBBON_TABS) == 7
 
 
 def test_joint_slider_updates_angle_readout_without_overwriting_the_slider():
@@ -68,6 +70,32 @@ def test_joint_actions_respect_limits_and_request_a_3d_render():
     ws._apply({"kind": "joint_vector", "value": [0.1] * 6})
     assert ws.state.joint_angles == [0.1] * 6
     assert ws._scene_dirty
+
+
+def test_manual_joint_takes_over_a_frozen_timeline_frame():
+    """A frozen playback frame must not freeze the teach pendant.
+
+    ``_sync_simulation_pose`` installs a timeline frame once and keeps it for
+    the whole cursor lease. Without an explicit hand-over, dragging a joint
+    changed ``state.joint_angles`` but ``_current_frames`` kept returning the
+    old frame, so the arm did not move while the angle readout did.
+    """
+    ws = _workspace()
+    q0 = [0.0] * 6
+    ws.state.joint_angles = list(q0)
+    frozen = ws._robot_kin.link_frames(np.array(q0))
+    ws._timeline_frame = {"link_frames": [frame.tolist() for frame in frozen]}
+    assert ws._pose_frame_source() == "payload"
+    before = ws._current_frames()
+
+    ws._apply({"kind": "joint", "index": 2, "value": 0.6})
+
+    assert ws._timeline_frame is None
+    assert ws._pose_frame_source() == "kinematics"
+    after = ws._current_frames()
+    assert not np.allclose(after[3], before[3]), "the rendered arm must move"
+    expected = ws._robot_kin.link_frames(np.array(ws.state.joint_angles))
+    assert np.allclose(after[-1], expected[-1])
 
 
 def test_current_frames_follow_the_teaching_model():

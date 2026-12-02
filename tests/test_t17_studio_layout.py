@@ -510,7 +510,7 @@ def test_view_toggle_syncs_checkbox_and_menu_entry():
     assert ws.dpg.values["chk_tracker_left"] is False
 
 
-def test_preview_routing_follows_the_arranged_wall():
+def test_preview_routing_follows_the_docked_strip():
     ws = _workspace()
     ws._plan = studio_layout.plan_viewport((1920, 1080), 0)
     ws._geo = studio_layout.compute_geometry(1800, 1000)
@@ -518,11 +518,18 @@ def test_preview_routing_follows_the_arranged_wall():
     ws.view_windows["scanner_camera"] = True
     ws._arrange_previews()
     origin = ws._preview_origins["tracker_left"]
-    size = ws._preview_size()
+    # Docked cells are smaller than the source texture; hit testing must use
+    # the cell width, otherwise a drag just outside a thumbnail is swallowed.
+    cell_w = ws._preview_cell_w
+    dock_h = ws._preview_dock_h
+    second = ws._preview_origins["scanner_camera"]
     assert ws._preview_at(origin[0] + 5, origin[1] + 5) == "tracker_left"
-    assert ws._preview_at(origin[0] + size[0] + 3, origin[1] + 5) in (None, "scanner_camera")
-    # A closed window must never swallow a drag.
+    assert ws._preview_at(second[0] + 5, second[1] + 5) == "scanner_camera"
+    assert ws._preview_at(second[0] + cell_w + 3, second[1] + 5) is None
+    assert ws._preview_at(origin[0] + 5, origin[1] + dock_h + 3) is None
+    # A closed preview must never swallow a drag.
     ws.view_windows["tracker_left"] = False
+    ws._arrange_previews()
     assert ws._preview_at(origin[0] + 5, origin[1] + 5) != "tracker_left"
 
 

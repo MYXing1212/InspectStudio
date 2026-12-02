@@ -1,0 +1,7 @@
+{
+  "task_id": "task-audit-remediation-2026-12-01",
+  "task_description": "按只读工程审计报告整改 InspectStudio 的碰撞/Fidelity 判定、配置生效与溯源、发布质量门和未提交 Studio 取图站点语义，同时保留未证明风险边界。",
+  "status": "pending",
+  "feature_order": ["FEAT-001", "FEAT-002", "FEAT-003", "FEAT-004"],
+  "blocked_reason": null
+}

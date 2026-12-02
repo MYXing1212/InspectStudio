@@ -209,6 +209,22 @@ class CollisionChecker {
   double toolEnvelopeLengthMm() const noexcept { return toolEnvelopeLengthMm_; }
   void setToolEnvelopeLengthMm(double lengthMm);
 
+  /// Robot self-collision between non-adjacent link capsules.
+  ///
+  /// OFF by default. `link_radii_mm` ships as TODO_CONFIRM placeholder
+  /// envelopes; with placeholder radii the compact wrist of the demo arm reads
+  /// as "self-colliding" at ordinary inspection poses (measured 2026-12-02:
+  /// link1-link3 -10 mm, link3-link5 -77 mm at q=[34,69,-80,0,80,0] deg). That
+  /// is a false positive of the envelope, not of the robot. Whether
+  /// self-collision belongs in the release gate is a product decision
+  /// (GPU-first design §14.6), so it must be switched on explicitly together
+  /// with confirmed radii. While it is off, `robot_self_collision` is reported
+  /// as an unmodeled entity and the proof can never be `complete`.
+  bool selfCollisionEnabled() const noexcept { return selfCollisionEnabled_; }
+  void setSelfCollisionEnabled(bool enabled) noexcept {
+    selfCollisionEnabled_ = enabled;
+  }
+
   void setDefaultMode(CollisionMode mode);
   CollisionMode defaultMode() const noexcept { return defaultMode_; }
 
@@ -324,6 +340,7 @@ class CollisionChecker {
   bool linkRadiiSpecified_ = false;
   double safetyMarginMm_ = 0.0;
   double toolEnvelopeLengthMm_ = 0.0;
+  bool selfCollisionEnabled_ = false;
   CollisionMode defaultMode_ = CollisionMode::kBalanced;
 
   std::vector<Primitive> primitives_;

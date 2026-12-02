@@ -27,6 +27,7 @@ import pytest
 
 import inspect_core as core
 
+from proof_keys import PROOF_WARNING
 ROOT = Path(__file__).resolve().parents[1]
 CONFIGS = ROOT / "configs"
 
@@ -266,7 +267,12 @@ def test_golden_scenario_yields_valid_trajectory():
     assert math.isfinite(trajectory.total_travel_mm)
     assert trajectory.ik_solve_count >= trajectory.measurement_station_count
     assert trajectory.collision_query_count > 0
-    assert list(trajectory.warnings) == []
+    # The only permitted warning on the golden path is the honest
+    # "proof is partial" notice (strict swept CCD and robot self-collision are
+    # unmodeled); any planning warning (ik/collision/coverage) is a regression.
+    assert list(trajectory.warnings) == [PROOF_WARNING], list(trajectory.warnings)
+    assert trajectory.collision_proof_status in {"partial", "approximate"}
+    assert "strict_swept_ccd" in trajectory.collision_unmodeled_entities
 
     for index, segment in enumerate(trajectory.segments):
         assert segment.start_waypoint == index
@@ -1353,3 +1359,55 @@ def test_t04_2b_timing_counts_are_per_call_site():
     assert timing["rrt_iterations"] > 0
     assert timing["rrt_segments"] == 1
     assert trajectory.collision_query_count == timing["collision_query_calls"]
+
+
+def test_zero_gain_report_stations_are_replayed_to_keep_coverage_proven():
+    """A greedy policy skips zero-gain stations, but the report still scores them.
+
+    Design 03 §2 constraint 7: the report's globalCoverage certifies a
+    trajectory only when every scored station runs. The planner must therefore
+    replay those stations as certificate visits instead of silently retracting
+    the coverage proof (the old `selection_not_superset` path).
+    """
+    kinematics = chain()
+    qs = CANDIDATE_QS[:3]
+    poses = [kinematics.forward_kinematics(np.array(q, dtype=float)) for q in qs]
+    report = fabricated_report([0, 1, 2], poses, [1.0, 0.0, 0.0], [1.0], 1.0)
+    planner = make_planner(core.Scene(), report, kinematics=kinematics)
+
+    trajectory = planner.plan([toy_target()], poses, core.Scene(), core.RuleBasedPolicy())
+    assert trajectory.measurement_station_count == 3
+    assert any("coverage_certificate_stations_appended: count=2" in item
+               for item in trajectory.warnings)
+    assert not any("coverage_unverified" in item for item in trajectory.warnings)
+    assert trajectory.global_coverage == pytest.approx(1.0)
+    assert trajectory.valid is True
+
+
+def test_a_policy_declining_positive_gain_stations_still_loses_the_proof():
+    """Certificate replay is not a repair for a real policy refusal."""
+    kinematics = chain()
+    qs = CANDIDATE_QS[:2]
+    poses = [kinematics.forward_kinematics(np.array(q, dtype=float)) for q in qs]
+    report = fabricated_report([0, 1], poses, [1.0, 1.0], [1.0], 1.0)
+    planner = make_planner(core.Scene(), report, kinematics=kinematics)
+
+    class _StopPolicy(core.PlannerPolicy):
+        def observe(self, ctx):
+            state = core.PlannerState()
+            state.remaining_candidate_indices = list(ctx.remaining_candidates)
+            state.candidate_gains = list(ctx.remaining_gains)
+            return state
+
+        def decide(self, _state):
+            return core.PlannerAction()  # decline every candidate
+
+        def reward(self, _state, _action, _next_state):
+            return 0.0
+
+    trajectory = planner.plan([toy_target()], poses, core.Scene(), _StopPolicy())
+    assert any("coverage_unverified: cause=selection_not_superset" in item
+               for item in trajectory.warnings)
+    assert not any("coverage_certificate_stations_appended" in item
+                   for item in trajectory.warnings)
+    assert trajectory.valid is False

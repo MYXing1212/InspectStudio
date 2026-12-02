@@ -36,16 +36,22 @@ CONFIGS = ROOT / "configs"
 def test_tracker_camera_keeps_an_explicit_zero_quaternion_component():
     """``qw == 0`` is a legal 180 degree rotation, not a missing value.
 
-    The shipped ``cell.json`` tracker cameras are exactly that. The old
-    ``value or default`` shortcut rewrote ``(0, 0, 1, 0)`` into the non-unit
-    ``(1, 0, 1, 0)``, swinging every tracker camera by 90 degrees.
+    The old ``value or default`` shortcut rewrote ``(0, 0, 1, 0)`` into the
+    non-unit ``(1, 0, 1, 0)``, swinging every tracker camera by 90 degrees.
+    The check targets the component parser directly: the shipped tracker may
+    legitimately change pose (it is an uncalibrated simulation assumption),
+    but an explicit zero must always survive parsing.
     """
-    cameras, _source = scenario._tracker_cameras(load_config(default_config_dir()))
+    # An explicit 0.0 is a real component, not a missing value to default.
+    assert scenario._quaternion_component({"qx": 0.0}, "qx", 1.0, "cam.qx") == 0.0
+    assert scenario._quaternion_component({"qw": 0.0}, "qw", 1.0, "cam.qw") == 0.0
+    # Only a *missing* key falls back to the default.
+    assert scenario._quaternion_component({}, "qx", 1.0, "cam.qx") == 1.0
 
+    cameras, _source = scenario._tracker_cameras(load_config(default_config_dir()))
     assert cameras, "shipped cell.json must describe at least one tracker camera"
     for camera in cameras:
         quaternion = camera["quaternion_wxyz"]
-        assert quaternion == [0.0, 0.0, 1.0, 0.0]
         norm = math.sqrt(sum(component * component for component in quaternion))
         assert math.isclose(norm, 1.0, rel_tol=1e-12), quaternion
 

@@ -329,3 +329,75 @@ def test_view_model_is_json_round_trippable_with_playback() -> None:
     assert payload_dict["timeline_cursor"]["frame_index"] == 0
     assert isinstance(SimulationState, type)
     assert DirtyDomain.TARGET.value == "target"
+
+
+# ---------------------------------------------------------------------------
+# C: infeasible plans open in diagnostic mode, never as deliverables
+# ---------------------------------------------------------------------------
+def _infeasible_payload() -> dict:
+    data = payload(coverage=8.0 / 9.0)
+    data["plan_diagnostic"] = {
+        "infeasible": True,
+        "code": "COVERAGE_SHORTFALL",
+        "message": "the achieved coverage is below the configured threshold",
+        "warnings": [
+            "coverage_shortfall: global_coverage=0.888889 target=1.000000",
+            "collision_proof_partial: unmodeled collision entities",
+        ],
+        "global_coverage": 8.0 / 9.0,
+        "target_coverage": 1.0,
+        "plan_state": "NO_PLAN",
+    }
+    return data
+
+
+def test_infeasible_plan_is_seeded_as_a_diagnostic_not_a_ready_plan() -> None:
+    view = StudioViewModel()
+    view.seed_plan(_infeasible_payload())
+    data = view.to_dict()
+    assert data["diagnostic"]["infeasible"] is True
+    assert data["diagnostic"]["code"] == "COVERAGE_SHORTFALL"
+    banner = data["banner"]
+    assert banner["severity"] == "error"
+    assert banner["text"] == "规划不可行（诊断模式：COVERAGE_SHORTFALL）"
+    assert "诊断模式" in banner["detail"][0]
+    assert any("coverage_shortfall" in item for item in banner["detail"])
+    # The scene is on screen (timeline installed) but nothing may be exported.
+    assert data["timeline_cursor"] is not None
+    assert data["export_enabled"] is False
+    assert "PLAN_INFEASIBLE" in data["export_gate"]["blocking_reasons"]
+    json.dumps(data)
+
+
+def test_an_allowed_host_gate_cannot_open_an_infeasible_plan() -> None:
+    view = StudioViewModel()
+    view.seed_plan(_infeasible_payload())
+    view.set_gate({"allowed": True, "blocking_reasons": []})
+    assert view.export_enabled() is False
+    assert "PLAN_INFEASIBLE" in view.export_block_reasons()
+
+
+def test_a_stale_edit_out_ranks_the_stored_infeasibility_verdict() -> None:
+    view = StudioViewModel()
+    view.seed_plan(_infeasible_payload())
+    view.dispatch("mark_dirty", domain=DirtyDomain.TARGET, path="planner.target_coverage")
+    banner = view.banner()
+    assert banner["text"] == "规划已失效"
+    assert banner["severity"] == "warn"
+    assert view.export_enabled() is False
+
+
+def test_a_feasible_replan_clears_the_diagnostic_block() -> None:
+    view = StudioViewModel()
+    view.seed_plan(_infeasible_payload())
+    assert "PLAN_INFEASIBLE" in view.export_block_reasons()
+    view.dispatch("plan_started")
+    feasible = payload(coverage=1.0)
+    feasible["plan_diagnostic"] = {
+        "infeasible": False, "code": "", "warnings": [], "plan_state": "PLAN_READY"
+    }
+    view.dispatch("plan_applied", payload=feasible)
+    data = view.to_dict()
+    assert data["diagnostic"]["infeasible"] is False
+    assert "PLAN_INFEASIBLE" not in data["export_gate"]["blocking_reasons"]
+    assert "规划不可行" not in data["banner"]["text"]

@@ -1,0 +1,88 @@
+{
+  "schema_version": "2.0",
+  "template_id": "area_structured_light",
+  "config_version": 1,
+  "model_name": "TODO_CONFIRM",
+  "sensor_type": "area_structured_light",
+  "units": {
+    "length": "mm",
+    "angle": "deg",
+    "time": "s"
+  },
+  "fov": {
+    "shape": "rectangle",
+    "representation": "angles",
+    "horizontal_deg": 38.26,
+    "vertical_deg": 21.94,
+    "reference_working_distance_mm": 490.0,
+    "reference_footprint_mm": {
+      "width": 340.0,
+      "height": 190.0
+    },
+    "reference_footprint_station": "nominal",
+    "consistency_tolerance": 0.001,
+    "vs_working_distance": [],
+    "_note": "38.26/21.94 deg 由幅面 340x190 mm @ 490 mm 反算（公开参考值，需标定确认）；角度保留两位小数，与幅面相对误差约 2e-4，故显式声明 consistency_tolerance=1e-3（内核默认 1e-6 会判为不一致）。"
+  },
+  "working_distance": {
+    "min_mm": 350.0,
+    "max_mm": 650.0,
+    "best_mm": 490.0,
+    "min_scan_distance_mm": 350.0,
+    "_note": "仿真假设：硬件工作距离范围未公开，min/max/min_scan 取仿真 DOF 350-650 mm，非标定值。"
+  },
+  "dof": {
+    "near_mm": 350.0,
+    "far_mm": 650.0,
+    "_note": "仿真假设（sensors.json simulation_assumptions），非实测。"
+  },
+  "incidence": {
+    "best_deg": 0.0,
+    "max_deg": 45.0,
+    "_note": "max 45 deg 为仿真假设；best 0 为 UI 默认，不是硬件最优声明。"
+  },
+  "occlusion": {
+    "policy": "reject",
+    "tolerance": 0.0,
+    "margin_mm": 0.0
+  },
+  "resolution": {
+    "point_spacing_mm": 0.08,
+    "lateral_resolution_mm": null,
+    "depth_resolution_mm": 0.015,
+    "repeatability_mm": 0.003,
+    "_note": "depth=accuracy 0.015 mm、点距 0.08 mm、重复精度 0.003 mm 为公开参考值，需标定确认。"
+  },
+  "extensions": {
+    "structured_light": {
+      "frame_time_s": 0.2,
+      "pattern": "TODO_CONFIRM",
+      "phase_steps": null,
+      "exposure_time_s": null,
+      "_note": "frame_time 0.2 s/幅为公开参考值；pattern/phase_steps/exposure 未公开。"
+    },
+    "simulation_assumptions": {
+      "footprint_grid_cols": 21,
+      "footprint_grid_rows": 12,
+      "projector_baseline_mm": 333.0,
+      "_note": "仿真假设（非实测、非型号参数）；radiometric imaging 链见 configs/sensors.json 的 simulation_assumptions.area_structured_light.imaging。"
+    }
+  },
+  "provenance": {
+    "status": "simulation_assumption",
+    "source": "preset:configs/sensors.json@0.1",
+    "calibration_id": null,
+    "source_note": "数值来自 configs/sensors.json 的公开参考值与仿真假设；型号 TODO_CONFIRM，禁止标记为硬件已确认。"
+  },
+  "audit": {
+    "created_by": "preset",
+    "modified_by": "preset",
+    "created_at_utc": "2026-12-01T00:00:00Z",
+    "modified_at_utc": "2026-12-01T00:00:00Z",
+    "change_set": [],
+    "source_preset": null
+  },
+  "capability_digest": "sha256:cdb346f7229bcc7863d0d3e6e1c9d013dab5782e4b8c9845f79cef5cb534d246",
+  "semantic_digest": "sha256:df587201c5adac2dda82336beff8437f754a711e8d26c74db9e6582b85b08e4c",
+  "source_digest": "sha256:ed0e359d8c457bca1b5021493ea3e3c1f6baf42f5dc1f59208e5010a05568d9e"
+}

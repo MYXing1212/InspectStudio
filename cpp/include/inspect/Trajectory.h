@@ -135,6 +135,8 @@ struct Trajectory {
   StringVec collisionSources;
   StringVec collisionScope;
   StringVec collisionUnmodeledEntities;
+
+  nlohmann::json ToJson() const {
     nlohmann::json waypointJson = nlohmann::json::array();
     for (const Waypoint& waypoint : waypoints) {
       waypointJson.push_back(waypoint.ToJson());

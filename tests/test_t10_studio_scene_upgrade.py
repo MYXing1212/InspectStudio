@@ -17,6 +17,13 @@ from sim import scene_props, studio_gui, studio_state  # noqa: E402
 # 3D sensor props
 # ---------------------------------------------------------------------------
 def test_tracker_props_cover_every_camera_and_reach_the_floor():
+    """The Tracker is one crossbar stereo head on a three-legged tripod.
+
+    Modelled after the reference photo (a survey Tracker): the two fixed
+    cameras are the two ends of a single crossbar, and a single tripod stands
+    under the crossbar midpoint.  It is *not* two independent columns -- that
+    earlier model was the reason the scene did not look like the hardware.
+    """
     o3d = pytest.importorskip("open3d")
     cameras = [
         {
@@ -36,13 +43,24 @@ def test_tracker_props_cover_every_camera_and_reach_the_floor():
     assert "tracker_body_0" in names and "tracker_body_1" in names
     assert "tracker_lens_0_l" in names and "tracker_lens_1_r" in names
     assert "tracker_stand_0" in names and "tracker_base_1" in names
+    # New hardware-faithful parts: a shared crossbar, the status module and
+    # three tripod legs (each tagged tracker_base_<leg+1>).
+    assert "tracker_crossbar" in names
+    assert "tracker_module" in names and "tracker_status" in names
+    assert "tracker_base_1" in names and "tracker_base_2" in names and "tracker_base_3" in names
     for _name, mesh, _colour in props:
         assert len(mesh.vertices) > 0
-    # The stand spans from the floor to the camera head.
+    # Single central column: floor up to just below the crossbar midpoint.
     stand = next(mesh for name, mesh, _ in props if name == "tracker_stand_0")
     points = np.asarray(stand.vertices)
     assert points[:, 2].min() == pytest.approx(0.0, abs=1e-6)
-    assert points[:, 2].max() == pytest.approx(2100.0, abs=1e-3)
+    assert points[:, 2].max() == pytest.approx(2100.0 - 60.0, abs=1e-3)
+    # Crossbar spans between the two camera heads.
+    bar = next(mesh for name, mesh, _ in props if name == "tracker_crossbar")
+    bar_points = np.asarray(bar.vertices)
+    # The bar is centred on the midpoint (y=0) and runs along Y here.
+    assert bar_points[:, 1].min() <= -1700.0
+    assert bar_points[:, 1].max() >= 1700.0
 
 
 def test_scanner_prop_follows_the_tool_frame():

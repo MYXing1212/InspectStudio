@@ -105,6 +105,10 @@ class _RecordingDpg:
         yield
 
     @contextmanager
+    def child_window(self, **_kwargs):
+        yield
+
+    @contextmanager
     def group(self, **_kwargs):
         yield
 

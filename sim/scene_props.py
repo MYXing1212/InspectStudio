@@ -24,6 +24,7 @@ from sim import sensor_views
 __all__ = [
     "COLOR_TRACKER_BODY",
     "COLOR_TRACKER_LENS",
+    "COLOR_TRACKER_MODULE",
     "COLOR_SCANNER_BODY",
     "COLOR_SCANNER_LENS",
     "COLOR_SCANNER_FOV",
@@ -43,8 +44,12 @@ __all__ = [
     "measurement_volume_lines",
 ]
 
-COLOR_TRACKER_BODY: Tuple[float, float, float] = (0.24, 0.16, 0.34)
-COLOR_TRACKER_LENS: Tuple[float, float, float] = (0.62, 0.34, 0.78)
+#: Crossbar tracker housing: dark anodised metal, matching the product photo.
+COLOR_TRACKER_BODY: Tuple[float, float, float] = (0.16, 0.17, 0.19)
+#: Lens ring: deep red/magenta coating as on the reference stereo heads.
+COLOR_TRACKER_LENS: Tuple[float, float, float] = (0.55, 0.08, 0.12)
+#: Green status module in the centre of the crossbar.
+COLOR_TRACKER_MODULE: Tuple[float, float, float] = (0.12, 0.55, 0.22)
 COLOR_SCANNER_BODY: Tuple[float, float, float] = (0.13, 0.16, 0.21)
 COLOR_SCANNER_LENS: Tuple[float, float, float] = (0.92, 0.40, 0.08)
 COLOR_SCANNER_FOV: Tuple[float, float, float] = (0.95, 0.62, 0.20)
@@ -54,12 +59,12 @@ COLOR_SCANNER_FOV: Tuple[float, float, float] = (0.95, 0.62, 0.20)
 #: marker/frame contrast under the studio lighting while still separating
 #: cleanly from the (0.09, 0.11, 0.15) background.
 COLOR_CAGE_FRAME: Tuple[float, float, float] = (0.19, 0.21, 0.26)
-#: Amber target balls on the cage. Deliberately *deeper* than the nominal
-#: (1.00, 0.72, 0.12): Filament's tone map lifts bright saturated colours
-#: toward white, so that value rendered as a pale cream (232, 215, 136).
-#: Rendering an isolated bead with this input produces ~(227, 180, 38), which
-#: restores the intended amber hue after tone mapping.
-COLOR_CAGE_MARKER: Tuple[float, float, float] = (0.80, 0.35, 0.00)
+#: Silver reflective target balls on the cage, matching the chrome balls in
+#: the reference photo.  Filament's tone map lifts bright values toward white,
+#: so these render as bright steel beads against the dark carbon frame; the
+#: unlit shader keeps the metallic highlight from washing out under the key
+#: light.  (Earlier builds used amber, which did not match the real tooling.)
+COLOR_CAGE_MARKER: Tuple[float, float, float] = (0.72, 0.76, 0.80)
 #: Hand-built trajectory: cyan against the planner's amber path, so "what I
 #: taught" and "what the planner produced" never read as the same polyline.
 COLOR_TRAJECTORY: Tuple[float, float, float] = (0.00, 0.62, 0.90)
@@ -310,52 +315,115 @@ def cage_marker_world_positions(
 def build_tracker_props(
     o3d: Any, cameras: Sequence[Mapping[str, Any]]
 ) -> List[Tuple[str, Any, Tuple[float, float, float]]]:
-    """Creates a body, lens and floor stand for each fixed Tracker camera.
+    """A single crossbar stereo Tracker on a tripod, matching the product photo.
 
-    Each camera is a small stereo head mounted on a column at the recorded
-    pose.  The body's front face points along local -Z, matching the camera
-    frame the planner uses for visibility checks.
+    The two fixed cameras are the two ends of *one* rigid crossbar, not two
+    independent cameras on two columns: that is how a survey Tracker is built
+    and it is what the operator expects to see.  A short central column drops
+    from the crossbar midpoint to a three-legged tripod; the head module in
+    the middle carries the green status indicator.
+
+    Optical convention: the visibility kernel accepts a marker only when its
+    coordinate in the camera frame has ``z > 0`` (see
+    ``TrackerVisibilityChecker``), so the tracker looks along **local +Z**.
+    Each lens and its housing are placed on that side.  The legacy viewer's
+    ``-Z forward`` comment was wrong and put the lenses on the back of the
+    head; nothing here relies on it.
+
+    Scene tags keep the historical ``tracker_body_<i>`` / ``tracker_lens_<i>_…
+    / ``tracker_stand_0`` / ``tracker_base_<i>`` names so the visibility-layer
+    mapping and existing snapshots stay stable.
     """
     props: List[Tuple[str, Any, Tuple[float, float, float]]] = []
+    count = len(cameras)
+    if count == 0:
+        return props
+
+    transforms = [pose_to_matrix(camera) for camera in cameras]
+    origins = [transform[:3, 3] for transform in transforms]
+
+    # -- one crossbar linking the two camera heads -------------------------
+    if count >= 2:
+        first, last = origins[0], origins[1]
+        span = last - first
+        span_length = float(np.linalg.norm(span))
+        bar_axis = span / span_length if span_length > 1e-6 else np.array([1.0, 0.0, 0.0])
+        bar_mid = 0.5 * (first + last)
+        # Crossbar: a slim flattened tube along the line between the lenses.
+        bar = _oriented_tube(
+            o3d, 26.0, span_length, bar_mid, bar_axis, 20
+        )
+        props.append(("tracker_crossbar", bar, COLOR_TRACKER_BODY))
+        # Central status module with the green indicator strip.
+        module = _box(o3d, (132.0, 96.0, 74.0), (0.0, 0.0, 0.0))
+        module.rotate(np.column_stack([
+            bar_axis,
+            np.cross(np.array([0.0, 0.0, 1.0]), bar_axis),
+            np.array([0.0, 0.0, 1.0]),
+        ]), np.zeros(3))
+        module.translate(bar_mid)
+        props.append(("tracker_module", module, COLOR_TRACKER_BODY))
+        # Green status panel on the module, facing the workcell (+Z).  The
+        # reference head has a bright green indicator window in its centre;
+        # make it large enough to read from the default working distance.
+        strip = _box(o3d, (76.0, 34.0, 6.0), bar_mid + np.array([0.0, 0.0, 40.0]))
+        props.append(("tracker_status", strip, COLOR_TRACKER_MODULE))
+
+    # -- camera heads and lenses -------------------------------------------
     for index, camera in enumerate(cameras):
-        transform = pose_to_matrix(camera)
-        head = _place(
-            o3d,
-            _box(o3d, (110.0, 78.0, 86.0), (0.0, 0.0, -20.0)),
-            transform,
-            np.zeros(3),
-        )
+        transform = transforms[index]
+        # Housing: short cylinder whose axis is local +Z (the optical
+        # convention used by the kernel), i.e. in front of the lens mount.
+        head = _cylinder_z(o3d, 46.0, 118.0, (0.0, 0.0, 52.0))
+        head = _place(o3d, head, transform, np.zeros(3))
         props.append((f"tracker_body_{index}", head, COLOR_TRACKER_BODY))
-        # Two lenses, separated along camera-local X (stereo baseline).
-        baseline = float(camera.get("baseline_mm", 90.0)) or 90.0
-        for eye, sign in (("l", -1.0), ("r", 1.0)):
-            lens = _cylinder_z(o3d, 19.0, 26.0, (0.0, 0.0, 0.0))
-            lens.rotate(
-                o3d.geometry.get_rotation_matrix_from_axis_angle(
-                    np.array([math.pi / 2.0, 0.0, 0.0])
-                ),
-                np.zeros(3),
-            )
-            lens = _place(
-                o3d,
-                lens,
-                transform,
-                np.array([sign * baseline / 2.0, 0.0, -68.0]),
-            )
-            props.append((f"tracker_lens_{index}_{eye}", lens, COLOR_TRACKER_LENS))
-        # Stand: vertical column from the head down to the floor plus a base.
-        origin = transform[:3, 3]
-        height = max(20.0, float(origin[2]))
-        column = o3d.geometry.TriangleMesh.create_cylinder(
-            radius=17.0, height=height, resolution=20
+        # Lens ring at the front (+Z) face of each head.
+        lens = _cylinder_z(o3d, 30.0, 12.0, (0.0, 0.0, 116.0))
+        lens = _place(o3d, lens, transform, np.zeros(3))
+        props.append((f"tracker_lens_{index}_r", lens, COLOR_TRACKER_LENS))
+        # A second, smaller ring reads as the stereo aperture on the photo.
+        inner = _cylinder_z(o3d, 14.0, 14.0, (0.0, 0.0, 120.0))
+        inner = _place(o3d, inner, transform, np.zeros(3))
+        props.append((f"tracker_lens_{index}_l", inner, COLOR_TRACKER_LENS))
+
+    # -- tripod under the crossbar midpoint ---------------------------------
+    # Where the tripod stands: crossbar midpoint for a stereo pair, otherwise
+    # directly under the single camera.
+    pivot = 0.5 * (origins[0] + origins[1]) if count >= 2 else origins[0]
+    px, py = float(pivot[0]), float(pivot[1])
+    head_height = max(20.0, float(pivot[2]))
+    # Central column from the floor to just below the crossbar.
+    column = o3d.geometry.TriangleMesh.create_cylinder(
+        radius=20.0, height=head_height - 60.0, resolution=20
+    )
+    column.translate(np.array([px, py, (head_height - 60.0) / 2.0]))
+    props.append(("tracker_stand_0", column, COLOR_TRACKER_BODY))
+    # Collar under the crossbar.
+    collar = o3d.geometry.TriangleMesh.create_cylinder(
+        radius=42.0, height=26.0, resolution=24
+    )
+    collar.translate(np.array([px, py, head_height - 66.0]))
+    props.append(("tracker_base_0", collar, COLOR_TRACKER_BODY))
+    # Three splayed legs, 120 degrees apart, from the collar down to the floor.
+    leg_top = np.array([px, py, head_height - 120.0])
+    leg_radius = min(360.0, 0.30 * head_height)
+    for leg in range(3):
+        angle = math.radians(90.0 + 120.0 * leg)
+        foot = np.array([
+            px + leg_radius * math.cos(angle),
+            py + leg_radius * math.sin(angle),
+            8.0,
+        ])
+        direction = foot - leg_top
+        length = float(np.linalg.norm(direction))
+        shaft = _oriented_tube(o3d, 13.0, length, 0.5 * (leg_top + foot), direction, 14)
+        props.append((f"tracker_base_{leg + 1}", shaft, COLOR_TRACKER_BODY))
+        pad = o3d.geometry.TriangleMesh.create_cylinder(
+            radius=20.0, height=16.0, resolution=16
         )
-        column.translate(np.array([origin[0], origin[1], height / 2.0]))
-        props.append((f"tracker_stand_{index}", column, COLOR_TRACKER_BODY))
-        base = o3d.geometry.TriangleMesh.create_cylinder(
-            radius=52.0, height=12.0, resolution=28
-        )
-        base.translate(np.array([origin[0], origin[1], 6.0]))
-        props.append((f"tracker_base_{index}", base, COLOR_TRACKER_BODY))
+        pad.translate(foot - np.array([0.0, 0.0, 8.0]))
+        props.append((f"tracker_foot_{leg}", pad, COLOR_TRACKER_BODY))
+
     return [
         (name, _tint(geometry, colour), colour) for name, geometry, colour in props
     ]
@@ -742,6 +810,21 @@ def build_scanner_prop(
     spokes = _cage_mount_spokes(o3d, radius, cage_centre, lattice)
     spokes.transform(frame)
     props.append(("scanner_cage_spokes", spokes, COLOR_CAGE_FRAME, "defaultLit"))
+    # Base flange below the cage, as on the reference tool: a short disc with
+    # a ring of bolt holes.  Purely visual -- the marker layout is unchanged.
+    flange_parts = _MeshAccumulator()
+    flange_z = float(cage_centre[2]) - radius - 12.0
+    flange_parts.add(_cylinder_z(o3d, 0.42 * radius, 12.0, (0.0, 0.0, flange_z)))
+    for hole in range(6):
+        angle = 2.0 * math.pi * hole / 6.0
+        hx = 0.30 * radius * math.cos(angle)
+        hy = 0.30 * radius * math.sin(angle)
+        flange_parts.add(
+            _cylinder_z(o3d, 0.045 * radius, 14.0, (hx, hy, flange_z))
+        )
+    flange = flange_parts.build(o3d)
+    flange.transform(frame)
+    props.append(("scanner_cage_flange", flange, COLOR_CAGE_FRAME, "defaultLit"))
     directions = nodes / float(radius)
     for index, node in enumerate(nodes[_farthest_point_indices(directions, np.arange(len(nodes)), count)]):
         bead_mesh = o3d.geometry.TriangleMesh.create_sphere(

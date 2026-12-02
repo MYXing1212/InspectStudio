@@ -115,7 +115,10 @@ _TAB_TAGS = {
 }
 #: Reverse map used by the once-per-frame tab poll in pump().
 _TAB_LABELS = {tag: label for label, tag in _TAB_TAGS.items()}
-_CENTER = np.array([250.0, -150.0, 350.0])
+#: Default orbit target. Frames the whole workcell: the arm and workpiece at
+#: x ~ 0..520 and the crossbar Tracker at (600, 0, 1200). The previous
+#: (250, -150, 350) at 1650 mm pushed the Tracker head above the viewport.
+_CENTER = np.array([350.0, -60.0, 520.0])
 #: Extensions accepted by the workpiece import dialog.
 _PART_EXTENSIONS = (".stl", ".obj", ".ply", ".step", ".stp", ".iges", ".igs")
 _NEAR_MM, _FAR_MM = 10.0, 20000.0
@@ -426,7 +429,7 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         self._robot_kin: Optional[robot_kinematics.RobotKinematics] = None
         self._yaw = -0.85
         self._pitch = 0.42
-        self._distance = 1650.0
+        self._distance = 2250.0
         self._playing = False
         self._last_playback_tick = 0.0
         self._kin_demo = False
@@ -1311,7 +1314,8 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         state = self.state
         with dpg.tab(label="规划", tag="tab_planning"):
             dpg.add_text(
-                "参数改动后按「重新规划并应用」才生效（F5）", wrap=self._wrap()
+                "启动时不规划。先在下方指定规划目标与参数，再点「开始规划」（F5）。",
+                wrap=self._wrap(),
             )
             dpg.add_separator()
             self._form_row(
@@ -1385,13 +1389,18 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                 callback=lambda _s, v: self._apply({"kind": "occlusion", "value": v}),
             )
             dpg.add_separator()
+            vm = getattr(self, "view_model", None)
+            has_plan = (
+                vm is not None
+                and str(vm.to_dict().get("state") or "") != "no_plan"
+            )
             dpg.add_button(
-                label="重新规划并应用",
+                label="重新规划并应用" if has_plan else "开始规划",
                 tag="btn_replan",
                 callback=self._on_replan_clicked,
                 width=220,
             )
-            dpg.add_text("参数已同步", tag="param_state")
+            dpg.add_text("等待指定目标并规划", tag="param_state")
             dpg.add_text(
                 "参数只改变下一次规划，当前场景在规划成功前保持不变。", wrap=self._wrap()
             )
@@ -2480,9 +2489,6 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             dpg.add_text("热图证据：—", tag="diag_heatmap", wrap=self._wrap())
             dpg.add_text("仿真门禁：—", tag="diag_simulation", wrap=self._wrap())
             dpg.add_text("当前帧证据：—", tag="diag_frame_evidence", wrap=self._wrap())
-            dpg.add_text("热图证据：—", tag="diag_heatmap", wrap=self._wrap())
-            dpg.add_text("仿真门禁：—", tag="diag_simulation", wrap=self._wrap())
-            dpg.add_text("当前帧证据：—", tag="diag_frame_evidence", wrap=self._wrap())
             dpg.add_separator()
             dpg.add_text("界面", tag="diag_ui_header")
             dpg.add_text("窗口：—", tag="diag_window")
@@ -3279,9 +3285,9 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
 
     def _preset(self, name: str) -> None:
         presets = {
-            "iso": (-0.85, 0.42, 1650.0),
-            "top": (-0.90, 1.35, 1700.0),
-            "front": (-math.pi / 2.0, 0.05, 1650.0),
+            "iso": (-0.85, 0.42, 2250.0),
+            "top": (-0.90, 1.35, 2300.0),
+            "front": (-math.pi / 2.0, 0.05, 2250.0),
         }
         self._yaw, self._pitch, self._distance = presets.get(name, presets["iso"])
         self.state.last_action = f"view:{name}"
@@ -3840,11 +3846,18 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         frozen ``R(q) @ T_origin`` contract) are different conventions, so
         mixing them in one delta would tear the arm apart. The name is stored
         with the transform table and checked before it is reused.
+
+        This must follow the *same* priority as ``_current_frames``. Guessing
+        from DOF alone labels a frozen timeline frame as ``kinematics`` even
+        though it came from the kernel convention; a later teaching pose would
+        then be composed across both conventions.
         """
-        kin = getattr(self, "_robot_kin", None)
-        if kin is not None and len(self.state.joint_angles) == kin.dof:
-            return "kinematics"
-        return "payload"
+        frame = getattr(self, "_timeline_frame", None)
+        if isinstance(frame, Mapping):
+            frames = frame.get("link_frames") or []
+            if isinstance(frames, Sequence) and frames:
+                return "payload"
+        return "kinematics" if self._using_urdf_kinematics() else "payload"
 
     def _update_pose_transforms(self) -> int:
         """Moves the arm and the scanner to the current joint pose. Returns the
@@ -5176,6 +5189,13 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             if kind in ("station", "station_index", "tree_visibility", "tree_group"):
                 self._queue_previews()
         if kind in kinematics_kinds:
+            # A manual teach action owns the pose from now on. The frozen
+            # timeline frame was selected by playback/seek, not by this edit:
+            # leaving it installed made _current_frames() ignore joint_angles,
+            # so the readouts moved while the arm stayed frozen. Playback
+            # installs a new frame on the next cursor change and takes over
+            # again, which is the intended authority order.
+            self._timeline_frame = None
             # A slider drag already shows the new value; do not fight the user
             # by writing the slider back while it is being dragged.
             self._sync_kinematics(sync_sliders=(kind != "joint"))
@@ -5471,6 +5491,14 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         # built from those, so the overlay has to be rebuilt, not just refreshed.
         self._reset_scan_overlay()
         self._queue_previews()
+        # The first successful planning run turns "开始规划" into a replan
+        # command; the button keeps one tag so F5 and the menu stay in sync.
+        configure = getattr(self.dpg, "configure_item", None)
+        if configure is not None and self._has_item("btn_replan"):
+            try:
+                configure("btn_replan", label="重新规划并应用")
+            except Exception:  # pragma: no cover - depends on DPG build
+                pass
         self._refresh_labels()
 
     def _on_import_part(self) -> None:

@@ -131,10 +131,48 @@ CollisionChecker CollisionChecker::FromConfig(const Scene& scene,
     mode = CollisionModeFromString(block["mode"].get<std::string>());
   }
 
+  // Self-collision is opt-in and needs confirmed radii (see the header).
+  bool selfCollisionEnabled = false;
+  if (block.contains("self_collision")) {
+    const nlohmann::json& self = block["self_collision"];
+    if (!self.is_object()) {
+      throw InspectError(
+          ErrorCode::kConfigInvalid,
+          "robot.json collision.self_collision must be an object",
+          nlohmann::json{{"field", "collision.self_collision"}});
+    }
+    if (self.contains("enabled")) {
+      if (!self["enabled"].is_boolean()) {
+        throw InspectError(
+            ErrorCode::kConfigInvalid,
+            "robot.json collision.self_collision.enabled must be a boolean",
+            nlohmann::json{{"field", "collision.self_collision.enabled"}});
+      }
+      selfCollisionEnabled = self["enabled"].get<bool>();
+    }
+    const bool radiiConfirmed =
+        self.contains("link_radii_confirmed") &&
+        self["link_radii_confirmed"].is_boolean() &&
+        self["link_radii_confirmed"].get<bool>();
+    if (selfCollisionEnabled && !radiiConfirmed) {
+      // Fail closed: placeholder envelopes produce false self-collisions, and
+      // a gate built on them would reject every ordinary inspection pose.
+      throw InspectError(
+          ErrorCode::kConfigInvalid,
+          "collision.self_collision.enabled=true requires "
+          "link_radii_confirmed=true (link_radii_mm are placeholders until "
+          "measured)",
+          nlohmann::json{{"field", "collision.self_collision"},
+                         {"enabled", true},
+                         {"link_radii_confirmed", false}});
+    }
+  }
+
   CollisionChecker checker(scene);
   checker.setLinkRadii(radii);
   checker.setSafetyMarginMm(marginMm);
   checker.setToolEnvelopeLengthMm(toolEnvelopeLengthMm);
+  checker.setSelfCollisionEnabled(selfCollisionEnabled);
   checker.setDefaultMode(mode);
   return checker;
 }
@@ -592,6 +630,7 @@ CollisionChecker::CapsuleHit CollisionChecker::QueryCapsuleBruteForce(
 
 void CollisionChecker::AddSelfCollision(const CollisionQuery& query,
                                          CollisionHit* hit) const {
+  if (!selfCollisionEnabled_) return;  // reported as unmodeled in FinalizeProof
   for (std::size_t i = 0; i < query.capsules.size(); ++i) {
     for (std::size_t j = i + 1; j < query.capsules.size(); ++j) {
       const LinkCapsule& first = query.capsules[i];
@@ -650,8 +689,13 @@ void CollisionChecker::FinalizeProof(CollisionHit* hit, bool swept,
     }
   }
   if (hasSelfCollisionPairs) {
-    hit->collisionSources.push_back("robot_self_collision");
-    hit->checkedScope.push_back("non_adjacent_capsule_pairs");
+    if (selfCollisionEnabled_) {
+      hit->collisionSources.push_back("robot_self_collision");
+      hit->checkedScope.push_back("non_adjacent_capsule_pairs");
+    } else {
+      // Not checked, so it must not read as covered: the proof stays partial.
+      hit->unmodeledEntities.push_back("robot_self_collision");
+    }
   }
   bool hasToolEnvelope = false;
   if (query != nullptr) {

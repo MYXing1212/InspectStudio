@@ -1,0 +1,90 @@
+{
+  "schema_version": "2.0",
+  "template_id": "multi_line_structured_light",
+  "config_version": 1,
+  "model_name": "TODO_CONFIRM",
+  "sensor_type": "multi_line_structured_light",
+  "units": {
+    "length": "mm",
+    "angle": "deg",
+    "time": "s"
+  },
+  "fov": {
+    "shape": "rectangle",
+    "representation": "footprint",
+    "horizontal_deg": null,
+    "vertical_deg": null,
+    "reference_working_distance_mm": 610.0,
+    "reference_footprint_mm": {
+      "width": 610.0,
+      "height": 640.0
+    },
+    "reference_footprint_station": "max",
+    "vs_working_distance": [],
+    "_note": "610x640 mm 为单帧最大幅面（远端 max 站位），非标称站位量；FOV 角度未公开。"
+  },
+  "working_distance": {
+    "min_mm": 300.0,
+    "max_mm": 900.0,
+    "best_mm": 610.0,
+    "min_scan_distance_mm": 300.0,
+    "_note": "仿真假设：best 610 mm 与 min/max 300-900 mm 均取自仿真假设，非标定值。"
+  },
+  "dof": {
+    "near_mm": 300.0,
+    "far_mm": 900.0,
+    "_note": "仿真假设（sensors.json simulation_assumptions），非实测。"
+  },
+  "incidence": {
+    "best_deg": 0.0,
+    "max_deg": 45.0,
+    "_note": "max 45 deg 为仿真假设；best 0 为 UI 默认，不是硬件最优声明。"
+  },
+  "occlusion": {
+    "policy": "reject",
+    "tolerance": 0.0,
+    "margin_mm": 0.0
+  },
+  "resolution": {
+    "point_spacing_mm": 0.02,
+    "lateral_resolution_mm": null,
+    "depth_resolution_mm": 0.02,
+    "repeatability_mm": null,
+    "_note": "点距/精度 0.02 mm 为公开参考值；重复精度未公开，保持 null。"
+  },
+  "extensions": {
+    "structured_light": {
+      "line_count": 116,
+      "line_spacing_deg": 0.3,
+      "sweep_steps": 8,
+      "stripe_width_mm": 3.0,
+      "laser_color": "blue",
+      "phase_steps": 4,
+      "phase_period_s": null,
+      "scan_mode": "TODO_CONFIRM",
+      "_note": "116 条蓝激光为公开参考值；line_spacing/sweep/stripe/phase_steps 为仿真假设。"
+    },
+    "simulation_assumptions": {
+      "footprint_grid_cols": 25,
+      "footprint_grid_rows": 25,
+      "_note": "仿真假设（非实测、非型号参数）；radiometric imaging 链见 configs/sensors.json 的 simulation_assumptions.multi_line_structured_light.imaging。"
+    }
+  },
+  "provenance": {
+    "status": "simulation_assumption",
+    "source": "preset:configs/sensors.json@0.1",
+    "calibration_id": null,
+    "source_note": "数值来自 configs/sensors.json 的公开参考值与仿真假设；型号 TODO_CONFIRM，禁止标记为硬件已确认。"
+  },
+  "audit": {
+    "created_by": "preset",
+    "modified_by": "preset",
+    "created_at_utc": "2026-12-01T00:00:00Z",
+    "modified_at_utc": "2026-12-01T00:00:00Z",
+    "change_set": [],
+    "source_preset": null
+  },
+  "capability_digest": "sha256:d790b64eb4b54fb16f1a4906e0a0f8b58873fadbab364bf00850a9c5ae90de80",
+  "semantic_digest": "sha256:e62546e6beab306b4cdcbf297216ad84e28f08c00a47c73dcd6fe9a886700c57",
+  "source_digest": "sha256:52c1541f88ae1f5894f34193c4e39bb18218267a891ae789da8f2831eb1fc20b"
+}

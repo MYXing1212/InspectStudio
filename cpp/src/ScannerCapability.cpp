@@ -607,7 +607,16 @@ void ValidateScannerCapability(const ScannerCapability& capability,
   }
 
   // Angles vs. reference footprint (§5.2): both present -> they must agree.
-  if (capability.referenceFootprintMm.MaxDimension() > 0.0 &&
+  // Only a document that actually declares angles can be cross-checked: a
+  // footprint-only template deliberately has null angles (read back as 0), so
+  // comparing them would reject every multi-line preset. Conversely setting
+  // representation="footprint" does not excuse angles that are present and
+  // disagree with the declared frame.
+  const bool anglesDeclared = capability.fovHorizontalDeg > 0.0 ||
+                              capability.fovVerticalDeg > 0.0 ||
+                              capability.fovDiameterDeg > 0.0;
+  if (anglesDeclared &&
+      capability.referenceFootprintMm.MaxDimension() > 0.0 &&
       capability.referenceWorkingDistanceMm > 0.0 &&
       capability.fovVsWorkingDistance.empty()) {
     double relativeError = 0.0;
