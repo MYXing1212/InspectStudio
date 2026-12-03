@@ -156,6 +156,23 @@ _NO_TEACH_POINTS = "（尚无示教点）"
 #: Same idea for the trajectory-point list, and the labels of the gizmo modes.
 _NO_TRAJ_POINTS = "（尚无轨迹点）"
 _GIZMO_MODE_LABELS: Dict[str, str] = {"平移": "translate", "旋转": "rotate"}
+#: What the handles drive and which axes they show. Local follows the object;
+#: world stays aligned with the cell. W toggles the latter from the canvas.
+_GIZMO_TARGET_LABELS: Dict[str, str] = {
+    "末端 Scanner": "scanner",
+    "Tracker 双目": "tracker",
+    "被测工件": "workpiece",
+}
+_GIZMO_FRAME_LABELS: Dict[str, str] = {"局部": "local", "世界": "world"}
+#: Scene-tree node -> gizmo target, used by the preview right-click menu.
+_TREE_GIZMO_TARGET: Dict[str, str] = {
+    "sensor_scanner": "scanner",
+    "arm_tool": "scanner",
+    "sensor_tracker": "tracker",
+    "scene_workpiece": "workpiece",
+    "external_turntable": "workpiece",
+    "scene_markers": "scanner",
+}
 #: Kernel rejection codes -> what the operator reads in the diagnostics tab.
 #: The codes come from ``SensorModel::isMeasurable``; unknown ones fall back to
 #: the raw string so a new kernel reason never disappears from the panel.
@@ -449,6 +466,12 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         #: no complete read-back exists yet.  The gizmo is skipped then: its
         #: handles are projected for a scene that is not in the picture.
         self._frame_placeholder = False
+        #: True only when the image returned by :meth:`_safe_render` was
+        #: rendered from the current scene/camera state.  A damaged read-back
+        #: deliberately falls back to ``_last_good_scene``; that image belongs
+        #: to the previous camera/pose, so compositing the current gizmo onto it
+        #: would make the coordinate frame move before the arm and scene.
+        self._frame_current = False
         self._renderer_rebuilds = 0
         # --- pose-only updates -------------------------------------------------
         # The arm links and the scanner props are uploaded once and then moved
@@ -489,6 +512,21 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         # pixel (not the previous one) is what makes the drag absolute -- a
         # dropped frame can never accumulate into a drift.
         self._gizmo_drag: Optional[Dict[str, Any]] = None
+        #: Gizmo geometry from the last *complete* read-back. A damaged read
+        #: keeps the previous picture on the canvas; the manipulator must be
+        #: drawn for that picture's pose, or it detaches from the arm (and the
+        #: old code simply skipped it, so it disappeared every other frame).
+        self._gizmo_last_frame: Optional[np.ndarray] = None
+        self._gizmo_last_camera: Optional[Any] = None
+        #: Fixture props whose transform is driven by a pose delta instead of
+        #: by re-tessellating them. Tracker props (including the frusta) and
+        #: the workpiece/imported part; the coverage mesh is already baked.
+        self._tracker_prop_names: List[str] = []
+        self._workpiece_prop_names: List[str] = []
+        #: Right-click is a DPG callback: it only records "a menu was asked
+        #: for"; pump() owns the pointer query and the popup widget.
+        self._context_menu_request = False
+        self._context_target: str = ""
         self._traj_player: Optional[trajectory_model.TrajectoryPlayer] = None
         self._traj_last_tick = 0.0
         # --- pose/trajectory capture workflow ---------------------------------
@@ -797,6 +835,14 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                 callback=lambda _s, _d, _u: self._on_mouse_release(),
             )
             dpg.add_mouse_wheel_handler(callback=self._on_scene_wheel)
+            # Right-click asks for the gizmo menu. The callback must not query
+            # the pointer or open a popup: both are deferred to pump().
+            right_click = getattr(dpg, "add_mouse_click_handler", None)
+            if right_click is not None:
+                right_click(
+                    button=dpg.mvMouseButton_Right,
+                    callback=self._on_context_menu_request,
+                )
             # Double-click resets the camera, but only inside the 3D area: the
             # handler is viewport-wide, so the hit test happens in pump().
             double_click = getattr(dpg, "add_mouse_double_click_handler", None)
@@ -814,6 +860,7 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                 ("mvKey_F7", "import_part"),
                 ("mvKey_F8", "reset_view"),
                 ("mvKey_F9", "play"),
+                ("mvKey_W", "gizmo_frame_toggle"),
             ):
                 key = getattr(dpg, constant, None)
                 if key is None:
@@ -821,6 +868,11 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                 dpg.add_key_press_handler(
                     key=key, callback=self._on_hotkey, user_data=action
                 )
+
+        # Popup at viewport scope, *after* the registry block: a window added
+        # while a handler_registry is the current DPG parent is rejected.
+        # Menu items only queue commands, never touch the renderer.
+        self._build_gizmo_popup()
 
         geo = self._geometry()
         with dpg.window(
@@ -880,6 +932,14 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                         dpg.add_button(label="顶视", callback=lambda: self._preset("top"))
                         dpg.add_button(label="正视", callback=lambda: self._preset("front"))
                         dpg.add_button(label="导入零件…", callback=self._on_import_part)
+                        dpg.add_checkbox(
+                            label="标志点编号",
+                            tag="chk_marker_ids_toolbar",
+                            default_value=self.state.show_marker_ids,
+                            callback=lambda _s, v: self._apply(
+                                {"kind": "marker_ids", "value": bool(v)}
+                            ),
+                        )
                         dpg.add_button(label="帮助", callback=self._show_help)
                         back = dpg.add_button(
                             label="返回 3D 场景", tag="btn_capture_back",
@@ -1185,6 +1245,91 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         """Keyboard handler: queue the action, never execute it here."""
         self._pending_keys.append(str(action))
 
+    def _build_gizmo_popup(self) -> None:
+        """Creates the selected-object gizmo menu once at viewport scope.
+
+        Fake-DPG harnesses in the tests intentionally implement only the
+        widgets they exercise, so every popup-specific entry point is probed.
+        Without a popup implementation the rest of the UI still builds; the
+        keyboard switch and the panel combos remain available.
+        """
+        dpg = self.dpg
+        add_window = getattr(dpg, "add_window", None)
+        add_item = getattr(dpg, "add_menu_item", None)
+        if add_window is None or add_item is None:
+            return
+        try:
+            with add_window(
+                label="Gizmo", tag="gizmo_context_menu", popup=True,
+                show=False, autosize=True, no_move=True, no_resize=True,
+                no_title_bar=True, no_scrollbar=True,
+            ):
+                add_item(
+                    label="平移 Gizmo",
+                    callback=lambda: self._queue_command("gizmo_translate"),
+                )
+                add_item(
+                    label="旋转 Gizmo",
+                    callback=lambda: self._queue_command("gizmo_rotate"),
+                )
+                add_item(
+                    label="隐藏 Gizmo",
+                    callback=lambda: self._queue_command("gizmo_hide"),
+                )
+        except Exception:  # pragma: no cover - depends on DPG build
+            return
+
+    def _on_context_menu_request(
+        self, _sender: Any = None, _app_data: Any = None, _user: Any = None
+    ) -> None:
+        """Right-click handler: record the request; pump owns DPG queries."""
+        self._context_menu_request = True
+
+    def _gizmo_target_for_selection(self, preview: Optional[str] = None) -> str:
+        """Which object a right-click on this selection should manipulate.
+
+        Tree selection wins (that is what "selected object" means); an
+        unassigned selection falls back to the preview being right-clicked, so
+        a Tracker feed still opens a menu for the Tracker.
+        """
+        configured = getattr(self.state, "gizmo_target", "scanner")
+        node = str(getattr(self.state, "selected", "") or "")
+        target = _TREE_GIZMO_TARGET.get(node)
+        if target:
+            return target
+        if preview and preview.startswith("tracker_"):
+            return "tracker"
+        if preview and preview.startswith("scanner_"):
+            return "scanner"
+        return configured
+
+    def _pump_context_menu(self) -> None:
+        """Opens the deferred popup for a right-click on a canvas/preview."""
+        if not getattr(self, "_context_menu_request", False):
+            return
+        self._context_menu_request = False
+        pos = self._pointer()
+        if pos is None:
+            return
+        x, y = pos
+        preview = self._preview_at(x, y)
+        if preview is None and not self._in_scene(x, y):
+            return  # a right-click on a slider must not steal the keyboard
+        target = self._gizmo_target_for_selection(preview)
+        self._context_target = target
+        configure = getattr(self.dpg, "configure_item", None)
+        open_popup = getattr(self.dpg, "open_popup", None)
+        has_item = getattr(self.dpg, "does_item_exist", None)
+        if configure is None or open_popup is None:
+            return
+        if has_item is not None and not has_item("gizmo_context_menu"):
+            return
+        try:
+            configure("gizmo_context_menu", pos=(int(x), int(y)))
+            open_popup("gizmo_context_menu")
+        except Exception:  # pragma: no cover - popup support varies
+            pass
+
     def _on_scene_double_click(
         self, _sender: Any = None, _app_data: Any = None, _user: Any = None
     ) -> None:
@@ -1221,6 +1366,13 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                     self.dpg.set_value("studio_tabs", _TAB_TAGS["取图"])
                 self.state.active_tab = "取图"
                 self._status_hint = "取图工作台：选来源 → 定位 → 选视图 → 捕获"
+            elif action == "gizmo_frame_toggle":
+                # W only matters while the manipulator is on screen. Ignored
+                # otherwise, exactly like the other canvas shortcuts.
+                if getattr(self.state, "gizmo_enabled", True):
+                    self._apply({"kind": "gizmo_frame"})
+                else:
+                    self._status_hint = "Gizmo 已隐藏：先显示手柄才能切换坐标系"
 
     def _pump_active_tab(self) -> None:
         """Keeps ``state.active_tab`` in step with the visible tab.
@@ -1313,6 +1465,18 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                 self._show_capture_result()
             elif command == "capture_back":
                 self._return_to_3d_scene()
+            elif command in ("gizmo_translate", "gizmo_rotate", "gizmo_hide"):
+                target = getattr(self, "_context_target", "") or self.state.gizmo_target
+                if target in studio_state.GIZMO_TARGETS:
+                    self._apply({"kind": "gizmo_target", "value": target})
+                if command == "gizmo_translate":
+                    self._apply({"kind": "gizmo_mode", "value": "translate"})
+                    self._apply({"kind": "gizmo_toggle", "value": True})
+                elif command == "gizmo_rotate":
+                    self._apply({"kind": "gizmo_mode", "value": "rotate"})
+                    self._apply({"kind": "gizmo_toggle", "value": True})
+                else:
+                    self._apply({"kind": "gizmo_toggle", "value": False})
             elif command == "capture_tab":
                 if self.dpg.set_value is not None:
                     self.dpg.set_value("studio_tabs", _TAB_TAGS["取图"])
@@ -1579,12 +1743,18 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                     user_data=name,
                 )
             dpg.add_separator()
+            dpg.add_text("Tracker 叠加")
             dpg.add_checkbox(
                 label="叠加标志点识别 / 双目匹配",
                 default_value=self.state.show_detections,
                 callback=lambda _s, v: self._apply({"kind": "detections", "value": v}),
             )
+            dpg.add_text(
+                "编号标签开关：主画布下方预览工具栏「标志点编号」",
+                wrap=self._wrap(),
+            )
             dpg.add_separator()
+            dpg.add_text("传感器预览窗口")
             dpg.add_text(
                 "传感器预览停靠条（主画布下方 · 可单独关闭 · 可切模式 · 滚轮缩放）",
                 wrap=self._wrap(),
@@ -2317,8 +2487,37 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                 width=118,
                 callback=self._on_gizmo_mode,
             )
+        with dpg.group(horizontal=True):
+            dpg.add_text("操作对象", wrap=96)
+            dpg.add_combo(
+                tag="kin_gizmo_target",
+                items=list(_GIZMO_TARGET_LABELS),
+                width=160,
+                callback=self._on_gizmo_target,
+            )
+            dpg.add_text("坐标系", wrap=68)
+            dpg.add_combo(
+                tag="kin_gizmo_frame",
+                items=list(_GIZMO_FRAME_LABELS),
+                width=82,
+                callback=self._on_gizmo_frame,
+            )
+        with dpg.group(horizontal=True):
+            dpg.add_button(
+                label="复位 Tracker", width=118,
+                callback=lambda: self._apply(
+                    {"kind": "object_pose_reset", "name": "tracker"}
+                ),
+            )
+            dpg.add_button(
+                label="复位工件", width=112,
+                callback=lambda: self._apply(
+                    {"kind": "object_pose_reset", "name": "workpiece"}
+                ),
+            )
         dpg.add_text(
-            "拖动箭头平移 / 拖动圆环旋转 · 自动 IK 反算关节角",
+            "拖动箭头平移 / 拖动圆环旋转 · Scanner 由 IK 反算，"
+            "Tracker/工件直接改位姿 · 右键菜单切换手柄 · W 切换世界/局部坐标系",
             tag="kin_gizmo_hint",
             wrap=self._wrap(),
         )
@@ -2359,6 +2558,16 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         mode = _GIZMO_MODE_LABELS.get(str(value), "")
         if mode:
             self._apply({"kind": "gizmo_mode", "value": mode})
+
+    def _on_gizmo_target(self, _sender: Any, value: Any) -> None:
+        target = _GIZMO_TARGET_LABELS.get(str(value), "")
+        if target:
+            self._apply({"kind": "gizmo_target", "value": target})
+
+    def _on_gizmo_frame(self, _sender: Any, value: Any) -> None:
+        frame = _GIZMO_FRAME_LABELS.get(str(value), "")
+        if frame:
+            self._apply({"kind": "gizmo_frame", "value": frame})
 
     def _traj_tool_pose(self) -> List[float]:
         """Tool (sensor) frame as 16 row-major floats for a trajectory point."""
@@ -2863,6 +3072,17 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             ):
                 dpg.add_text("· " + line, wrap=700)
             dpg.add_separator()
+            dpg.add_text("Tracker 标志点叠加")
+            for line in (
+                "「视图 → 叠加标志点识别 / 双目匹配」开关 Tracker 画面上的识别叠加："
+                "绿圈 = 已匹配，橙圈 = 未匹配，底部条 = 双目匹配清单。",
+                "「主画布下方预览工具栏 → 标志点编号」单独隐藏编号文本：240 个标志点"
+                "全部标注时画面过密，可只看圆环与 HUD。",
+                "末端球笼为镂空碳纤维框架：60 个顶点各鼓起一个多面体凸包，每个凸包面"
+                "各嵌一片圆形靶标，共 240 片，朝向覆盖全球，任意滚转角都有可测子集。",
+            ):
+                dpg.add_text("· " + line, wrap=700)
+            dpg.add_separator()
             dpg.add_text("可扫描区域高亮")
             for line in (
                 "工件表面琥珀色 = 当前末端位姿下该处可被结构光测得；深灰 = 不可测。",
@@ -3070,15 +3290,35 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
     def _gizmo_frame(self) -> Optional[np.ndarray]:
         """Frame the gizmo is rooted on, or ``None`` when it must not show.
 
-        Hidden with the scanner layer: a manipulator floating where the sensor
-        is not drawn reads as a stray object.
+        Scanner keeps the IK-backed tool frame. Tracker and workpiece are
+        rooted on their pivot (the tripod head joint for the Tracker), because
+        rotating a pan/tilt head about the camera midpoint would drive the
+        legs through the floor. In ``world`` mode only the origin is kept; the
+        handle axes stay aligned with the cell.
         """
-        if not self.state.layers.get("scanner", True):
+        target = getattr(self.state, "gizmo_target", "scanner")
+        frame_mode = getattr(self.state, "gizmo_frame", "local")
+        if target == "scanner":
+            if not self.state.layers.get("scanner", True):
+                return None
+            frame = self._sensor_frame()
+            if frame is None or not np.all(np.isfinite(frame)):
+                return None
+            if frame_mode == "world":
+                return tool_gizmo.compose(frame[:3, 3], np.eye(3, dtype=float))
+            return frame
+        layer = "tracker" if target == "tracker" else "workpiece"
+        if not self.state.layers.get(layer, True):
             return None
-        frame = self._sensor_frame()
-        if frame is None or not np.all(np.isfinite(frame)):
+        if target == "tracker" and not self._tracker_cameras():
             return None
-        return frame
+        frame = tool_gizmo.object_gizmo_frame(
+            self._object_pose(target),
+            self._object_pivot(target),
+            self._object_base_rotation(target),
+            frame_mode,
+        )
+        return frame if np.all(np.isfinite(frame)) else None
 
     def _gizmo_handles(self) -> List[tool_gizmo.Handle]:
         frame = self._gizmo_frame()
@@ -3086,18 +3326,29 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             return []
         return tool_gizmo.build_handles(frame, self.state.gizmo_mode)
 
-    def _compose_gizmo(self, rgb: np.ndarray) -> np.ndarray:
+    def _compose_gizmo(
+        self,
+        rgb: np.ndarray,
+        frame: Optional[np.ndarray] = None,
+        camera: Optional[Any] = None,
+    ) -> np.ndarray:
         """Draws the frame axes and the manipulator onto the rendered frame.
 
         Composited *after* ``_safe_render`` so the last-good fallback frame
         never accumulates handles; :func:`draw_handles` returns a new array for
-        exactly this reason.
+        exactly this reason.  ``frame`` / ``camera`` may be the ones cached
+        from the last complete read-back: on a damaged paint the canvas shows
+        an older picture, and projecting a *newer* pose onto it would make the
+        gizmo run ahead of the arm.  The current visibility rules still apply
+        first, so hiding the scanner layer hides a cached gizmo too.
         """
-        frame = self._gizmo_frame()
-        if frame is None:
+        if self._gizmo_frame() is None:
             return rgb
+        if frame is None:
+            frame = self._gizmo_frame()
+        if camera is None:
+            camera = self._gizmo_camera()
         origin = frame[:3, 3]
-        camera = self._gizmo_camera()
         active = None
         drag = getattr(self, "_gizmo_drag", None)
         if drag is not None:
@@ -3115,8 +3366,8 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             rgb, camera, tool_gizmo.build_axes(frame), origin, labels=False
         )
         return tool_gizmo.draw_handles(
-            rgb, camera, self._gizmo_handles(), origin,
-            active_axis=active, labels=True,
+            rgb, camera, tool_gizmo.build_handles(frame, self.state.gizmo_mode),
+            origin, active_axis=active, labels=True,
         )
 
     def _gizmo_drag_begin(self, pixel: Sequence[float]) -> bool:
@@ -3137,12 +3388,22 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         hit = tool_gizmo.pick(self._gizmo_handles(), camera, pixel)
         if hit is None:
             return False
-        self._gizmo_drag = {
+        target = getattr(self.state, "gizmo_target", "scanner")
+        drag = {
             "mode": hit.mode,
             "axis": int(hit.axis),
+            "target": target,
             "frame": np.asarray(frame, dtype=float).copy(),
             "pixel": (float(pixel[0]), float(pixel[1])),
         }
+        if target == "scanner":
+            # In world mode the displayed frame is axis-aligned; keep the real
+            # sensor frame so the step can be folded back before the IK solve.
+            drag["sensor_frame"] = np.asarray(self._sensor_frame(), dtype=float).copy()
+        else:
+            pose = self._object_pose(target)
+            drag["pose"] = {key: list(values) for key, values in pose.items()}
+        self._gizmo_drag = drag
         self._status_hint = (
             f"Gizmo · {'平移' if hit.mode == 'translate' else '旋转'} "
             f"{tool_gizmo.AXIS_LABELS[hit.axis]} 轴"
@@ -3173,7 +3434,28 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             # the camera): keep the pose instead of applying a garbage step.
             self._status_hint = "Gizmo · 该视角下此轴不可解（视角与轴接近平行）"
             return
-        self._follow_tool_frame(target, str(drag["mode"]))
+        mode = str(drag["mode"])
+        if drag.get("target", "scanner") == "scanner":
+            if getattr(self.state, "gizmo_frame", "local") == "world":
+                # The solve used world axes; re-compose the sensor orientation
+                # before handing the target to IK.
+                sensor = np.asarray(drag.get("sensor_frame"), dtype=float).reshape(4, 4)
+                target = tool_gizmo.compose(
+                    target[:3, 3], target[:3, :3] @ sensor[:3, :3]
+                )
+            self._follow_tool_frame(target, mode)
+            return
+        pose = tool_gizmo.pose_from_gizmo_delta(
+            drag.get("pose") or self._object_pose(str(drag.get("target"))),
+            drag["frame"], target, mode,
+        )
+        name = str(drag.get("target"))
+        self._apply({"kind": "object_pose", "name": name, "value": pose})
+        self._status_hint = (
+            f"{'Tracker' if name == 'tracker' else '被测物'} · "
+            f"{[round(value, 1) for value in pose['position_mm']]} mm · "
+            f"{[round(value, 1) for value in pose['rpy_deg']]}°"
+        )
 
     def _follow_tool_frame(self, target_sensor: np.ndarray, mode: str) -> None:
         """IK 反算: makes the arm reach ``target_sensor`` at the wrist.
@@ -3319,9 +3601,56 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         )
         return matrix
 
+    def _object_pose(self, name: str) -> Dict[str, List[float]]:
+        """Fixture pose delta for ``name`` (GUI-side, never planned)."""
+        state = getattr(self, "state", None)
+        if name == "tracker":
+            return getattr(state, "tracker_pose", {"position_mm": [0.0] * 3, "rpy_deg": [0.0] * 3})
+        return getattr(state, "workpiece_pose", {"position_mm": [0.0] * 3, "rpy_deg": [0.0] * 3})
+
+    def _tracker_cameras(self) -> List[Dict[str, Any]]:
+        """Configured stereo cameras; pose deltas are applied separately."""
+        payload = getattr(self, "payload", None) or {}
+        dataset = (payload.get("scene_dataset") or {})
+        return [dict(camera) for camera in (dataset.get("cameras") or [])]
+
+    def _object_pivot(self, name: str) -> np.ndarray:
+        """World pivot a fixture rotates about.
+
+        Tracker: the tripod head joint (see ``scene_props.tracker_pivot``).
+        Workpiece: the centre of its *raw* bounds, so changing the part pose
+        cannot move the pivot it rotates around.
+        """
+        if name == "tracker":
+            return scene_props.tracker_pivot(self._tracker_cameras())
+        vertices, _triangles = self._raw_surface()
+        points = np.asarray(vertices, dtype=float).reshape(-1, 3)
+        if len(points):
+            low, high = points.min(axis=0), points.max(axis=0)
+            return (low + high) * 0.5
+        return np.asarray(_CENTER, dtype=float).reshape(3)
+
+    def _object_base_rotation(self, name: str) -> np.ndarray:
+        """Body rotation of the unadjusted fixture (identity for the part)."""
+        if name == "tracker":
+            return np.asarray(scene_props.tracker_base_frame(self._tracker_cameras())[:3, :3], dtype=float)
+        # The turntable is part of the part's current orientation, so a local
+        # handle follows it as well as the operator's delta.
+        return np.asarray(self._turntable_transform()[:3, :3], dtype=float)
+
+    def _object_transform(self, name: str) -> np.ndarray:
+        """World rigid delta of a fixture's current pose."""
+        return tool_gizmo.object_pose_matrix(
+            self._object_pose(name), self._object_pivot(name)
+        )
+
+    def _workpiece_transform(self) -> np.ndarray:
+        """Turntable rotation followed by the operator's part pose delta."""
+        return self._object_transform("workpiece") @ self._turntable_transform()
+
     def _rotate_surface_points(self, vertices: Any) -> List[List[float]]:
-        """Applies the turntable rotation to raw world-space vertices."""
-        transform = self._turntable_transform()
+        """Applies the turntable + workpiece pose to raw world-space vertices."""
+        transform = self._workpiece_transform()
         if np.allclose(transform, np.eye(4), atol=1e-12):
             return [list(np.asarray(row, dtype=float).reshape(3)) for row in vertices]
         points = np.asarray(vertices, dtype=float).reshape(-1, 3)
@@ -3546,6 +3875,7 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         highlight: bool = False,
         line_width: float = 3.0,
         matte: bool = False,
+        satin: bool = False,
     ) -> None:
         """Adds one geometry with the shading rules this scene relies on.
 
@@ -3568,6 +3898,13 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             # "unlit" that no caller ever passes, so point_size was silently
             # dropped and every point fell through to the lit branch below.
             material.point_size = float(visualizer.POINT_SIZE_PX)
+        elif satin:
+            # Machined-but-not-polished: a tight highlight along the edges is
+            # what tells a black carbon hoop from a black hole in the canvas,
+            # while a full gloss preset blows those edges out to chrome.
+            material.base_metallic = 0.0
+            material.base_roughness = 0.52
+            material.base_clearcoat = 0.0
         elif not matte:
             material.base_metallic = 0.35
             material.base_roughness = 0.32
@@ -3578,7 +3915,15 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             material.base_roughness = 0.95
             material.base_clearcoat = 0.0
         if highlight:
-            material.base_emissive = [0.34, 0.20, 0.06, 1.0]
+            # Selection feedback is an additive term, so it does not scale with
+            # the surface it lands on: the same 0.34 that tints the pale arm
+            # orange turns a 0.03 carbon housing into a flat white plate.  The
+            # dark housing family therefore gets a quarter of the dose -- still
+            # visibly "picked", no longer a blown-out silhouette.
+            gain = 0.25 if satin else 1.0
+            material.base_emissive = [
+                0.34 * gain, 0.20 * gain, 0.06 * gain, 1.0,
+            ]
         self.scene.add_geometry(name, geometry, material)
         # Kept so a sensor preview can hide its own housing for one frame and
         # put it straight back (see _hide_props / _restore_props).
@@ -3695,11 +4040,11 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         )
         highlight = studio_state.selected_layer(self.state)
         scan_mesh = getattr(self, "_scan_mesh", None) if self._scan_active() else None
-        # The turntable rotates the workpiece in place; the fresh meshes from
-        # ``_build_layers`` are rebuilt every populate, so transforming them
-        # here cannot accumulate across frames.
-        turntable = self._turntable_transform()
-        turntable_active = not np.allclose(turntable, np.eye(4), atol=1e-12)
+        # Fixtures are moved by ``set_geometry_transform`` from the current
+        # pose delta, so geometry here is always the pristine/configured one.
+        # Baking a rotation in would accumulate on every rebuild.
+        tracker_names: List[str] = []
+        workpiece_names: List[str] = []
         bindings: List[Tuple[str, int]] = []
         for name, geometry, shader in layers:
             # An imported CAD part replaces the stand-in box from the frozen
@@ -3722,10 +4067,8 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                 # light grey. The scan layer is an either/or replacement: two
                 # co-planar copies would z-fight.  The scan mesh is built from
                 # the overlay's display mesh, which already carries the
-                # turntable rotation -- do not transform it twice.
+                # turntable/fixture transform -- do not transform it twice.
                 geometry = scan_mesh
-            elif name == "workpiece" and turntable_active:
-                geometry.transform(turntable)
             self._add_material(
                 name,
                 geometry,
@@ -3736,6 +4079,10 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                 # against it. Lit planner meshes are matte surfaces only.
                 matte=(shader or "defaultLit") == "defaultLit",
             )
+            if name == "tracker_cameras":
+                tracker_names.append(name)
+            if name == "workpiece" and scan_mesh is None:
+                workpiece_names.append(name)
         if self._urdf is not None and self.state.layers.get("arm", True):
             # Name -> link index, so a pose change can move each primitive with
             # its own link frame. Built from the URDF rather than parsed out of
@@ -3745,7 +4092,19 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                 for index, link in enumerate(self._urdf.links)
                 for part in range(len(link.visuals))
             }
+            tip_tag = (
+                f"urdf:{self._urdf.links[-1].name}:"
+                if self._urdf.links
+                else ""
+            )
             for name, geometry, _colour in urdf_visual.build_link_meshes(self.o3d, self._urdf, frames):
+                # The tip link of the demo arm carries a parallel gripper: two
+                # 95 mm jaws standing 112 mm proud of the flange.  A scanner is
+                # bolted to that flange in this cell, so the jaws would run
+                # straight through the open tool ring and read as a modelling
+                # error -- the mounted prop *is* the tool here.
+                if tip_tag and name.startswith(tip_tag):
+                    continue
                 self._add_material(
                     name, geometry, highlight=(highlight == "arm")
                 )
@@ -3753,22 +4112,19 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                 if owner is not None:
                     bindings.append((name, owner))
         if self._imported_mesh is not None and self.state.layers.get("workpiece", True):
-            imported = self._imported_mesh
-            if scan_mesh is None and turntable_active:
-                # The cached import must stay pristine across rebuilds, so the
-                # rotation goes onto a copy rather than the shared mesh.
-                import copy
-
-                imported = copy.deepcopy(self._imported_mesh)
-                imported.transform(turntable)
+            # The cached import stays pristine: the fixture transform is
+            # applied by ``_update_object_transforms`` on every paint.
             self._add_material(
                 "__imported_part__",
-                scan_mesh if scan_mesh is not None else imported,
+                scan_mesh if scan_mesh is not None else self._imported_mesh,
                 highlight=(highlight == "workpiece"),
                 matte=True,
             )
-        # Fixed Tracker bodies at the recorded camera poses.
-        cameras = list((source.get("scene_dataset") or {}).get("cameras") or [])
+            if scan_mesh is None:
+                workpiece_names.append("__imported_part__")
+        # Tracker bodies at the configured camera poses; the live pose delta is
+        # applied as a transform, so a pan/tilt drag never re-tessellates them.
+        cameras = self._tracker_cameras()
         if cameras and self.state.layers.get("tracker", True):
             for name, geometry, _colour in scene_props.build_tracker_props(self.o3d, cameras):
                 self._add_material(
@@ -3779,6 +4135,7 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                     # read as two white bars running off the top of the view.
                     matte=True,
                 )
+                tracker_names.append(name)
         # Scanner rides on the last URDF link frame, so it follows the joints.
         # The measurement volume is drawn on the *sensor* frame (flange
         # composed with flange_to_sensor) with the sensor's real rectangular
@@ -3805,13 +4162,21 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             for name, geometry, _colour, shader in scene_props.build_scanner_prop(
                 self.o3d, frames[-1], **scanner_kwargs, **cage_kwargs
             ):
+                # Two material families on this assembly. The housings are
+                # near-black carbon and anodised alloy, so a fully matte shader
+                # collapsed them into one flat silhouette -- a little specular
+                # is what separates the hoop, the crossarm plate and the body.
+                # The targets stay matte: a highlight on a printed disc reads
+                # as a dent.
+                shell = name in scene_props.GLOSSY_SCANNER_PROPS
                 self._add_material(
                     name,
                     geometry,
                     shader,
                     highlight=(highlight == "scanner" and shader == "defaultLit"),
                     line_width=2.0,
-                    matte=(shader == "defaultLit"),
+                    matte=(shader == "defaultLit") and not shell,
+                    satin=shell,
                 )
                 # The whole assembly rides on the tool frame: body, lenses, the
                 # field-of-view cone, the carbon cage and its marker beads.
@@ -3865,6 +4230,8 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         # a pose change is ``frame_now @ inv(frame_built)`` per object -- no
         # tessellation, no material creation, no scene clearing.
         self._pose_bindings = bindings
+        self._tracker_prop_names = tracker_names
+        self._workpiece_prop_names = workpiece_names
         try:
             self._pose_ref_frames = [np.asarray(f, dtype=float).copy() for f in frames] or None
             self._pose_ref_inverse = (
@@ -3907,6 +4274,29 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                 return "payload"
         return "kinematics" if self._using_urdf_kinematics() else "payload"
 
+    def _update_object_transforms(self, setter: Callable[[str, Any], Any]) -> int:
+        """Applies the Tracker and workpiece pose deltas to live props.
+
+        Separate from the arm table: fixtures have no link index, and a move
+        can happen before any URDF frames exist. A missing prop simply means
+        the layer is hidden; the next rebuild records the live name set again.
+        """
+        moved = 0
+        for target, names in (
+            ("tracker", getattr(self, "_tracker_prop_names", None) or ()),
+            ("workpiece", getattr(self, "_workpiece_prop_names", None) or ()),
+        ):
+            matrix = self._object_transform(target)
+            if np.allclose(matrix, np.eye(4), atol=1e-12) and not names:
+                continue
+            for name in names:
+                try:
+                    setter(name, matrix)
+                except Exception:  # pragma: no cover - name gone from scene
+                    continue
+                moved += 1
+        return moved
+
     def _update_pose_transforms(self) -> int:
         """Moves the arm and the scanner to the current joint pose. Returns the
         number of objects moved.
@@ -3926,14 +4316,20 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         """
         scene = getattr(self, "scene", None)
         setter = getattr(scene, "set_geometry_transform", None)
+        if setter is None:
+            return 0
+        # Fixture transforms are independent of the arm chain: they must run
+        # even before any frames/bindings exist (and after a preview restores
+        # geometry that had been temporarily hidden).
+        moved = self._update_object_transforms(setter)
         reference = getattr(self, "_pose_ref_frames", None)
         inverse = getattr(self, "_pose_ref_inverse", None)
         bindings = getattr(self, "_pose_bindings", None) or []
-        if setter is None or reference is None or inverse is None or not bindings:
-            return 0
+        if reference is None or inverse is None or not bindings:
+            return moved
         frames = self._current_frames()
         if not frames:
-            return 0
+            return moved
         if len(frames) != len(reference) or self._pose_frame_source() != getattr(
             self, "_pose_ref_source", ""
         ):
@@ -3946,8 +4342,7 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             # has to be re-armed or the rebuild never happens.
             self._scene_signature_cache = None
             self._scene_dirty = True
-            return 0
-        moved = 0
+            return moved
         for name, index in bindings:
             delta = np.asarray(frames[index], dtype=float) @ inverse[index]
             try:
@@ -4182,6 +4577,16 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             )
             self._scan_mesh = mesh
             self._scan_mesh_key = key
+        else:
+            # Same topology but a moved part (turntable / fixture pose): the
+            # cached mesh must follow the new vertices or the coloured surface
+            # stays behind while the plain workpiece moves.
+            try:
+                mesh.vertices = self.o3d.utility.Vector3dVector(
+                    np.asarray(vertices, dtype=float).reshape(-1, 3)
+                )
+            except Exception:  # pragma: no cover - immutable fallback mesh
+                pass
         colors = scan_coverage.vertex_colors(result.coverage)
         if len(colors) != key[0]:
             # Defence in depth: a mismatched colour array would raise inside
@@ -4367,6 +4772,9 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         """
         self._render_paints = getattr(self, "_render_paints", 0) + 1
         self._frame_placeholder = False
+        # Do not let a stale fallback frame inherit the current gizmo.  This is
+        # set back to True only after a complete read-back succeeds below.
+        self._frame_current = False
         fallback: Optional[np.ndarray] = None
         problem = "no-frame"
         previous = ""
@@ -4388,6 +4796,7 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                     self._last_frame_problem = ""
                 self._damage_streak = 0
                 self._last_good_scene = rgb
+                self._frame_current = True
                 return rgb
             previous = problem
             self._render_damaged = getattr(self, "_render_damaged", 0) + 1
@@ -4409,9 +4818,14 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         else:
             self._render_stale = getattr(self, "_render_stale", 0) + 1
         if self._last_good_scene is not None:
+            # The cached image is a coherent picture of the previous scene and
+            # camera.  Keep it intact, but mark it stale so render_scene does
+            # not draw a gizmo projected with the newer camera/pose.
+            self._frame_current = False
             return self._last_good_scene
         # Nothing complete exists yet (first paint of a struggling session).
         self._frame_placeholder = True
+        self._frame_current = False
         return self._placeholder_frame()
 
     def render_scene(self) -> np.ndarray:
@@ -4422,11 +4836,36 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         self._set_scene_camera()
         # The manipulator is composited into the pixels, not added as geometry:
         # it must stay visible while buried inside the scanner housing, and an
-        # overlay here also reaches the headless snapshot export.  It is skipped
-        # on the placeholder frame, where there is no scene to anchor to.
+        # overlay here also reaches the headless snapshot export.  It is only
+        # composited when the read-back belongs to this scene/camera state;
+        # stale fallback frames must remain a coherent scene without a current
+        # gizmo drawn on top.
         rgb = self._safe_render()
         if not getattr(self, "_frame_placeholder", False):
-            rgb = self._compose_gizmo(rgb)
+            if getattr(self, "_frame_current", False):
+                frame = self._gizmo_frame()
+                if frame is not None:
+                    camera = self._gizmo_camera()
+                    rgb = self._compose_gizmo(rgb, frame, camera)
+                    self._gizmo_last_frame = np.asarray(frame).copy()
+                    self._gizmo_last_camera = camera
+            elif getattr(self, "_gizmo_last_frame", None) is not None:
+                # Damaged read-back: the canvas still shows the last complete
+                # picture. Draw the gizmo at the pose that picture belongs to,
+                # so the manipulator stays on screen *and* stays attached to
+                # the arm instead of blinking out on every bad read.
+                frame = self._gizmo_last_frame
+                camera = self._gizmo_last_camera
+                if getattr(self, "_gizmo_drag", None) is not None:
+                    # During a grab the handle must follow the cursor. A
+                    # cached-pose handle would freeze on a damaged frame and
+                    # read as "the gizmo stopped responding" -- worse than the
+                    # slight offset from the older arm picture behind it.
+                    live = self._gizmo_frame()
+                    if live is not None:
+                        frame = live
+                        camera = self._gizmo_camera()
+                rgb = self._compose_gizmo(rgb, frame, camera)
         self.dpg.set_value("studio_scene_tex", _texture_data(rgb))
         return rgb
 
@@ -4445,7 +4884,15 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         if pending is None:
             pending = self._previews_pending = []
         view_windows = getattr(self, "view_windows", {}) or {}
-        for name in studio_state.VIEW_NAMES:
+        names = studio_state.VIEW_NAMES
+        if getattr(self, "_gizmo_drag", None) is not None:
+            # A gizmo drag already pays for an IK solve and a 1440x900 canvas
+            # repaint on the same tick. Four extra 640x400 camera reads are
+            # what made the manipulator stutter; the stereo pair is all the
+            # operator needs to judge the move, Scanner feeds catch up after
+            # the button is released.
+            names = ("tracker_left", "tracker_right")
+        for name in names:
             if view_windows.get(name) and name not in pending:
                 pending.append(name)
 
@@ -4464,6 +4911,9 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         camera sitting *inside* its own housing, so without this the Tracker
         feeds showed a purple gradient -- the inside of the head -- instead of
         the workcell, and the scanner feed showed its own field-of-view cone.
+        For the Tracker pair the Scanner's measurement volume is hidden too:
+        it is a planning aid for the 3D canvas, not something a real camera
+        would see, and it painted a large yellow wire box over the part.
         The geometry is put straight back, so the shared renderer never sees a
         permanently different scene (and never gets rebuilt for this).
         """
@@ -4474,6 +4924,22 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         forward = -rotation[:, 2]
         up = rotation[:, 1]
         hidden = self._hide_props(hide_prefix)
+        if hide_prefix == "tracker_":
+            # Inline rather than extending _hide_props' signature: the render
+            # tests stub that method with a one-argument lambda, and changing
+            # its contract would break them for no functional gain. The FOV
+            # prop belongs to the Scanner, so the prefix path cannot remove it.
+            cache = getattr(self, "_added_props", None) or {}
+            scene = getattr(self.renderer, "scene", None)
+            if scene is not None and hasattr(scene, "remove_geometry"):
+                name = "scanner_fov"
+                if name in cache and name not in hidden:
+                    try:
+                        if not hasattr(scene, "has_geometry") or scene.has_geometry(name):
+                            scene.remove_geometry(name)
+                            hidden.append(name)
+                    except Exception:  # pragma: no cover - depends on build
+                        pass
         rendered: Optional[np.ndarray] = None
         try:
             self.renderer.setup_camera(
@@ -4624,6 +5090,7 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                 side,
                 len(self.detections.get("visible_ids") or []),
                 show=True,
+                show_ids=bool(getattr(self.state, "show_marker_ids", True)),
             )
         if not transform:
             return image
@@ -4867,6 +5334,8 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         # kernel frame.  The look_at fallback only serves hand-built payloads
         # that carry no orientation (unit tests), never a real station.
         focus = self._scene_focus()
+        tracker_delta = self._object_transform("tracker")
+        tracker_moved = not np.allclose(tracker_delta, np.eye(4), atol=1e-12)
         cameras_2d: List[Dict[str, Any]] = []
         for index in range(2):
             source = cameras[index] if index < len(cameras) else {
@@ -4875,6 +5344,7 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                 "fov_deg": 60.0,
             }
             camera = dict(source)
+            has_preview_quat = bool(camera.get("preview_quaternion_wxyz"))
             quaternion = camera.get("preview_quaternion_wxyz") or camera.get(
                 "quaternion_wxyz"
             )
@@ -4888,7 +5358,29 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                     camera.get("position_mm", [0.0, 0.0, 1200.0]), focus
                 )
                 quaternion = aimed["quaternion_wxyz"]
-            camera["quaternion_wxyz"] = quaternion
+            if tracker_moved:
+                # Move the *camera*, not the world: the planner's visibility
+                # verdict stays the frozen one, while the live preview shows
+                # where the operator has actually aimed the Tracker.
+                origin = np.asarray(camera.get("position_mm") or (0.0, 0.0, 0.0), dtype=float).reshape(3)
+                kernel_quat = camera.get("quaternion_wxyz")
+                if kernel_quat is not None and len(kernel_quat) == 4 and all(
+                    math.isfinite(float(value)) for value in kernel_quat
+                ):
+                    kernel_frame = tool_gizmo.compose(
+                        origin, sensor_views.quaternion_to_matrix(kernel_quat)
+                    )
+                    moved_kernel = tracker_delta @ kernel_frame
+                    camera["position_mm"] = sensor_views.station_camera_pose(moved_kernel)["position_mm"]
+                    camera["quaternion_wxyz"] = sensor_views.station_camera_pose(moved_kernel)["quaternion_wxyz"]
+                if has_preview_quat and finite_quat:
+                    preview_frame = tool_gizmo.compose(
+                        origin, sensor_views.quaternion_to_matrix(quaternion)
+                    )
+                    camera["preview_quaternion_wxyz"] = sensor_views.station_camera_pose(
+                        tracker_delta @ preview_frame
+                    )["quaternion_wxyz"]
+            camera["quaternion_wxyz"] = camera.get("preview_quaternion_wxyz") or quaternion
             camera["fov_deg"] = float(camera.get("fov_deg") or 60.0)
             cameras_2d.append(camera)
         self.detections = camera_sim.stereo_detections(
@@ -5147,6 +5639,13 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         ):
             if self._has_item(tag):
                 dpg.set_value(tag, _display_label(table, value))
+        # The marker-ID switch lives in the preview toolbar, but a hotkey or a
+        # restored snapshot can change the state without touching that widget.
+        if self._has_item("chk_marker_ids_toolbar"):
+            dpg.set_value(
+                "chk_marker_ids_toolbar",
+                bool(getattr(self.state, "show_marker_ids", True)),
+            )
         hint = getattr(self, "_status_hint", "")
         dpg.set_value(
             "studio_hint",
@@ -5256,6 +5755,20 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                 "平移",
             )
             dpg.set_value("kin_gizmo_mode", label)
+        if self._has_item("kin_gizmo_target"):
+            target = getattr(self.state, "gizmo_target", "scanner")
+            label = next(
+                (name for name, value in _GIZMO_TARGET_LABELS.items() if value == target),
+                "末端 Scanner",
+            )
+            dpg.set_value("kin_gizmo_target", label)
+        if self._has_item("kin_gizmo_frame"):
+            frame = getattr(self.state, "gizmo_frame", "local")
+            label = next(
+                (name for name, value in _GIZMO_FRAME_LABELS.items() if value == frame),
+                "局部",
+            )
+            dpg.set_value("kin_gizmo_frame", label)
         self._sync_trajectory_panel()
         sync_capture = getattr(self, "_sync_capture_panel", None)
         if sync_capture is not None:
@@ -5353,6 +5866,7 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             "teach_recall", "ik", "traj_recall", "traj_add", "traj_insert",
             "traj_remove", "traj_clear", "traj_group_new", "traj_group_select",
             "traj_group_remove", "gizmo_mode", "gizmo_toggle",
+            "gizmo_target", "gizmo_frame", "object_pose", "object_pose_reset",
         ):
             self._scene_dirty = True
             if kind in ("station", "station_index", "tree_visibility", "tree_group"):
@@ -5371,14 +5885,21 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             # The tool-mounted scanner and its preview follows every joint.
             self._queue_previews()
         if kind in ("turntable", "turntable_toggle"):
-            self._scene_dirty = True
             self._sync_kinematics(sync_sliders=False)
-            # The rotated part changes the overlay's probe geometry, the scan
-            # mesh and every camera preview in one move.  The probe rebuild is
-            # deferred to pump() so a slider drag never re-tessellates on the
-            # DPG callback thread.
-            self._turntable_geometry_stale = True
+        if kind in (
+            "turntable", "turntable_toggle", "object_pose", "object_pose_reset",
+        ):
+            # A fixture pose changes the probe geometry, the scan mesh and the
+            # camera previews in one move. Deferred to pump() so a drag never
+            # re-tessellates on the DPG callback thread.
+            if str(action.get("name", "")) != "tracker":
+                self._turntable_geometry_stale = True
             self._queue_previews()
+        if kind in ("gizmo_target", "gizmo_frame", "gizmo_mode"):
+            # The cached handle pose belongs to the previous target/axes;
+            # reusing it on a damaged read would show a stale manipulator.
+            self._gizmo_last_frame = None
+            self._gizmo_last_camera = None
         if kind in ("layer", "tree_visibility", "tree_group"):
             self._sync_tree_checks()
         if kind == "view":
@@ -5397,6 +5918,9 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             # pump() like every other DPG/GUI-state transition.
             self._layout_dirty = True
         if kind == "detections":
+            for name in ("tracker_left", "tracker_right"):
+                self._paint_preview(name)
+        if kind == "marker_ids":
             for name in ("tracker_left", "tracker_right"):
                 self._paint_preview(name)
         # One short Chinese line per interaction; the raw action id
@@ -5438,6 +5962,20 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                 "Gizmo 已显示" if getattr(self.state, "gizmo_enabled", True)
                 else "Gizmo 已隐藏（坐标系仍显示）"
             ),
+            "gizmo_target": (
+                f"Gizmo 操作对象：{next((name for name, value in _GIZMO_TARGET_LABELS.items() if value == self.state.gizmo_target), self.state.gizmo_target)}"
+            ),
+            "gizmo_frame": (
+                "Gizmo 世界坐标系（W 切回局部）"
+                if getattr(self.state, "gizmo_frame", "local") == "world"
+                else "Gizmo 局部坐标系（W 切到世界）"
+            ),
+            "object_pose": (
+                "Tracker 位姿已更新（绕三脚架云台关节旋转）"
+                if str(action.get("name", "")) == "tracker"
+                else "被测物位姿已更新"
+            ),
+            "object_pose_reset": "位姿已复位到配置姿态",
             "traj_add": f"已添加轨迹点（本组 {len(self.state.trajectory.group().points)} 点）",
             "traj_insert": f"已插入轨迹点（本组 {len(self.state.trajectory.group().points)} 点）",
             "traj_recall": "已回到所选轨迹点",
@@ -5446,6 +5984,14 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             "traj_group_new": f"已新建 {self.state.trajectory.group().name}",
             "traj_group_select": f"当前 {self.state.trajectory.group().name}",
             "traj_group_remove": "轨迹组已删除",
+            "detections": (
+                "Tracker 识别叠加已开启" if self.state.show_detections
+                else "Tracker 识别叠加已关闭"
+            ),
+            "marker_ids": (
+                "Tracker 编号标签已显示" if self.state.show_marker_ids
+                else "Tracker 编号标签已隐藏"
+            ),
         }.get(str(kind))
         if hint:
             self._status_hint = hint
@@ -5521,6 +6067,11 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         # that might be flushed during teardown.
         self._pump_keys()
         self._pump_commands()
+        # Guarded like the other optional pump stages: bare test workspaces
+        # stub only the steps they exercise.
+        pump_menu = getattr(self, "_pump_context_menu", None)
+        if pump_menu is not None:
+            pump_menu()
         self._pump_active_tab()
         # Plan banner, export gate and playback live in the view model; the
         # pump is the only place their widgets are written.  Guarded like every
@@ -5571,10 +6122,18 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                 self._last_scene_paint = stamp
                 self.render_scene()
         if getattr(self, "_previews_dirty", False):
-            self.refresh_previews()
-            # One camera render per tick: more pending slices keep the flag
-            # armed for the next frame, an empty queue settles it.
-            self._previews_dirty = bool(getattr(self, "_previews_pending", None))
+            skip = False
+            if getattr(self, "_gizmo_drag", None) is not None:
+                # Every other tick during a grab: the pending list keeps the
+                # request alive and both eyes are still painted together from
+                # one snapshot, so they never disagree with each other.
+                skip = not getattr(self, "_drag_preview_tick", False)
+                self._drag_preview_tick = not skip
+            if not skip:
+                self.refresh_previews()
+                # One camera render per tick: more pending slices keep the
+                # flag armed for the next frame, an empty queue settles it.
+                self._previews_dirty = bool(getattr(self, "_previews_pending", None))
 
         if not getattr(self, "_playing", False):
             return

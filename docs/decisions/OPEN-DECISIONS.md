@@ -654,3 +654,147 @@ eye-to-hand 精确；异常样本可被识别并剔除。
 **UI 精细化**：`_bind_theme()` 补 Window/Child/Border/Text/Tab/Scrollbar 颜色与圆角（枚举缺失时逐项跳过，不整块失效）；`studio_layout.py` 的 pad/gap 10/8→12/10、树/面板宽度上限收紧、预览最小宽度 150→170；关节按钮宽度统一 120、转台 110、示教 combo 200+80+80；关节滑杆宽度随面板放大。DPG `add_text` 不接受 `width`，已改为不传该参数（真实 DPG 构造测试钉住）。
 
 **验收**：全量 **1312 passed / 7 skipped**（基线 1303，新增 9 条回归）。`results/verify_five_issues.png` 确认 Tracker 横杆姿态自然、机械臂无穿插；`results/view_snapshots2/` 左右目无局部黑块与撕裂。Scanner 在默认位姿仍无表面（`NO SURFACE IN FOV`），属真实物理状态；条纹羽化由 T25 撕裂帧守卫测试与代码契约锁定，现场条纹画面的逐帧复现受内核/GUI 双运动学约定差异限制，未做成自动用例。
+
+### 2026-12-03 早：标志点排布按 SCANTECH 专利/参考图复刻
+
+用户指出上一版 6×6 球面簇点仍不像实物。查到 SCANTECH 的美国申请 US2025/0315960（同族 US12518402B2）明确：marker modules 沿框架外周**均匀分布**（icosahedron / dodecahedron pattern），每个模块含多个高反光标志球，以保证任意视角可见数稳定。结合用户参考图（竖直碳纤维大圆环 + 横臂，环上四簇、横臂两簇），对视觉代理做结构性重做：
+
+- `sim/scene_props.py` 新增 `_ring_marker_modules()` / `_ring_cage()` / `_ring_support()` / `_projector_dots()`。球笼由 60 节点截角二十面体球壳改为**平环（XY 面，法向 +Z）+ 横臂 + 四个环上标志pod + 两个横臂标志pod**；环上每簇 4 球、横臂每簇 3 球，共 **22** 颗，右端为带小发光孔的投射器端盖而非标志球。默认环半径 95→125 mm、标志球 7→8 mm，使主视图比例更接近参考图。
+- `cluster_marker_nodes()` 改为输出上述环/横臂座位；`cage_marker_world_positions()` 与 `build_scanner_prop()` 共用同一座位集，Tracker 预览与 3D 场景不再有第二份漂移副本。
+- `ball_cage_lattice()` 保留为兼容导出，但已不再参与当前扫描器几何；T15 的“截角二十面体拓扑”断言改为“四环簇 + 两横臂簇”布局契约。
+- 更新 T15/T22 的旧等半径断言（新座位不再全部落在半径 R 上）与 bbox 中心断言（横臂端盖/支脚使包围盒中心略微偏心）；全量 **1312 passed / 7 skipped**（数量不变，契约更新）。
+- 验收：`results/verify_ring_scanner2.png` 与 `results/ring_views2/view_tracker_left.png` 显示环上四簇、横臂簇清晰可见，Tracker 小窗无黑块/撕裂。仍未提交。
+
+### 2026-12-03 晚：球笼六模块拓扑重建（参考图二次比对）
+
+用户再次指出上一版“平环 + 横臂”与实物的标志点排布仍有明显差异。重新观察参考图后确认：实物是围绕中心扫描头的**六组独立标志模块**（10/2 点、9/3 点、7/5 点），每组有 2×2 白色/浅绿反光靶标加中心孔，中央为带环形发光孔的圆头，而不是横臂端盖。
+
+- `sim/scene_props.py::_ring_marker_modules()` 改为六 pod × 5 靶标（共 30），pod 方位 `(30,150,180,0,210,330)°`，上/中/下三层轴向错位；靶标四角在 XY 环平面内分布，正面投影为 2×2 加中心，不再因轴向重叠退化成竖条。
+- `_ring_cage()` 改为双层环 + 六片朝向 +Z 的梯形 pod 壳 + 中央圆形扫描头；`_ring_support()` 改为六根辐条与三只支脚；`_projector_dots()` 生成中央发光孔阵列。`scanner_body` 缩为同轴圆柱，避免旧方盒遮挡中央圆头。
+- `cluster_marker_nodes()` / `cage_marker_world_positions()` 仍共用同一座位集，3D 可见标志点与 Tracker 预览检测点不会漂移。
+- T15 契约由“四环簇 + 两横臂簇、22 点”改为“六模块、每模块 5 点、30 点、轴向三层、每模块正面投影点间距 > 2 倍标志球半径”，并更新 bbox 比例断言。
+- 验收：全量 **1312 passed / 7 skipped**；`results/verify_cage_front_final.png` 与 `results/verify_cage_3q_final.png` 确认六组靶标与中央圆头结构。仍未提交。
+
+### 2026-12-03 深夜：按 360° 靶球设计重建立体球笼
+
+用户指出上一版仍是“类平面”靶标板。重新检索：中观 HyperScan 官方页明确写「新型碳纤维一体化球笼」「优化靶球设计，使标志点 360° 全方位更易识别」；SCANTECH 同族专利 US20250315960A1 / US12518402B2 说明 marker module 本体表面有多个高反光 markers，模块布置在外周且按 icosahedron / dodecahedron 分布，使不同视角可见数稳定，另有 projection module 与相机模块。参考图放大后可见六组 pod 各有正面大靶球、外侧斜面上的小靶球和隐藏背面靶球。
+
+- `_ring_marker_modules()` 改为每 pod **6 颗**靶球：3 颗在朝 Tracker 的正面（三角排布）、2 颗在外向斜面、1 颗在背面；六个 pod 分处四个轴向深度层。总计 **36** 颗，且每个 pod 的座位在三维空间满秩，不再落在同一平面。
+- `_ring_cage()` 重建为双层碳环 + 横向支臂 + 六组三面楔形 pod + 中央圆头 + 右端八面投射头；pod 通过真实空间支杆连回环面，斜视时能看到前后深度。`_projector_dots()` 同时生成中央与右端投射面的孔阵列。
+- `cluster_marker_nodes()` / `cage_marker_world_positions()` / `build_scanner_prop()` 继续共用座位集，Tracker 预览与可见靶球保持同源。
+- T15 契约改为「6 pod × 6 靶球、三面分布、四层轴向深度、三维满秩、面部球间距 > 2r」，bbox 断言同步为环+横臂+投射头的真实比例。
+- 验收：全量 **1312 passed / 7 skipped**；`results/verify_cage_3d_front.png`、`results/verify_cage_3d_3q.png`、`results/verify_cage_3d_side.png` 显示正面与斜视/侧视均可见多面靶球和真实厚度。仍未提交。
+
+### 2026-12-03 夜：靶球实体化与结构再加厚
+
+用户补充三张产品参考图后指出：上一版标志点仍像平面白圆片，而不是有体积的靶球；球笼整体也要更立体。对照新图确认：真实 pod 是六边形/多面体壳体，靶球嵌在绿色凹座里，球面有高光和背光半影；碳环截面明显更厚，中心有竖向支柱，横臂和投射头均为实体。
+
+- `build_scanner_prop()` 的靶球由 `defaultUnlit` 改为 `defaultLit`，球体分辨率 12→20；新增合并网格 `scanner_cage_marker_sockets`，为每颗靶球生成按 pod 面法向对齐的绿色凹座。球体高光/暗面 + 凹座共同消除“平面白圆”观感。
+- `_ring_cage()` 把 pod 从矩形板改为六棱柱实体帽（正面/外向斜面/背面各一），环管半径 0.052R→0.075R，横臂加厚，并在环内增加竖向支柱；pod 仍由空间支杆连回环面。
+- 新增 `_rotation_z_to()` / `_marker_face_normals()` / `_marker_sockets()`，凹座法向与靶球所在 pod 面一致，且只覆盖实际显示的靶球（尊重 `marker_count` 覆盖）。
+- T15 契约同步：靶球材质改为 `defaultLit`，并锁定凹座网格存在、三角形数量和绿色材质。
+- 验收：全量 **1312 passed / 7 skipped**；`results/verify_cage_balls_front.png`、`results/verify_cage_balls_3q.png`、`results/verify_cage_balls_side.png` 显示球面明暗、绿色球座与实体厚度。仍未提交。
+
+### 2026-12-03 夜（续）：放弃「平面靶球」，按实物改成开口轮式球笼
+
+用户给了三张 SCANTECH 实物图并两次指出「标志点是平面圆不是靶球」「球笼整体几何结构还是不对」。这次不看旧实现，直接按图重读结构，结论是**之前把中心做成了实心盘**——实物是**轮**：外圈碳环 + 内凹碳纤维托盘 + 中间完全通透的开口，中央只是仪器本体，横臂横跨在开口前。
+
+- 结构重建（`sim/scene_props.py`）：外圈 `_annulus(0.940R→1.000R, 0.190R)` 作为 tread，前后各一圈 `0.860R→0.952R` 法兰，外缘加 `torus(0.985R)` 圆角；内层 `0.795R→0.872R` 台阶环 + `0.600R→0.800R` 托盘 + 12 条辐射筋 + 8 颗螺栓；`0.600R` 以内为**真开口**（可见机身与背景），不再有锥形后罩。
+- 删除 `_cone_shell()`（上一版用它把环腔封死，是"看起来像实心圆盘"的根因）。
+- 新增道具 `scanner_cage_tray`（`COLOR_CAGE_TRAY = (0.058,0.061,0.066)`，哑光）：参考图里托盘是**更亮的编织碳**，与高光黑环分色；合成一个网格时两者同色，整只环读成一块平板。
+- 标志头改为**堆叠六棱板**：底座 0.300R、机身 0.262R、面板 0.225R + 唇环(0.206R) + 外侧斜凸台，**跨骑在环平面两侧**（-0.165R…+0.110R），不再悬在环前面。每个头 6 片平面圆：正面 2×2 四片 + 外侧斜面 1 片 + 背面 1 片。环上 4 头方位 43/137/223/317°，横臂两端各 1 头（±1.055R），共 **40 片**。
+- 倾角 `0.55·radial + 0.84·z`（约 33°），与实物一致：正面能看清四片圆，斜视时又能看到 pod 的厚度。正面 2×2 间距 ±0.100R/±0.085R，圆盘半径默认 9.0→**8.5 mm**（≈0.068R），四片之间仍留暗缝。
+- 横臂改为双层碳带（2.06R×0.235R×0.062R + 1.94R×0.190R×0.058R），加限位块、名牌板、六棱 hub 盘；hub 上 4 片标志圆 + **16 点编码环**（新道具 `scanner_cage_coded`，纯视觉，不进 `_marker_layout`，不影响位姿解算）。
+- 机身：`_BODY_RADIUS_RATIO=0.245`、`_BODY_CENTRE_LOCAL = 100 - 0.355R`、长 0.780R，直径比上一版细 18%，开口因此更通透；前端贴到环平面前 4 mm，后端到法兰；加 4 道波纹环。法兰颈缩为 0.185R×0.075R 的短套环。两个孔径上移到 (±0.108R, +0.160R)、半径 0.050R，避开 hub 与横臂，颜色改为深宝石红/深蓝玻璃（原亮橙像发光灯）。
+- 支架由「十字竖撑」改为两根沿 43°/223° 的辐射撑 + 抱箍环（`torus(0.304R)`），既把环真正拴在机身上，又不在开口里画出一条竖杠。
+- `marker_radius_for(radius)`：默认标志盘半径随球笼半径等比缩放（datasets 显式给 `marker_diameter_mm` 时仍按实测尺寸），否则 45 mm 的球笼配 7.5 mm 圆片会互相重叠。
+- GUI：`_add_material()` 的选中高亮自发光对 `satin` 家族衰减到 0.25（0.34 的恒定自发光会把 0.03 的碳件刷成白板）；`_populate_scene()` 跳过 URDF **末端 link 的占位夹爪**——演示臂 `tool0` 带两条 95 mm 夹指，会直接穿过开口球笼，而这一格里装在法兰上的道具才是工具。
+- 测试：T15 契约改为「4 头 0.930R/2 头 ±1.055R、面序 front×4 + bevel + rear、2×2 间距 > 2r、包络 2.76R/2.00R/0.40–0.65R」；锚定 T15 的"与机身相连"改为用 `_BODY_RADIUS_RATIO`/`_BODY_LENGTH_RATIO` 判定抱箍穿透机身。全量 **1312 passed / 7 skipped**。
+- 验收图：`results/cageK_front.png` / `results/cageK_3q.png`（正视与斜视）、`results/cage_compare2.png`（与实物并排）、`results/cage_new4.png`（Studio 场景，白色夹爪已消失）。仍未提交。
+
+### 2026-12-03 深夜：球笼改为 HyperScan 式「封闭多面体」——不再是轮，也不是线框球
+
+用户给了 HyperScan（海克斯康/中观 HyperScan）的产品说明截图，要求照此改造。此前两版（扁平碳环 / 开口轮式）都不对：说明书写得很清楚——**一体化碳纤维球笼，由多边形面片拼成类球状多面体，扫描仪完全内置在几何中心，镜头从前方大型开口伸出，靶标贴在各个面片外侧、朝向各不相同**。这一版是结构层面的重写，不是调参。
+
+- **拓扑**：`_cage_shell(radius)` 从正二十面体按棱 1/3、2/3 截角，得到 60 节点 / 32 面（12 五边形 + 20 六边形）/ 90 棱。整球再旋转到「一个五边形正对工具 +Z」，并绕 Z 转到锚点落在 +X —— 否则开口会在两次构建之间漂移，截图 diff 全是噪声。`cage_faces()` 输出每面的有序角点、中心、外法向、面内 u/v 基。
+- **面片**：`_cage_panels()` 每面做成「凸起唇框 + 内凹窗」两块网格（分两个道具、两档颜色，合成一块时凹陷在渲染里完全消失）。唇框 `outer=0.905 / field=0.630`，窗板 `0.24–0.44 × 厚度`，窗板放大 1.03 倍把侧壁藏进唇框，消除 coplanar z-fighting（上一版正是那些"白色短线"的来源）。
+- **骨架**：`_cage_frame()` 沿 90 条棱铺 `_rib`（宽 0.052R、厚 0.040R），整体沿半径外抬 2.2%，所以筋条在面片之上成为受力路径；60 个节点各一个六棱 `_oriented_tube` 连接件（0.047R × 0.052R）。开口那个五边形加一圈凸起唇环（0.960→0.760，+0.02R…-0.07R），念作机加工开口而不是"漏装一块面片"。
+- **靶标**：`_face_marker_seats()` 每面 3 片平面圆（120° 一组，符合说明书「V 形或三角形，避免排成直线」），相位按面序号 `(i*47)%120°` 逐面错开——这是实现「非对称与唯一性」的关键，正二十面体本身对称性太强，规整布点会让 PnP 出现镜像解。31 个面 ×3 = **93 片**，开口面不放（否则会透过镜头）。圆片贴在窗底上 2 mm，绿色细环（`COLOR_CAGE_MARKER_SOCKET`）做底衬。
+- **仪器内置**：机身 0.260R×0.740R 全在球内；法兰颈从 z=0 拉到球心前 0.30R；前端一块 0.255R 的镜头盘把开口封住（不做这块会透过开口看到对面面片的背面，像模型破洞）；盘上一只**大物镜**（0.135R 镜筒 + 0.112R 宝石红镜片 + 0.150R 卡环）+ 上方一条**投影窗**（0.150R×0.062R）。先做成两只等大镜筒，渲染出来是"一双眼睛"，工业扫描头不是这个长相，改单主镜。
+- **支脚**：`_cage_feet()` 三个可调支脚（-50° 仰角、方位 90/210/330°）：斜撑 → 球铰 → 短节 → 橡胶垫，对应说明书「底部三个支撑脚，带有可调节的关节」。
+- **指示灯**：`_cage_glow()` 从"两只镜筒各套一圈绿环"（同样像眼睛）改成镜头盘上三颗绿色 LED 点，`COLOR_CAGE_GLOW` 降到 (0.10,0.42,0.26)，不再抢视觉。
+- **合批**：93 片圆片、93 个绿环各合成**一张**网格（`scanner_cage_markers` / `..._sockets`），道具总数 17 个；上一版是 40 片各自一个道具。`_Soup` 专为面片手写三角汤，角点逐面复制以保住机加工棱边。
+- **尺寸**：`DEFAULT_CAGE_RADIUS_MM = 125`（球半径，直径 250 mm；说明书的 400–500 mm 是实物，仿真里按演示臂比例取一半）。包络 2.12R（X/Y）、2.04R（Z）。球心仍在 `100 + 0.26R`，后极点离法兰 7 mm，不会把腕部包进去。
+- **测试**：T15 整篇重写为封闭壳契约（32 面/12 五边形/60 节点在球面上/唯一开口正对 +Z；每面 3 片、法向覆盖全球、同面三点不共线、间距 > 2r；圆片沿法向厚度 = 1.8 mm；机身/镜头盘在球内、镜筒穿过开口但不超过 1.06R；三个支脚低于 -0.9R；帧变换与旋转；`marker_count=500` 被座位表截断）。T10 的镜头道具名 `scanner_lens_proj` → `scanner_lens_main`。全量 **1316 passed / 7 skipped**。
+- 验收图：`results/hyperH_front.png`（正视）、`results/hyperH_hero.png`（斜视）、`results/hyperG_crop.png`（开口特写）、`results/hyper_scene2.png`（Studio 场景）。
+
+### 2026-12-03 深夜（二）：球笼改为镂空框架 + 顶点凸包；Tracker 编号开关；UI 审查
+
+用户指出封闭壳仍不对，给出关键结构描述：「球笼是框架结构中间镂空的，标志点是每个正多面体的顶点处再鼓起一个多面体的凸包，多面体凸包的每个面上有个圆形标志点」。
+
+**球笼（第三版，`sim/scene_props.py`）**
+- 删除封闭壳的一切：`_cage_panels/_poly_band/_poly_prism/_cage_frame/cage_faces/_opening_index/_panel_depth/_polygon_inradius/_face_marker_seats` 全部移除，不再有任何面片。
+- `_shell_frame(radius)`：60 节点 + 90 棱 + 每节点 3 根单位辐条向量。
+- `_vertex_pods(radius)`：60 个凸包 = 三棱台（基座三角在三条棱轴上距节点 0.150R，沿径向挤出 0.115R）。基座环序按绕径向极角排序后**用叉积校验并强制外向**（否则每隔一个凸包法向朝内，圆片被"焊进"实体——渲染看不出来但 PnP 法向全错，测试用 ConvexHull 逐个抓出）。
+- `_cage_tubes`：90 根圆管（半径 0.026R），每根只跨两凸包之间的空隙，与凸包连成连续受力件；**0.600R 内外全部通透**。镂空量化验证：包围盒内背景像素占比 15%（封闭壳 0.5%）。
+- `_pod_marker_seats`：每凸包 4 片圆（顶盖 1 + 侧面 3），侧面法向 = cross(rise·d, edge)（与 mesh 绕向同序）再对棱台质心校验外向。全 240 片法向两两不同、覆盖 ±z。座间距最小 12.63mm > 2×6.0mm。
+- `DEFAULT_CAGE_MARKER_COUNT = 240`，`DEFAULT_CAGE_MARKER_RADIUS_MM = 6.0`（凸包侧面放得下）。
+- 帧图/旋转锚定不变（五边形正对 +Z，物镜从五边形孔隙伸出，凸包在顶点、距孔隙中心 43mm 无碰撞）。
+
+**Tracker 编号开关（camera_sim / studio_state / studio_gui）**
+- `overlay_detections(..., show_ids=True)`：False 时只隐藏编号文本（圆环、十字标、HUD、匹配清单保留）。
+- `StudioState.show_marker_ids`（默认 True）+ 状态机 `marker_ids` 分支 + `to_dict`。
+- 视图页「Tracker 叠加」小节加「标志点编号标签」checkbox；`_apply` 分支重绘左右目 + 状态提示；帮助窗口补说明。像素级验证：有编号 134 亮像素 / 无编号 71。
+
+**UI/UX 审查（代码走查 + 快照分析）**
+- 视图页：12 个图层 checkbox 与叠加开关之间加小节标题「Tracker 叠加」「传感器预览窗口」，长列表不再一坨。
+- 帮助窗口新增「Tracker 标志点叠加」段落（两个开关的语义 + 240 片新球笼说明）。
+- 其余（表单行对齐、行宽自适应、禁用主题、A-13 空站点破折号等）已有机制，未发现回归。
+- 全量 **1315 passed / 7 skipped**。验收图 `results/pod_final_front.png`、`pod_final_hero.png`、`pod_final_scene.png`。
+
+### 2026-12-04 早：Tracker 视野框 / 编号开关位置 / gizmo 拖动卡顿
+
+用户反馈三点：①Tracker 双目预览里不该出现相机视野范围框；②标志点编号开关要放到预览条工具栏（截图红箭头处）；③拖动工具坐标系顿挫且卡顿时 gizmo 消失。
+
+**① Tracker 视野框**
+- `_render_camera_frame()` 在 `hide_prefix == "tracker_"` 时，除了移除 `tracker_*` 道具，还额外移除 `scanner_fov`（Scanner 测量体黄色线框）。它是 3D 画布上的规划辅助，真实 Tracker 相机看不到。
+- 复用 `_hide_props` 返回的 removed 列表交给 `_restore_props`，渲染结束原样放回，共享 renderer 不重建。
+- 保持 `_hide_props(prefix)` 单参数签名不变：T25 用单参数 lambda 打桩，改签名会让测试崩；精确道具名在调用处内联处理。
+
+**② 编号开关位置**
+- 「标志点编号」checkbox 从「视图」选项卡移到主画布下方预览工具栏（等轴视角/顶视/正视/导入零件…那一排），tag `chk_marker_ids_toolbar`。
+- 视图页留一行指引「编号标签开关：主画布下方预览工具栏」，帮助窗口同步改文案。
+- `_refresh_labels()` 同步该 checkbox，热键/快照恢复改状态时控件不会失配。
+- 状态机 `marker_ids` 分支与 `show_marker_ids` 字段不变，链路复用。
+
+**③ gizmo 拖动**
+- 消失根因：`_safe_render()` 约 70% 读回损坏 → `_frame_current=False` → `render_scene()` 整个跳过 gizmo 合成。改为缓存「最后一张完整帧」对应的 `frame/camera`（`_gizmo_last_frame` / `_gizmo_last_camera`），损坏帧复用该缓存绘制；可见性仍由当前 `_gizmo_frame()` 判定，隐藏 scanner 图层时缓存 gizmo 也不显示。`_compose_gizmo(rgb, frame=, camera=)` 支持显式传入，handles 用同一 frame 构建，避免与缓存姿态不一致。
+- 卡顿根因：每次 gizmo drag step 经 `joint_vector` → `_queue_previews()` 排 4 路 640×400 相机渲染，与 IK + 1440×900 画布重绘抢同一 tick。改为：拖动中只排 Tracker 双目（Scanner 两路释放后补）；pump 中拖动时预览隔 tick 渲染一次，两眼仍同帧同快照。
+- 新增 T29（8 例）：FOV 隐藏/Scanner 不受影响、开关位置源码契约、状态往返、损坏帧 gizmo 常显、完整帧刷新缓存、拖动只排双目。
+
+全量 **1323 passed / 7 skipped**；Tracker 预览导出图 `E:/tmp/view_snaps/view_tracker_left.png` 已确认黄色线框消失。
+
+### 2026-12-04 早（二）：Tracker / 工件位姿 Gizmo、右键菜单、W 坐标系切换
+
+用户反馈：Tracker 也要能移动 / 调姿且旋转轴必须落在三脚架云台关节；被测物也要能移动 / 调姿；预览窗口已选中物体要能右键切换平移 / 旋转 / 隐藏 Gizmo；Gizmo 显示时按 W 切换世界 / 局部坐标系，渲染与交互同步变化。
+
+**状态与语义（sim/studio_state.py）**
+- 新增 `gizmo_target`（scanner / tracker / workpiece）、`gizmo_frame`（local / world）、`tracker_pose` / `workpiece_pose`（`position_mm` + `rpy_deg` 刚性增量，均为 GUI 侧夹具姿态，与转台同性质，不回写规划）。
+- 新增 action：`gizmo_target`、`gizmo_frame`（省略 value 即翻转）、`object_pose`（允许只写一维，非法向量整体拒绝）、`object_pose_reset`；全部进入 `to_dict()`。
+- `tool_gizmo.py` 增补纯数学层：`object_pose_matrix`（绕枢轴 `T(t)·Pivot(R)·T(-p)`）、`object_gizmo_frame`、`pose_from_gizmo_delta`。旋转矩阵/RPY 转换复用 `robot_kinematics.rotation_from_rpy` / `rpy_from_rotation`，杜绝第二套 ZYX 约定。
+
+**枢轴与场景（sim/scene_props.py / studio_gui.py）**
+- `tracker_pivot()` 取横臂中点下方 66 mm 的卡箍中心（即云台关节），`tracker_base_frame()` 给未调整机体帧；`build_tracker_props` 改用同一 helper，道具与旋转手柄不可能选到不同枢轴。
+- 工件枢轴取自原始包围盒中心，turntable 旋转不改变它；`_workpiece_transform = object_pose @ turntable`，预览 CPU 光栅、覆盖率探针、3D 画布共用同一变换。
+- 夹具通过 `set_geometry_transform` 改姿态（`_tracker_prop_names` / `_workpiece_prop_names`），拖拽只上传矩阵不重细分。覆盖率网格按新顶点就地更新，避免彩色面留在旧位置。
+- Tracker 预览相机随之刚体移动：同时更新内核帧与 preview 帧的四元数（保留 `preview_quaternion_wxyz` 的 −Z 约定），两类预览与检测叠加看到同一个位姿。
+
+**交互（sim/studio_gui.py）**
+- `GIZMO_TARGET` / `GIZMO_FRAME` 下拉进运动学页；右键菜单在 viewport 作用域创建（必须位于 handler_registry 块之外），DPG 回调只置 `_context_menu_request`，`pump()` 做指针命中与 popup 打开；菜单项只入队命令。
+- W 通过 `add_key_press_handler(mvKey_W)` 入队 `gizmo_frame_toggle`，仅在手柄显示时生效；切换时清掉 gizmo 缓存帧，损坏读回不会画出旧目标 / 旧轴向的手柄。
+- Scanner 的世界坐标拖拽把 `drag_transform` 的世界轴增量重新复合到真实传感器帧再交给 IK；局部模式保持原路径。Tracker / 工件的拖拽直接写 `object_pose`（绝对起点，不累积漂移）。
+
+**验证与边界**
+- 新增 T30（13 例）：状态往返、绕枢轴旋转、世界/局部帧、拖拽写夹具姿态、Scanner 世界拖拽的 IK 目标、道具矩阵通道、预览相机刚体跟随、右键菜单（含无树选择时按预览推断目标）与 W 切换。
+- 全量 **1336 passed / 7 skipped**。
+- 本机 GUI 离屏快照仍复现 HEAD 已有的 Filament `AABB can't be empty` 启动错误（基线 worktree 同错，已在 `f7af47d` 验证），因此本轮交互以纯状态 / 数学 / 假 DPG 测试验收，不把该环境错误算作本次回归。

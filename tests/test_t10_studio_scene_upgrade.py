@@ -69,12 +69,14 @@ def test_scanner_prop_follows_the_tool_frame():
     frame[:3, 3] = [300.0, -200.0, 900.0]
     props = scene_props.build_scanner_prop(o3d, frame, focus=[320.0, -130.0, 60.0])
     names = {item[0] for item in props}
-    assert {"scanner_mount", "scanner_body", "scanner_lens_proj", "scanner_fov"} <= names
+    assert {"scanner_mount", "scanner_body", "scanner_lens_main", "scanner_fov"} <= names
     body = next(mesh for name, mesh, _, _ in props if name == "scanner_body")
     centre = np.asarray(body.get_center())
     assert centre[0] == pytest.approx(300.0, abs=1e-3)
     assert centre[1] == pytest.approx(-200.0, abs=1e-3)
-    assert centre[2] == pytest.approx(1000.0, abs=1e-3)
+    # The body sits behind the ring plane (the ring is the frontmost part), so
+    # its centre is the tool-frame offset, not the cage plane at 1000.
+    assert centre[2] == pytest.approx(900.0 + scene_props._BODY_CENTRE_LOCAL[2], abs=1e-3)
     fov = next(mesh for name, mesh, _, _ in props if name == "scanner_fov")
     # 4 corner rays + near cap + far cap = 12 segments (T22 measurement volume).
     assert len(fov.lines) == 12

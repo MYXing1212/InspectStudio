@@ -24,9 +24,13 @@ __all__ = [
     "TREE_GROUPS",
     "TURNTABLE_LIMIT_DEG",
     "GIZMO_MODES",
+    "GIZMO_TARGETS",
+    "GIZMO_FRAMES",
+    "OBJECT_POSE_TARGETS",
     "StudioState",
     "apply_action",
     "selected_layer",
+    "object_pose",
     "tree_group_layers",
 ]
 
@@ -126,6 +130,23 @@ TURNTABLE_LIMIT_DEG = 180.0
 #: Gizmo handles: move the tool frame, or spin it about its own axes.
 GIZMO_MODES: Tuple[str, ...] = ("translate", "rotate")
 
+#: Objects the manipulator can drive. ``scanner`` keeps the original IK-backed
+#: tool-frame behaviour; ``tracker`` and ``workpiece`` are GUI-side fixture
+#: poses (like the turntable) and are never fed back into the planner.
+GIZMO_TARGETS: Tuple[str, ...] = ("scanner", "tracker", "workpiece")
+
+#: Handle axis convention. ``local`` rotates with the object; ``world`` keeps
+#: the axes aligned with the cell, which is the usual CAD-style manipulator.
+GIZMO_FRAMES: Tuple[str, ...] = ("local", "world")
+
+#: Subset of :data:`GIZMO_TARGETS` whose pose is stored as a rigid delta.
+OBJECT_POSE_TARGETS: Tuple[str, ...] = ("tracker", "workpiece")
+
+
+def _empty_object_pose() -> Dict[str, List[float]]:
+    """Identity rigid delta: no translation, no rotation."""
+    return {"position_mm": [0.0, 0.0, 0.0], "rpy_deg": [0.0, 0.0, 0.0]}
+
 
 @dataclass
 class StudioState:
@@ -155,6 +176,10 @@ class StudioState:
         default_factory=lambda: {name: "rgb" for name in VIEW_NAMES}
     )
     show_detections: bool = True
+    #: ID labels next to each marker ring in the Tracker previews.  Rings and
+    #: the status HUD follow ``show_detections``; labels have their own switch
+    #: because 240 labels on one frame is noise.
+    show_marker_ids: bool = True
     selected: str = ""
     last_action: str = ""
     dirty_parameters: bool = False
@@ -183,6 +208,15 @@ class StudioState:
     #: frame itself is always drawn, so the sensor's orientation stays readable
     #: even with the (potentially click-stealing) handles switched off.
     gizmo_enabled: bool = True
+    #: Which object the handles drive, and whether their axes follow it.
+    gizmo_target: str = GIZMO_TARGETS[0]
+    gizmo_frame: str = GIZMO_FRAMES[0]
+    #: Fixture deltas relative to the *configured* pose, in millimetres and
+    #: degrees.  The pivot is deliberately not stored here: it is derived from
+    #: the current camera rig / part bounds by the GUI, so a replan cannot
+    #: leave a stale pivot in the state.  Rotation is always about that pivot.
+    tracker_pose: Dict[str, List[float]] = field(default_factory=_empty_object_pose)
+    workpiece_pose: Dict[str, List[float]] = field(default_factory=_empty_object_pose)
     trajectory: TrajectoryBook = field(default_factory=TrajectoryBook)
 
     def to_dict(self) -> Dict[str, Any]:
@@ -206,6 +240,7 @@ class StudioState:
             "views": dict(self.views),
             "view_modes": dict(self.view_modes),
             "show_detections": self.show_detections,
+            "show_marker_ids": self.show_marker_ids,
             "selected": self.selected,
             "last_action": self.last_action,
             "dirty_parameters": self.dirty_parameters,
@@ -219,6 +254,10 @@ class StudioState:
             "turntable_angle_deg": self.turntable_angle_deg,
             "gizmo_mode": self.gizmo_mode,
             "gizmo_enabled": self.gizmo_enabled,
+            "gizmo_target": self.gizmo_target,
+            "gizmo_frame": self.gizmo_frame,
+            "tracker_pose": {key: list(value) for key, value in self.tracker_pose.items()},
+            "workpiece_pose": {key: list(value) for key, value in self.workpiece_pose.items()},
             "trajectory": self.trajectory.to_dict(),
         }
 
@@ -229,6 +268,15 @@ def selected_layer(state: "StudioState") -> str:
         if node_id == state.selected:
             return layer
     return ""
+
+
+def object_pose(state: "StudioState", name: str) -> Dict[str, List[float]]:
+    """Returns the mutable fixture delta for ``tracker`` / ``workpiece``."""
+    if name == "tracker":
+        return state.tracker_pose
+    if name == "workpiece":
+        return state.workpiece_pose
+    raise KeyError(name)
 
 
 def _clamp(value: float, low: float, high: float) -> float:
@@ -303,7 +351,8 @@ def apply_action(state: StudioState, action: Mapping[str, Any]) -> str:
     ``tree_visibility``, ``tree_group``, ``joint_limits``, ``joint``,
     ``joint_vector``, ``joint_home``, ``teach_save``, ``teach_recall``,
     ``teach_clear``, ``ik``, ``part``, ``turntable``, ``turntable_toggle``,
-    ``gizmo_mode``, ``gizmo_toggle``, ``traj_add``, ``traj_insert``,
+    ``gizmo_mode``, ``gizmo_toggle``, ``gizmo_target``, ``gizmo_frame``,
+    ``object_pose``, ``object_pose_reset``, ``traj_add``, ``traj_insert``,
     ``traj_point``, ``traj_recall``, ``traj_remove``, ``traj_clear``,
     ``traj_group_new``, ``traj_group_select``, ``traj_group_remove``,
     ``confirm``.
@@ -394,6 +443,9 @@ def apply_action(state: StudioState, action: Mapping[str, Any]) -> str:
     elif kind == "detections":
         state.show_detections = bool(action.get("value", not state.show_detections))
         description = f"detections:{'on' if state.show_detections else 'off'}"
+    elif kind == "marker_ids":
+        state.show_marker_ids = bool(action.get("value", not state.show_marker_ids))
+        description = f"marker_ids:{'on' if state.show_marker_ids else 'off'}"
     elif kind == "select":
         node = str(action.get("name", ""))
         valid = {item[0] for item in SCENE_TREE}
@@ -541,6 +593,61 @@ def apply_action(state: StudioState, action: Mapping[str, Any]) -> str:
     elif kind == "gizmo_toggle":
         state.gizmo_enabled = bool(action.get("value", not state.gizmo_enabled))
         description = f"gizmo:{'on' if state.gizmo_enabled else 'off'}"
+    elif kind == "gizmo_target":
+        target = str(action.get("value", ""))
+        if target not in GIZMO_TARGETS:
+            return "ignored:gizmo_target"
+        state.gizmo_target = target
+        description = f"gizmo_target:{target}"
+    elif kind == "gizmo_frame":
+        frame = str(action.get("value", ""))
+        if not frame:
+            frame = GIZMO_FRAMES[1] if state.gizmo_frame == GIZMO_FRAMES[0] else GIZMO_FRAMES[0]
+        if frame not in GIZMO_FRAMES:
+            return "ignored:gizmo_frame"
+        state.gizmo_frame = frame
+        description = f"gizmo_frame:{frame}"
+    elif kind == "object_pose":
+        # Fixture pose deltas are GUI simulation only (the turntable precedent):
+        # they never reach the planner. A partial update is allowed so a drag
+        # can write only the coordinate it solved; a malformed vector is
+        # rejected wholesale rather than half-applying a pose.
+        name = str(action.get("name", ""))
+        if name not in OBJECT_POSE_TARGETS:
+            return "ignored:object_pose"
+        value = action.get("value")
+        if not isinstance(value, Mapping):
+            return "ignored:object_pose"
+        pose = object_pose(state, name)
+        for key in ("position_mm", "rpy_deg"):
+            if key not in value:
+                continue
+            raw = value.get(key)
+            try:
+                numbers = [float(item) for item in raw]
+            except (TypeError, ValueError):
+                return "ignored:object_pose"
+            if len(numbers) != 3 or not all(math.isfinite(item) for item in numbers):
+                return "ignored:object_pose"
+            if key == "position_mm":
+                pose[key] = [
+                    _clamp(item, -10000.0, 10000.0) for item in numbers
+                ]
+            else:
+                # Wrap angles so a long rotate drag cannot accumulate a
+                # numerically meaningless 720-degree readout.
+                pose[key] = [
+                    math.degrees(math.atan2(math.sin(math.radians(item)), math.cos(math.radians(item))))
+                    for item in numbers
+                ]
+        description = f"object_pose:{name}"
+    elif kind == "object_pose_reset":
+        name = str(action.get("name", ""))
+        if name not in OBJECT_POSE_TARGETS:
+            return "ignored:object_pose_reset"
+        object_pose(state, name).clear()
+        object_pose(state, name).update(_empty_object_pose())
+        description = f"object_pose_reset:{name}"
     elif kind in ("traj_add", "traj_insert"):
         captured = _capture_trajectory_point(state, action)
         if captured is None:

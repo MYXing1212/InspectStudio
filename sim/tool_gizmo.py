@@ -34,9 +34,11 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import List, Optional, Sequence, Tuple
+from typing import Dict, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
+
+from sim import robot_kinematics
 
 __all__ = [
     "AXIS_COLORS",
@@ -52,6 +54,11 @@ __all__ = [
     "compose",
     "axis_direction",
     "translate_px_per_mm",
+    "rotation_from_rpy_deg",
+    "rpy_deg_from_rotation",
+    "object_pose_matrix",
+    "object_gizmo_frame",
+    "pose_from_gizmo_delta",
 ]
 
 #: X / Y / Z handle colours (0-255). Kept off the pure primaries: a saturated
@@ -85,6 +92,87 @@ def compose(origin: Sequence[float], rotation: np.ndarray) -> np.ndarray:
     matrix[:3, :3] = np.asarray(rotation, dtype=float).reshape(3, 3)
     matrix[:3, 3] = np.asarray(origin, dtype=float).reshape(3)
     return matrix
+
+
+def rotation_from_rpy_deg(rpy_deg: Sequence[float]) -> np.ndarray:
+    """ZYX rotation from degrees; single source is ``robot_kinematics``."""
+    roll, pitch, yaw = [math.radians(float(value)) for value in rpy_deg]
+    return np.asarray(robot_kinematics.rotation_from_rpy(roll, pitch, yaw), dtype=float)
+
+
+def rpy_deg_from_rotation(rotation: np.ndarray) -> np.ndarray:
+    """Inverse of :func:`rotation_from_rpy_deg`, in degrees."""
+    roll, pitch, yaw = robot_kinematics.rpy_from_rotation(rotation)
+    return np.array([math.degrees(roll), math.degrees(pitch), math.degrees(yaw)])
+
+
+def object_pose_matrix(
+    pose: Mapping[str, Sequence[float]], pivot: Sequence[float]
+) -> np.ndarray:
+    """Rigid delta of a fixture: translate by ``t``, rotate about ``pivot``.
+
+    ``x -> pivot + R @ (x - pivot) + t``.  Rotating about an explicit pivot is
+    what makes the Tracker turn at the tripod head instead of spinning around
+    the world origin or the camera midpoint.
+    """
+    translation = np.asarray(pose.get("position_mm") or (0.0, 0.0, 0.0), dtype=float).reshape(3)
+    rotation = rotation_from_rpy_deg(pose.get("rpy_deg") or (0.0, 0.0, 0.0))
+    centre = np.asarray(pivot, dtype=float).reshape(3)
+    matrix = np.eye(4, dtype=float)
+    matrix[:3, :3] = rotation
+    matrix[:3, 3] = translation + centre - rotation @ centre
+    return matrix
+
+
+def object_gizmo_frame(
+    pose: Mapping[str, Sequence[float]],
+    pivot: Sequence[float],
+    base_rotation: np.ndarray,
+    frame_mode: str,
+) -> np.ndarray:
+    """Frame the object's handles are rooted on.
+
+    Origin is the *current* pivot (so the ring stays on the tripod head while
+    the camera bar swings around it). ``local`` aligns the handles with the
+    object body; ``world`` keeps them axis-aligned with the cell.
+    """
+    translation = np.asarray(pose.get("position_mm") or (0.0, 0.0, 0.0), dtype=float).reshape(3)
+    delta_rotation = rotation_from_rpy_deg(pose.get("rpy_deg") or (0.0, 0.0, 0.0))
+    rotation = (
+        delta_rotation @ np.asarray(base_rotation, dtype=float).reshape(3, 3)
+        if frame_mode == "local"
+        else np.eye(3, dtype=float)
+    )
+    return compose(np.asarray(pivot, dtype=float).reshape(3) + translation, rotation)
+
+
+def pose_from_gizmo_delta(
+    pose: Mapping[str, Sequence[float]],
+    start_frame: Sequence[Sequence[float]],
+    target_frame: Sequence[Sequence[float]],
+    mode: str,
+) -> Dict[str, List[float]]:
+    """Folds one solved drag step into a fixture pose delta.
+
+    ``start_frame`` is the frame the handles were built from at grab time;
+    ``target_frame`` is what :func:`drag_transform` returned for this mouse
+    position.  Both steps use the same formula -- world vs local only changes
+    the axis the solver used -- so switching frames mid-drag is impossible by
+    construction (the grab frame is frozen).
+    """
+    first = np.asarray(start_frame, dtype=float).reshape(4, 4)
+    second = np.asarray(target_frame, dtype=float).reshape(4, 4)
+    translation = np.asarray(pose.get("position_mm") or (0.0, 0.0, 0.0), dtype=float).reshape(3)
+    if mode == "translate":
+        # Do not fold numerical noise from an identity step into the rotation.
+        return {"position_mm": (translation + second[:3, 3] - first[:3, 3]).tolist(),
+                "rpy_deg": [float(value) for value in pose.get("rpy_deg") or (0.0, 0.0, 0.0)]}
+    step = second[:3, :3] @ first[:3, :3].T
+    rotation = step @ rotation_from_rpy_deg(pose.get("rpy_deg") or (0.0, 0.0, 0.0))
+    return {
+        "position_mm": translation.tolist(),
+        "rpy_deg": rpy_deg_from_rotation(rotation).tolist(),
+    }
 
 
 @dataclass(frozen=True)

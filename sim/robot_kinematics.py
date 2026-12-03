@@ -28,6 +28,7 @@ __all__ = [
     "RobotKinematics",
     "rotation_axis_angle",
     "rotation_error",
+    "rotation_from_rpy",
     "rpy_from_rotation",
 ]
 
@@ -109,6 +110,11 @@ def _rotation_from_rpy(roll: float, pitch: float, yaw: float) -> np.ndarray:
         ],
         dtype=float,
     )
+
+
+#: Public name for the ZYX builder used by IK and by the fixture-pose gizmo.
+#: Exported so the two callers cannot drift into different conventions.
+rotation_from_rpy = _rotation_from_rpy
 
 
 @dataclass(frozen=True)

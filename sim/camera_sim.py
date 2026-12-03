@@ -204,8 +204,15 @@ def overlay_detections(
     side: str,
     total_markers: int,
     show: bool = True,
+    show_ids: bool = True,
 ) -> np.ndarray:
-    """Draws marker IDs, matched/unmatched state and a stereo HUD."""
+    """Draws marker IDs, matched/unmatched state and a stereo HUD.
+
+    ``show_ids`` hides only the ID labels next to each marker ring: an
+    operator watching the tracking quality wants the rings and the HUD, but
+    240 labels on one frame is noise.  The rings and the status bars always
+    follow ``show`` alone.
+    """
     result = np.asarray(image, dtype=np.uint8).copy()
     if not show:
         return result
@@ -237,11 +244,12 @@ def overlay_detections(
         draw.line((x, y - radius - 5, x, y - radius + 5), fill=colour, width=1)
         draw.line((x, y + radius - 5, x, y + radius + 5), fill=colour, width=1)
         label = f"{short_id(item['id'])}#{item['index']}"
-        draw.rectangle(
-            (x + radius + 2, y - 12, x + radius + 8 + 7 * len(label), y + 2),
-            fill=(8, 14, 24, 190),
-        )
-        draw.text((x + radius + 4, y - 11), label, fill=colour, font=font)
+        if show_ids:
+            draw.rectangle(
+                (x + radius + 2, y - 12, x + radius + 8 + 7 * len(label), y + 2),
+                fill=(8, 14, 24, 190),
+            )
+            draw.text((x + radius + 4, y - 11), label, fill=colour, font=font)
     draw.rectangle((0, 0, width, 30), fill=(6, 12, 22, 205))
     draw.rectangle((0, height - 26, width, height), fill=(6, 12, 22, 205))
     side_name = "L" if str(side).lower() == "left" else "R"

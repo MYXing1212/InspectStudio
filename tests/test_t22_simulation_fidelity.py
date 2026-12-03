@@ -116,11 +116,12 @@ def test_cage_marker_world_positions_follow_the_tool_frame():
     positions = scene_props.cage_marker_world_positions(frame)
     assert len(positions) == scene_props.DEFAULT_CAGE_MARKER_COUNT
     points = np.asarray(positions, dtype=float)
-    centre = np.array([300.0, -200.0, 900.0]) + np.asarray(
-        scene_props._CAGE_CENTRE_LOCAL, dtype=float
-    )
-    radii = np.linalg.norm(points - centre, axis=1)
-    assert np.allclose(radii, scene_props.DEFAULT_CAGE_RADIUS_MM, atol=1e-9)
+    # Ring/crossarm pod seats are not all at the same radius; they must still
+    # transform rigidly with the tool frame.
+    seats = scene_props.cluster_marker_nodes(scene_props.DEFAULT_CAGE_RADIUS_MM)
+    local = seats + np.asarray(scene_props._CAGE_CENTRE_LOCAL, dtype=float)
+    expected = (local @ frame[:3, :3].T) + frame[:3, 3]
+    assert np.allclose(points, expected, atol=1e-9)
     # A moved frame moves the markers by exactly the same translation.
     moved = np.array(frame, copy=True)
     moved[:3, 3] += [10.0, -5.0, 7.0]

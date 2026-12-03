@@ -21,22 +21,47 @@ import numpy as np
 
 from sim import sensor_views
 
+#: Props that need a specular response rather than the flat matte finish used
+#: for targets and coverage overlays.  Carbon shell, machined panels, alloy
+#: lens barrel: without a highlight the whole tool reads as one black blob.
+GLOSSY_SCANNER_PROPS = frozenset({
+    "scanner_body",
+    "scanner_mount",
+    "scanner_head",
+    "scanner_cage_frame",
+    "scanner_cage_pods",
+    "scanner_cage_spokes",
+})
+
 __all__ = [
     "COLOR_TRACKER_BODY",
     "COLOR_TRACKER_LENS",
     "COLOR_TRACKER_MODULE",
     "COLOR_SCANNER_BODY",
+    "COLOR_SCANNER_MOUNT",
     "COLOR_SCANNER_LENS",
+    "COLOR_SCANNER_CAM",
     "COLOR_SCANNER_FOV",
     "COLOR_CAGE_FRAME",
+    "COLOR_CAGE_POD",
     "COLOR_CAGE_MARKER",
+    "COLOR_CAGE_MARKER_SOCKET",
+    "COLOR_CAGE_GLOW",
+    "GLOSSY_SCANNER_PROPS",
     "COLOR_TRAJECTORY",
     "COLOR_TRAJECTORY_IDLE",
+    "DEFAULT_CAGE_MARKER_COUNT",
+    "DEFAULT_CAGE_MARKER_RADIUS_MM",
+    "DEFAULT_CAGE_MARKER_THICKNESS_MM",
     "build_tracker_props",
+    "tracker_pivot",
+    "tracker_base_frame",
     "build_scanner_prop",
     "build_turntable_prop",
     "build_trajectory_prop",
     "ball_cage_lattice",
+    "cage_faces",
+    "marker_radius_for",
     "cage_kwargs_from_dataset",
     "cage_marker_world_positions",
     "pose_to_matrix",
@@ -50,45 +75,73 @@ COLOR_TRACKER_BODY: Tuple[float, float, float] = (0.16, 0.17, 0.19)
 COLOR_TRACKER_LENS: Tuple[float, float, float] = (0.55, 0.08, 0.12)
 #: Green status module in the centre of the crossbar.
 COLOR_TRACKER_MODULE: Tuple[float, float, float] = (0.12, 0.55, 0.22)
-COLOR_SCANNER_BODY: Tuple[float, float, float] = (0.13, 0.16, 0.21)
-COLOR_SCANNER_LENS: Tuple[float, float, float] = (0.92, 0.40, 0.08)
+COLOR_SCANNER_BODY: Tuple[float, float, float] = (0.055, 0.065, 0.082)
+#: Flange collar on the wrist: anodised alloy, a step lighter than the barrel.
+COLOR_SCANNER_MOUNT: Tuple[float, float, float] = (0.105, 0.112, 0.128)
+#: Projector window: deep ruby-coated glass. A bright orange disc read as a
+#: glowing lamp rather than an optical port.
+COLOR_SCANNER_LENS: Tuple[float, float, float] = (0.260, 0.075, 0.095)
+#: Camera window: dark blue-green coated glass.
+COLOR_SCANNER_CAM: Tuple[float, float, float] = (0.070, 0.120, 0.230)
 COLOR_SCANNER_FOV: Tuple[float, float, float] = (0.95, 0.62, 0.20)
-#: Cool blue-grey carbon fibre for the tool-mounted ball cage. Kept *darker*
-#: than the target balls on purpose: a bright frame competes with the amber
-#: spheres and both read as one pale blob. This level measured +21%
-#: marker/frame contrast under the studio lighting while still separating
-#: cleanly from the (0.09, 0.11, 0.15) background.
-COLOR_CAGE_FRAME: Tuple[float, float, float] = (0.19, 0.21, 0.26)
-#: Silver reflective target balls on the cage, matching the chrome balls in
-#: the reference photo.  Filament's tone map lifts bright values toward white,
-#: so these render as bright steel beads against the dark carbon frame; the
-#: unlit shader keeps the metallic highlight from washing out under the key
-#: light.  (Earlier builds used amber, which did not match the real tooling.)
-COLOR_CAGE_MARKER: Tuple[float, float, float] = (0.72, 0.76, 0.80)
+#: Laid-up carbon frame: ribs, node pucks, aperture lip and feet.  Kept dark
+#: and desaturated: a bright frame competes with the white targets and the two
+#: read as one pale blob.
+COLOR_CAGE_FRAME: Tuple[float, float, float] = (0.026, 0.030, 0.036)
+#: Node pods: the small convex caps bulging out of every frame vertex, one
+#: step lighter than the carbon tubes so the two members separate at a glance.
+COLOR_CAGE_POD: Tuple[float, float, float] = (0.052, 0.056, 0.062)
+#: Retro-reflective target discs. These are *flat printed circles*, exactly what
+#: the reference tooling shows: a matte near-white disc inside a dark bevelled
+#: ring. They are thin cylinders, not spheres -- a sphere reads as a bearing
+#: ball and is not what the tracker actually images.
+COLOR_CAGE_MARKER: Tuple[float, float, float] = (0.93, 0.94, 0.90)
+#: Dark green bezel printed around every target disc.
+COLOR_CAGE_MARKER_SOCKET: Tuple[float, float, float] = (0.038, 0.078, 0.050)
+#: Green LED ring in the two optical ports, plus the status pips on each pod.
+COLOR_CAGE_GLOW: Tuple[float, float, float] = (0.10, 0.42, 0.26)
 #: Hand-built trajectory: cyan against the planner's amber path, so "what I
 #: taught" and "what the planner produced" never read as the same polyline.
 COLOR_TRAJECTORY: Tuple[float, float, float] = (0.00, 0.62, 0.90)
 COLOR_TRAJECTORY_IDLE: Tuple[float, float, float] = (0.00, 0.32, 0.48)
 
-#: Visual defaults. They are deliberately independent of the planner's
+#: Visual defaults.  They are deliberately independent of the planner's
 #: visibility model: this cage is a *visual* aid attached to the tool frame.
 #: The sizes are chosen for legibility at the default ~1650 mm camera distance
-#: (a 4 mm bead projected only ~3 px there, which read as "no markers"); a
-#: valid config value still overrides these. Marker beads are drawn unlit so
-#: their saturated amber never washes out under the scene's strong key light.
-DEFAULT_CAGE_RADIUS_MM = 95.0
-#: Six dense pods of six reflective balls, matching the reference ring scanner
-#: (groups of 5-8 balls seated together instead of an even dispersion).
-DEFAULT_CAGE_CLUSTER_COUNT = 6
-DEFAULT_CAGE_PER_CLUSTER = 6
-DEFAULT_CAGE_MARKER_COUNT = DEFAULT_CAGE_CLUSTER_COUNT * DEFAULT_CAGE_PER_CLUSTER
-DEFAULT_CAGE_MARKER_RADIUS_MM = 7.0
-#: Cage centre in tool-frame-local coordinates (matches the scanner body).
-_CAGE_CENTRE_LOCAL = (0.0, 0.0, 100.0)
-#: Scanner body half extents (mm) in cage-local axes. The lattice spokes start
-#: on this box surface, so the cage is bolted to the head instead of floating
-#: around it.
-_BODY_HALF_EXTENT = (54.0, 36.0, 26.0)
+#: (a 4 mm disc projected only ~3 px there, which read as "no markers").
+#:
+#: ``DEFAULT_CAGE_RADIUS_MM`` is the **circumradius of the frame**: the
+#: distance from the geometric centre to a shell node.
+DEFAULT_CAGE_RADIUS_MM = 125.0
+#: The reference cage is an *open frame*: nothing but carbon tubes along the
+#: 90 edges of a truncated icosahedron, with a small convex pod bulging out
+#: of every one of the 60 nodes.  Every outer facet of a pod carries one flat
+#: target disc, which is where 「数十个」 visible targets come from.
+#: Seats per pod: the outward cap plus three side facets.
+_CAGE_POD_SEATS = 4
+_CAGE_NODE_COUNT = 60
+DEFAULT_CAGE_MARKER_COUNT = _CAGE_NODE_COUNT * _CAGE_POD_SEATS
+#: Disc radius (mm) at the default radius.  Sized for the pod facet, not for
+#: the panel of the earlier closed shell -- the pods are small.
+DEFAULT_CAGE_MARKER_RADIUS_MM = 6.0
+#: Disc thickness (mm).  Thick enough to catch a rim highlight, thin enough
+#: that it never reads as a target *ball*.
+DEFAULT_CAGE_MARKER_THICKNESS_MM = 1.6
+#: Cage centre in tool-frame-local coordinates, in *default-radius* units; the
+#: geometry builders scale it with the radius.  The frame's rear pole lands
+#: ~7 mm in front of the flange, so the ball never swallows the wrist link.
+_CAGE_CENTRE_LOCAL = (0.0, 0.0, 100.0 + 0.26 * DEFAULT_CAGE_RADIUS_MM)
+#: Scanner body centre: the instrument sits *inside* the frame, a little
+#: behind its geometric centre so the lens pod can reach the front window.
+_BODY_CENTRE_LOCAL = (0.0, 0.0, 100.0 + 0.30 * DEFAULT_CAGE_RADIUS_MM)
+#: Body dimensions as fractions of the cage radius.
+_BODY_RADIUS_RATIO = 0.260
+_BODY_LENGTH_RATIO = 0.740
+#: Frame proportions, as fractions of the cage radius.  The tubes span the gap
+#: the pods leave on each edge, so tube + pod is one continuous member.
+_TUBE_RADIUS_RATIO = 0.026
+_POD_BASE_RATIO = 0.150
+_POD_RISE_RATIO = 0.115
 
 
 def pose_to_matrix(pose: Mapping[str, Any]) -> np.ndarray:
@@ -313,6 +366,38 @@ def cage_marker_world_positions(
     return world
 
 
+def tracker_pivot(cameras: Sequence[Mapping[str, Any]]) -> np.ndarray:
+    """World position of the tripod **head joint** under the crossbar.
+
+    The collar (``tracker_base_0``) is a 26 mm cylinder centred at
+    ``head_height - 66``; that is the pan/tilt joint a real tripod head turns
+    at.  Keeping this in one helper means the props and the rotation gizmo can
+    never pick different pivots.
+    """
+    if not cameras:
+        return np.zeros(3, dtype=float)
+    transforms = [pose_to_matrix(camera) for camera in cameras]
+    origins = [matrix[:3, 3] for matrix in transforms]
+    middle = 0.5 * (origins[0] + origins[-1])
+    return np.array(
+        [float(middle[0]), float(middle[1]), max(20.0, float(middle[2])) - 66.0],
+        dtype=float,
+    )
+
+
+def tracker_base_frame(cameras: Sequence[Mapping[str, Any]]) -> np.ndarray:
+    """Rigid frame of the unadjusted Tracker rig (crossbar midpoint, +Z optical)."""
+    if not cameras:
+        return np.eye(4, dtype=float)
+    transforms = [pose_to_matrix(camera) for camera in cameras]
+    origins = [matrix[:3, 3] for matrix in transforms]
+    middle = 0.5 * (origins[0] + origins[-1])
+    frame = np.eye(4, dtype=float)
+    frame[:3, :3] = transforms[0][:3, :3]
+    frame[:3, 3] = middle
+    return frame
+
+
 def build_tracker_props(
     o3d: Any, cameras: Sequence[Mapping[str, Any]]
 ) -> List[Tuple[str, Any, Tuple[float, float, float]]]:
@@ -390,9 +475,11 @@ def build_tracker_props(
     # -- tripod under the crossbar midpoint ---------------------------------
     # Where the tripod stands: crossbar midpoint for a stereo pair, otherwise
     # directly under the single camera.
-    pivot = 0.5 * (origins[0] + origins[1]) if count >= 2 else origins[0]
-    px, py = float(pivot[0]), float(pivot[1])
-    head_height = max(20.0, float(pivot[2]))
+    # Same head joint the rotate gizmo uses; deriving it twice is how the
+    # handle would end up floating above (or inside) the collar.
+    head_joint = tracker_pivot(cameras)
+    px, py = float(head_joint[0]), float(head_joint[1])
+    head_height = float(head_joint[2]) + 66.0
     # Central column from the floor to just below the crossbar.
     column = o3d.geometry.TriangleMesh.create_cylinder(
         radius=20.0, height=head_height - 60.0, resolution=20
@@ -507,32 +594,282 @@ def ball_cage_lattice(radius: float) -> Tuple[np.ndarray, np.ndarray]:
     return np.asarray(nodes, dtype=float), np.asarray(ribs, dtype=int)
 
 
-def _farthest_point_indices(
-    directions: np.ndarray,
-    candidates: Sequence[int],
-    count: int,
-    seed: Sequence[float] = (0.0, 1.0, 0.0),
-) -> List[int]:
-    """Greedy maximin spread: deterministic, no random seed needed.
+def marker_radius_for(radius: float) -> float:
+    """Visual disc radius for a cage of ``radius`` mm.
 
-    Used for both the target balls and the mounting spokes so the layout is
-    reproducible across runs and machine builds -- a scene that reshuffles
-    itself on every rebuild would be un-diffable in screenshots.
+    The default disc size is a *visual* legibility choice, so it scales with the
+    cage: a 45 mm cage drawn with 7.5 mm discs would have the four targets on
+    each pod overlapping each other.  A dataset that supplies
+    ``marker_diameter_mm`` is stating the real hardware dimension instead, and
+    that value is used verbatim.
     """
-    pool = np.asarray(candidates, dtype=int)
-    if len(pool) == 0:
-        return []
-    wanted = max(1, min(int(count), len(pool)))
-    taken = np.zeros(len(directions), dtype=bool)
-    chosen = [int(pool[int(np.argmax(directions[pool] @ np.asarray(seed, dtype=float)))])]
-    taken[chosen[0]] = True
-    while len(chosen) < wanted:
-        separation = np.min(1.0 - directions[pool] @ directions[chosen].T, axis=1)
-        separation[taken[pool]] = -np.inf
-        pick = int(pool[int(np.argmax(separation))])
-        chosen.append(pick)
-        taken[pick] = True
-    return chosen
+    return DEFAULT_CAGE_MARKER_RADIUS_MM * float(radius) / DEFAULT_CAGE_RADIUS_MM
+
+
+def _unit(vector: Sequence[float]) -> np.ndarray:
+    """Normalised copy of ``vector``; +Z for a degenerate input."""
+    array = np.asarray(vector, dtype=float).reshape(3)
+    length = float(np.linalg.norm(array))
+    if length < 1e-12:
+        return np.array([0.0, 0.0, 1.0])
+    return array / length
+
+
+def _icosahedron_faces() -> List[Tuple[int, int, int]]:
+    """The 20 triangles of :func:`_icosahedron`, recovered from its edges."""
+    _, edges = _icosahedron()
+    edge_set = {tuple(sorted(pair)) for pair in edges}
+    faces: List[Tuple[int, int, int]] = []
+    for first in range(12):
+        for second in range(first + 1, 12):
+            for third in range(second + 1, 12):
+                if (
+                    (first, second) in edge_set
+                    and (second, third) in edge_set
+                    and (first, third) in edge_set
+                ):
+                    faces.append((first, second, third))
+    return faces
+
+
+def _cage_shell(radius: float) -> Tuple[np.ndarray, List[List[int]]]:
+    """Truncated-icosahedron shell: 60 nodes and 32 faces (12 five-gons).
+
+    The reference HyperScan cage is 「一个由多个多边形面片构成的类球状多面体
+    框架」 -- a closed buckyball, not a ring and not a wire sphere.  Cutting an
+    icosahedron at 1/3 and 2/3 along every edge gives exactly that solid: each
+    original vertex becomes a pentagon (12), each original triangle a hexagon
+    (20), and the 60 cut points are the frame nodes.
+
+    The solid is then *oriented* so one pentagon faces tool +Z and spun so that
+    pentagon's first corner lies on the +X axis.  Without that the aperture
+    would wander between builds and every screenshot diff would be noise.
+    """
+    ico, edges = _icosahedron()
+    adjacency: Dict[int, List[int]] = {index: [] for index in range(len(ico))}
+    cut: Dict[Tuple[int, int], int] = {}
+    points: List[np.ndarray] = []
+    for first, second in edges:
+        adjacency[first].append(second)
+        adjacency[second].append(first)
+        cut[(first, second)] = len(points)
+        points.append(ico[first] + (ico[second] - ico[first]) / 3.0)
+        cut[(second, first)] = len(points)
+        points.append(ico[first] + 2.0 * (ico[second] - ico[first]) / 3.0)
+    nodes = np.asarray(points, dtype=float)
+    nodes /= np.linalg.norm(nodes, axis=1, keepdims=True)
+
+    faces: List[List[int]] = []
+    for vertex in range(len(ico)):
+        axis = ico[vertex]
+        helper = (
+            np.array([0.0, 0.0, 1.0])
+            if abs(axis[2]) < 0.9
+            else np.array([1.0, 0.0, 0.0])
+        )
+        first = np.cross(axis, helper)
+        first /= np.linalg.norm(first)
+        second = np.cross(axis, first)
+        members = sorted(
+            (cut[(vertex, other)] for other in adjacency[vertex]),
+            key=lambda index: math.atan2(
+                float(nodes[index] @ second), float(nodes[index] @ first)
+            ),
+        )
+        faces.append(members)
+    for tail, head, tip in _icosahedron_faces():
+        # Walk the triangle boundary; the cut point *near* each corner comes
+        # first, so the six nodes come out in ring order.
+        faces.append([
+            cut[(tail, head)], cut[(head, tail)],
+            cut[(head, tip)], cut[(tip, head)],
+            cut[(tip, tail)], cut[(tail, tip)],
+        ])
+
+    pentagons = [face for face in faces if len(face) == 5]
+    axes = np.asarray([nodes[face].mean(axis=0) for face in pentagons], dtype=float)
+    front = int(np.argmax(axes[:, 2]))
+    rotation = _rotation_z_to(axes[front] / float(np.linalg.norm(axes[front])))
+    nodes = nodes @ rotation.T
+    anchor = nodes[pentagons[front][0]]
+    spin = _rotation_axis_angle(
+        np.array([0.0, 0.0, 1.0]), -math.atan2(float(anchor[1]), float(anchor[0]))
+    )
+    nodes = nodes @ spin.T
+    return nodes * float(radius), faces
+
+
+def cage_faces(radius: float) -> List[Dict[str, Any]]:
+    """Every panel of the shell, in cage-local mm.
+
+    Each entry carries the ordered corners, the face centre, the outward
+    normal and the ``u`` / ``v`` basis of the panel plane, so the mesh builder
+    and the marker layout can both work in panel coordinates without ever
+    re-deriving the projection.
+    """
+    nodes, faces = _cage_shell(radius)
+    panels: List[Dict[str, Any]] = []
+    for index, face in enumerate(faces):
+        corners = np.asarray([nodes[vertex] for vertex in face], dtype=float)
+        centre = corners.mean(axis=0)
+        normal = _unit(centre)
+        sideways = corners[0] - centre
+        sideways -= float(sideways @ normal) * normal
+        sideways /= float(np.linalg.norm(sideways))
+        upright = np.cross(normal, sideways)
+        order = sorted(
+            range(len(corners)),
+            key=lambda corner: math.atan2(
+                float((corners[corner] - centre) @ upright),
+                float((corners[corner] - centre) @ sideways),
+            ),
+        )
+        panels.append({
+            "index": index,
+            "corners": corners[order],
+            "centre": centre,
+            "normal": normal,
+            "u": sideways,
+            "v": upright,
+            "kind": "pentagon" if len(face) == 5 else "hexagon",
+        })
+    return panels
+
+
+def _shell_frame(radius: float) -> Tuple[np.ndarray, List[Tuple[int, int]], List[List[Tuple[int, np.ndarray]]]]:
+    """Frame graph of the shell: 60 nodes, 90 edges, per-node spoke vectors.
+
+    ``adjacency[v]`` lists ``(neighbour_index, unit_vector)`` away from node
+    ``v`` along each of its three edges.  The pods and the marker seats are
+    both derived from these spokes, so a disc can never drift off the facet
+    that visually carries it.
+    """
+    nodes, faces = _cage_shell(radius)
+    edges = set()
+    for face in faces:
+        for index in range(len(face)):
+            edges.add(tuple(sorted((face[index], face[(index + 1) % len(face)]))))
+    ordered = sorted(edges)
+    adjacency: List[List[Tuple[int, np.ndarray]]] = [[] for _ in nodes]
+    for first, second in ordered:
+        span = nodes[second] - nodes[first]
+        span /= float(np.linalg.norm(span))
+        adjacency[first].append((second, span))
+        adjacency[second].append((first, -span))
+    return nodes, ordered, adjacency
+
+
+def _vertex_pods(radius: float) -> List[Dict[str, Any]]:
+    """One pod per shell node: the bulged convex cap of every frame vertex.
+
+    The reference cage is 「框架结构中间镂空」 with 「每个顶点处再鼓起一个
+    多面体的凸包」.  Each pod is a triangular frustum: a base triangle whose
+    corners sit *on the three tube axes* a fixed walk from the node, extruded
+    outward along the radial direction.  That shape is a genuine convex hull,
+    its cap faces away from the centre, and its three side facets face three
+    different directions -- which is what lets a tracker see a target from
+    any roll angle.
+    """
+    nodes, _edges, adjacency = _shell_frame(radius)
+    pods: List[Dict[str, Any]] = []
+    for index, node in enumerate(nodes):
+        direction = node / float(np.linalg.norm(node))
+        spokes = [unit for _neighbour, unit in adjacency[index]]
+        base = [node + _POD_BASE_RATIO * radius * unit for unit in spokes]
+        # Order the base corners around the radial axis so the side facets
+        # wind consistently and their normals point outward.
+        helper = np.cross(direction, base[0] - node)
+        if float(np.linalg.norm(helper)) < 1e-9:
+            helper = np.cross(direction, base[1] - node)
+        helper /= float(np.linalg.norm(helper))
+        order = sorted(
+            range(len(base)),
+            key=lambda corner: math.atan2(
+                float((base[corner] - node) @ helper),
+                float((base[corner] - node) @ direction),
+            ),
+        )
+        ring = [base[corner] for corner in order]
+        # The facet normals and the mesh winding both derive from this ring
+        # order, so pin it once: the cross product of two consecutive edges
+        # must point *outward*.  Without this every second pod had inward
+        # facets and its discs were bonded into the solid.
+        outward = np.mean(ring, axis=0) - node
+        if float(np.cross(ring[1] - ring[0], ring[2] - ring[0]) @ outward) < 0.0:
+            ring = ring[::-1]
+        pods.append({
+            "index": index,
+            "centre": node,
+            "direction": direction,
+            "base": ring,
+        })
+    return pods
+
+
+def _pod_marker_seats(
+    pod: Mapping[str, Any], radius: float, per_face: int
+) -> List[Dict[str, Any]]:
+    """Target disc seats of one pod: cap first, then the three side facets."""
+    direction = np.asarray(pod["direction"], dtype=float)
+    base = np.asarray(pod["base"], dtype=float)
+    rise = _POD_RISE_RATIO * float(radius)
+    seats: List[Dict[str, Any]] = []
+    cap_centre = base.mean(axis=0) + rise * direction
+    seats.append({
+        "position": cap_centre + 0.10 * rise * direction,
+        "normal": direction,
+        "face": f"pod{int(pod['index'])}cap",
+    })
+    count = len(base)
+    for corner in range(count):
+        follow = (corner + 1) % count
+        quad_mid = 0.25 * (
+            base[corner] + base[follow]
+            + base[follow] + rise * direction
+            + base[corner] + rise * direction
+        )
+        # Outward normal of the side facet.  The cross product is taken in
+        # the same order as the mesh quad winding, then pinned outward against
+        # the frustum centroid so a flipped ring order can never bond a disc
+        # into the solid.
+        edge_normal = np.cross(
+            rise * direction,
+            base[follow] - base[corner],
+        )
+        edge_normal /= float(np.linalg.norm(edge_normal))
+        frustum_centre = base.mean(axis=0) + 0.5 * rise * direction
+        if float(edge_normal @ (quad_mid - frustum_centre)) < 0.0:
+            edge_normal = -edge_normal
+        seats.append({
+            "position": quad_mid
+            + 0.10 * rise * edge_normal
+            - 0.30 * rise * direction,
+            "normal": edge_normal,
+            "face": f"pod{int(pod['index'])}side{corner}",
+        })
+    return seats[: max(1, int(per_face))]
+
+
+def _marker_layout(
+    radius: float,
+    cluster_count: int | None = None,
+    per_cluster: int | None = None,
+) -> List[Dict[str, Any]]:
+    """Every target disc on the cage: four per node pod, 60 pods total."""
+    pods = _vertex_pods(radius)
+    per_face = (
+        int(per_cluster)
+        if per_cluster and int(per_cluster) > 0
+        else _CAGE_POD_SEATS
+    )
+    if cluster_count and 0 < int(cluster_count) < len(pods):
+        step = len(pods) / float(cluster_count)
+        pods = [pods[int(round(index * step)) % len(pods)]
+                for index in range(int(cluster_count))]
+    seats: List[Dict[str, Any]] = []
+    for pod in pods:
+        seats.extend(_pod_marker_seats(pod, radius, per_face))
+    return seats
 
 
 def cluster_marker_nodes(
@@ -540,57 +877,14 @@ def cluster_marker_nodes(
     cluster_count: int | None = None,
     per_cluster: int | None = None,
 ) -> np.ndarray:
-    """Ball seats grouped into dense pods, as on the reference ring scanner.
+    """Centres of every flat target disc on the reference ring scanner.
 
-    The product photo shows clusters of reflective balls seated close together
-    around the ring and its crossarm -- not the previous even, maximally
-    separated point set.  Fibonacci distributes the pod centres deterministically;
-    a small golden-angle spiral inside each pod keeps the balls distinct while
-    still reading as one group from a distance.  Everything is analytic, so
-    screenshots stay diffable across builds.
+    Analytic, so screenshots stay diffable; the visible discs, the bezels and
+    the Tracker previews all consume this one function and can never drift
+    apart.
     """
-    clusters = (
-        int(cluster_count)
-        if cluster_count and cluster_count > 0
-        else DEFAULT_CAGE_CLUSTER_COUNT
-    )
-    per = (
-        int(per_cluster)
-        if per_cluster and per_cluster > 0
-        else DEFAULT_CAGE_PER_CLUSTER
-    )
-    golden = math.pi * (3.0 - math.sqrt(5.0))
-    centres: List[np.ndarray] = []
-    for index in range(clusters):
-        y = 1.0 - (2.0 * index) / max(1, clusters - 1) if clusters > 1 else 0.0
-        ring = math.sqrt(max(0.0, 1.0 - y * y))
-        theta = golden * index
-        centres.append(
-            np.array([ring * math.cos(theta), y, ring * math.sin(theta)])
-        )
-    spread = 0.21
-    seats: List[np.ndarray] = []
-    for centre in centres:
-        helper = (
-            np.array([0.0, 0.0, 1.0])
-            if abs(float(centre[2])) < 0.9
-            else np.array([1.0, 0.0, 0.0])
-        )
-        e1 = np.cross(centre, helper)
-        e1 /= np.linalg.norm(e1)
-        e2 = np.cross(centre, e1)
-        for step in range(per):
-            if step == 0:
-                direction = centre
-            else:
-                distance = spread * math.sqrt(step / max(1, per - 1))
-                angle = golden * step
-                direction = centre + distance * (
-                    math.cos(angle) * e1 + math.sin(angle) * e2
-                )
-                direction /= np.linalg.norm(direction)
-            seats.append(float(radius) * direction)
-    return np.asarray(seats, dtype=float)
+    seats = _marker_layout(radius, cluster_count, per_cluster)
+    return np.asarray([seat["position"] for seat in seats], dtype=float)
 
 
 class _MeshAccumulator:
@@ -649,6 +943,213 @@ def _oriented_tube(
     return mesh
 
 
+def _rotation_z_to(normal: np.ndarray) -> np.ndarray:
+    """Rotation matrix mapping local +Z onto ``normal``."""
+    direction = np.asarray(normal, dtype=float).reshape(3)
+    direction /= np.linalg.norm(direction)
+    z_axis = np.array([0.0, 0.0, 1.0])
+    cross = np.cross(z_axis, direction)
+    sine = float(np.linalg.norm(cross))
+    if sine < 1e-9:
+        if direction[2] > 0:
+            return np.eye(3)
+        return _rotation_x_pi()
+    axis = cross / sine
+    angle = math.atan2(sine, float(z_axis @ direction))
+    return _rotation_axis_angle(axis, angle)
+
+
+def _rotation_x_pi() -> np.ndarray:
+    """180-degree rotation about X; kept explicit to avoid an Open3D import."""
+    return np.diag([1.0, -1.0, -1.0])
+
+
+def _rotation_axis_angle(axis: np.ndarray, angle: float) -> np.ndarray:
+    """Rodrigues rotation matrix, independent of the renderer module."""
+    axis = np.asarray(axis, dtype=float).reshape(3)
+    axis /= np.linalg.norm(axis)
+    x, y, z = axis
+    c, s = math.cos(angle), math.sin(angle)
+    return np.array([
+        [c + x * x * (1 - c), x * y * (1 - c) - z * s, x * z * (1 - c) + y * s],
+        [y * x * (1 - c) + z * s, c + y * y * (1 - c), y * z * (1 - c) - x * s],
+        [z * x * (1 - c) - y * s, z * y * (1 - c) + x * s, c + z * z * (1 - c)],
+    ])
+
+
+def _marker_sockets(
+    o3d: Any,
+    radius: float,
+    centre: Sequence[float],
+    bead_radius: float,
+    count: int | None = None,
+) -> Any:
+    """Merged dark-green bezel rings printed around every target disc."""
+    ring = float(radius)
+    seats = _marker_layout(ring)
+    if count is not None:
+        seats = seats[:count]
+    parts = _MeshAccumulator()
+    for seat in seats:
+        normal = np.asarray(seat["normal"], dtype=float)
+        bezel = o3d.geometry.TriangleMesh.create_torus(
+            torus_radius=1.02 * bead_radius,
+            tube_radius=0.22 * bead_radius,
+            radial_resolution=18,
+            tubular_resolution=8,
+        )
+        bezel.rotate(_rotation_z_to(normal), np.zeros(3))
+        bezel.translate(
+            np.asarray(seat["position"], dtype=float) - 0.10 * bead_radius * normal
+        )
+        parts.add(bezel)
+    mesh = parts.build(o3d)
+    mesh.translate(np.asarray(centre, dtype=float).reshape(3))
+    return mesh
+
+
+class _Soup:
+    """Raw triangle soup for the shell panels.
+
+    Corners are duplicated per face on purpose: sharing them would let
+    ``compute_vertex_normals`` average a panel's outer face into its side wall
+    and round off every machined edge, which turned the earlier carbon band
+    into something that read as a moulded rubber gasket.
+    """
+
+    def __init__(self) -> None:
+        self._vertices: List[Sequence[float]] = []
+        self._triangles: List[List[int]] = []
+
+    def quad(self, first: Any, second: Any, third: Any, fourth: Any) -> None:
+        base = len(self._vertices)
+        self._vertices.extend([first, second, third, fourth])
+        self._triangles.append([base, base + 1, base + 2])
+        self._triangles.append([base, base + 2, base + 3])
+
+    def triangle(self, first: Any, second: Any, third: Any) -> None:
+        base = len(self._vertices)
+        self._vertices.extend([first, second, third])
+        self._triangles.append([base, base + 1, base + 2])
+
+    def mesh(self, o3d: Any) -> Any:
+        mesh = o3d.geometry.TriangleMesh()
+        mesh.vertices = o3d.utility.Vector3dVector(
+            np.asarray(self._vertices, dtype=float)
+        )
+        mesh.triangles = o3d.utility.Vector3iVector(
+            np.asarray(self._triangles, dtype=np.int32)
+        )
+        return mesh
+
+
+def _cage_tubes(o3d: Any, radius: float) -> Any:
+    """The 90 carbon tubes: the whole frame, nothing but members.
+
+    「框架结构中间镂空」 -- unlike the earlier closed shell there is no panel
+    anywhere: looking through the cage you see the far side of the frame and
+    whatever is behind it.  Each tube spans exactly the gap the two end pods
+    leave on its edge, so tube and pods read as one continuous member.
+    """
+    nodes, edges, _adjacency = _shell_frame(radius)
+    tube_radius = _TUBE_RADIUS_RATIO * radius
+    inset = _POD_BASE_RATIO * radius
+    parts = _MeshAccumulator()
+    for first, second in edges:
+        span = nodes[second] - nodes[first]
+        length = float(np.linalg.norm(span)) - 2.0 * inset
+        direction = span / float(np.linalg.norm(span))
+        parts.add(_oriented_tube(
+            o3d, tube_radius, length,
+            nodes[first] + inset * direction + 0.5 * length * direction,
+            direction, 12,
+        ))
+    return parts.build(o3d)
+
+
+def _cage_pods(o3d: Any, radius: float) -> Any:
+    """The 60 convex node pods: triangular frustums bulging out of the frame.
+
+    A closed solid per pod (cap, three side facets and the base), built as a
+    triangle soup with duplicated corners so ``compute_vertex_normals`` keeps
+    the machined edges sharp instead of rounding them into a blob.
+    """
+    soup = _Soup()
+    rise = _POD_RISE_RATIO * radius
+    for pod in _vertex_pods(radius):
+        direction = np.asarray(pod["direction"], dtype=float)
+        base = np.asarray(pod["base"], dtype=float)
+        cap = [corner + rise * direction for corner in base]
+        # Base triangle (faces the frame interior).
+        soup.triangle(base[0], base[2], base[1])
+        # Cap triangle, wound to face outward along the radial direction.
+        soup.triangle(cap[0], cap[1], cap[2])
+        # Three side facets as quads, each facing away from the pod axis.
+        for corner in range(len(base)):
+            follow = (corner + 1) % len(base)
+            soup.quad(base[corner], cap[corner], cap[follow], base[follow])
+    return soup.mesh(o3d)
+
+
+def _cage_feet(o3d: Any, radius: float) -> Any:
+    """Three adjustable standoffs under the shell, as in the product photos.
+
+    Each leg is a strut out of the frame, a ball joint, a short knuckle and a
+    rubber pad -- the "可调节的关节" the reference describes.  On a robot tool
+    they double as calibration standoffs; visually they are what stops the
+    ball reading as a floating sphere.
+    """
+    parts = _MeshAccumulator()
+    elevation = math.radians(50.0)
+    for degrees in (90.0, 210.0, 330.0):
+        theta = math.radians(degrees)
+        direction = np.array([
+            math.cos(theta) * math.cos(elevation),
+            math.sin(theta) * math.cos(elevation),
+            -math.sin(elevation),
+        ])
+        start = 0.930 * radius * direction
+        joint = 1.030 * radius * direction
+        parts.add(_oriented_tube(
+            o3d, 0.036 * radius, float(np.linalg.norm(joint - start)),
+            0.5 * (start + joint), joint - start, 10,
+        ))
+        ball = o3d.geometry.TriangleMesh.create_sphere(
+            radius=0.058 * radius, resolution=12
+        )
+        ball.translate(joint)
+        parts.add(ball)
+        foot = joint + np.array([0.0, 0.0, -0.140 * radius])
+        parts.add(_oriented_tube(
+            o3d, 0.026 * radius, float(np.linalg.norm(foot - joint)),
+            0.5 * (joint + foot), foot - joint, 10,
+        ))
+        parts.add(_cylinder_z(o3d, 0.076 * radius, 0.030 * radius, foot))
+    return parts.build(o3d)
+
+
+def _cage_glow(o3d: Any, radius: float) -> Any:
+    """Three green status LEDs on the lens plate.
+
+    The only self-lit part of the tool.  They sit low on the plate, away from
+    the objective: rings drawn around the optics turned the aperture into a
+    face, which is not what a machined scan head looks like.
+    """
+    parts = _MeshAccumulator()
+    for degrees in (150.0, 210.0, 270.0):
+        theta = math.radians(degrees)
+        pip = o3d.geometry.TriangleMesh.create_sphere(
+            radius=0.014 * radius, resolution=10
+        )
+        pip.translate(np.array([
+            0.196 * radius * math.cos(theta),
+            0.196 * radius * math.sin(theta),
+            0.872 * radius,
+        ]))
+        parts.add(pip)
+    return parts.build(o3d)
+
+
 def _rib(
     o3d: Any,
     start: np.ndarray,
@@ -677,106 +1178,40 @@ def _rib(
     return mesh
 
 
-def _body_surface_point(direction: np.ndarray) -> np.ndarray:
-    """Where a ray from the body centre along ``direction`` leaves the body."""
-    unit = direction / float(np.linalg.norm(direction))
-    scales = [
-        half / abs(component) if abs(component) > 1e-9 else math.inf
-        for half, component in zip(_BODY_HALF_EXTENT, unit)
-    ]
-    return unit * min(scales)
+def _cage_markers(
+    o3d: Any,
+    radius: float,
+    seats: Sequence[Mapping[str, Any]],
+    bead: float,
+    thickness: float,
+) -> Any:
+    """All target discs as one merged mesh.
 
-
-def _cage_sections(radius: float) -> Tuple[float, float, float, float]:
-    """Rib / pad cross-sections for a cage of this radius.
-
-    Scaled with the radius so a 45 mm cage does not end up as thick-walled as a
-    95 mm one, and floored so a tiny cage still has printable members.
+    Ninety-odd separate scene objects would cost ninety draw calls per frame
+    and swamp the scene tree, for geometry that never moves independently.
+    Thin cylinders, not spheres: a tracker images a printed circle, and a
+    sphere reads as a bearing ball.
     """
+    parts = _MeshAccumulator()
+    for seat in seats:
+        disc = o3d.geometry.TriangleMesh.create_cylinder(
+            radius=float(bead), height=float(thickness), resolution=20
+        )
+        disc.rotate(
+            _rotation_z_to(np.asarray(seat["normal"], dtype=float)), np.zeros(3)
+        )
+        disc.translate(np.asarray(seat["position"], dtype=float))
+        parts.add(disc)
+    return parts.build(o3d)
+
+
+def _cage_centre(radius: float) -> np.ndarray:
+    """Cage centre in tool-local mm, scaled with the requested radius."""
     return (
-        max(2.5, 0.105 * radius),   # rib width, tangential
-        max(1.2, 0.032 * radius),   # rib thickness, radial
-        max(2.0, 0.095 * radius),   # node pad radius
-        max(1.5, 0.045 * radius),   # node pad height
+        np.asarray(_CAGE_CENTRE_LOCAL, dtype=float)
+        * float(radius)
+        / DEFAULT_CAGE_RADIUS_MM
     )
-
-
-def _ball_cage(
-    o3d: Any, radius: float, centre: Sequence[float], lattice: Tuple[np.ndarray, np.ndarray]
-) -> Any:
-    """The cage itself: 90 carbon ribs and 60 node pads as one solid mesh.
-
-    Kept separate from the mounting spokes because this mesh defines the part
-    that is actually spherical: its bounding box has to stay ``2 * radius``
-    wide so config overrides remain predictable.
-    """
-    nodes, ribs = lattice
-    rib_width, rib_thickness, pad_radius, pad_height = _cage_sections(radius)
-    directions = nodes / float(radius)
-
-    parts = _MeshAccumulator()
-    for first, second in ribs:
-        parts.add(
-            _rib(o3d, nodes[first], nodes[second], rib_width, rib_thickness, 0.45 * pad_radius)
-        )
-    for node, direction in zip(nodes, directions):
-        # The pad's outer face has to clear the rib's outer face, otherwise the
-        # rib corners poke through the node as little flaps and the part reads
-        # as an assembly of sticks rather than a bonded joint.
-        outer = radius + 0.5 * rib_thickness
-        parts.add(
-            _oriented_tube(
-                o3d,
-                pad_radius,
-                pad_height,
-                direction * (outer - 0.5 * pad_height),
-                direction,
-                12,
-            )
-        )
-    mesh = parts.build(o3d)
-    mesh.translate(np.asarray(centre, dtype=float).reshape(3))
-    return mesh
-
-
-def _cage_mount_spokes(
-    o3d: Any, radius: float, centre: Sequence[float], lattice: Tuple[np.ndarray, np.ndarray]
-) -> Any:
-    """Six radial arms tying the cage to the scanner head.
-
-    Built in the lattice's own frame, where the scanner body is centred on the
-    origin, so each arm starts on the body surface and ends inside a node pad.
-    An unattached ball floating around the head is exactly the kind of thing
-    that reads as a modelling error, so the cage is bolted on rather than
-    merely concentric.
-    """
-    nodes = lattice[0]
-    _, rib_thickness, _, pad_height = _cage_sections(radius)
-    spoke_radius = max(2.0, 0.050 * radius)
-    directions = nodes / float(radius)
-    # Node pad spans [radius + t/2 - pad_height, radius + t/2]; end the arm in
-    # the middle of that band so it is genuinely welded into the pad.
-    pad_middle = radius + 0.5 * rib_thickness - 0.5 * pad_height
-    equator = np.flatnonzero(np.abs(directions[:, 2]) < 0.35)
-    chosen = _farthest_point_indices(
-        directions,
-        equator if len(equator) >= 6 else np.arange(len(nodes)),
-        6,
-        seed=(1.0, 0.0, 0.0),
-    )
-
-    parts = _MeshAccumulator()
-    for index in chosen:
-        direction = directions[index]
-        start = _body_surface_point(direction)
-        end = direction * pad_middle
-        length = float(np.linalg.norm(end - start))
-        if length <= 1.0:
-            continue
-        parts.add(_oriented_tube(o3d, spoke_radius, length, 0.5 * (start + end), end - start, 10))
-    mesh = parts.build(o3d)
-    mesh.translate(np.asarray(centre, dtype=float).reshape(3))
-    return mesh
 
 
 def build_scanner_prop(
@@ -811,89 +1246,151 @@ def build_scanner_prop(
     60..480 mm.  ``focus`` keeps the legacy re-aim behaviour for callers that
     still want the cone pointed at a world point.
 
-    A carbon-fibre cage (see :func:`ball_cage_lattice`) is mounted on the same
-    tool frame.  Reflective balls are seated in dense pods around it
-    (see :func:`cluster_marker_nodes`) instead of being spread evenly, matching
-    the reference ring scanner where several balls sit together in each pod.
-    ``marker_count`` truncates the pod sequence for callers that need fewer.
+    The tool-mounted cage is the HyperScan-style *closed* carbon shell: a
+    truncated icosahedron (12 pentagons + 20 hexagons) whose panels carry flat
+    target discs on their outward faces.  The instrument sits entirely inside
+    the shell on the tool axis, and its lens pod reaches out through the one
+    pentagon left open at +Z.  The seats come from
+    :func:`cluster_marker_nodes`, which is also consumed by the Tracker
+    previews, so the discs the operator sees are exactly the ones detected.
+    ``marker_count`` truncates the seat list for callers that need fewer.
     """
     radius = float(cage_radius_mm) if cage_radius_mm and cage_radius_mm > 0 else DEFAULT_CAGE_RADIUS_MM
     count = int(marker_count) if marker_count and marker_count > 0 else DEFAULT_CAGE_MARKER_COUNT
     bead = (
         float(marker_radius_mm)
         if marker_radius_mm and marker_radius_mm > 0
-        else DEFAULT_CAGE_MARKER_RADIUS_MM
+        else marker_radius_for(radius)
     )
     frame = np.asarray(tool_frame, dtype=float).reshape(4, 4)
     props: List[Tuple[str, Any, Tuple[float, float, float], str]] = []
+    cage_centre = _cage_centre(radius)
+
+    # ---- Instrument, fully enclosed by the shell --------------------------
+    # The barrel runs from the flange back into the ball; the rear pole of the
+    # shell lands just in front of it, so the wrist never pokes through a
+    # panel.  Everything below is placed in cage-local axes and then carried
+    # into the tool frame in one transform.
+    neck_length = max(0.25 * radius, float(cage_centre[2]) - 0.30 * radius)
     neck = _place(
         o3d,
-        _cylinder_z(o3d, 16.0, 72.0, (0.0, 0.0, 36.0)),
+        _cylinder_z(o3d, 0.190 * radius, neck_length,
+                    (0.0, 0.0, 0.5 * neck_length)),
         frame,
         np.zeros(3),
     )
-    props.append(("scanner_mount", neck, COLOR_SCANNER_LENS, "defaultLit"))
+    props.append(("scanner_mount", neck, COLOR_SCANNER_MOUNT, "defaultLit"))
     body = _place(
         o3d,
-        _box(o3d, (108.0, 72.0, 52.0), (0.0, 0.0, 100.0)),
+        _cylinder_z(
+            o3d, _BODY_RADIUS_RATIO * radius, _BODY_LENGTH_RATIO * radius,
+            np.asarray(_BODY_CENTRE_LOCAL, dtype=float)
+            * (radius / DEFAULT_CAGE_RADIUS_MM),
+        ),
         frame,
         np.zeros(3),
     )
     props.append(("scanner_body", body, COLOR_SCANNER_BODY, "defaultLit"))
-    for eye, sign in (("proj", -1.0), ("cam", 1.0)):
-        lens = _cylinder_z(o3d, 13.0, 18.0, (0.0, 0.0, 0.0))
-        lens.rotate(
-            o3d.geometry.get_rotation_matrix_from_axis_angle(
-                np.array([math.pi / 2.0, 0.0, 0.0])
-            ),
-            np.zeros(3),
+    # Bellows rings on the barrel wall.  Without them the body is a smooth
+    # cylinder and, seen through the aperture, reads as a plain black disc.
+    for step, z_ratio in enumerate((-0.300, -0.150, 0.000)):
+        bellows = o3d.geometry.TriangleMesh.create_torus(
+            torus_radius=_BODY_RADIUS_RATIO * radius - 0.004 * radius,
+            tube_radius=0.020 * radius,
+            radial_resolution=32,
+            tubular_resolution=8,
         )
-        lens = _place(
-            o3d,
-            lens,
-            frame,
-            np.array([sign * 38.0, 0.0, 108.0]),
-        )
-        props.append((f"scanner_lens_{eye}", lens, COLOR_SCANNER_LENS, "defaultLit"))
-
-    # Tool-mounted carbon cage: ribs, node pads and mounting spokes as one
-    # solid mesh, with target balls seated in dense pods around it. All of it
-    # is transformed by ``frame`` so the assembly follows every joint.
-    cage_centre = np.asarray(_CAGE_CENTRE_LOCAL, dtype=float)
-    lattice = ball_cage_lattice(radius)
-    cage = _ball_cage(o3d, radius, cage_centre, lattice)
-    cage.transform(frame)
-    props.append(("scanner_cage_frame", cage, COLOR_CAGE_FRAME, "defaultLit"))
-    spokes = _cage_mount_spokes(o3d, radius, cage_centre, lattice)
-    spokes.transform(frame)
-    props.append(("scanner_cage_spokes", spokes, COLOR_CAGE_FRAME, "defaultLit"))
-    # Base flange below the cage, as on the reference tool: a short disc with
-    # a ring of bolt holes.  Purely visual -- the marker layout is unchanged.
-    flange_parts = _MeshAccumulator()
-    flange_z = float(cage_centre[2]) - radius - 12.0
-    flange_parts.add(_cylinder_z(o3d, 0.42 * radius, 12.0, (0.0, 0.0, flange_z)))
-    for hole in range(6):
-        angle = 2.0 * math.pi * hole / 6.0
-        hx = 0.30 * radius * math.cos(angle)
-        hy = 0.30 * radius * math.sin(angle)
-        flange_parts.add(
-            _cylinder_z(o3d, 0.045 * radius, 14.0, (hx, hy, flange_z))
-        )
-    flange = flange_parts.build(o3d)
-    flange.transform(frame)
-    props.append(("scanner_cage_flange", flange, COLOR_CAGE_FRAME, "defaultLit"))
-    seats = cluster_marker_nodes(radius)[:count]
-    for index, node in enumerate(seats):
-        bead_mesh = o3d.geometry.TriangleMesh.create_sphere(
-            radius=bead, resolution=12
-        )
-        bead_mesh = _place(o3d, bead_mesh, frame, node + cage_centre)
+        bellows.translate(cage_centre + np.array([0.0, 0.0, z_ratio * radius]))
         props.append((
-            f"scanner_cage_marker_{index}",
-            _tint(bead_mesh, COLOR_CAGE_MARKER),
-            COLOR_CAGE_MARKER,
-            "defaultUnlit",
+            f"scanner_rib_{step}",
+            _place(o3d, bellows, frame, np.zeros(3)),
+            COLOR_SCANNER_BODY,
+            "defaultLit",
         ))
+    # Optical head: a round lens plate that *closes* the aperture, with the
+    # projector and camera barrels pushing out through it.  Leaving the plate
+    # out exposed the inside of the far panels, which read as holes in the
+    # model rather than as a machined aperture.
+    head = _place(
+        o3d,
+        _cylinder_z(o3d, 0.255 * radius, 0.160 * radius, (0.0, 0.0, 0.0)),
+        frame,
+        cage_centre + np.array([0.0, 0.0, 0.790 * radius]),
+    )
+    props.append(("scanner_head", head, COLOR_SCANNER_BODY, "defaultLit"))
+    # One large measuring lens on the axis plus a narrow pattern projector
+    # beside it.  Two equal barrels read as a pair of eyes, which is what the
+    # reference instrument never looks like: its aperture carries a single
+    # dominant objective.
+    objective = _place(
+        o3d,
+        _cylinder_z(o3d, 0.135 * radius, 0.300 * radius, (0.0, 0.0, 0.0)),
+        frame,
+        cage_centre + np.array([0.0, 0.0, 0.880 * radius]),
+    )
+    props.append(("scanner_lens_main", objective, COLOR_SCANNER_MOUNT, "defaultLit"))
+    collar = o3d.geometry.TriangleMesh.create_torus(
+        torus_radius=0.150 * radius, tube_radius=0.018 * radius,
+        radial_resolution=40, tubular_resolution=10,
+    )
+    collar.translate(cage_centre + np.array([0.0, 0.0, 1.012 * radius]))
+    props.append((
+        "scanner_lens_collar", _place(o3d, collar, frame, np.zeros(3)),
+        COLOR_SCANNER_BODY, "defaultLit",
+    ))
+    window = _place(
+        o3d,
+        _cylinder_z(o3d, 0.112 * radius, 0.016 * radius, (0.0, 0.0, 0.0)),
+        frame,
+        cage_centre + np.array([0.0, 0.0, 1.030 * radius]),
+    )
+    props.append(("scanner_window_main", window, COLOR_SCANNER_LENS, "defaultLit"))
+    # Pattern projector: a shallow slot above the objective, the way a
+    # structured-light head is actually laid out.
+    projector = _place(
+        o3d,
+        _box(o3d, (0.150 * radius, 0.062 * radius, 0.030 * radius),
+             (0.0, 0.0, 0.0)),
+        frame,
+        cage_centre + np.array([0.0, 0.185 * radius, 1.006 * radius]),
+    )
+    props.append(("scanner_projector", projector, COLOR_SCANNER_BODY, "defaultLit"))
+    aperture = _place(
+        o3d,
+        _box(o3d, (0.118 * radius, 0.038 * radius, 0.012 * radius),
+             (0.0, 0.0, 0.0)),
+        frame,
+        cage_centre + np.array([0.0, 0.185 * radius, 1.020 * radius]),
+    )
+    props.append(("scanner_projector_glass", aperture, COLOR_SCANNER_CAM, "defaultLit"))
+
+    # ---- The open frame: tubes, node pods, feet, targets -------------------
+    tubes = _tint(_cage_tubes(o3d, radius), COLOR_CAGE_FRAME)
+    tubes = _place(o3d, tubes, frame, cage_centre)
+    props.append(("scanner_cage_frame", tubes, COLOR_CAGE_FRAME, "defaultLit"))
+    pods = _tint(_cage_pods(o3d, radius), COLOR_CAGE_POD)
+    pods = _place(o3d, pods, frame, cage_centre)
+    props.append(("scanner_cage_pods", pods, COLOR_CAGE_POD, "defaultLit"))
+    feet = _tint(_cage_feet(o3d, radius), COLOR_CAGE_FRAME)
+    feet = _place(o3d, feet, frame, cage_centre)
+    props.append(("scanner_cage_spokes", feet, COLOR_CAGE_FRAME, "defaultLit"))
+    glow = _tint(_cage_glow(o3d, radius), COLOR_CAGE_GLOW)
+    glow = _place(o3d, glow, frame, cage_centre)
+    props.append(("scanner_cage_glow", glow, COLOR_CAGE_GLOW, "defaultUnlit"))
+    bezels = _marker_sockets(o3d, radius, cage_centre, bead, count)
+    bezels.transform(frame)
+    props.append((
+        "scanner_cage_marker_sockets",
+        _tint(bezels, COLOR_CAGE_MARKER_SOCKET),
+        COLOR_CAGE_MARKER_SOCKET,
+        "defaultLit",
+    ))
+    seats = _marker_layout(radius)[:count]
+    discs = _cage_markers(
+        o3d, radius, seats, bead, DEFAULT_CAGE_MARKER_THICKNESS_MM
+    )
+    discs = _place(o3d, _tint(discs, COLOR_CAGE_MARKER), frame, cage_centre)
+    props.append(("scanner_cage_markers", discs, COLOR_CAGE_MARKER, "defaultLit"))
 
     # The measurement volume, in +Z sensor convention (the axis the kernel
     # measures along).  The exact sensor frame wins when supplied: the volume
