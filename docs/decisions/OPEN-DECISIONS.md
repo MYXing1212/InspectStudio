@@ -844,3 +844,35 @@ eye-to-hand 精确；异常样本可被识别并剔除。
 - 实跑 `INSPECT_STUDIO_CAPTURE=1` 深链取图成功，冻结帧落在主画布；`INSPECT_STUDIO_LAYOUT_TRACE=1` 在 1600×1000 与 1024×576 两种尺寸下 `scene/body/image` 均可用。
 - 遗留（未在本轮做）：P2 design system/无障碍基线、`studio_gui.py` 拆 mixin；1024×576 下停靠条仍按「保留 ≥240 px 画布」策略隐藏（可用「聚焦」或视图页单独开一路）。
 
+
+### 2026-12-06（补）：点选任意对象即 exit 2 —— 高亮材质字段与场景重建兜底
+
+**现象**：点对象树里的工件（实测任意节点都一样）→ 程序立即以 **exit 2** 退出，只有 Filament 启动横幅，没有 Python traceback。
+
+**定位**：`exit 2` 在本项目不是崩溃码，而是 `_command_run` 的 `return 0 if status != "degraded" else 2`。异常从 `pump()` → `run_studio` 的 `except Exception` 兜住 → 工作台报 `degraded` → 退出码 2。真实堆栈：
+
+```
+File "sim/studio_gui.py", line 5035, in _add_material
+    material.base_emissive = [...]
+AttributeError: 'open3d.pybind.visualization.rendering.MaterialRecord'
+                object has no attribute 'base_emissive'
+```
+
+**根因**：`open3d.visualization.rendering.MaterialRecord` **没有** `base_emissive`（从未有过，T10 起就在这里，只是第一次点选才触发）。选中任意图层 → `_scene_signature()` 含 `selected` → 重建场景 → 高亮材质分支 → 抛错。
+
+**字段事实（本机 open3d 0.20.0 / Filament / Vulkan 实测）**
+- `base_emissive`：不存在，赋值即 `AttributeError`（pybind 类无 `__dict__`）。
+- `emissive_color`：存在，需 **4 元素**（`ArrayLike float32 [4,1]`，3 元素会被拒）；但**对 `defaultLit` 渲染没有任何效果**——离屏逐像素对比 delta = 0.0。所以「加色高亮」在这条链路上不可用，不能靠它。
+- `base_color`：生效，且是**乘性**（与顶点色相乘）。实测浅色机械臂 `(1.0, 0.55, 0.18)` 蓝通道 60.2→37.2、绿 58.9→50.2、红基本不变 = 暖色偏移且不过曝。
+- 近黑碳壳（0.03）乘任何色仍是黑，故 `satin` 家族改为**提高光泽**：`base_metallic 0.85 / base_roughness 0.16`，镜面高光峰值 128→253，靠「亮斑」区分「选中」与「洞」。
+
+**修复**
+- `_add_material()` 高亮分支改为 `base_color` 暖色偏移 + `satin` 走光泽；全部字段在真实 `MaterialRecord` 上赋值（不再有猜的字段名）。
+- 新增 `_render_scene_failed()` 兜底：`render_scene()` 的 `_populate_scene()` 抛异常时**不再让异常逃出 pump**——保留上一帧完整画面、`_frame_current=False`（不给旧画面叠新 Gizmo）、写一条 `SCENE-REBUILD-*` 结构化错误（同一失败只报一次，键为 `(类型, 消息)`，成功重建后清键）、无历史帧时给占位帧。
+  理由：一个装饰性缺陷不该带走整个会话（含刚审过的规划）。
+
+**验收**
+- 新增 `tests/test_t36_selection_highlight.py`（17 例）：五种着色分支在真实 `MaterialRecord` 上带 `highlight=True` 均不抛；暖色通道顺序 `R>G>B` 且 R 不衰减；`satin` 走光泽；未选中保持中性；**遍历 `SCENE_TREE` 全部 20 个节点**点选 + 重建不抛；选中确实改材质且只染该图层；选中会改变场景签名；重建失败保留上一帧 + 只报一次 + 成功清键。
+- 实跑 `cli.main(run --studio)`：逐一选中 20 个节点并重绘，`status=rendered`、`rc=0`；壳/臂/工件三种选中态截图确认暖色偏移与碳壳亮斑，均无过曝。
+- 全量：**1445 passed / 8 skipped**。
+- 教训（写入规则）：**UI 材质/渲染属性不得凭记忆写字段名**；离屏渲染验证在新 Open3D 版本上先做判别再下结论。

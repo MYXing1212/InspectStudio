@@ -684,6 +684,9 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         #: Last reason the overlay could not run; logged once so a headless run
         #: says *why* the highlight never appeared instead of silently skipping.
         self._scan_last_detail = ""
+        #: Dedupe key of the last scene-rebuild failure, so a broken builder
+        #: reports once instead of once per rendered frame.
+        self._scene_error_key: Optional[Tuple[str, str]] = None
 
         stations = len(self.payload.get("station_link_frames") or [])
         # Seed the editable parameters from what the first plan actually ran with.
@@ -5026,15 +5029,28 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             material.base_roughness = 0.95
             material.base_clearcoat = 0.0
         if highlight:
-            # Selection feedback is an additive term, so it does not scale with
-            # the surface it lands on: the same 0.34 that tints the pale arm
-            # orange turns a 0.03 carbon housing into a flat white plate.  The
-            # dark housing family therefore gets a quarter of the dose -- still
-            # visibly "picked", no longer a blown-out silhouette.
-            gain = 0.25 if satin else 1.0
-            material.base_emissive = [
-                0.34 * gain, 0.20 * gain, 0.06 * gain, 1.0,
-            ]
+            # Selection feedback. ``MaterialRecord`` has no ``base_emissive``:
+            # assigning it raised AttributeError, and the failure surfaced one
+            # frame later inside the paint, so *any* tree selection ended the
+            # session with exit code 2 (the workspace reported itself
+            # "degraded"). The record does expose ``emissive_color``, but on the
+            # Filament defaultLit material this build ships, that value changes
+            # nothing -- measured offscreen, the frame is pixel-identical. What
+            # does work is the multiplicative ``base_color``: a warm tint that
+            # shifts the hue without washing the surface out.
+            #
+            # A near-black carbon housing cannot be tinted (0.03 times anything
+            # is still black), so the dark family also gets a glossier response;
+            # its specular glint is what separates "selected" from "hole in the
+            # canvas" there.
+            if satin:
+                material.base_color = [1.0, 0.82, 0.58, 1.0]
+                material.base_metallic = 0.85
+                material.base_roughness = 0.16
+            else:
+                material.base_color = [1.0, 0.62, 0.28, 1.0]
+                material.base_metallic = 0.55
+                material.base_roughness = 0.20
         self.scene.add_geometry(name, geometry, material)
         # Cache the world-space box for the click picker. Geometry is already
         # baked into world coordinates by the builders, so no extra transform
@@ -5957,8 +5973,52 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         self._frame_current = False
         return self._placeholder_frame()
 
+    def _render_scene_failed(self, exc: BaseException) -> np.ndarray:
+        """Keeps the session alive when the scene graph cannot be rebuilt.
+
+        A scene builder must not be able to end the session. Before this guard
+        one bad material attribute propagated out of ``pump()``, the workspace
+        declared itself "degraded", and the launcher exited with code 2: a
+        cosmetic defect took the operator's whole session with it, including
+        the plan they had just reviewed.
+
+        The last coherent frame stays on the canvas, a structured error with a
+        stable code is recorded once per distinct failure, and the next
+        structural change retries the rebuild. The stale flag matters: the
+        picture on screen no longer belongs to the current state, so the gizmo
+        is not composited on top of it.
+        """
+        key = (type(exc).__name__, str(exc))
+        if key != getattr(self, "_scene_error_key", None):
+            self._scene_error_key = key
+            report = getattr(self, "_report_error", None)
+            if report is not None:
+                report(
+                    studio_errors.error_from_exception(
+                        exc,
+                        code="SCENE-REBUILD",
+                        traceback_text=traceback.format_exc(),
+                    ),
+                    source="render",
+                )
+            refresh = getattr(self, "_refresh_labels", None)
+            if refresh is not None:
+                refresh()
+        self._frame_current = False
+        previous = getattr(self, "_last_good_scene", None)
+        if previous is not None:
+            return previous
+        self._frame_placeholder = True
+        return self._placeholder_frame()
+
     def render_scene(self) -> np.ndarray:
-        self._populate_scene()
+        try:
+            self._populate_scene()
+        except Exception as exc:  # pragma: no cover - depends on scene state
+            return self._render_scene_failed(exc)
+        # A successful rebuild clears the dedupe key: the same failure later,
+        # after the operator changed something else, is news again.
+        self._scene_error_key = None
         # Rebuilds happen only on a structural change; a joint move lands here
         # as a handful of matrix updates on geometry that is already uploaded.
         self._update_pose_transforms()
