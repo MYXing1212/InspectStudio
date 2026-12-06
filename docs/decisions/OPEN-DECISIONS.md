@@ -876,3 +876,33 @@ AttributeError: 'open3d.pybind.visualization.rendering.MaterialRecord'
 - 实跑 `cli.main(run --studio)`：逐一选中 20 个节点并重绘，`status=rendered`、`rc=0`；壳/臂/工件三种选中态截图确认暖色偏移与碳壳亮斑，均无过曝。
 - 全量：**1445 passed / 8 skipped**。
 - 教训（写入规则）：**UI 材质/渲染属性不得凭记忆写字段名**；离屏渲染验证在新 Open3D 版本上先做判别再下结论。
+
+### 2026-12-06（补）：拖动视角卡顿 —— 每帧 63 ms 的三处浪费与交互档位
+
+**现象**：「场景渲染特别卡，尤其是鼠标拖拽改视角时」。
+
+**实测（本机 RTX 4070 Ti SUPER / Vulkan / 1440×900，全工作台场景）**
+
+| 阶段 | 改前 | 改后 | 说明 |
+|---|---|---|---|
+| `render_to_image()` | 17.0 ms | 17.0 ms | Filament 同步回读，占空与管线延迟主导；降到 720×450 只省 4 ms（12.8 ms），所以「降渲染分辨率」本身不是杠杆 |
+| 操纵器叠加（2 次 `draw_handles`） | 18.8 ms | 3.0–4.4 ms | 每次都在整幅 1440×900 上新建 RGBA 覆盖层 + `alpha_composite`，而手柄只占几百像素 |
+| `_texture_data()` | 14.8 ms | 5.9 ms | 每帧分配 20 MB float32（`np.ones` + `astype` 临时量）；改为 u8 暂存 + 整块 `copyto` 转换 + 就地 `*= 1/255`，缓冲按尺寸复用 |
+| DPG `set_value`（纹理上传） | 12.7 ms | 12.7 / 3.5 ms | DPG 2.3 的 `add_dynamic_texture` **只接受 `mvFormat_Float_rgba`**（`format=` 参数不存在；`add_raw_texture` 虽可建 `Float_rgb`，但 `set_value` 对它无效=空操作，实测 0.00 ms 不上传）。20.7 MB 每帧，恒定 ~1.6 GB/s |
+| **合计** | **~63 ms（16 fps 上限）** | **39 ms 全质量 / 28 ms 交互档** | |
+
+**决策：交互档位（不是全局降分辨率）**
+- 离屏渲染器**始终** 1440×900（运行时销毁 `OffscreenRenderer` 会 abort Filament，`_SCENE_W/_SCENE_H` 不可变）。
+- 另建一张 720×450 动态纹理 `studio_scene_tex_fast`；拖动/缩放期间把全质量帧**盒式滤波**到半尺寸上传，`scene_image` 用 `configure_item(texture_tag=...)` 在两张纹理间切换（图片控件把任一张拉伸到自己的矩形）。
+- 关键性质：**像素坐标体系不变**。Gizmo 相机、拾取、`_canvas_pixel`、无头快照仍全部工作在 1440×900 全帧空间，降采样只发生在最后的显示上传之前，因此点击/拖拽命中不会因档位而偏移。
+- 松手约 0.22 s 后强制补一张全质量帧（`_last_scene_paint=0` 立即执行），避免「一直是糊的」。按住按钮期间（`_drag_pos`/`_gizmo_drag` 非空）即使鼠标静止也算持续交互，否则慢速拖动会在两次事件之间反复过期 → 画面忽清忽糊。
+- 取图结果与「聚焦预览」的冻结图**永远全质量**（`_show_capture_result` / `_focus_preview` 显式把档位复位）。
+- 半尺寸用 PIL `Image.reduce(2)`（0.74 ms，真盒式），非整数倍才退回 `resize(BILINEAR)`（4–6 ms）。步进取样会让网格/轨迹细线断成虚线，读起来像渲染 bug，故不用。
+
+**可观测性**
+- 诊断页读回统计追加「每帧 X ms」（`_paint_ms`，指数平滑），超过 33 ms 就是操作手感变差的直接证据；快照 `render` 块追加 `paint_ms` / `canvas_scale` / `canvas_texture`。
+
+**验收**
+- 新增 `tests/test_t37_render_performance.py`（13 例）：`alpha_composite` 收到的覆盖层面积 < 15% 全帧、手柄外像素逐字节等于输入、帧原点在画外/相机后不退化；`_texture_data` 数值等于 `uint8/255` 且不同尺寸不共用缓冲；交互档写入半尺寸纹理并切换控件纹理标签、松手切回、构建不支持 `texture_tag` 时退回全质量且不丢帧；pump 档位状态机（进入 / 过期补帧一次 / 按住不放保持）。
+- 全量：**1457 passed / 8 skipped**。
+- 实跑：默认全质量快照与强制交互档快照逐字节一致（快照取自渲染帧，不取显示纹理），交互档运行探针确认 `canvas_scale=0.5 → texture=studio_scene_tex_fast`；独立视口验证纹理切换后同一矩形内红/绿占比不变（拉伸正确、无黑块）。

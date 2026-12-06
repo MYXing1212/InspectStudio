@@ -34,7 +34,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -552,6 +552,15 @@ def draw_handles(
     ``labels`` writes X / Y / Z just past each shaft tip.  Colour alone is
     ambiguous once two axes project close together (a wrist-down view), and a
     letter costs one glyph.
+
+    Only the projected bounding box of the manipulator is composited, not the
+    whole canvas.  A full 1440x900 RGBA overlay plus its alpha composite
+    measured ~10 ms per call -- two calls per orbit frame was the largest
+    single paint cost after the GPU read-back itself. The gizmo covers a few
+    hundred pixels, so drawing and blending a padded crop of that box produces
+    the identical pixels for ~1 ms. Pixels outside the box are a plain copy of
+    the input, which is also what the whole-frame version produced (its overlay
+    was fully transparent there).
     """
     if not handles:
         return rgb
@@ -561,8 +570,6 @@ def draw_handles(
         return rgb
 
     height, width = rgb.shape[:2]
-    overlay = Image.new("RGBA", (width, height), (0, 0, 0, 0))
-    draw = ImageDraw.Draw(overlay)
     origin = np.asarray(origin, dtype=float).reshape(3)
     origin_depth = camera.depth_of(origin)
     font = None
@@ -575,10 +582,50 @@ def draw_handles(
             except Exception:  # pragma: no cover - PIL without a font at all
                 font = None
 
+    # One projection pass, kept so the drawing pass below does not repeat it.
+    projected: List[Tuple[Handle, np.ndarray, np.ndarray, Optional[Tuple[np.ndarray, np.ndarray]]]] = []
+    low = np.array([np.inf, np.inf])
+    high = np.array([-np.inf, -np.inf])
     for handle in handles:
+        pixels, visible = camera.project(handle.line)
+        head = camera.project(handle.head) if handle.head is not None else None
+        projected.append((handle, pixels, visible, head))
+        if bool(np.any(visible)):
+            low = np.minimum(low, pixels[visible].min(axis=0))
+            high = np.maximum(high, pixels[visible].max(axis=0))
+        if head is not None and bool(np.any(head[1])):
+            low = np.minimum(low, head[0][head[1]].min(axis=0))
+            high = np.maximum(high, head[0][head[1]].max(axis=0))
+    origin_pixels, origin_visible = camera.project(origin.reshape(1, 3))
+    origin_on_screen = bool(origin_visible[0])
+    if origin_on_screen:
+        low = np.minimum(low, origin_pixels[0])
+        high = np.maximum(high, origin_pixels[0])
+
+    if not (np.all(np.isfinite(low)) and np.all(np.isfinite(high))):
+        return rgb  # nothing projects in front of the camera
+
+    # Margin: widest shaft rim, the origin dot, and -- when labels are on -- a
+    # glyph drawn a few pixels past each tip.
+    margin = max([handle.width for handle in handles] + [origin_radius]) + 6.0
+    if labels:
+        margin = max(margin, 40.0)
+    x0 = max(0, int(math.floor(low[0] - margin)))
+    y0 = max(0, int(math.floor(low[1] - margin)))
+    x1 = min(width, int(math.ceil(high[0] + margin)) + 1)
+    y1 = min(height, int(math.ceil(high[1] + margin)) + 1)
+    if x1 <= x0 or y1 <= y0:
+        return rgb
+
+    overlay = Image.new("RGBA", (x1 - x0, y1 - y0), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(overlay)
+
+    def _shift(point: Any) -> Tuple[float, float]:
+        return float(point[0]) - x0, float(point[1]) - y0
+
+    for handle, pixels, visible, head in projected:
         colour = AXIS_COLORS[handle.axis % len(AXIS_COLORS)]
         is_active = active_axis is not None and handle.axis == active_axis
-        pixels, visible = camera.project(handle.line)
         width_px = handle.width + (2.0 if is_active else 0.0)
         # The half of a ring that is behind its own plane reads as "inside" the
         # frame; fading it is what makes three overlapping circles legible.
@@ -592,36 +639,39 @@ def draw_handles(
             if not (visible[first] and visible[second]):
                 continue
             faded = bool(hidden is not None and hidden[first] and hidden[second])
-            start = tuple(pixels[first])
-            end = tuple(pixels[second])
+            start = _shift(pixels[first])
+            end = _shift(pixels[second])
             # Two passes: a soft dark rim, then the core. PIL has no
             # anti-aliased line, and a bare 3 px shaft reads as a jagged
             # sticker over pale geometry; the translucent rim plus a dark
             # edge fixes both without the cost of supersampling the overlay.
             draw.line([start, end], fill=(10, 12, 16, 110), width=int(round(width_px)) + 2)
             draw.line([start, end], fill=_rgb(colour, 70 if faded else 255), width=int(round(width_px)))
-        if handle.head is not None:
-            head_pixels, head_visible = camera.project(handle.head)
+        if head is not None:
+            head_pixels, head_visible = head
             if bool(np.all(head_visible)):
-                draw.polygon([tuple(point) for point in head_pixels], fill=_rgb(colour, 255))
+                draw.polygon([_shift(point) for point in head_pixels], fill=_rgb(colour, 255))
         if font is not None and (handle.head is not None or handle.mode == "axes"):
             tip_pixels, tip_visible = camera.project(handle.line[-1:])
             if bool(tip_visible[0]):
                 label = AXIS_LABELS[handle.axis % len(AXIS_LABELS)]
-                x, y = float(tip_pixels[0][0]) + 4.0, float(tip_pixels[0][1]) - 7.0
+                x, y = _shift(tip_pixels[0])
+                x, y = x + 4.0, y - 7.0
                 # Dark offset copy first: a bare glyph vanishes over the pale
                 # workpiece once the arm swings across it.
                 draw.text((x + 1.0, y + 1.0), label, font=font, fill=(12, 14, 18, 220))
                 draw.text((x, y), label, font=font, fill=_rgb(colour, 255))
 
     # Origin marker last so it sits above every shaft.
-    origin_pixels, origin_visible = camera.project(origin.reshape(1, 3))
-    if bool(origin_visible[0]):
-        x, y = origin_pixels[0]
+    if origin_on_screen:
+        x, y = _shift(origin_pixels[0])
         draw.ellipse(
             [x - origin_radius, y - origin_radius, x + origin_radius, y + origin_radius],
             fill=(245, 245, 245, 255),
         )
 
-    composited = Image.alpha_composite(Image.fromarray(rgb).convert("RGBA"), overlay)
-    return np.asarray(composited.convert("RGB"), dtype=np.uint8)
+    crop = np.ascontiguousarray(rgb[y0:y1, x0:x1, :3])
+    composited = Image.alpha_composite(Image.fromarray(crop).convert("RGBA"), overlay)
+    out = np.array(rgb, dtype=np.uint8, copy=True)
+    out[y0:y1, x0:x1] = np.asarray(composited.convert("RGB"), dtype=np.uint8)
+    return out
