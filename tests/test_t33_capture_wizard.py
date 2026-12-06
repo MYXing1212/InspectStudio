@@ -342,7 +342,7 @@ def test_failed_capture_fills_the_failure_card_and_a_chip():
     assert error.action == "retry"
     assert ws.dpg.shown["cap_error_card"] is True
     assert ws.dpg.shown["cap_result_card"] is False
-    assert ws.dpg.values["cap_error_title"].startswith("✖")
+    assert ws.dpg.values["cap_error_title"].startswith("×")  # × = error, in the UI font
     assert "原因：" in ws.dpg.values["cap_error_detail"]
     assert "Filament read-back failed" in ws.dpg.values["cap_error_detail"]
     assert "建议：" in ws.dpg.values["cap_error_recovery"]

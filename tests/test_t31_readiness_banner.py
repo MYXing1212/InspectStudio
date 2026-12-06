@@ -124,7 +124,10 @@ def test_evidence_line_is_explicit_when_no_host_block_arrived():
 
 @pytest.mark.parametrize(
     "severity, glyph",
-    [("ok", "✔"), ("info", "…"), ("warn", "▲"), ("error", "✖")],
+    # Every glyph here must exist in the UI font (Microsoft YaHei covers the
+    # Geometric Shapes / Arrows blocks but *not* Dingbats): a Dingbat such as
+    # U+2714 renders as a '?' box, which is a silent loss of the second cue.
+    [("ok", "√"), ("info", "…"), ("warn", "▲"), ("error", "×")],
 )
 def test_each_severity_has_a_distinct_glyph(severity, glyph):
     assert studio_view._STATUS_GLYPHS[severity] == glyph

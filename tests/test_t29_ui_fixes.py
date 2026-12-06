@@ -88,16 +88,21 @@ def test_scanner_feed_keeps_its_own_measurement_volume():
 # ---------------------------------------------------------------------------
 
 
-def test_marker_id_switch_sits_in_the_preview_toolbar():
-    """Regression guard for the requested control placement."""
+def test_marker_id_switch_sits_in_the_canvas_toolbar():
+    """Regression guard for the requested control placement.
+
+    The switch is one of the canvas' own toolbar verbs (next to 播放 and 日志),
+    not a row buried in the view tab.
+    """
     source = Path(studio_gui.__file__).read_text(encoding="utf-8")
-    start = source.index('label="等轴视角"')
-    end = source.index('label="帮助"', start)
+    start = source.index('tag="studio_toolbar"')
+    end = source.index("def _build_tool_rail", start)
     toolbar = source[start:end]
     assert "chk_marker_ids_toolbar" in toolbar
 
-    tab_start = source.index('dpg.add_text("Tracker 叠加")')
-    tab_end = source.index('dpg.add_text("传感器预览窗口")', tab_start)
+    # ... and it must not reappear inside the view tab.
+    tab_start = source.index('tag="tab_view"')
+    tab_end = source.index("def _build_capture_tab", tab_start)
     assert "chk_marker_ids_toolbar" not in source[tab_start:tab_end]
 
 

@@ -32,7 +32,7 @@ Sizes are in DearPyGui client units, i.e. the same space as
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Dict, List, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 __all__ = [
     "PREVIEW_WINDOW",
@@ -61,6 +61,14 @@ __all__ = [
     "DOCK_MAX_PREVIEW_W",
     "DOCK_CHROME_H",
     "PREVIEW_ASPECT",
+    "tabbed_dock_geometry",
+    "TOOL_RAIL_W",
+    "TOP_CHROME_H",
+    "STATUS_BAR_H",
+    "chrome_budget",
+    "WINDOW_PAD_X",
+    "WINDOW_PAD_Y",
+    "ITEM_SPACING_Y",
     "docked_preview_width",
     "docked_preview_geometry",
 ]
@@ -76,31 +84,58 @@ PREVIEW_ORDER: Tuple[str, ...] = (
     "scanner_pointcloud",
 )
 
-WINDOW_PAD = 12          # dpg.mvStyleVar_WindowPadding
-GAP = 10                 # dpg.mvStyleVar_ItemSpacing
+WINDOW_PAD = 12          # legacy horizontal pad estimate (see WINDOW_PAD_X)
+GAP = 10                 # dpg.mvStyleVar_ItemSpacing.x
+#: Live theme paddings, in DPG client units.  They are part of the vertical
+#: budget: a child window insets its content by ``2 * WINDOW_PAD_Y`` and two
+#: stacked items are separated by ``ITEM_SPACING_Y``.  Ignoring them is what
+#: pushed the status bar off the bottom edge on a large client.
+WINDOW_PAD_X = 10
+WINDOW_PAD_Y = 8
+ITEM_SPACING_Y = 7
+#: Gaps between the three vertical bands (chrome | body | dock | status bar).
+STACK_GAPS = 3
 MENU_ALLOWANCE = 40      # viewport menu bar + slack above the workspace
 #: Fallback height of the viewport menu bar when the live height is unknown.
 #: DearPyGui draws every window inside one OS window, so a workspace placed at
 #: y=0 has its first row *covered* by the menu bar -- the caller must offset the
 #: workspace down by this band (see :func:`arrange_workspace`'s ``reserve_top``).
 MENU_BAR_HEIGHT = 34
+#: Fixed rows inside the workspace window, above the scrolling body: the icon
+#: toolbar plus the two-line plan banner.  They are chrome, not content, so the
+#: body height is reduced by them before any column is sized.
+TOP_CHROME_H = 108
+#: The single status bar at the very bottom (was a two-line block).  Tall
+#: enough for one 26 px line plus the theme's vertical window padding; at 34 px
+#: the row did not fit and DearPyGui clipped it to zero height.
+STATUS_BAR_H = 44
+#: Legacy alias kept because callers outside this module still subtract it.
 STATUS_HEIGHT = 96       # two status lines at the 26 px UI font
 #: Renderer aspect (1440x900). The canvas keeps it by cropping, never by
 #: stretching -- a square workpiece must look square in a metrology tool.
 SCENE_ASPECT = 1440.0 / 900.0
 SCENE_CHROME_H = 152     # hint text + two button rows inside the 3D panel
 
-MIN_SCENE_W = 520
+#: Left tool rail.  A fixed narrow strip of glyph buttons that never grows with
+#: the window: it is the primary interaction surface (select / gizmo / views),
+#: and a rail that scales with the client would read as a second side panel.
+TOOL_RAIL_W = 48
+
+MIN_SCENE_W = 500
 MIN_TREE_W = 300
 MIN_PANEL_W = 400
 MIN_BODY_H = 460
-MIN_WINDOW_W = MIN_SCENE_W + MIN_TREE_W + MIN_PANEL_W + 2 * WINDOW_PAD + 2 * GAP
+MIN_WINDOW_W = (
+    TOOL_RAIL_W + MIN_SCENE_W + MIN_TREE_W + MIN_PANEL_W + 2 * WINDOW_PAD + 3 * GAP
+)
 
 #: Width at which the scene tree stops fitting next to the canvas + controls.
 #: Below this the tree collapses and the operator gets canvas + controls.
-COMPACT_MIN_W = MIN_SCENE_W + MIN_PANEL_W + 2 * WINDOW_PAD + 2 * GAP
-#: Below this even the control panel does not fit; only the 3D canvas stays.
-NARROW_MIN_W = MIN_SCENE_W + 2 * WINDOW_PAD
+COMPACT_MIN_W = (
+    TOOL_RAIL_W + MIN_SCENE_W + MIN_PANEL_W + 2 * WINDOW_PAD + 2 * GAP
+)
+#: Below this even the control panel does not fit; rail + 3D canvas stay.
+NARROW_MIN_W = TOOL_RAIL_W + MIN_SCENE_W + 2 * WINDOW_PAD + GAP
 #: A side panel forced open by the narrow-screen toggle never shrinks past
 #: this, otherwise its rows become unreadable.
 MIN_SIDE_W = 260
@@ -157,6 +192,8 @@ class StudioGeometry:
     panel_w: int
     image_w: int
     image_h: int
+    #: Fixed width of the left tool rail (0 when the layout has no rail).
+    rail_w: int = TOOL_RAIL_W
     preview_size: Tuple[int, int] = PREVIEW_WINDOW
     #: Texture sub-rectangle ``(u0, v0, u1, v1)`` for the 3D image.
     uv: Tuple[float, float, float, float] = (0.0, 0.0, 1.0, 1.0)
@@ -172,11 +209,16 @@ class StudioGeometry:
     def scene_rect(self) -> Tuple[float, float, float, float]:
         """Interactive 3D area ``(left, top, width, height)``.
 
-        The button rows live at the bottom of the panel and are excluded so a
-        drag that starts on a button never orbits the camera.
+        The rail (and, when shown, the tree) sits to the left of the canvas, so
+        the horizontal origin walks past both columns.  The button rows live at
+        the bottom of the panel and are excluded so a drag that starts on a
+        button never orbits the camera.
         """
+        left = WINDOW_PAD + self.rail_w + GAP
+        if self.tree_visible and self.tree_w > 0:
+            left += self.tree_w + GAP
         return (
-            float(WINDOW_PAD),
+            float(left),
             float(WINDOW_PAD),
             float(self.scene_w),
             float(max(120, self.body_h - 96)),
@@ -200,12 +242,40 @@ def layout_mode_for(window_w: int) -> str:
     return "narrow"
 
 
+def chrome_budget(
+    top_h: int = TOP_CHROME_H,
+    status_h: int = STATUS_BAR_H,
+    include_menu: bool = True,
+    gaps: int = STACK_GAPS,
+) -> int:
+    """Vertical space the body may *not* use, in DPG client units.
+
+    Sums the rows that are always painted around the body: the viewport menu
+    band (only when ``window_h`` is a viewport height rather than the workspace
+    window height), the top chrome (toolbar + plan banner), the status bar, the
+    theme's window padding and the inter-band gaps.
+
+    The caller that owns the live widget tree should pass a *measured* ``top_h``
+    (see ``_StudioWorkspace._measure_top_chrome``) because the banner grows and
+    shrinks with the font size and with how many lines the message wraps to.  A
+    fixed guess is what silently pushed the status bar past the bottom edge.
+    """
+    return (
+        (MENU_ALLOWANCE if include_menu else 0)
+        + max(1, int(top_h))
+        + max(1, int(status_h))
+        + 2 * WINDOW_PAD_Y
+        + max(0, int(gaps)) * ITEM_SPACING_Y
+    )
+
+
 def compute_geometry(
     window_w: int,
     window_h: int,
     preview_size: Tuple[int, int] = PREVIEW_WINDOW,
     preview_dock_h: int = 0,
     side: str = "auto",
+    chrome_h: Optional[int] = None,
 ) -> StudioGeometry:
     """Column split and 3D canvas size for one client area.
 
@@ -220,12 +290,29 @@ def compute_geometry(
     ``side`` forces one side column on narrow layouts (``"tree"``,
     ``"panel"``, ``"scene"``).  ``"auto"`` keeps the default set for the width.
     It is ignored on wide layouts, which always show both columns.
+
+    ``chrome_h`` is the total non-body vertical budget (see
+    :func:`chrome_budget`).  ``None`` keeps the historical fixed estimate so
+    pure-math callers stay stable; the live workspace passes the measured
+    value, which is the only way the status bar can be guaranteed to fit.
     """
     preview_dock_h = max(0, int(preview_dock_h))
     window_w = max(1, int(window_w))
     window_h = max(1, int(window_h))
+    if chrome_h is None:
+        # Historical estimate: menu band + top chrome + status bar, without the
+        # theme paddings.  Kept as the default so tests and geometry-only
+        # callers do not shift with a theme tweak.
+        chrome = MENU_ALLOWANCE + TOP_CHROME_H + STATUS_BAR_H
+    else:
+        chrome = max(1, int(chrome_h))
     inner_w = max(1, window_w - 2 * WINDOW_PAD)
-    body_h = max(1, window_h - MENU_ALLOWANCE - STATUS_HEIGHT - preview_dock_h)
+    body_h = max(1, window_h - chrome - preview_dock_h)
+
+    # The rail is the leftmost column and is always present; one gap separates
+    # it from whatever comes next.
+    rail_w = min(TOOL_RAIL_W, inner_w)
+    usable_w = max(1, inner_w - rail_w - GAP)
 
     mode = layout_mode_for(inner_w)
     requested = str(side or "auto")
@@ -244,11 +331,11 @@ def compute_geometry(
     tree_w = 0
     panel_w = 0
     if show_tree and show_panel:
-        tree_w = max(1, min(_clamp(inner_w * TREE_RATIO, MIN_TREE_W, MAX_TREE_W),
-                            max(1, inner_w - MIN_SCENE_W - MIN_PANEL_W - 2 * GAP)))
-        panel_w = max(1, min(_clamp(inner_w * PANEL_RATIO, MIN_PANEL_W, MAX_PANEL_W),
-                             max(1, inner_w - tree_w - MIN_SCENE_W - 2 * GAP)))
-        scene_w = inner_w - tree_w - panel_w - 2 * GAP
+        tree_w = max(1, min(_clamp(usable_w * TREE_RATIO, MIN_TREE_W, MAX_TREE_W),
+                            max(1, usable_w - MIN_SCENE_W - MIN_PANEL_W - 2 * GAP)))
+        panel_w = max(1, min(_clamp(usable_w * PANEL_RATIO, MIN_PANEL_W, MAX_PANEL_W),
+                             max(1, usable_w - tree_w - MIN_SCENE_W - 2 * GAP)))
+        scene_w = usable_w - tree_w - panel_w - 2 * GAP
         if scene_w < MIN_SCENE_W:
             # Last resort on a wide-but-not-wide-enough client: take the
             # deficit from the tree first, then from the panel, never by
@@ -259,17 +346,17 @@ def compute_geometry(
             deficit -= trim
             if deficit > 0:
                 panel_w -= min(deficit, max(0, panel_w - MIN_SIDE_W))
-            scene_w = inner_w - tree_w - panel_w - 2 * GAP
+            scene_w = usable_w - tree_w - panel_w - 2 * GAP
     elif show_tree:
-        tree_w = _clamp(inner_w * TREE_RATIO, MIN_SIDE_W, MAX_TREE_W)
-        tree_w = max(1, min(tree_w, inner_w - 2 * GAP))
-        scene_w = inner_w - tree_w - GAP
+        tree_w = _clamp(usable_w * TREE_RATIO, MIN_SIDE_W, MAX_TREE_W)
+        tree_w = max(1, min(tree_w, usable_w - GAP))
+        scene_w = usable_w - tree_w - GAP
     elif show_panel:
-        panel_w = _clamp(inner_w * PANEL_RATIO, MIN_PANEL_W, MAX_PANEL_W)
-        panel_w = max(1, min(panel_w, inner_w - 2 * GAP))
-        scene_w = inner_w - panel_w - GAP
+        panel_w = _clamp(usable_w * PANEL_RATIO, MIN_PANEL_W, MAX_PANEL_W)
+        panel_w = max(1, min(panel_w, usable_w - GAP))
+        scene_w = usable_w - panel_w - GAP
     else:
-        scene_w = inner_w
+        scene_w = usable_w
     scene_w = max(1, scene_w)
 
     # The 3D canvas fills its panel; the render keeps its own aspect and the
@@ -289,6 +376,7 @@ def compute_geometry(
         panel_w=panel_w,
         image_w=image_w,
         image_h=image_h,
+        rail_w=rail_w,
         preview_size=preview_size,
         uv=fit_uv(image_w, image_h),
         layout_mode=mode,
@@ -406,6 +494,30 @@ def docked_preview_width(
     usable = int(available_w) - gap * (count + 1)
     even = max(DOCK_MIN_PREVIEW_W, usable // count)
     return min(DOCK_MAX_PREVIEW_W, even)
+
+
+def tabbed_dock_geometry(
+    available_w: int,
+    max_h: int = 320,
+    chrome_h: int = 104,
+) -> Tuple[int, int, int]:
+    """``(image_w, image_h, dock_h)`` for the one-feed-at-a-time dock.
+
+    The dock used to show four thumbnails side by side, each ~300 px wide: too
+    small to judge a pose by, and it reserved the full height of the strip even
+    when only one feed was open.  The tabbed dock shows one feed at the widest
+    size that still fits the native 640x400 aspect inside ``max_h``, so the
+    picture is readable and the strip stays a reference rather than a second
+    viewport.
+    """
+    available_w = max(120, int(available_w))
+    budget_h = max(60, int(max_h) - int(chrome_h))
+    image_w = max(160, available_w - 2 * WINDOW_PAD)
+    image_h = int(round(image_w / PREVIEW_ASPECT))
+    if image_h > budget_h:
+        image_h = budget_h
+        image_w = int(round(image_h * PREVIEW_ASPECT))
+    return image_w, max(60, image_h), image_h + int(chrome_h)
 
 
 def docked_preview_geometry(

@@ -152,7 +152,8 @@ def test_docked_strip_never_overlaps_the_3d_scene():
 # ---------------------------------------------------------------------------
 # Workspace wiring
 # ---------------------------------------------------------------------------
-def test_arrange_sizes_docked_children_and_never_positions_floating_windows():
+def test_arrange_materialises_one_tab_per_open_feed():
+    """Tabs replaced the four-thumbnail row: one picture, full dock width."""
     ws = _workspace()
     for name in studio_state.VIEW_NAMES:
         ws.view_windows[name] = True
@@ -164,38 +165,40 @@ def test_arrange_sizes_docked_children_and_never_positions_floating_windows():
     assert ws._arrangement.mode == "dock"
     assert ws.dpg.config["preview_dock"]["height"] == ws._preview_dock_h
     for name in studio_state.VIEW_NAMES:
-        assert ws.dpg.config[f"win_{name}"]["width"] == ws._preview_cell_w
+        assert ws.dpg.shown[f"tab_view_{name}"] is True
+        assert ws.dpg.config[f"img_{name}"]["width"] == ws._preview_cell_w
         assert ws.dpg.config[f"img_{name}"]["height"] == ws._preview_image_h
-        assert ws._preview_at(
-            ws._preview_origins[name][0] + 4, ws._preview_origins[name][1] + 4
-        ) == name
+    # Exactly one feed is on screen, and the hit test follows it.
+    active = ws._preview_tab
+    assert active in studio_state.VIEW_NAMES
+    origin = ws._preview_origins[active]
+    assert ws._preview_at(origin[0] + 4, origin[1] + 4) == active
 
 
-def test_closing_a_preview_does_not_reflow_the_canvas():
+def test_closing_the_active_feed_keeps_the_dock_height():
     ws = _workspace()
     for name in studio_state.VIEW_NAMES:
         ws.view_windows[name] = True
     ws._arrange_previews()
-    four_h = ws._preview_dock_h
-    four_w = ws._preview_cell_w
+    dock_h = ws._preview_dock_h
+    image_h = ws._preview_image_h
+    ws._preview_tab = "scanner_pointcloud"
     ws.view_windows["scanner_pointcloud"] = False
     ws._arrange_previews()
-    # A fixed cell width keeps the dock height (and hence the 3D canvas)
-    # stable; only the occupied cells change.
-    assert ws._preview_dock_h == four_h
-    assert ws._preview_cell_w == four_w
-    assert ws.dpg.config["preview_dock"]["height"] == four_h
-    assert ws._preview_at(
-        ws._preview_origins["scanner_pointcloud"][0] + 4,
-        ws._preview_origins["scanner_pointcloud"][1] + 4,
-    ) is None
+    # One picture is shown either way, so the dock (and the 3D canvas) keeps its
+    # height; only which tab is materialised changes.
+    assert ws._preview_dock_h == dock_h
+    assert ws._preview_image_h == image_h
+    assert ws.dpg.shown["tab_view_scanner_pointcloud"] is False
+    assert ws._preview_tab != "scanner_pointcloud"
 
 
 def test_window_state_uses_show_flag_when_child_has_no_visible_state():
     ws = _workspace()
+    ws._preview_tab = "tracker_left"
     ws.view_windows["tracker_left"] = True
     ws.state.views["tracker_left"] = True
-    ws.dpg.shown["win_tracker_left"] = False
+    ws.dpg.shown["tab_view_tracker_left"] = False
     # is_item_visible raises KeyError in the double; reconciliation must not
     # crash and must still honour the explicit show flag.
     ws._pump_window_state()
@@ -204,6 +207,6 @@ def test_window_state_uses_show_flag_when_child_has_no_visible_state():
     assert ws._layout_dirty is True
 
     ws.view_windows["scanner_camera"] = True
-    ws.dpg.shown["win_scanner_camera"] = True
+    ws.dpg.shown["tab_view_scanner_camera"] = True
     ws._pump_window_state()
     assert ws.view_windows["scanner_camera"] is True

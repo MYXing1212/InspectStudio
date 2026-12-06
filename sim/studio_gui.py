@@ -18,6 +18,7 @@ import os
 import sys
 import time
 import traceback
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
@@ -42,6 +43,7 @@ from sim import (  # noqa: E402
     sensor_views,
     studio_layout,
     studio_state,
+    studio_ui,
     studio_view,
     tool_gizmo,
     trajectory_model,
@@ -100,10 +102,12 @@ _SCENE_TEXTURE = "studio_scene_tex"
 #: from a buffer that was never written.  1% leaves room for a stray pixel while
 #: catching the measured 40-70% bands.
 _MAX_UNLIT_FRACTION = 0.01
-#: Displayed background colour -- ``set_background([0.09, 0.11, 0.15])`` after
-#: Filament's tone map, measured off the reference render.  The placeholder
-#: frame uses it so an unpainted canvas reads as an empty viewport.
-_SCENE_BG_RGB = (10, 14, 23)
+#: Displayed background colour -- ``set_background([0.055, 0.062, 0.082])``
+#: after Filament's tone map, measured off the reference render.  A near-black
+#: blue-grey instead of pure black: it separates the viewport from the panels
+#: around it, and it is still far above the "never written" threshold the
+#: damaged-frame check uses (no channel <= 2).
+_SCENE_BG_RGB = (16, 18, 25)
 #: Renders attempted per paint before the last complete frame is kept.
 #:
 #: Measured on the reference cell (1440x900, full workcell, demo motion): each
@@ -214,6 +218,12 @@ _SCAN_REASON_LABELS: Dict[str, str] = {
 }
 #: Theme tag bound to a control that cannot act (see _set_disabled_look).
 _DISABLED_THEME = "studio_theme_disabled"
+#: Actions that change the *plan*, not the view.  Mirrors
+#: :data:`sim.studio_view.DIRTY_KIND_DOMAINS`; a change here makes the status bar
+#: report "参数未同步" until a plan built from the new values is applied.
+_PARAM_KINDS = frozenset(
+    {"fidelity", "sensor", "target_coverage", "safety_margin", "tracker_n_min", "occlusion"}
+)
 
 
 def _display_label(table: Dict[str, str], value: Any) -> str:
@@ -306,6 +316,17 @@ _LAYER_NODE: Dict[str, str] = {
 #: Width the persistent error chip reserves on the hint row. It has to fit a
 #: headline plus a code ("未预期的内部错误 · CAPTURE-RENDER-UNKNOWN").
 _ERROR_CHIP_W = 300
+#: Horizontal item spacing of the live theme (mvStyleVar_ItemSpacing.x). The
+#: status row is a single line, so its budget is arithmetic, not layout flow.
+_ITEM_SPACING_X = 8
+#: Below this client width the status row drops the long-form hint: the state
+#: readout matters more than the hotkey crib, which the tooltips already carry.
+_STATUS_ROW_COMPACT_W = 2200
+#: First-frame height of the empty-state card.  A child window with ``height=0``
+#: *fills* its parent in DearPyGui (it does not auto-fit), so the card carries a
+#: real number and :meth:`_StudioWorkspace._sync_empty_state` replaces it with
+#: the measured content height.
+_EMPTY_CARD_H = 168
 #: Characters that fit in that width at the default UI font. The *code* is
 #: never truncated; the headline shortens instead.
 _ERROR_CHIP_CHARS = 22
@@ -464,24 +485,44 @@ def _texture_data(rgb: np.ndarray) -> np.ndarray:
 
 
 def _grid_lineset(o3d: Any, half: float = 1600.0, step: float = 200.0) -> Any:
-    """Builds a sparse, low-contrast XY grid.
+    """Builds a receding, low-contrast XY grid.
 
     Open3D's built-in ``show_ground_plane`` draws a dense high-frequency grid
-    that aliases into strong moiré bands at oblique camera angles. A coarse
+    that aliases into strong moiré bands at oblique camera angles.  A coarse
     fixed-spacing line set keeps the spatial reference without the shimmer.
+
+    Two refinements over a uniform grey lattice, both aimed at the "grid is the
+    loudest thing on screen" problem: the lines fade towards the edge of the
+    plane (so the eye follows the workcell, not the fence), and the two through
+    the origin are a single step lighter than the rest.  Both are per-vertex
+    colours on the same line set -- no extra draw call.
     """
     coords = np.arange(-half, half + step, step, dtype=float)
     points: List[List[float]] = []
     lines: List[List[int]] = []
+    axis: List[bool] = []
     for value in coords:
         points.append([value, -half, 0.0]); points.append([value, half, 0.0])
         lines.append([len(points) - 2, len(points) - 1])
+        axis.append(abs(float(value)) < 1e-6)
         points.append([-half, value, 0.0]); points.append([half, value, 0.0])
         lines.append([len(points) - 2, len(points) - 1])
+        axis.append(abs(float(value)) < 1e-6)
     grid = o3d.geometry.LineSet()
-    grid.points = o3d.utility.Vector3dVector(np.asarray(points, dtype=float))
+    positions = np.asarray(points, dtype=float)
+    grid.points = o3d.utility.Vector3dVector(positions)
     grid.lines = o3d.utility.Vector2iVector(np.asarray(lines, dtype=int))
-    grid.paint_uniform_color([0.17, 0.20, 0.26])
+    # Distance from the plane centre, normalised: 0 at the origin, 1 at the rim.
+    radial = np.linalg.norm(positions[:, :2], axis=1) / float(max(1.0, half))
+    fade = np.clip(1.15 - 1.35 * radial, 0.22, 1.0)
+    base = np.asarray(studio_ui.PALETTE["grid"], dtype=float) / 255.0
+    axis_rgb = np.asarray(studio_ui.PALETTE["grid_axis"], dtype=float) / 255.0
+    colours = np.empty((len(positions), 3), dtype=float)
+    for line_index, (start, end) in enumerate(lines):
+        tint = axis_rgb if axis[line_index] else base
+        colours[start] = tint * fade[start]
+        colours[end] = tint * fade[end]
+    grid.colors = o3d.utility.Vector3dVector(colours)
     return grid
 
 
@@ -582,6 +623,17 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         self._interact_until = 0.0          # wall clock the fast tier expires at
         self._paint_ms = 0.0                # smoothed cost of one canvas paint
         self._turntable_geometry_stale = False  # overlay probes need the new angle
+        # --- replan: worker thread + busy/progress state ----------------------
+        #: A plan takes seconds; running it in the button callback froze the
+        #: whole window with no evidence that anything was happening. The call
+        #: goes to a one-worker pool and the pump collects the result.
+        self._replan_future: Optional[Any] = None
+        self._replan_executor: Optional[Any] = None
+        self._plan_busy_since = 0.0
+        self._plan_done_until = 0.0
+        #: True when a planning parameter changed after the last applied plan.
+        #: The status bar turns amber until the next successful plan.
+        self._params_dirty = False
         self._pending_part_path: Optional[str] = None
         self._imported_mesh: Optional[Any] = None
         self._imported_bounds: Optional[Tuple[np.ndarray, np.ndarray]] = None
@@ -622,6 +674,13 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         self._center = _CENTER.copy()
         self._drag_mouse: Optional[Tuple[float, float]] = None
         self.view_windows: Dict[str, bool] = {}
+        #: Which feed tabs are currently materialised in the dock.  Kept apart
+        #: from ``view_windows`` (the intent) so a re-flow never re-shows a tab
+        #: the operator collapsed.
+        self.view_tabs_shown: Dict[str, bool] = {}
+        #: Feed whose tab is selected.  The dock shows exactly one picture, and
+        #: the wheel/drag hit test needs to know which rectangle that is.
+        self._preview_tab: Optional[str] = None
         self.texture_tags: Dict[str, str] = {}
         self.frames: Dict[str, camera_sim.ViewFrame] = {}
         self.detections: Dict[str, Any] = {}
@@ -812,7 +871,8 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                     self.state, {"kind": "view", "name": name, "value": True}
                 )
                 self.view_windows[name] = True
-                self.dpg.configure_item(f"win_{name}", show=True)
+                self._preview_tab = name
+                self.dpg.configure_item(f"tab_view_{name}", show=True)
                 self.dpg.set_value(f"chk_{name}", True)
                 # The menu checkbox is a second entry point to the same state.
                 # Leaving it unchecked made the first click look like a no-op
@@ -862,71 +922,148 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
     # UI construction
     # ------------------------------------------------------------------
     def _bind_theme(self) -> None:
-        """Industrial dark theme with larger hit targets and accent colours.
+        """Design-system theme: one background ramp, one accent, hairlines.
 
-        Colour/constant names differ slightly between DearPyGui builds, so a
-        missing enum must not prevent the workspace from opening.
+        The previous theme spent its contrast budget on decoration -- orange
+        tabs next to blue buttons next to a 1 px light border on every child
+        window -- so nothing on screen said "this is the primary action".  The
+        theme now comes from :data:`studio_ui.PALETTE`:
+
+        * a single teal accent, used by *primary* buttons only (``theme_primary``
+          is bound per item, so ordinary buttons stay neutral);
+        * three background steps (app / panel / input) instead of borders for
+          structure, with one hairline left for the panel edge;
+        * tabs are neutral surfaces; the selected one is a lighter surface, not
+          a saturated block.
+
+        Enum names differ slightly between DearPyGui builds, so a missing
+        constant must not prevent the workspace from opening.
         """
         dpg = self.dpg
+        palette = studio_ui.PALETTE
         try:
             with dpg.theme(tag="studio_theme") as theme:
                 with dpg.theme_component(dpg.mvAll):
-                    dpg.add_theme_style(dpg.mvStyleVar_WindowPadding, 12, 10)
-                    dpg.add_theme_style(dpg.mvStyleVar_FramePadding, 8, 6)
-                    dpg.add_theme_style(dpg.mvStyleVar_ItemSpacing, 10, 8)
-                    dpg.add_theme_style(dpg.mvStyleVar_ItemInnerSpacing, 6, 5)
-                    dpg.add_theme_style(dpg.mvStyleVar_GrabMinSize, 16)
-                    # Rounded frames and visible panel borders turn the dense
-                    # ribbon from a flat grid into distinguishable groups.
-                    # Enum names differ between DPG builds: skip a style if
-                    # this one does not expose it rather than losing the theme.
+                    dpg.add_theme_style(dpg.mvStyleVar_WindowPadding, 10, 8)
+                    dpg.add_theme_style(dpg.mvStyleVar_FramePadding, 8, 5)
+                    dpg.add_theme_style(dpg.mvStyleVar_ItemSpacing, 8, 7)
+                    dpg.add_theme_style(dpg.mvStyleVar_ItemInnerSpacing, 6, 4)
+                    dpg.add_theme_style(dpg.mvStyleVar_GrabMinSize, 14)
+                    # FramePadding above is the *density* lever: 8x5 gives a
+                    # 30 px row at the default font, which is the smallest hit
+                    # target that still reads as a control on a touch panel.
                     for style_name, style_value in (
-                        ("mvStyleVar_WindowRounding", 6),
+                        ("mvStyleVar_WindowRounding", 4),
                         ("mvStyleVar_FrameRounding", 4),
                         ("mvStyleVar_ChildRounding", 4),
-                        ("mvStyleVar_GrabRounding", 6),
-                        ("mvStyleVar_ScrollbarRounding", 4),
+                        ("mvStyleVar_GrabRounding", 8),
+                        ("mvStyleVar_ScrollbarRounding", 8),
+                        ("mvStyleVar_TabRounding", 4),
                         ("mvStyleVar_WindowBorderSize", 1),
+                        ("mvStyleVar_ChildBorderSize", 1),
+                        ("mvStyleVar_FrameBorderSize", 0),
                     ):
                         enum = getattr(dpg, style_name, None)
                         if enum is not None:
                             dpg.add_theme_style(enum, style_value)
-                    dpg.add_theme_color(dpg.mvThemeCol_FrameBg, (30, 36, 47, 255))
-                    dpg.add_theme_color(dpg.mvThemeCol_FrameBgHovered, (40, 48, 62, 255))
-                    dpg.add_theme_color(dpg.mvThemeCol_Button, (26, 86, 140, 255))
-                    dpg.add_theme_color(dpg.mvThemeCol_ButtonHovered, (34, 116, 182, 255))
-                    dpg.add_theme_color(dpg.mvThemeCol_ButtonActive, (44, 146, 220, 255))
-                    dpg.add_theme_color(dpg.mvThemeCol_Header, (24, 78, 126, 255))
-                    dpg.add_theme_color(dpg.mvThemeCol_HeaderHovered, (32, 106, 168, 255))
-                    dpg.add_theme_color(dpg.mvThemeCol_TabActive, (210, 96, 28, 255))
-                    dpg.add_theme_color(dpg.mvThemeCol_TabHovered, (232, 118, 42, 255))
-                    dpg.add_theme_color(dpg.mvThemeCol_SliderGrab, (240, 138, 44, 255))
-                    dpg.add_theme_color(dpg.mvThemeCol_SliderGrabActive, (255, 164, 66, 255))
                     for colour_name, colour_value in (
-                        ("mvThemeCol_WindowBg", (18, 22, 30, 255)),
-                        ("mvThemeCol_ChildBg", (22, 27, 36, 255)),
-                        ("mvThemeCol_Border", (45, 54, 68, 255)),
-                        ("mvThemeCol_Text", (226, 232, 240, 255)),
-                        ("mvThemeCol_TextDisabled", (130, 140, 155, 255)),
-                        ("mvThemeCol_Separator", (45, 54, 68, 255)),
-                        ("mvThemeCol_Tab", (30, 38, 50, 255)),
-                        ("mvThemeCol_ScrollbarGrab", (70, 82, 100, 255)),
+                        ("mvThemeCol_WindowBg", palette["bg_app"]),
+                        ("mvThemeCol_ChildBg", palette["bg_panel"]),
+                        ("mvThemeCol_PopupBg", palette["bg_panel_alt"]),
+                        ("mvThemeCol_Border", palette["border"]),
+                        ("mvThemeCol_Separator", palette["border"]),
+                        ("mvThemeCol_Text", palette["text"]),
+                        ("mvThemeCol_TextDisabled", palette["text_muted"]),
+                        ("mvThemeCol_MenuBarBg", palette["bg_panel_alt"]),
+                        ("mvThemeCol_FrameBg", palette["bg_input"]),
+                        ("mvThemeCol_FrameBgHovered", palette["bg_hover"]),
+                        ("mvThemeCol_FrameBgActive", palette["bg_active"]),
+                        ("mvThemeCol_Button", palette["bg_panel_alt"]),
+                        ("mvThemeCol_ButtonHovered", palette["bg_hover"]),
+                        ("mvThemeCol_ButtonActive", palette["bg_active"]),
+                        ("mvThemeCol_Header", palette["accent_soft"]),
+                        ("mvThemeCol_HeaderHovered", palette["bg_hover"]),
+                        ("mvThemeCol_HeaderActive", palette["accent_soft"]),
+                        ("mvThemeCol_Tab", palette["bg_panel"]),
+                        ("mvThemeCol_TabHovered", palette["bg_hover"]),
+                        ("mvThemeCol_TabActive", palette["bg_panel_alt"]),
+                        ("mvThemeCol_CheckMark", palette["accent"]),
+                        ("mvThemeCol_SliderGrab", palette["accent"]),
+                        ("mvThemeCol_SliderGrabActive", palette["accent_active"]),
+                        ("mvThemeCol_ScrollbarBg", palette["bg_app"]),
+                        ("mvThemeCol_ScrollbarGrab", palette["border_strong"]),
+                        ("mvThemeCol_ScrollbarGrabHovered", palette["text_muted"]),
                     ):
                         enum = getattr(dpg, colour_name, None)
                         if enum is not None:
                             dpg.add_theme_color(enum, colour_value)
             dpg.bind_theme(theme)
-            # Disabled look: DPG's enabled=False only ignores input, so a dead
-            # control keeps the accent blue until a grey theme is bound to it.
-            with dpg.theme(tag=_DISABLED_THEME):
-                with dpg.theme_component(dpg.mvButton):
-                    dpg.add_theme_color(dpg.mvThemeCol_Button, (44, 48, 56, 255))
-                    dpg.add_theme_color(dpg.mvThemeCol_ButtonHovered, (44, 48, 56, 255))
-                    dpg.add_theme_color(dpg.mvThemeCol_ButtonActive, (44, 48, 56, 255))
-                    dpg.add_theme_color(dpg.mvThemeCol_Text, (118, 124, 134, 255))
-                    dpg.add_theme_color(dpg.mvThemeCol_Border, (58, 62, 72, 255))
         except Exception:  # pragma: no cover - depends on DPG build
             pass
+        self._bind_state_themes()
+
+    def _bind_state_themes(self) -> None:
+        """Per-item themes: primary action, switch on/off, disabled look.
+
+        ``bind_item_theme`` overrides the bound global theme for one item, which
+        is how the design system keeps *one* saturated colour on screen: the
+        primary action is the only widget allowed to use the full accent fill.
+        """
+        dpg = self.dpg
+        palette = studio_ui.PALETTE
+        specs = (
+            (
+                "studio_theme_primary",
+                dpg.mvButton,
+                (palette["accent"], palette["accent_hover"], palette["accent_active"]),
+                (10, 14, 20),
+            ),
+            (
+                "studio_theme_ghost",
+                dpg.mvButton,
+                (palette["bg_panel_alt"], palette["bg_hover"], palette["bg_active"]),
+                palette["text"],
+            ),
+            (
+                "studio_theme_switch_on",
+                dpg.mvButton,
+                (palette["accent_soft"], palette["accent"], palette["accent_active"]),
+                palette["text"],
+            ),
+            (
+                "studio_theme_switch_off",
+                dpg.mvButton,
+                (palette["bg_input"], palette["bg_hover"], palette["bg_active"]),
+                palette["text_dim"],
+            ),
+            (
+                "studio_theme_rail",
+                dpg.mvButton,
+                (palette["bg_panel_alt"], palette["bg_hover"], palette["accent_soft"]),
+                palette["text"],
+            ),
+            (
+                _DISABLED_THEME,
+                dpg.mvButton,
+                (palette["bg_panel"], palette["bg_panel"], palette["bg_panel"]),
+                palette["text_muted"],
+            ),
+        )
+        for tag, component, (base, hover, active), text in specs:
+            if getattr(dpg, "theme", None) is None:
+                return
+            try:
+                with dpg.theme(tag=tag) as theme:
+                    with dpg.theme_component(component):
+                        dpg.add_theme_color(dpg.mvThemeCol_Button, base)
+                        dpg.add_theme_color(dpg.mvThemeCol_ButtonHovered, hover)
+                        dpg.add_theme_color(dpg.mvThemeCol_ButtonActive, active)
+                        dpg.add_theme_color(dpg.mvThemeCol_Text, text)
+                        rounding = getattr(dpg, "mvStyleVar_FrameRounding", None)
+                        if rounding is not None:
+                            dpg.add_theme_style(rounding, 4)
+            except Exception:  # pragma: no cover - depends on DPG build
+                continue
 
     def _build_ui(self) -> None:
         dpg = self.dpg
@@ -941,6 +1078,16 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         if font_path:
             with dpg.font_registry():
                 dpg.add_font(font_path, font_size, tag="studio_cjk_font")
+                # Caption tier: hints, evidence lines, the status hint.  The
+                # type scale in studio_ui.FONT_TIERS is a ratio, not a second
+                # hard-coded size, so one env var still scales the whole UI.
+                aux_size = max(12, int(round(font_size * studio_ui.FONT_TIERS["caption"])))
+                add_aux = getattr(dpg, "add_font", None)
+                if add_aux is not None:
+                    try:
+                        add_aux(font_path, aux_size, tag="studio_cjk_font_aux")
+                    except Exception:  # pragma: no cover - depends on DPG build
+                        pass
             dpg.bind_font("studio_cjk_font")
         else:  # pragma: no cover - depends on host fonts
             print(
@@ -1056,75 +1203,84 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             no_move=True,
             no_scrollbar=True,
         ):
-            # Plan/gate banner sits above the body: the operator must see
-            # "规划已失效" without opening a tab.  It has to live inside the
-            # window — a group created at viewport scope is invalid.
+            # ---- top chrome: one icon toolbar, then the plan banner --------
+            # High-frequency verbs live on the toolbar with a tooltip; the
+            # menu bar keeps only the low-frequency ones.  The old build put
+            # every command in the menu bar, so the two things an operator does
+            # all day (import a part, replan) were both a dropdown away.
+            self._build_toolbar()
             self._build_status_banner()
             self._build_side_toggle()
-            with dpg.group(horizontal=True):
+            with dpg.group(horizontal=True, tag="body_row"):
+                # ---- left: fixed tool rail, then the scene tree -----------
+                with dpg.child_window(
+                    tag="tool_rail",
+                    width=geo.rail_w,
+                    height=geo.body_h,
+                    border=False,
+                    no_scrollbar=True,
+                ):
+                    self._build_tool_rail(geo.body_h)
+                self._build_tree_panel(width=geo.tree_w, height=geo.body_h)
+                # ---- centre: the 3D canvas --------------------------------
                 with dpg.child_window(
                     label="3D 场景",
                     tag="scene_panel",
                     width=geo.scene_w,
                     height=geo.body_h,
-                    border=True,
+                    border=False,
                 ):
-                    dpg.add_text(
-                        "工件 / 标志点 / Tracker / 末端 Scanner / 轨迹 / URDF 机械臂"
-                        "（左键拖拽旋转 · 滚轮缩放 · F8 复位）",
-                        tag="scene_hint",
-                        wrap=geo.scene_w - 28,
+                    self._caption_font(
+                        dpg.add_text(
+                            "工件 / 标志点 / Tracker / 末端 Scanner / 轨迹 / URDF 机械臂"
+                            "（左键拖拽旋转 · 滚轮缩放 · F8 复位）",
+                            tag="scene_hint",
+                            wrap=geo.scene_w - 28,
+                        )
                     )
-                    # size= is the renderer's 960x600 aspect; the width limit is
-                    # recomputed whenever the client area changes.
+                    # size= is the renderer's 1440x900 aspect; the width limit
+                    # is recomputed whenever the client area changes.
                     dpg.add_image(
                         "studio_scene_tex",
                         tag="scene_image",
                         width=geo.image_w,
                         height=geo.image_h,
                     )
-                    with dpg.group(horizontal=True):
+                    # Empty state: a real affordance in the middle of the
+                    # viewport instead of the sentence "零件：未导入" buried in
+                    # a side panel.  A child window is the only DPG container
+                    # that can be positioned absolutely inside another one.
+                    self._build_empty_state(geo)
+                    # One compact transport row. The preset buttons moved to
+                    # the rail and the import/help verbs to the toolbar, so
+                    # the canvas keeps the height the old two-row footer ate.
+                    with dpg.group(horizontal=True, tag="scene_footer"):
                         dpg.add_button(
-                            label="◀ 上一站",
+                            label="‹ 上一站",
                             tag="btn_prev_station",
                             callback=lambda: self._apply({"kind": "station", "value": -1}),
                         )
                         dpg.add_button(
-                            label="下一站 ▶",
+                            label="下一站 ›",
                             tag="btn_next_station",
                             callback=lambda: self._apply({"kind": "station", "value": 1}),
                         )
                         dpg.add_button(
-                            label="播放",
+                            label="» 播放",
                             tag="btn_play",
                             callback=self._toggle_playback,
-                            width=110,
+                            width=104,
                         )
                         dpg.add_text("站点 —", tag="scene_station_text")
-                    with dpg.group(horizontal=True):
-                        dpg.add_button(label="等轴视角", callback=lambda: self._preset("iso"))
-                        dpg.add_button(label="顶视", callback=lambda: self._preset("top"))
-                        dpg.add_button(label="正视", callback=lambda: self._preset("front"))
-                        dpg.add_button(label="导入零件…", callback=self._on_import_part)
-                        dpg.add_checkbox(
-                            label="标志点编号",
-                            tag="chk_marker_ids_toolbar",
-                            default_value=self.state.show_marker_ids,
-                            callback=lambda _s, v: self._apply(
-                                {"kind": "marker_ids", "value": bool(v)}
-                            ),
-                        )
-                        dpg.add_button(label="帮助", callback=self._show_help)
+                        dpg.add_spacer(width=12)
                         back = dpg.add_button(
-                            label="返回 3D 场景", tag="btn_capture_back",
+                            label="← 返回 3D 场景", tag="btn_capture_back",
                             callback=lambda: self._queue_command("capture_back"),
-                            width=160,
+                            width=170,
                         )
                         if dpg.configure_item is not None:
                             dpg.configure_item(back, show=False)
-                # The scene tree is always on screen, mirroring the permanent
-                # workcell panel of an industrial cell viewer.
-                self._build_tree_panel(width=geo.tree_w, height=geo.body_h)
+                # ---- right: grouped property panel + pinned primary action --
                 with dpg.child_window(
                     label="控制面板",
                     tag="control_panel",
@@ -1137,8 +1293,8 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                     # clipping the last widgets (the old fixed 540x700 panel did).
                     with dpg.child_window(
                         tag="control_scroll",
-                        width=geo.panel_w - 26,
-                        height=max(120, geo.body_h - 46),
+                        width=geo.panel_w - 24,
+                        height=max(120, geo.body_h - 46 - studio_ui.ACTION_BAR_H),
                         border=False,
                     ):
                         with dpg.tab_bar(tag="studio_tabs"):
@@ -1149,36 +1305,25 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                             self._build_urdf_tab()
                             self._build_kinematics_tab()
                             self._build_diagnostic_tab()
-            dpg.add_separator()
-            # The four sensor feeds live *inside* the workspace as a docked
-            # strip. They used to be separate top-level windows that floated
-            # over the 3D canvas; clicking the canvas raised studio_main above
-            # them and the operator saw all four "disappear" (DPG still
-            # reported them visible). A child window cannot be hidden behind
-            # its own parent, so docking removes the z-order failure mode.
+                    # Pinned below the scroll area: "the action" never scrolls
+                    # out of reach no matter which tab is open.
+                    self._build_action_bar(geo)
+            # ---- bottom: one tabbed feed dock, collapsed by default --------
+            # Four side-by-side thumbnails were unreadable (each ~300 px) and
+            # reserved a full strip even when one feed was in use. One tab per
+            # feed gives the active one the whole width, and "no feed open"
+            # collapses the dock completely.
             with dpg.child_window(
                 tag="preview_dock",
-                height=_initial_preview_dock_height(geo),
+                height=0,
                 border=True,
                 no_scrollbar=True,
+                show=False,
             ):
-                with dpg.group(horizontal=True, tag="preview_dock_row"):
+                with dpg.tab_bar(tag="preview_tabs"):
                     self._build_preview_windows()
-            dpg.add_text("状态：初始化", tag="studio_status", wrap=geo.window_w - 40)
-            # The persistent error chip shares the hint row: the status row is
-            # already a dense readout, and the hint is secondary text, so the
-            # chip gets the width it needs and the hint wraps earlier.
-            with dpg.group(horizontal=True):
-                dpg.add_button(
-                    label="✖ 无错误",
-                    tag="btn_error_chip",
-                    width=_ERROR_CHIP_W,
-                    show=False,
-                    callback=lambda: self._queue_command("errors"),
-                )
-                dpg.add_text(
-                    "", tag="studio_hint", wrap=geo.window_w - 40 - _ERROR_CHIP_W
-                )
+            # ---- bottom chrome: one fixed status bar -----------------------
+            self._build_status_bar(geo)
 
         self._build_help_window()
         self._build_console_window()
@@ -1198,6 +1343,496 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         startup_tab = os.environ.get("INSPECT_STUDIO_TAB", "").strip()
         if startup_tab in _TAB_TAGS:
             dpg.set_value("studio_tabs", _TAB_TAGS[startup_tab])
+
+    # ------------------------------------------------------------------
+    # Shell pieces: toolbar, tool rail, action bar, status bar, empty state
+    # ------------------------------------------------------------------
+    def _add_tip(self, item: Any, text: str) -> None:
+        """Attaches a one-line tooltip.  Floating hints beat caption rows."""
+        dpg = self.dpg
+        if not text:
+            return
+        maker = getattr(dpg, "tooltip", None) or getattr(dpg, "add_tooltip", None)
+        if maker is None:  # pragma: no cover - very old DPG build
+            return
+        try:
+            with maker(item):
+                dpg.add_text(text)
+        except Exception:  # pragma: no cover - depends on DPG build
+            pass
+
+    def _apply_item_theme(self, item: Any, theme_tag: str) -> None:
+        """Binds a per-item theme (primary / switch / rail / disabled)."""
+        binder = getattr(self.dpg, "bind_item_theme", None)
+        if binder is None or item is None:  # pragma: no cover - old DPG build
+            return
+        try:
+            binder(item, theme_tag)
+        except Exception:  # pragma: no cover - depends on DPG build
+            pass
+
+    def _caption_font(self, item: Any) -> None:
+        """Binds the caption tier to a secondary readout (hints, evidence).
+
+        The type scale is what separates "what I must read" from "what I can
+        consult": a hint at body size competes with the values it explains.
+        Silently skipped when the aux font could not be created.
+        """
+        binder = getattr(self.dpg, "bind_item_font", None)
+        exists = getattr(self.dpg, "does_item_exist", None)
+        if binder is None or item is None:  # pragma: no cover - old DPG build
+            return
+        if exists is not None and not exists("studio_cjk_font_aux"):
+            return
+        try:
+            binder(item, "studio_cjk_font_aux")
+        except Exception:  # pragma: no cover - depends on DPG build
+            pass
+
+    def _toolbar_button(
+        self,
+        label: str,
+        tag: str,
+        callback: Callable[[], Any],
+        tip: str = "",
+        width: int = 0,
+        theme: Optional[str] = None,
+    ) -> Any:
+        """One toolbar verb: glyph+word label, tooltip, optional accent fill."""
+        kwargs: Dict[str, Any] = {"label": label, "tag": tag, "callback": callback}
+        if width:
+            kwargs["width"] = int(width)
+        item = self.dpg.add_button(**kwargs)
+        if theme:
+            self._apply_item_theme(item, theme)
+        self._add_tip(item, tip)
+        return item
+
+    def _build_toolbar(self) -> None:
+        """High-frequency commands, one row, each with a tooltip.
+
+        The menu bar keeps the low-frequency verbs (File/View/Tools); the two
+        the operator runs all day -- import a part and replan -- are here.  Only
+        the replan button wears the accent fill, so "the primary action" is
+        unambiguous at a glance.
+        """
+        dpg = self.dpg
+        with dpg.group(horizontal=True, tag="studio_toolbar"):
+            self._toolbar_button(
+                "↑ 导入零件", "btn_tb_import", self._on_import_part,
+                "导入 STL / OBJ / PLY / STEP / IGES 零件（F7）",
+            )
+            self._toolbar_button(
+                "规划", "btn_tb_replan", self._request_replan,
+                "按当前参数重新规划并应用（F5）", width=88,
+                theme="studio_theme_primary",
+            )
+            self._toolbar_button(
+                "取图", "btn_tb_capture",
+                lambda: self._queue_command("capture_tab"),
+                "取图工作台：来源 → 定位 → 预览 → 捕获（F6）",
+            )
+            dpg.add_spacer(width=14)
+            for label, preset in (("等轴", "iso"), ("顶视", "top"), ("正视", "front")):
+                self._toolbar_button(
+                    label, f"btn_tb_view_{preset}",
+                    (lambda p=preset: self._preset(p)),
+                    f"{label}视角（F8 复位为等轴）", width=72,
+                )
+            dpg.add_spacer(width=14)
+            self._toolbar_button(
+                "播放", "btn_tb_play", self._toggle_playback,
+                "播放 / 暂停站点轨迹（F9）", width=72,
+            )
+            dpg.add_spacer(width=14)
+            # Marker-ID overlay switch. It stays in this row: the view tab
+            # documents it, and T29 pins the placement.
+            dpg.add_checkbox(
+                label="标志点编号",
+                tag="chk_marker_ids_toolbar",
+                default_value=self.state.show_marker_ids,
+                callback=lambda _s, v: self._apply(
+                    {"kind": "marker_ids", "value": bool(v)}
+                ),
+            )
+            dpg.add_spacer(width=14)
+            self._toolbar_button(
+                "日志", "btn_tb_console", lambda: self._toggle_console(),
+                "Console 运行日志（F2）", width=64,
+            )
+            self._toolbar_button(
+                "帮助", "btn_tb_help", self._show_help, "帮助与快捷键（F1）", width=64,
+            )
+
+    def _build_tool_rail(self, height: int) -> None:
+        """Vertical tool strip: the primary interaction surface.
+
+        Selection, the two gizmo modes and the view presets used to be scattered
+        between the canvas footer and the control panel's tabs; on the rail they
+        are one glance and one click away, and they never scroll out of view.
+        Labels are single glyphs with tooltips -- two CJK glyphs clip at this
+        width.
+        """
+        dpg = self.dpg
+        dpg.add_text("工具", tag="rail_title")
+        for ident, glyph, tip, command in studio_ui.TOOL_RAIL:
+            item = dpg.add_button(
+                label=glyph,
+                tag=f"rail_{ident}",
+                width=studio_ui.RAIL_W - 16,
+                height=34,
+                callback=self._on_rail_click,
+                user_data=command,
+            )
+            self._apply_item_theme(item, "studio_theme_rail")
+            self._add_tip(item, tip)
+
+    def _on_rail_click(self, _sender: Any = None, _app_data: Any = None, command: Any = None) -> None:
+        """Rail buttons only queue; the pump runs the command."""
+        if not command:
+            return
+        self._queue_command(f"rail:{command}")
+
+    def _run_rail_command(self, command: str) -> None:
+        """Executes one rail command (called from pump only)."""
+        if command == "select_mode":
+            self._apply({"kind": "select", "name": ""})
+            self._status_hint = "选择模式：点击模型选中，双击聚焦"
+        elif command == "gizmo_translate":
+            self._apply({"kind": "gizmo_mode", "value": "translate"})
+            self._apply({"kind": "gizmo_toggle", "value": True})
+        elif command == "gizmo_rotate":
+            self._apply({"kind": "gizmo_mode", "value": "rotate"})
+            self._apply({"kind": "gizmo_toggle", "value": True})
+        elif command == "focus_selection":
+            node = str(getattr(self.state, "selected", "") or "")
+            layer = next(
+                (item[2] for item in studio_state.SCENE_TREE if item[0] == node), ""
+            )
+            names = [
+                name
+                for name in (getattr(self, "_prop_boxes", None) or {})
+                if layer and _layer_group(name) == layer
+            ]
+            if not names:
+                self._status_hint = "聚焦：请先在场景树或画布中选中一个对象"
+            else:
+                lows = np.array([self._prop_boxes[n][0] for n in names], dtype=float)
+                highs = np.array([self._prop_boxes[n][1] for n in names], dtype=float)
+                self._center = 0.5 * (lows.min(axis=0) + highs.max(axis=0))
+                diagonal = float(np.linalg.norm(highs.max(axis=0) - lows.min(axis=0)))
+                self._distance = max(
+                    _MIN_FOCUS_DISTANCE_MM,
+                    min(_MAX_FOCUS_DISTANCE_MM, diagonal * 2.2),
+                )
+                self._scene_dirty = True
+                self._status_hint = f"已聚焦：{layer}"
+        elif command.startswith("preset_"):
+            self._preset(command[len("preset_"):])
+        elif command == "play":
+            self._toggle_playback()
+        elif command in ("prev_station", "next_station"):
+            self._apply(
+                {"kind": "station", "value": -1 if command == "prev_station" else 1}
+            )
+        self._refresh_labels()
+
+    def _build_action_bar(self, geo: Any) -> None:
+        """Pinned primary action: progress strip + the one accent button.
+
+        "开始规划" is the only command that changes the plan, and it used to sit
+        in the middle of a scrolling form where a wheel or a tab switch could
+        hide it.  It is now a fixed row under the panel, with the progress
+        strip directly above it so a long plan has somewhere to report.
+        """
+        dpg = self.dpg
+        width = max(180, int(getattr(geo, "panel_w", 400)) - 44)
+        # A plain group, not a child window: a child window insets its content
+        # by the theme's 8 px window padding, and the three rows (progress,
+        # button, state line) plus that padding did not fit the pinned band --
+        # the state line was clipped exactly when a plan was running.
+        with dpg.group(tag="action_bar"):
+            dpg.add_progress_bar(
+                tag="plan_progress",
+                default_value=0.0,
+                width=width,
+                height=6,
+                show=False,
+            )
+            btn = dpg.add_button(
+                label="开始规划  F5",
+                tag="btn_replan_primary",
+                width=width,
+                height=40,
+                callback=self._request_replan,
+            )
+            self._apply_item_theme(btn, "studio_theme_primary")
+            dpg.add_text("等待指定目标并规划", tag="plan_bar_state", wrap=width)
+
+    def _build_status_bar(self, geo: Any) -> None:
+        """The one fixed status line, at the very bottom of the window.
+
+        Severity is carried by a coloured dot *and* the wording, so the state
+        survives a colour-blind operator.  Order is deliberate: state on the
+        left, then the error chip and the hint pushed to the right edge by a
+        measured spacer (:meth:`_sync_status_row`).  Nothing here wraps -- a
+        wrapped hint silently doubles the row and eats canvas height.
+        """
+        dpg = self.dpg
+        palette = studio_ui.PALETTE
+        with dpg.child_window(
+            tag="status_bar", height=studio_ui.STATUS_BAR_H, border=False, no_scrollbar=True
+        ):
+            with dpg.group(horizontal=True, tag="status_row"):
+                dpg.add_text("●", tag="status_dot", color=palette["ok"])
+                dpg.add_text("状态：初始化", tag="studio_status")
+                add_spacer = getattr(dpg, "add_spacer", None)
+                if add_spacer is not None:
+                    add_spacer(tag="status_gap", width=0)
+                dpg.add_button(
+                    label="● 无错误",
+                    tag="btn_error_chip",
+                    width=_ERROR_CHIP_W,
+                    show=False,
+                    callback=lambda: self._queue_command("errors"),
+                )
+                # Keeps the hint pinned when the chip is hidden: the slot is
+                # reserved either way, so the hint never jumps sideways.
+                if add_spacer is not None:
+                    add_spacer(tag="status_chip_gap", width=0)
+                hint_item = dpg.add_text("", tag="studio_hint")
+                self._caption_font(hint_item)
+
+    def _sync_status_tone(self, pending: bool) -> None:
+        """Colours the status dot: amber while parameters are out of sync.
+
+        The wording already says "▲ 参数未同步"; the dot adds the second
+        channel so the state is visible without reading the whole line.
+        """
+        configure = getattr(self.dpg, "configure_item", None)
+        if configure is None or not self._has_item("status_dot"):
+            return
+        palette = studio_ui.PALETTE
+        try:
+            configure("status_dot", color=palette["warn" if pending else "ok"])
+        except Exception:  # pragma: no cover - depends on DPG build
+            pass
+
+    def _sync_status_row(self) -> None:
+        """Pins the hint to the right edge of the status row by measurement.
+
+        DearPyGui has no right-aligned layout, and a fixed wrap width either
+        leaves a hole in the middle or pushes the hint off the row.  Both texts
+        are therefore unwrapped and *measured*, and one spacer absorbs the
+        remainder.  Called from every place that changes either text or the
+        client width, so the row re-settles within a frame of any change.
+        """
+        configure = getattr(self.dpg, "configure_item", None)
+        exists = getattr(self.dpg, "does_item_exist", None)
+        if configure is None:
+            return
+        for tag in ("status_gap", "status_chip_gap"):
+            if exists is not None and not exists(tag):
+                return
+        inner = max(
+            240, int(self._geometry().window_w) - 4 * studio_layout.WINDOW_PAD_X
+        )
+        getter = getattr(self.dpg, "get_item_rect_size", None)
+
+        def measured(tag: str, fallback: int) -> int:
+            if getter is None:
+                return fallback
+            try:
+                return max(0, int(list(getter(tag))[0]))
+            except Exception:  # pragma: no cover - depends on DPG build
+                return fallback
+
+        dot_w = measured("status_dot", 26)
+        status_w = measured("studio_status", int(inner * 0.5))
+        hint_w = measured("studio_hint", 320)
+        # The chip keeps its slot even while hidden, so the hint does not jump
+        # sideways the moment an error appears or is cleared.
+        chip_shown = getattr(self, "_last_error", None) is not None
+        chip_slot = _ERROR_CHIP_W + _ITEM_SPACING_X
+        gap = inner - dot_w - status_w - chip_slot - hint_w - 4 * _ITEM_SPACING_X
+        try:
+            configure("status_gap", width=int(max(_ITEM_SPACING_X, gap)))
+            configure("status_chip_gap", width=0 if chip_shown else chip_slot)
+        except Exception:  # pragma: no cover - depends on DPG build
+            pass
+
+    def _status_row_compact(self) -> bool:
+        """Whether the client is too narrow for the long-form status row."""
+        return int(self._geometry().window_w) < _STATUS_ROW_COMPACT_W
+
+    def _status_text(self, pending: bool) -> str:
+        """One-line state summary: coverage, fidelity, station, sync, reach.
+
+        URDF link count and the part name used to sit here too; both are
+        visible in the tree and the inspector, and carrying them pushed the
+        line long enough to wrap on a 1080p client.
+        """
+        coverage = (self.payload.get("coverage_payload") or {}).get(
+            "global_coverage", "—"
+        )
+        # A-13: no measurement stations yet -> show an em dash, not "0/0".
+        station = (
+            f"{self.state.station_index + 1}/{self.state.station_count}"
+            if self.state.station_count > 0 and self.state.station_index >= 0
+            else "—"
+        )
+        turntable = (
+            f" | 转台 {float(getattr(self.state, 'turntable_angle_deg', 0.0)):.0f}°"
+            if getattr(self.state, "turntable_enabled", False)
+            else ""
+        )
+        head = (
+            f"覆盖率 {coverage} | 档位 "
+            f"{_display_label(_FIDELITY_LABELS, self.state.fidelity)} | 站点 {station}"
+            f"{turntable} | {'▲ 参数未同步' if pending else '√ 参数已同步'}"
+        )
+        if self._status_row_compact():
+            return head
+        return f"{head} | 可扫面 {self._scan_percent_text()}"
+
+    def _hint_text(self) -> str:
+        """Hotkey crib on the right; shortened when the row cannot hold it."""
+        hint = getattr(self, "_status_hint", "")
+        lead = f"{hint} · " if hint else "就绪 · "
+        if self._status_row_compact():
+            return f"{lead}F1 帮助 · F5 规划 · F9 回放"
+        return (
+            f"{lead}F1 帮助 · F5 重新规划 · F6 取图 · F7 导入 · F8 复位 · F9 回放"
+        )
+
+    def _build_empty_state(self, geo: Any) -> None:
+        """Centred "drop a model here" card over an empty canvas.
+
+        A line of grey text in the scene tree ("零件：未导入") tells the operator
+        what is missing but not what to do.  The card sits in the middle of the
+        viewport where the eye already is, and its button opens the same importer
+        the toolbar does.  The height is *content driven* (0): a fixed 132 px
+        clipped the button on a CJK font, so the card is measured instead of
+        guessed and :meth:`_sync_empty_state` centres it afterwards.
+        """
+        dpg = self.dpg
+        card_w = min(440, max(260, int(getattr(geo, "scene_w", 800)) - 160))
+        with dpg.child_window(
+            tag="empty_state_card",
+            width=card_w,
+            height=_EMPTY_CARD_H,
+            border=True,
+            no_scrollbar=True,
+            show=not bool(getattr(self.state, "part_path", "")),
+        ):
+            dpg.add_text("尚未导入工件", tag="empty_title")
+            self._caption_font(
+                dpg.add_text(
+                    "拖拽 STL / OBJ / PLY / STEP / IGES 到此处，或点下面的按钮选择文件。",
+                    tag="empty_body",
+                    wrap=card_w - 28,
+                )
+            )
+            btn = dpg.add_button(
+                label="选择零件文件…",
+                tag="btn_empty_import",
+                width=card_w - 40,
+                height=34,
+                callback=self._on_import_part,
+            )
+            self._apply_item_theme(btn, "studio_theme_primary")
+
+
+    def _empty_card_height(self) -> int:
+        """Height the empty-state card needs for its three measured children."""
+        get_size = getattr(self.dpg, "get_item_rect_size", None)
+        if get_size is None:
+            return 0
+        total = 0
+        for tag in ("empty_title", "empty_body", "btn_empty_import"):
+            try:
+                height = int(list(get_size(tag))[1])
+            except Exception:  # pragma: no cover - depends on DPG build
+                return 0
+            if height <= 0:
+                return 0
+            total += height
+        rows = 3
+        return (
+            total
+            + (rows - 1) * studio_layout.ITEM_SPACING_Y
+            + 2 * studio_layout.WINDOW_PAD_Y
+            + 4
+        )
+
+    def _sync_empty_state(self, geo: Any) -> None:
+        """Shows/hides the card and centres it on the *image*, not the panel.
+
+        The card is positioned absolutely, so its origin is the panel's content
+        origin -- which also holds the hint row.  Offsetting by a guessed 46 px
+        put the card over that row on a large client.  Both the image offset and
+        the card size are measured instead, so the card centres on the canvas on
+        any font size and any client.
+        """
+        configure = getattr(self.dpg, "configure_item", None)
+        exists = getattr(self.dpg, "does_item_exist", None)
+        if configure is None or (exists is not None and not exists("empty_state_card")):
+            return
+        has_part = bool(getattr(self.state, "part_path", ""))
+        get_size = getattr(self.dpg, "get_item_rect_size", None)
+        get_pos = getattr(self.dpg, "get_item_pos", None)
+
+        def size_of(tag: str) -> Tuple[int, int]:
+            if get_size is None:
+                return (0, 0)
+            try:
+                size = list(get_size(tag))
+                return (int(size[0]), int(size[1]))
+            except Exception:  # pragma: no cover - depends on DPG build
+                return (0, 0)
+
+        # Content-driven height first: the body line wraps differently with the
+        # font size and the card width, so the children are measured and the
+        # window is resized to hold them.  Centring then uses that same number
+        # in this very pass, so the card does not drift a frame behind.
+        needs = self._empty_card_height()
+        card_w, measured_h = size_of("empty_state_card")
+        card_h = needs or measured_h
+        if card_w <= 0 or card_h <= 0:  # not laid out yet: estimate for frame 1
+            card_w = min(440, max(260, int(getattr(geo, "scene_w", 800)) - 160))
+            card_h = _EMPTY_CARD_H
+        if needs and abs(needs - measured_h) > 1:
+            try:
+                configure("empty_state_card", height=int(needs))
+            except Exception:  # pragma: no cover - depends on DPG build
+                pass
+        # ``get_item_pos`` is parent-content relative and matches the space
+        # ``pos=`` is applied in, which is why the image offset is read from the
+        # image rather than assumed from the hint-row height.
+        image_origin = (0, 43)
+        if get_pos is not None:
+            try:
+                origin = list(get_pos("scene_image"))
+                image_origin = (int(origin[0]), int(origin[1]))
+            except Exception:  # pragma: no cover - depends on DPG build
+                pass
+        image_w, image_h = size_of("scene_image")
+        if image_w <= 0 or image_h <= 0:
+            image_w = int(getattr(geo, "image_w", 800))
+            image_h = int(getattr(geo, "image_h", 400))
+        pos = (
+            image_origin[0] + max(0, (image_w - card_w) // 2),
+            image_origin[1] + max(0, (image_h - card_h) // 2),
+        )
+        try:
+            configure("empty_state_card", show=not has_part, pos=[int(pos[0]), int(pos[1])])
+        except Exception:  # pragma: no cover - depends on DPG build
+            try:
+                configure("empty_state_card", show=not has_part)
+            except Exception:
+                pass
+
+
 
     # ------------------------------------------------------------------
     # Layout
@@ -1263,7 +1898,7 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         ):
             if exists is not None and not exists(tag):
                 continue
-            mark = " ✓" if str(getattr(self, "_side_pref", "auto")) == side else ""
+            mark = " √" if str(getattr(self, "_side_pref", "auto")) == side else ""
             try:
                 configure(tag, label=label + mark)
             except Exception:  # pragma: no cover - depends on DPG build
@@ -1315,6 +1950,7 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                 kwargs["height"] = int(height)
             configure(tag, **kwargs)
 
+        resize("tool_rail", geo.rail_w, geo.body_h)
         resize("scene_panel", geo.scene_w, geo.body_h)
         if geo.tree_visible:
             resize("tree_panel", geo.tree_w, geo.body_h)
@@ -1333,7 +1969,27 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                 pass
         if geo.panel_visible:
             resize("control_panel", geo.panel_w, geo.body_h)
-            resize("control_scroll", geo.panel_w - 26, max(120, geo.body_h - 46))
+            # Exact split: the panel's own padding, the gap, then the pinned
+            # action band.  The old -46 left the primary button floating with
+            # a strip of dead panel underneath it.
+            resize(
+                "control_scroll",
+                geo.panel_w - 24,
+                max(
+                    120,
+                    geo.body_h
+                    - 2 * studio_layout.WINDOW_PAD_Y
+                    - studio_layout.ITEM_SPACING_Y
+                    - studio_ui.ACTION_BAR_H,
+                ),
+            )
+            bar_w = max(160, int(geo.panel_w) - 44)
+            for tag in ("plan_progress", "btn_replan_primary"):
+                if exists is None or exists(tag):
+                    try:
+                        configure(tag, width=bar_w)
+                    except Exception:  # pragma: no cover - depends on DPG build
+                        pass
         if exists is None or exists("scene_image"):
             # uv crops the render to the canvas aspect instead of stretching the
             # scene; a failure here is cosmetic only, so never abort the layout.
@@ -1347,15 +2003,57 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                 )
             except Exception:  # pragma: no cover - depends on DPG build
                 resize("scene_image", geo.image_w, geo.image_h)
-        for tag, wrap in (
-            ("scene_hint", geo.scene_w - 28),
-            ("studio_status", geo.window_w - 40),
-            ("studio_hint", geo.window_w - 40 - _ERROR_CHIP_W),
-        ):
+        for tag, wrap in (("scene_hint", geo.scene_w - 28),):
             if exists is None or exists(tag):
                 configure(tag, wrap=int(wrap))
+        # The status row re-pins itself instead of wrapping: see
+        # _sync_status_row for why a wrap width cannot right-align the hint.
+        self._sync_status_row()
+        self._sync_empty_state(geo)
         self._sync_side_toggle(geo)
         self._geo = geo
+
+    def _measure_top_chrome(self) -> Optional[int]:
+        """Offset of the body row from the window origin, or ``None``.
+
+        This is the whole fixed band above the body: window padding, the icon
+        toolbar, the plan banner (whose height depends on the font and on how
+        many lines the message wraps to) and the item spacing between them.
+
+        Measuring the *sum of the row heights* is not enough -- DearPyGui lays
+        text out at its line height, which is a few points taller than the
+        reported rect size, so the sum came out ~27 px short and the deficit was
+        taken from the last row of the window: the status bar, silently clipped.
+        Reading one real position is exact.
+        """
+        get_pos = getattr(self.dpg, "get_item_pos", None)
+        exists = getattr(self.dpg, "does_item_exist", None)
+        if get_pos is None or (exists is not None and not exists("body_row")):
+            return None
+        try:
+            y = int(list(get_pos("body_row"))[1])
+        except Exception:  # pragma: no cover - depends on DPG build
+            return None
+        # A row that has not been laid out yet reports 0; falling back to the
+        # constant is better than a body that swallows the status bar.
+        return y if y >= 40 else None
+
+    def _vertical_budget(self) -> int:
+        """Everything above, beside and below the body, in client units.
+
+        ``_measure_top_chrome`` reports the real offset of the body row (so the
+        banner may be one line or three); the two band gaps and the status bar
+        are constants because nothing above changes their height.
+        """
+        top = self._measure_top_chrome()
+        if top is None:  # first frame: nothing is laid out yet
+            return studio_layout.chrome_budget(include_menu=False)
+        return (
+            top
+            + 2 * studio_layout.ITEM_SPACING_Y
+            + studio_ui.STATUS_BAR_H
+            + studio_layout.WINDOW_PAD_Y
+        )
 
     def _menu_bar_height(self) -> int:
         """Height of the viewport menu bar in DPG points.
@@ -1392,12 +2090,17 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         client_w, client_h = self._viewport_client()
         band = int(arrangement.app_top)
         dock_h = int(getattr(self, "_preview_dock_h", 0))
+        # ``client_h - band`` is already the workspace window height, so the
+        # menu band is not part of the budget any more -- it used to be
+        # subtracted twice, which is why the old numbers only *looked* right.
+        self._chrome_h = self._vertical_budget()
         geo = studio_layout.compute_geometry(
             client_w,
             client_h - band,
             self._preview_size(),
             preview_dock_h=dock_h,
             side=str(getattr(self, "_side_pref", "auto") or "auto"),
+            chrome_h=self._chrome_h,
         )
         self._apply_geometry(geo)
         configure = getattr(self.dpg, "configure_item", None)
@@ -1463,40 +2166,93 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
     # Menu + hotkeys
     # ------------------------------------------------------------------
     def _build_menu_bar(self) -> None:
+        """Classic menu bar: four grouped menus, low-frequency verbs only.
+
+        The old bar was a flat row of nine Chinese labels with hotkey suffixes
+        glued on ("导入零件…  F7"), which read as a toolbar with no icons.  It
+        now holds 文件 / 视图 / 规划 / 工具 only; the daily verbs live on the
+        icon toolbar with tooltips, and the hotkey moved into the menu item's
+        own shortcut column.
+        """
         dpg = self.dpg
         with dpg.viewport_menu_bar(tag="studio_menu_bar"):
-            dpg.add_menu_item(
-                label="导入零件…  F7", callback=self._on_import_part
-            )
-            dpg.add_menu_item(
-                label="重新规划并应用  F5", callback=self._on_replan_clicked
-            )
-            dpg.add_menu_item(label="重置视角  F8", callback=self._on_reset_view)
-            dpg.add_menu_item(
-                label="取图工作台  F6",
-                callback=lambda: self._queue_command("capture_tab"),
-            )
-            with dpg.menu(label="视角预设"):
-                dpg.add_menu_item(label="等轴", callback=lambda: self._preset("iso"))
-                dpg.add_menu_item(label="顶视", callback=lambda: self._preset("top"))
-                dpg.add_menu_item(label="正视", callback=lambda: self._preset("front"))
-            with dpg.menu(label="传感器预览"):
-                for name, text in _PREVIEW_TITLES.items():
+            with dpg.menu(label="文件"):
+                dpg.add_menu_item(
+                    label="导入零件…", callback=self._on_import_part, shortcut="F7"
+                )
+                dpg.add_menu_item(
+                    label="导入 URDF…", callback=self._on_import_urdf, shortcut=""
+                )
+                dpg.add_separator()
+                dpg.add_menu_item(
+                    label="导出结果…", callback=self._on_export_clicked
+                )
+                dpg.add_menu_item(
+                    label="错误报告…", callback=self._on_export_error_report
+                )
+            with dpg.menu(label="视图"):
+                with dpg.menu(label="视角预设"):
                     dpg.add_menu_item(
-                        label=text,
-                        tag=f"menu_view_{name}",
-                        check=True,
-                        callback=self._on_menu_view,
-                        user_data=name,
+                        label="等轴", callback=lambda: self._preset("iso"), shortcut="F8"
+                    )
+                    dpg.add_menu_item(label="顶视", callback=lambda: self._preset("top"))
+                    dpg.add_menu_item(label="正视", callback=lambda: self._preset("front"))
+                with dpg.menu(label="传感器预览"):
+                    for name, text in _PREVIEW_TITLES.items():
+                        dpg.add_menu_item(
+                            label=text,
+                            tag=f"menu_view_{name}",
+                            check=True,
+                            callback=self._on_menu_view,
+                            user_data=name,
+                        )
+                    dpg.add_separator()
+                    dpg.add_menu_item(
+                        label="重排预览停靠条", callback=self._on_arrange_previews
                     )
                 dpg.add_separator()
                 dpg.add_menu_item(
-                    label="重排预览停靠条", callback=self._on_arrange_previews
+                    label="全部图层可见", callback=self._on_show_all_layers
                 )
-            dpg.add_menu_item(
-                label="Console 运行日志  F2", callback=lambda: self._toggle_console()
-            )
-            dpg.add_menu_item(label="帮助  F1", callback=self._show_help)
+                dpg.add_menu_item(
+                    label="切换场景树 / 控制面板", callback=self._on_toggle_side_menu
+                )
+            with dpg.menu(label="规划"):
+                dpg.add_menu_item(
+                    label="重新规划并应用", callback=self._request_replan, shortcut="F5"
+                )
+                dpg.add_menu_item(
+                    label="播放 / 暂停", callback=self._toggle_playback, shortcut="F9"
+                )
+                dpg.add_separator()
+                dpg.add_menu_item(
+                    label="上一测量站点",
+                    callback=lambda: self._apply({"kind": "station", "value": -1}),
+                )
+                dpg.add_menu_item(
+                    label="下一测量站点",
+                    callback=lambda: self._apply({"kind": "station", "value": 1}),
+                )
+            with dpg.menu(label="工具"):
+                dpg.add_menu_item(
+                    label="取图工作台", callback=lambda: self._queue_command("capture_tab"),
+                    shortcut="F6",
+                )
+                dpg.add_menu_item(
+                    label="运行日志", callback=lambda: self._toggle_console(), shortcut="F2"
+                )
+                dpg.add_menu_item(
+                    label="错误抽屉", callback=lambda: self._toggle_error_drawer(),
+                    tag="menu_errors",
+                )
+                dpg.add_separator()
+                dpg.add_menu_item(label="帮助", callback=self._show_help, shortcut="F1")
+
+    def _on_toggle_side_menu(self) -> None:
+        """Menu entry for the compact-layout side columns."""
+        geo = self._geometry()
+        side = "tree" if not getattr(geo, "tree_visible", True) else "panel"
+        self._toggle_side(side)
 
     def _on_menu_view(self, _sender: Any, value: Any, name: Any) -> None:
         """Menu checkboxes drive the same action as the view-tab checkboxes."""
@@ -1612,7 +2368,7 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             if action == "help":
                 self._show_help()
             elif action == "replan":
-                self._on_replan_clicked()
+                self._request_replan()
             elif str(action).startswith("error_action:"):
                 try:
                     index = int(str(action).split(":", 1)[1])
@@ -1706,16 +2462,19 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             # raises KeyError. The authoritative "should this feed be open"
             # flag is the widget's ``show`` configuration, so prefer that and
             # only fall back to the old visibility query.
+            # Docked feed tabs: the tab's ``show`` is the authoritative "is this
+            # feed open" flag. A hidden tab has no ``visible`` state key before
+            # its first layout, and ``is_item_visible`` raises KeyError there.
             shown = None
             getter = getattr(self.dpg, "get_item_configuration", None)
             if getter is not None:
                 try:
-                    shown = bool(getter(f"win_{name}").get("show"))
+                    shown = bool(getter(f"tab_view_{name}").get("show"))
                 except Exception:  # pragma: no cover - fake/legacy DPG
                     shown = None
             if shown is None:
                 try:
-                    shown = bool(is_visible(f"win_{name}"))
+                    shown = bool(is_visible(f"tab_view_{name}"))
                 except Exception:  # pragma: no cover - not laid out yet
                     continue
             if shown:
@@ -1769,6 +2528,8 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                 if self.dpg.set_value is not None:
                     self.dpg.set_value("studio_tabs", _TAB_TAGS["取图"])
                 self.state.active_tab = "取图"
+            elif str(command).startswith("rail:"):
+                self._run_rail_command(str(command).split(":", 1)[1])
 
     # ------------------------------------------------------------------
     # Form helpers
@@ -1805,173 +2566,303 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                 spacer(width=6)
             return adder(field_w)
 
+    # -- switch rows ------------------------------------------------------
+    def _toggle_row(
+        self,
+        label: str,
+        tag: str,
+        on: bool,
+        kind: str,
+        getter: Callable[[Any], bool],
+        tip: str = "",
+    ) -> Any:
+        """A pill switch instead of a bare checkbox.
+
+        DearPyGui has no switch widget, so the switch is a two-state button:
+        filled accent with "● 开" when on, dark surface with "○ 关" when off.
+        The row keeps a text label on the left (the checkbox put its label on
+        the right, which is why every list in the old panel was ragged) and the
+        state is a word, not only a tick mark.
+        """
+        dpg = self.dpg
+        label_w, _field_w = self._row_widths()
+        with dpg.group(horizontal=True):
+            dpg.add_text(label, wrap=max(120, label_w - 40))
+            item = dpg.add_button(
+                label=self._switch_text(on),
+                tag=tag,
+                width=96,
+                callback=self._on_toggle_row,
+                user_data=(str(kind), tag, getter),
+            )
+            self._apply_item_theme(
+                item, "studio_theme_switch_on" if on else "studio_theme_switch_off"
+            )
+        self._add_tip(item, tip)
+        return item
+
+    @staticmethod
+    def _switch_text(on: bool) -> str:
+        return "● 开" if on else "○ 关"
+
+    def _on_toggle_row(
+        self, _sender: Any = None, _app_data: Any = None, user: Any = None
+    ) -> None:
+        """Flips one switch.  Only state is written here; the look follows."""
+        if not user:
+            return
+        kind, tag, getter = user
+        try:
+            value = not bool(getter(self.state))
+        except Exception:  # pragma: no cover - defensive
+            return
+        self._apply({"kind": kind, "value": value})
+        self._sync_switch(tag, value)
+
+    def _sync_switch(self, tag: str, on: bool) -> None:
+        """Rewrites a switch's label and theme after the state changed."""
+        configure = getattr(self.dpg, "configure_item", None)
+        if configure is None or not self._has_item(tag):
+            return
+        try:
+            configure(tag, label=self._switch_text(bool(on)))
+        except Exception:  # pragma: no cover - depends on DPG build
+            return
+        self._apply_item_theme(
+            tag, "studio_theme_switch_on" if on else "studio_theme_switch_off"
+        )
+
+    def _section(self, label: str, tag: str, *, open_it: bool = True) -> Any:
+        """One accordion section: a collapsing header holding its own rows."""
+        # DPG exposes containers twice: ``add_collapsing_header`` returns an ID,
+        # ``collapsing_header`` is the context manager.  With a ``with`` block
+        # only the latter is usable -- the former raises "'str' object does not
+        # support the context manager protocol".
+        maker = getattr(self.dpg, "collapsing_header", None)
+        if maker is None:  # pragma: no cover - very old DPG build / test double
+            return self.dpg.group()
+        return maker(label=label, tag=tag, default_open=bool(open_it))
+
     def _build_planning_tab(self) -> None:
+        """Three folding modules: objects, parameters, plan.
+
+        The panel used to be one long column of labels and checkboxes with no
+        hierarchy: the operator had to read every line to find the two fields
+        that mattered, and the primary action sat in the middle of the scroll
+        area.  Three sections give the form a shape; the action itself is pinned
+        under the panel (see :meth:`_build_action_bar`).
+        """
         dpg = self.dpg
         state = self.state
         with dpg.tab(label="规划", tag="tab_planning"):
-            dpg.add_text(
-                "启动时不规划。先在下方指定规划目标与参数，再点「开始规划」（F5）。",
-                wrap=self._wrap(),
-            )
-            dpg.add_separator()
-            self._form_row(
-                "保真度",
-                lambda width: dpg.add_combo(
-                    items=[_display_label(_FIDELITY_LABELS, v) for v in studio_state.FIDELITY_LEVELS],
-                    default_value=_display_label(_FIDELITY_LABELS, state.fidelity),
-                    width=width,
-                    tag="combo_fidelity",
-                    callback=lambda _s, v: self._apply(
-                        {"kind": "fidelity", "value": _wire_value(_FIDELITY_LABELS, v)}
+            # -- ① objects -------------------------------------------------
+            with self._section("① 场景对象", "sect_objects", open_it=True):
+                dpg.add_text(
+                    "勾选控制可见性；在场景树里点名称可选中。", wrap=self._wrap()
+                )
+                for layer, text in (
+                    ("workpiece", "工件"),
+                    ("arm", "机械臂"),
+                    ("tracker", "Tracker 双目"),
+                    ("scanner", "末端 Scanner"),
+                    ("markers", "标志点"),
+                    ("obstacles", "障碍物"),
+                ):
+                    dpg.add_checkbox(
+                        label=text,
+                        tag=f"obj_chk_{layer}",
+                        default_value=self.state.layers.get(layer, True),
+                        callback=lambda _s, v, name: self._apply(
+                            {"kind": "layer", "name": name, "value": v}
+                        ),
+                        user_data=layer,
+                    )
+                self._toolbar_button(
+                    "↑ 导入 / 更换工件…", "btn_sect_import", self._on_import_part,
+                    "导入 STL / STEP / IGES 零件（F7）",
+                )
+                dpg.add_separator()
+                dpg.add_text("当前选中", tag="inspector_title")
+                dpg.add_text("名称：—", tag="inspector_name", wrap=self._wrap())
+                dpg.add_text("图层：—", tag="inspector_layer", wrap=self._wrap())
+                dpg.add_text("可见：—", tag="inspector_visible", wrap=self._wrap())
+                dpg.add_text("包围盒：—", tag="inspector_box", wrap=self._wrap())
+                dpg.add_text("位姿中心：—", tag="inspector_pose", wrap=self._wrap())
+
+            # -- ② parameters ----------------------------------------------
+            with self._section("② 属性与参数", "sect_params", open_it=True):
+                self._form_row(
+                    "保真度",
+                    lambda width: dpg.add_combo(
+                        items=[_display_label(_FIDELITY_LABELS, v) for v in studio_state.FIDELITY_LEVELS],
+                        default_value=_display_label(_FIDELITY_LABELS, state.fidelity),
+                        width=width,
+                        tag="combo_fidelity",
+                        callback=lambda _s, v: self._apply(
+                            {"kind": "fidelity", "value": _wire_value(_FIDELITY_LABELS, v)}
+                        ),
                     ),
-                ),
-            )
-            self._form_row(
-                "传感器",
-                lambda width: dpg.add_combo(
-                    items=[_display_label(_SENSOR_LABELS, v) for v in studio_state.SENSOR_TYPES],
-                    default_value=_display_label(_SENSOR_LABELS, state.sensor),
-                    width=width,
-                    tag="combo_sensor",
-                    callback=lambda _s, v: self._apply(
-                        {"kind": "sensor", "value": _wire_value(_SENSOR_LABELS, v)}
+                )
+                self._form_row(
+                    "传感器",
+                    lambda width: dpg.add_combo(
+                        items=[_display_label(_SENSOR_LABELS, v) for v in studio_state.SENSOR_TYPES],
+                        default_value=_display_label(_SENSOR_LABELS, state.sensor),
+                        width=width,
+                        tag="combo_sensor",
+                        callback=lambda _s, v: self._apply(
+                            {"kind": "sensor", "value": _wire_value(_SENSOR_LABELS, v)}
+                        ),
                     ),
-                ),
-            )
-            self._form_row(
-                "目标覆盖率",
-                lambda width: dpg.add_slider_float(
-                    min_value=0.5,
-                    max_value=1.0,
-                    default_value=state.target_coverage,
-                    width=width,
-                    format="%.2f",
-                    clamped=True,
-                    callback=lambda _s, v: self._apply(
-                        {"kind": "target_coverage", "value": v}
+                )
+                self._form_row(
+                    "目标覆盖率",
+                    lambda width: dpg.add_slider_float(
+                        min_value=0.5,
+                        max_value=1.0,
+                        default_value=state.target_coverage,
+                        width=width,
+                        format="%.2f",
+                        clamped=True,
+                        callback=lambda _s, v: self._apply(
+                            {"kind": "target_coverage", "value": v}
+                        ),
                     ),
-                ),
-            )
-            self._form_row(
-                "碰撞余量 (mm)",
-                lambda width: dpg.add_input_float(
-                    min_value=0.0,
-                    max_value=50.0,
-                    default_value=state.safety_margin_mm,
-                    width=width,
-                    format="%.1f",
-                    step=0.5,
-                    callback=lambda _s, v: self._apply(
-                        {"kind": "safety_margin", "value": v}
+                )
+                self._form_row(
+                    "碰撞余量 (mm)",
+                    lambda width: dpg.add_input_float(
+                        min_value=0.0,
+                        max_value=50.0,
+                        default_value=state.safety_margin_mm,
+                        width=width,
+                        format="%.1f",
+                        step=0.5,
+                        callback=lambda _s, v: self._apply(
+                            {"kind": "safety_margin", "value": v}
+                        ),
                     ),
-                ),
-            )
-            self._form_row(
-                "Tracker N_min",
-                lambda width: dpg.add_input_int(
-                    min_value=3,
-                    max_value=12,
-                    default_value=state.tracker_n_min,
-                    width=width,
-                    step=1,
-                    callback=lambda _s, v: self._apply(
-                        {"kind": "tracker_n_min", "value": v}
+                )
+                self._form_row(
+                    "Tracker N_min",
+                    lambda width: dpg.add_input_int(
+                        min_value=3,
+                        max_value=12,
+                        default_value=state.tracker_n_min,
+                        width=width,
+                        step=1,
+                        callback=lambda _s, v: self._apply(
+                            {"kind": "tracker_n_min", "value": v}
+                        ),
                     ),
-                ),
-            )
-            dpg.add_checkbox(
-                label="启用遮挡判据",
-                default_value=state.occlusion,
-                callback=lambda _s, v: self._apply({"kind": "occlusion", "value": v}),
-            )
-            dpg.add_separator()
-            vm = getattr(self, "view_model", None)
-            has_plan = (
-                vm is not None
-                and str(vm.to_dict().get("state") or "") != "no_plan"
-            )
-            dpg.add_button(
-                label="重新规划并应用" if has_plan else "开始规划",
-                tag="btn_replan",
-                callback=self._on_replan_clicked,
-                width=220,
-            )
-            dpg.add_text("等待指定目标并规划", tag="param_state")
-            dpg.add_text(
-                "参数只改变下一次规划，当前场景在规划成功前保持不变。", wrap=self._wrap()
-            )
+                )
+                self._toggle_row(
+                    "启用遮挡判据", "chk_occlusion", bool(state.occlusion),
+                    "occlusion", lambda st: bool(st.occlusion),
+                    "显式遮挡判据：关闭后退化为仅视场/景深筛选",
+                )
+                dpg.add_text(
+                    "参数只改变下一次规划，当前场景在规划成功前保持不变。",
+                    wrap=self._wrap(),
+                )
+
+            # -- ③ plan ----------------------------------------------------
+            with self._section("③ 路径规划", "sect_plan", open_it=True):
+                dpg.add_text("规划状态：—", tag="param_state", wrap=self._wrap())
+                with dpg.group(horizontal=True):
+                    dpg.add_button(
+                        label="» 播放 / ‖",
+                        tag="btn_plan_play",
+                        callback=self._toggle_playback,
+                        width=140,
+                    )
+                    dpg.add_button(
+                        label="« 上一站",
+                        callback=lambda: self._apply({"kind": "station", "value": -1}),
+                        width=110,
+                    )
+                    dpg.add_button(
+                        label="下一站 »",
+                        callback=lambda: self._apply({"kind": "station", "value": 1}),
+                        width=110,
+                    )
+
 
     def _build_tree_panel(self, width: int = 340, height: int = 700) -> None:
-        """Permanent scene-tree panel (not a tab) with the workpiece importer.
+        """Left scene tree: real nested nodes, visibility per layer.
 
         Groups and their members come from :data:`studio_state.SCENE_TREE` /
         :data:`studio_state.TREE_GROUPS` instead of a second hand-written copy,
         so a new layer can never appear in one place and be missing in the
-        other. Each group header is a checkbox that toggles every layer below
-        it (all-on -> all-off), which is the quickest way to isolate the
-        workpiece from the arm and the marker cage.
+        other.  The previous build drew group headers and their members as two
+        flat lists with a checkbox per line, which read as one long column; a
+        ``tree_node`` per group gives the hierarchy an expander and an indent,
+        and the object inspector moved to the right panel where the other
+        read-only properties live.
         """
         dpg = self.dpg
         with dpg.child_window(
             label="场景树", tag="tree_panel", width=width, height=height, border=True
         ):
-            dpg.add_text("场景树 · 始终可见", tag="tree_panel_title")
-            dpg.add_text("勾选切换可见性 · 点击组名整组开关 · 点击右侧选中", wrap=width - 24)
-            dpg.add_button(label="导入零件…", callback=self._on_import_part, width=width - 24)
+            dpg.add_text("场景", tag="tree_panel_title")
+            dpg.add_button(
+                label="↑ 导入零件…", callback=self._on_import_part, width=width - 24
+            )
             dpg.add_text("零件：未导入", tag="part_path_text", wrap=width - 24)
-            dpg.add_button(label="全部显示", callback=self._on_show_all_layers, width=width - 24)
+            dpg.add_button(
+                label="全部显示", callback=self._on_show_all_layers, width=width - 24
+            )
             dpg.add_separator()
             label_by_id = {item[0]: item[1] for item in studio_state.SCENE_TREE}
             layer_by_id = {item[0]: item[2] for item in studio_state.SCENE_TREE}
             for group_id, members in studio_state.TREE_GROUPS.items():
                 layers = studio_state.tree_group_layers(group_id)
-                dpg.add_checkbox(
+                node_maker = getattr(dpg, "tree_node", None) or getattr(dpg, "group")
+                with node_maker(
                     label=label_by_id.get(group_id, group_id),
-                    tag=f"tree_group_{group_id}",
-                    default_value=all(
-                        self.state.layers.get(layer, True) for layer in layers
-                    ),
-                    callback=lambda _s, v, g: self._apply(
-                        {"kind": "tree_group", "name": g, "value": v}
-                    ),
-                    user_data=group_id,
-                )
-                for node_id in members:
-                    layer = layer_by_id.get(node_id, "")
-                    with dpg.group(horizontal=True):
-                        spacer = getattr(dpg, "add_spacer", None)
-                        if spacer is not None:
-                            spacer(width=_CHILD_INDENT)
-                        dpg.add_checkbox(
-                            tag=f"tree_chk_{node_id}",
-                            default_value=self.state.layers.get(layer, True),
-                            # DPG's run_callbacks passes (sender, app_data,
-                            # user_data) for a 3-parameter callback. A
-                            # default arg here would be overwritten by
-                            # user_data=None when the widget has none.
-                            callback=lambda _s, v, n: self._apply(
-                                {"kind": "tree_visibility", "name": n, "value": v}
-                            ),
-                            user_data=node_id,
-                        )
-                        dpg.add_selectable(
-                            label=label_by_id.get(node_id, node_id),
-                            span_columns=True,
-                            tag=f"tree_sel_{node_id}",
-                            callback=lambda _s, _v, n: self._on_tree_select(n),
-                            user_data=node_id,
-                        )
+                    tag=f"tree_node_{group_id}",
+                    **({} if node_maker is getattr(dpg, "group") else {"default_open": True}),
+                ):
+                    dpg.add_checkbox(
+                        label="整组可见",
+                        tag=f"tree_group_{group_id}",
+                        default_value=all(
+                            self.state.layers.get(layer, True) for layer in layers
+                        ),
+                        callback=lambda _s, v, g: self._apply(
+                            {"kind": "tree_group", "name": g, "value": v}
+                        ),
+                        user_data=group_id,
+                    )
+                    for node_id in members:
+                        layer = layer_by_id.get(node_id, "")
+                        with dpg.group(horizontal=True):
+                            spacer = getattr(dpg, "add_spacer", None)
+                            if spacer is not None:
+                                spacer(width=_CHILD_INDENT)
+                            dpg.add_checkbox(
+                                tag=f"tree_chk_{node_id}",
+                                default_value=self.state.layers.get(layer, True),
+                                # DPG's run_callbacks passes (sender, app_data,
+                                # user_data) for a 3-parameter callback. A
+                                # default arg here would be overwritten by
+                                # user_data=None when the widget has none.
+                                callback=lambda _s, v, n: self._apply(
+                                    {"kind": "tree_visibility", "name": n, "value": v}
+                                ),
+                                user_data=node_id,
+                            )
+                            dpg.add_selectable(
+                                label=label_by_id.get(node_id, node_id),
+                                span_columns=True,
+                                tag=f"tree_sel_{node_id}",
+                                callback=lambda _s, _v, n: self._on_tree_select(n),
+                                user_data=node_id,
+                            )
             dpg.add_separator()
             dpg.add_text("选中：未选择", tag="tree_selected_text", wrap=width - 24)
-            dpg.add_separator()
-            dpg.add_text("对象检查器", tag="inspector_title")
-            dpg.add_text("名称：—", tag="inspector_name", wrap=width - 24)
-            dpg.add_text("图层：—", tag="inspector_layer", wrap=width - 24)
-            dpg.add_text("可见：—", tag="inspector_visible", wrap=width - 24)
-            dpg.add_text("包围盒：—", tag="inspector_box", wrap=width - 24)
-            dpg.add_text("位姿中心：—", tag="inspector_pose", wrap=width - 24)
             dpg.add_text(
-                "支持 STL / OBJ / PLY / STEP / IGES", wrap=width - 24
+                "STL / OBJ / PLY / STEP / IGES", wrap=width - 24
             )
 
         with dpg.file_dialog(
@@ -2050,92 +2941,96 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         self._refresh_labels()
 
     def _build_view_tab(self) -> None:
+        """Layer and feed visibility, grouped instead of listed.
+
+        Twelve checkboxes in one flat column made the tab look like a config
+        dump.  Two folding sections -- what is *in the scene* and what is *in
+        the dock* -- keep the same controls with an order the eye can follow.
+        """
         dpg = self.dpg
         with dpg.tab(label="视图", tag="tab_view"):
-            dpg.add_text("图层")
-            for name, text in (
-                ("workpiece", "工件"),
-                ("scan_coverage", "可扫描区域高亮"),
-                ("obstacles", "障碍物"),
-                ("arm", "机械臂"),
-                ("tracker", "Tracker"),
-                ("scanner", "末端 3D Scanner"),
-                ("markers", "标志点"),
-                ("heatmap", "覆盖率热图"),
-                ("path", "轨迹"),
-                ("stations", "测量站点"),
-                ("grid", "地面网格"),
-                ("turntable", "工件转台"),
-            ):
-                dpg.add_checkbox(
-                    label=text,
-                    tag=f"layer_chk_{name}",
-                    default_value=self.state.layers[name],
-                    callback=lambda _s, v, layer: self._apply(
-                        {"kind": "layer", "name": layer, "value": v}
-                    ),
-                    user_data=name,
+            with self._section("场景图层", "sect_layers", open_it=True):
+                for name, text in (
+                    ("workpiece", "工件"),
+                    ("scan_coverage", "可扫描区域高亮"),
+                    ("obstacles", "障碍物"),
+                    ("arm", "机械臂"),
+                    ("tracker", "Tracker"),
+                    ("scanner", "末端 3D Scanner"),
+                    ("markers", "标志点"),
+                    ("heatmap", "覆盖率热图"),
+                    ("path", "轨迹"),
+                    ("stations", "测量站点"),
+                    ("grid", "地面网格"),
+                    ("turntable", "工件转台"),
+                ):
+                    dpg.add_checkbox(
+                        label=text,
+                        tag=f"layer_chk_{name}",
+                        default_value=self.state.layers[name],
+                        callback=lambda _s, v, layer: self._apply(
+                            {"kind": "layer", "name": layer, "value": v}
+                        ),
+                        user_data=name,
+                    )
+                dpg.add_text(
+                    "标志点编号开关在顶部工具栏。", wrap=self._wrap()
                 )
-            dpg.add_separator()
-            dpg.add_text("Tracker 叠加")
-            dpg.add_checkbox(
-                label="叠加标志点识别 / 双目匹配",
-                default_value=self.state.show_detections,
-                callback=lambda _s, v: self._apply({"kind": "detections", "value": v}),
-            )
-            dpg.add_text(
-                "编号标签开关：主画布下方预览工具栏「标志点编号」",
-                wrap=self._wrap(),
-            )
-            dpg.add_separator()
-            dpg.add_text("传感器预览窗口")
-            dpg.add_text(
-                "传感器预览停靠条（主画布下方 · 可单独关闭 · 可切模式 · 滚轮缩放）",
-                wrap=self._wrap(),
-            )
-            # One click per task group: four equal-weight feeds made the main
-            # canvas small and forced the operator to hunt for the pair that
-            # matters for the current task (audit UI-005).
-            with dpg.group(horizontal=True, tag="preview_group_row"):
+            with self._section("Tracker 叠加", "sect_tracker", open_it=False):
+                # This one is a switch: it is a mode, not a layer.
+                self._toggle_row(
+                    "标志点识别 / 双目匹配", "chk_detections",
+                    bool(self.state.show_detections),
+                    "detections", lambda st: bool(st.show_detections),
+                    "在 Tracker 双目图上叠加检测框与匹配连线",
+                )
+            with self._section("传感器预览", "sect_feeds", open_it=True):
+                dpg.add_text(
+                    "停靠条每个页签一路画面 · 滚轮缩放 · 双击聚焦到主画布",
+                    wrap=self._wrap(),
+                )
+                # One click per task group: four equal-weight feeds made the main
+                # canvas small and forced the operator to hunt for the pair that
+                # matters for the current task (audit UI-005).
+                with dpg.group(horizontal=True, tag="preview_group_row"):
+                    dpg.add_button(
+                        label="Tracker 双目", tag="btn_views_tracker", width=112,
+                        callback=lambda: self._queue_command("views:tracker"),
+                    )
+                    dpg.add_button(
+                        label="Scanner", tag="btn_views_scanner", width=88,
+                        callback=lambda: self._queue_command("views:scanner"),
+                    )
+                    dpg.add_button(
+                        label="全部", tag="btn_views_all", width=64,
+                        callback=lambda: self._queue_command("views:all"),
+                    )
+                    dpg.add_button(
+                        label="收起全部", tag="btn_views_none", width=88,
+                        callback=lambda: self._queue_command("views:none"),
+                    )
+                for name, text in (
+                    ("tracker_left", "Tracker 左目"),
+                    ("tracker_right", "Tracker 右目"),
+                    ("scanner_camera", "Scanner 相机"),
+                    ("scanner_pointcloud", "Scanner 视场点云"),
+                ):
+                    dpg.add_checkbox(
+                        label=text,
+                        default_value=False,
+                        tag=f"chk_{name}",
+                        callback=lambda _s, v, view: self._apply(
+                            {"kind": "view", "name": view, "value": v}
+                        ),
+                        user_data=name,
+                    )
                 dpg.add_button(
-                    label="Tracker 双目", tag="btn_views_tracker", width=112,
-                    callback=lambda: self._queue_command("views:tracker"),
+                    label="重排预览停靠条", tag="btn_arrange_previews",
+                    callback=self._on_arrange_previews, width=220,
                 )
-                dpg.add_button(
-                    label="Scanner", tag="btn_views_scanner", width=88,
-                    callback=lambda: self._queue_command("views:scanner"),
+                dpg.add_text(
+                    "关闭全部后停靠条自动收起，画布取回高度。", wrap=self._wrap()
                 )
-                dpg.add_button(
-                    label="全部", tag="btn_views_all", width=64,
-                    callback=lambda: self._queue_command("views:all"),
-                )
-                dpg.add_button(
-                    label="收起全部", tag="btn_views_none", width=88,
-                    callback=lambda: self._queue_command("views:none"),
-                )
-            for name, text in (
-                ("tracker_left", "Tracker 左目"),
-                ("tracker_right", "Tracker 右目"),
-                ("scanner_camera", "Scanner 相机"),
-                ("scanner_pointcloud", "Scanner 视场点云"),
-            ):
-                dpg.add_checkbox(
-                    label=text,
-                    default_value=False,
-                    tag=f"chk_{name}",
-                    callback=lambda _s, v, view: self._apply(
-                        {"kind": "view", "name": view, "value": v}
-                    ),
-                    user_data=name,
-                )
-            dpg.add_button(
-                label="重排预览停靠条", tag="btn_arrange_previews",
-                callback=self._on_arrange_previews, width=220,
-            )
-            dpg.add_text(
-                "预览固定停靠在主画布下方；关闭全部后停靠条自动收起，画布取回高度。",
-                wrap=self._wrap(),
-            )
 
     def _card_container(self, tag: str, *, show: bool = False) -> Any:
         """A bordered card that collapses completely when hidden.
@@ -2311,7 +3206,7 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                         ),
                     )
             with self._card_container("cap_error_card"):
-                dpg.add_text("✖ 取图失败", tag="cap_error_title")
+                dpg.add_text("× 取图失败", tag="cap_error_title")
                 # (the glyph becomes ▲ for an expected, operator-fixable cause)
                 dpg.add_text("", tag="cap_error_detail", wrap=self._wrap())
                 dpg.add_text("", tag="cap_error_recovery", wrap=self._wrap())
@@ -3552,74 +4447,71 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             dpg.add_text("预置位：—", tag="diag_views")
 
     def _build_preview_windows(self) -> None:
+        """One tab per feed inside the bottom dock.
+
+        Four side-by-side child windows gave each feed ~300 px: too small to
+        judge a pose by, and every one of them repeated the same
+        colour/reset/focus/collapse strip.  A tab per feed means the active
+        feed gets the full dock width, the collapsed ones cost nothing, and the
+        controls live once, in that feed's own toolbar row.
+        """
         dpg = self.dpg
-        # Titles come from the module table, which the menu and the view tab
-        # share, so a rename can never leave one of the three behind.
-        # Previews are docked as children of ``studio_main``; their width and
-        # image height are refined by ``_arrange_previews`` once the live
-        # client size is known. The static sizes here only seed the first
-        # construction-time frame.
         width, height = self._preview_size()
         inner_w = max(200, width - 2 * studio_layout.WINDOW_PAD)
         image_w = min(inner_w, _PREVIEW_W)
         image_h = int(round(image_w * _PREVIEW_H / float(_PREVIEW_W)))
         for name in studio_state.VIEW_NAMES:
-            # A child window (not a top-level window): it is laid out by the
-            # parent's horizontal group and can never be re-z-ordered behind
-            # the 3D canvas by a mouse click or a drag.
-            with dpg.child_window(
-                label=_PREVIEW_TITLES[name], tag=f"win_{name}",
-                width=width, height=height, show=False, border=True,
-            ):
-                # A docked child_window has no title bar, so the source name
-                # must be an explicit text row -- otherwise four identical
-                # "colour/reset/collapse" strips are impossible to tell apart.
-                dpg.add_text(_PREVIEW_TITLES[name], tag=f"title_{name}")
-                with dpg.group(horizontal=True):
-                    dpg.add_combo(
-                        items=[
-                            _display_label(_VIEW_MODE_LABELS, mode)
-                            for mode in camera_sim.VIEW_MODES
-                        ],
-                        default_value=_display_label(
-                            _VIEW_MODE_LABELS, self.state.view_modes[name]
-                        ),
-                        width=104,
-                        tag=f"mode_{name}",
-                        callback=lambda _s, v, view: self._on_view_mode(view, v),
-                        user_data=name,
-                    )
-                    dpg.add_button(
-                        label="重置",
-                        tag=f"reset_{name}",
-                        callback=lambda _s, _v, view: self._reset_preview(view),
-                        user_data=name,
-                        width=64,
-                    )
-                    dpg.add_button(
-                        label="聚焦",
-                        tag=f"focus_{name}",
-                        callback=lambda _s, _v, view: self._queue_command(
-                            f"focus_preview:{view}"
-                        ),
-                        user_data=name,
-                        width=56,
-                    )
-                    dpg.add_button(
-                        label="收起",
-                        tag=f"close_{name}",
-                        callback=lambda _s, _v, view: self._apply(
-                            {"kind": "view", "name": view, "value": False}
-                        ),
-                        user_data=name,
-                        width=64,
-                    )
-                dpg.add_image(
-                    f"tex_{name}", tag=f"img_{name}",
-                    width=image_w, height=image_h,
+            tab_maker = getattr(dpg, "tab", None)
+            if tab_maker is None:  # pragma: no cover - test double / old build
+                ctx = dpg.group()
+            else:
+                ctx = tab_maker(
+                    label=_PREVIEW_TITLES[name], tag=f"tab_view_{name}", show=False
                 )
-                dpg.add_text("模式：彩色", tag=f"hud_{name}", wrap=inner_w)
+            with ctx:
+                with dpg.group(tag=f"win_{name}"):
+                    # Per-feed toolbar: one row, icon-sized buttons, tooltips.
+                    with dpg.group(horizontal=True):
+                        dpg.add_combo(
+                            items=[
+                                _display_label(_VIEW_MODE_LABELS, mode)
+                                for mode in camera_sim.VIEW_MODES
+                            ],
+                            default_value=_display_label(
+                                _VIEW_MODE_LABELS, self.state.view_modes[name]
+                            ),
+                            width=104,
+                            tag=f"mode_{name}",
+                            callback=lambda _s, v, view: self._on_view_mode(view, v),
+                            user_data=name,
+                        )
+                        for label, tag_prefix, tip, action in (
+                            ("←", "reset", "重置缩放与平移",
+                             lambda _s, _v, view=name: self._reset_preview(view)),
+                            ("⊕", "focus", "聚焦到主画布（双击画面同效）",
+                             lambda _s, _v, view=name: self._queue_command(
+                                 f"focus_preview:{view}")),
+                            ("×", "close", "收起这一路预览",
+                             lambda _s, _v, view=name: self._apply(
+                                 {"kind": "view", "name": view, "value": False})),
+                        ):
+                            item = dpg.add_button(
+                                label=label,
+                                tag=f"{tag_prefix}_{name}",
+                                callback=action,
+                                user_data=name,
+                                width=44,
+                            )
+                            self._add_tip(item, tip)
+                    dpg.add_image(
+                        f"tex_{name}", tag=f"img_{name}",
+                        width=image_w, height=image_h,
+                    )
+                    dpg.add_text("模式：彩色", tag=f"hud_{name}", wrap=inner_w)
             self.view_windows[name] = False
+            if getattr(self, "view_tabs_shown", None) is None:
+                self.view_tabs_shown = {}
+            self.view_tabs_shown[name] = False
 
     # ------------------------------------------------------------------
     # Console
@@ -3726,7 +4618,7 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             return
         error = getattr(self, "_last_error", None)
         if error is None:
-            label, show = "✖ 无错误", False
+            label, show = "● 无错误", False
         else:
             # Never truncate the code: it is the part the operator quotes.
             room = max(6, _ERROR_CHIP_CHARS - len(error.code) - 5)
@@ -3739,6 +4631,9 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             configure("btn_error_chip", label=label, show=show)
         except Exception:  # pragma: no cover - depends on DPG build
             pass
+        # The chip keeps a reserved slot in the status row either way, so the
+        # hint stays put; re-running the row only refreshes the spacer width.
+        self._sync_status_row()
 
     def _pump_errors(self) -> None:
         """Repaints the chip, and the drawer body only when it changed."""
@@ -4166,58 +5061,58 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             dpg.add_button(label="关闭", callback=self._show_help, width=120)
 
     def _arrange_previews(self) -> None:
-        """Sizes the preview dock that lives *inside* ``studio_main``.
+        """Sizes the tabbed feed dock inside ``studio_main``.
 
-        The previews used to be top-level windows placed by
-        :func:`studio_layout.arrange_workspace`. On a 1080p/720p display that
-        function fell back to ``float``, overlaying the workspace; a click on
-        the 3D canvas then raised the workspace above the feeds and they
-        visually vanished. Docking them as children removes that failure mode
-        completely: a child is always painted with its parent.
+        The dock used to hold four equal thumbnails in one row.  It now holds a
+        tab bar: the open feeds are materialised as tabs, exactly one picture is
+        on screen, and the dock height follows that single picture instead of
+        the four-feed strip.  With no feed open the whole dock collapses and the
+        3D canvas takes the height back.
 
-        We still publish viewport-space ``_preview_origins`` so the existing
-        drag/wheel hit tests keep working on the docked thumbnails.
+        We still publish ``_preview_origins`` for the active feed so the wheel
+        and drag hit tests keep working without a DPG query on the callback
+        thread; :meth:`_preview_at` prefers the live widget rect when DPG can
+        report it.
         """
         client_w, client_h = self._viewport_client()
         band = self._menu_bar_height()
         views = getattr(self, "view_windows", {}) or {}
         names = [name for name in studio_layout.PREVIEW_ORDER if views.get(name)]
-        available_w = max(600, client_w - 2 * studio_layout.WINDOW_PAD)
-        # The cell width is derived from the full four-feed row, not from the
-        # number currently open. Otherwise closing one feed makes the others
-        # wider, grows the dock height and reflows the whole 3D canvas -- a
-        # jarring jump for an operation that is meant to just hide a panel.
-        cell_w, image_h, dock_h = studio_layout.docked_preview_geometry(
-            available_w, len(studio_layout.PREVIEW_ORDER)
-        )
-        # The dock must never eat the 3D canvas. On a 1024x576 client the four
-        # equal-weight thumbnails reserved 228 px and left the canvas one pixel
-        # tall. Reserve a usable body first, then hand the remainder to the
-        # dock; below a readable minimum the strip is hidden instead of being
-        # squashed into an unusable sliver (the view tab can still open feeds).
+
+        available_w = max(320, client_w - 2 * studio_layout.WINDOW_PAD)
         available_h = max(1, client_h - band)
-        reserve = (
-            studio_layout.STATUS_HEIGHT
-            + studio_layout.MENU_ALLOWANCE
-            + _MIN_SCENE_BODY_H
-        )
+        # The dock must never eat the 3D canvas: reserve a usable body first,
+        # then hand the remainder to the dock.  Below a readable minimum the
+        # strip is hidden rather than squashed into an unusable sliver.
+        reserve = self._vertical_budget() + _MIN_SCENE_BODY_H
         max_dock_h = max(0, available_h - reserve)
-        if dock_h > max_dock_h:
-            dock_h = max_dock_h
-            image_h = max(0, dock_h - studio_layout.DOCK_CHROME_H)
+        if names:
+            image_w, image_h, dock_h = studio_layout.tabbed_dock_geometry(
+                available_w,
+                max_h=min(320, max_dock_h),
+                chrome_h=studio_ui.DOCK_TAB_CHROME_H,
+            )
             if dock_h < _MIN_PREVIEW_DOCK_H:
-                dock_h = 0
-                image_h = 0
-        if not names:
+                dock_h = image_h = 0
+        else:
             # No feed is open: collapse the strip and hand the height back to
-            # the 3D canvas. It used to keep reserving a full four-feed band of
-            # empty border, which is why closing every preview never made the
-            # viewport bigger (audit UI-005).
-            dock_h = 0
-            image_h = 0
+            # the 3D canvas (audit UI-005).
+            image_w = image_h = dock_h = 0
+
+        # The selected tab must always be one of the open feeds; opening a feed
+        # selects it, closing the selected one falls through to the next.
+        current = getattr(self, "_preview_tab", None)
+        active = current if current in names else None
+        if active is None and names:
+            active = names[0]
+        self._preview_tab = active
+
         self._preview_dock_h = dock_h
-        self._preview_cell_w = cell_w
+        self._preview_cell_w = image_w
         self._preview_image_h = image_h
+        tabs_shown = getattr(self, "view_tabs_shown", None)
+        if tabs_shown is None:  # bare test doubles skip __init__
+            tabs_shown = self.view_tabs_shown = {}
         self._arrangement = studio_layout.Arrangement(
             "dock", client_w, client_h - band, {}, band
         )
@@ -4227,30 +5122,250 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             try:
                 configure("preview_dock", height=dock_h, show=bool(dock_h))
             except Exception:  # pragma: no cover - depends on DPG build
-                configure("preview_dock", height=dock_h)
-            image_w = max(80, cell_w - 2 * studio_layout.WINDOW_PAD)
+                try:
+                    configure("preview_dock", height=dock_h)
+                except Exception:
+                    pass
             for name in studio_state.VIEW_NAMES:
-                configure(f"win_{name}", width=cell_w, height=dock_h)
-                configure(f"img_{name}", width=image_w, height=image_h)
-                configure(f"hud_{name}", wrap=image_w)
+                shown = name in names
+                if tabs_shown.get(name) != shown:
+                    tabs_shown[name] = shown
+                    try:
+                        configure(f"tab_view_{name}", show=bool(shown))
+                    except Exception:  # pragma: no cover - depends on DPG build
+                        pass
+                if not shown:
+                    continue
+                try:
+                    configure(f"img_{name}", width=image_w, height=image_h)
+                    configure(f"hud_{name}", wrap=image_w)
+                except Exception:  # pragma: no cover - depends on DPG build
+                    pass
+            if active is not None:
+                set_value = getattr(self.dpg, "set_value", None)
+                if set_value is not None:
+                    try:
+                        set_value("preview_tabs", f"tab_view_{active}")
+                    except Exception:  # pragma: no cover - depends on DPG build
+                        pass
 
-        # The dock is a child of studio_main, which starts below the menu bar.
-        # Its body sits above the dock, so the y origin is derived from the
-        # geometry the layout last applied (or the construction seed).
+        # Fallback rect for the active feed: dock top + tab strip + toolbar
+        # row.  Only used when DPG cannot report the live widget rect.
         geo = getattr(self, "_geo", None)
         body_h = int(geo.body_h) if geo is not None else 0
         dock_top = band + studio_layout.WINDOW_PAD + body_h + 10
         origins: Dict[str, Tuple[float, float]] = {}
-        x = float(studio_layout.WINDOW_PAD)
-        for name in studio_state.VIEW_NAMES:
-            origins[name] = (x, float(dock_top))
-            x += cell_w + studio_layout.GAP
+        if active is not None:
+            origins[active] = (
+                float(studio_layout.WINDOW_PAD),
+                float(dock_top + studio_ui.DOCK_TAB_CHROME_H - 60),
+            )
         self._preview_origins = origins
+
+    # ------------------------------------------------------------------
+    # 2D viewport overlays: selection brackets + navigation cube
+    # ------------------------------------------------------------------
+    def _paint_region(self, rgb: np.ndarray, box: Tuple[float, float, float, float], painter: Callable[..., None]) -> np.ndarray:
+        """Composites a painter onto one rectangle of the frame.
+
+        Same trick as the gizmo overlay: building a full-size RGBA layer costs
+        ~9 ms on a 1440x900 canvas, while the decorations touch a few thousand
+        pixels.  ``painter`` receives ``(draw, origin_x, origin_y)`` and must
+        convert absolute coordinates with the origin it is given.
+        """
+        height, width = rgb.shape[:2]
+        x0, y0, w, h = studio_ui.clamp_region(box[0], box[1], box[2], box[3], width, height)
+        if w <= 0 or h <= 0:
+            return rgb
+        try:
+            from PIL import Image, ImageDraw
+        except Exception:  # pragma: no cover - PIL ships with the GUI stack
+            return rgb
+        crop = np.ascontiguousarray(rgb[y0 : y0 + h, x0 : x0 + w])
+        base = Image.fromarray(crop).convert("RGBA")
+        overlay = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(overlay)
+        try:
+            painter(draw, x0, y0)
+        except Exception:  # pragma: no cover - a decoration must never abort
+            return rgb
+        blended = Image.alpha_composite(base, overlay).convert("RGB")
+        rgb[y0 : y0 + h, x0 : x0 + w] = np.asarray(blended, dtype=np.uint8)
+        return rgb
+
+    def _compose_overlays(self, rgb: np.ndarray) -> np.ndarray:
+        """Selection brackets (only when settled) and the navigation cube."""
+        if float(getattr(self, "_canvas_scale", 1.0)) >= 0.999:
+            # During the interactive tier the picture is transient and the
+            # brackets would cost a few ms on every orbit frame for no benefit.
+            rgb = self._compose_selection(rgb)
+        return self._compose_cube(rgb)
+
+    def _selected_layer(self) -> Tuple[str, List[str]]:
+        """``(layer, prop names)`` for the current tree selection."""
+        state = getattr(self, "state", None)
+        if state is None:  # bare test double: no selection model at all
+            return "", []
+        node = str(getattr(state, "selected", "") or "")
+        layer = next(
+            (item[2] for item in studio_state.SCENE_TREE if item[0] == node), ""
+        )
+        boxes = getattr(self, "_prop_boxes", None) or {}
+        names = [name for name in boxes if layer and _layer_group(name) == layer]
+        return layer, names
+
+    def _compose_selection(self, rgb: np.ndarray) -> np.ndarray:
+        """Draws corner brackets around the selected object's screen bounds.
+
+        Open3D's ``MaterialRecord`` has no outline pass, and faking one with a
+        second, scaled mesh means a second shader and a second read-back.  A
+        corner-bracket box is the CAD convention for "this is selected": it is
+        unambiguous, costs one small composite, and cannot touch the picture
+        underneath.
+        """
+        layer, names = self._selected_layer()
+        if not names:
+            return rgb
+        boxes = getattr(self, "_prop_boxes", None) or {}
+        camera = self._gizmo_camera()
+        lows = np.array([boxes[name][0] for name in names], dtype=float)
+        highs = np.array([boxes[name][1] for name in names], dtype=float)
+        low = lows.min(axis=0)
+        high = highs.max(axis=0)
+        # Eight corners of the AABB; the projected hull is what the box is.
+        corners = np.array(
+            [
+                [x, y, z]
+                for x in (low[0], high[0])
+                for y in (low[1], high[1])
+                for z in (low[2], high[2])
+            ],
+            dtype=float,
+        )
+        pixels, visible = camera.project(corners)
+        if not bool(np.all(visible)):
+            return rgb
+        xs = pixels[:, 0]
+        ys = pixels[:, 1]
+        left, right = float(xs.min()), float(xs.max())
+        top, bottom = float(ys.min()), float(ys.max())
+        if right - left < 6.0 or bottom - top < 6.0:
+            return rgb
+        colour = studio_ui.PALETTE["select"]
+        arm = float(min(26.0, 0.22 * min(right - left, bottom - top)))
+        label = ""
+
+        def paint(draw: Any, ox: int, oy: int) -> None:
+            for cx, cy, dx, dy in (
+                (left, top, 1, 1),
+                (right, top, -1, 1),
+                (left, bottom, 1, -1),
+                (right, bottom, -1, -1),
+            ):
+                x = cx - ox
+                y = cy - oy
+                draw.line([(x, y), (x + dx * arm, y)], fill=(*colour, 235), width=2)
+                draw.line([(x, y), (x, y + dy * arm)], fill=(*colour, 235), width=2)
+            if label:
+                draw.text((left - ox + 4, top - oy - 18), label, fill=(*colour, 255))
+
+        pad = int(arm + 6)
+        return self._paint_region(
+            rgb,
+            (left - pad, top - pad, (right - left) + 2 * pad, (bottom - top) + 2 * pad),
+            paint,
+        )
+
+    def _visible_top(self) -> int:
+        """First visible render row: the uv window crops the top of the texture.
+
+        The 3D widget is drawn cover-fit, so on a canvas that is not exactly
+        16:10 the top and bottom of the 1440x900 render never reach the screen.
+        Anything painted in 2D (cube, selection brackets) must live *inside*
+        that band or it is painted into the hidden margin.
+        """
+        geo = getattr(self, "_geo", None)
+        uv = geo.uv if geo is not None else (0.0, 0.0, 1.0, 1.0)
+        return int(round(float(uv[1]) * _SCENE_H))
+
+    def _compose_cube(self, rgb: np.ndarray) -> np.ndarray:
+        """Draws the view-navigation cube in the canvas' top-right corner.
+
+        Five cells: 顶 / 底 stacked over the centre column, 左 / 前 / 右 across
+        the middle row.  Clicking one snaps the camera (:meth:`_pump_pick`
+        consults the same table), which is the fastest way to get back to an
+        orthogonal view without hunting the toolbar.
+        """
+        height, width = rgb.shape[:2]
+        zones = studio_ui.cube_zones(
+            width, height - self._visible_top(), top_edge=self._visible_top()
+        )
+        if not zones:
+            return rgb
+        xs = [box[0] for box in zones.values()] + [box[0] + box[2] for box in zones.values()]
+        ys = [box[1] for box in zones.values()] + [box[1] + box[3] for box in zones.values()]
+        left, top = min(xs) - 6, min(ys) - 6
+        region = (left, top, (max(xs) - left) + 6, (max(ys) - top) + 6)
+        palette = studio_ui.PALETTE
+        font = self._overlay_font(15)
+
+        def paint(draw: Any, ox: int, oy: int) -> None:
+            draw.rounded_rectangle(
+                [left - ox, top - oy, left - ox + region[2], top - oy + region[3]],
+                radius=10,
+                fill=(*palette["bg_panel"], 210),
+                outline=(*palette["border_strong"], 230),
+                width=1,
+            )
+            for face, glyph, _preset in studio_ui.CUBE_FACES:
+                zx, zy, zw, zh = zones[face]
+                centre = face == "front"
+                fill = (*palette["accent_soft"], 235) if centre else (*palette["bg_panel_alt"], 225)
+                draw.rectangle(
+                    [zx - ox + 2, zy - oy + 2, zx - ox + zw - 3, zy - oy + zh - 3],
+                    fill=fill,
+                    outline=(*palette["border"], 255),
+                )
+                if font is not None:
+                    box = draw.textbbox((0, 0), glyph, font=font)
+                    tw = box[2] - box[0]
+                    th = box[3] - box[1]
+                    draw.text(
+                        (zx - ox + (zw - tw) / 2, zy - oy + (zh - th) / 2 - 1),
+                        glyph,
+                        font=font,
+                        fill=(*palette["text"], 255),
+                    )
+
+        return self._paint_region(rgb, region, paint)
+
+    def _overlay_font(self, size: int) -> Any:
+        """A CJK-capable PIL font for the 2D overlays (``None`` if unavailable)."""
+        cache = getattr(self, "_overlay_font_cache", None)
+        if cache is None:
+            cache = self._overlay_font_cache = {}
+        key = int(size)
+        if key in cache:
+            return cache[key]
+        font = None
+        path = _resolve_cjk_font()
+        if path:
+            try:
+                from PIL import ImageFont
+
+                font = ImageFont.truetype(path, key)
+            except Exception:  # pragma: no cover - depends on host fonts
+                font = None
+        cache[key] = font
+        return font
 
     # ------------------------------------------------------------------
     # Rendering
     # ------------------------------------------------------------------
     def _current_frames(self, payload: Optional[Mapping[str, Any]] = None) -> List[Any]:
+        """Frames of the pose currently shown on the canvas."""
+
+
         frame = getattr(self, "_timeline_frame", None)
         if isinstance(frame, Mapping):
             frames = frame.get("link_frames") or []
@@ -4746,10 +5861,22 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         self._preset("iso")
 
     def _preset(self, name: str) -> None:
+        """Camera preset by name; also the navigation cube's target.
+
+        Six orthogonal views plus the isometric default.  ``yaw`` rotates about
+        world Z (``-pi/2`` looks at the cell from -Y), ``pitch`` is the
+        elevation, and the distance frames the whole cell -- the same numbers
+        the old three-preset table used, extended so the cube has a face for
+        every direction an operator asks for.
+        """
         presets = {
             "iso": (-0.85, 0.42, 2250.0),
             "top": (-0.90, 1.35, 2300.0),
+            "bottom": (-0.90, -1.35, 2300.0),
             "front": (-math.pi / 2.0, 0.05, 2250.0),
+            "back": (math.pi / 2.0, 0.05, 2250.0),
+            "left": (math.pi, 0.05, 2250.0),
+            "right": (0.0, 0.05, 2250.0),
         }
         self._yaw, self._pitch, self._distance = presets.get(name, presets["iso"])
         self.state.last_action = f"view:{name}"
@@ -4781,30 +5908,86 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         except Exception:  # pragma: no cover - viewport not created yet
             return None
 
-    def _preview_at(self, x: float, y: float) -> Optional[str]:
-        """Preview window under a viewport point, using the live layout.
-
-        The origins come from :meth:`_arrange_previews`, so the hit test follows
-        the windows when the display size changes or the user drags one. A bare
-        workspace (no layout applied) falls back to the module table.
-        """
-        origins = getattr(self, "_preview_origins", None)
-        if not origins:
-            return _preview_window_at(x, y)
-        # Docked thumbnails are smaller than the source texture; use the dock
-        # cell size, otherwise a drag just below a thumbnail is swallowed.
-        width = getattr(self, "_preview_cell_w", None) or self._preview_size()[0]
-        height = getattr(self, "_preview_dock_h", None) or self._preview_size()[1]
+    def _active_preview(self) -> Optional[str]:
+        """The feed whose picture the dock is currently showing."""
+        name = getattr(self, "_preview_tab", None)
         views = getattr(self, "view_windows", {}) or {}
-        for name, origin in origins.items():
-            if not views.get(name, True):
-                continue  # a closed window must not swallow scene drags
-            if origin[0] <= x <= origin[0] + width and origin[1] <= y <= origin[1] + height:
-                return name
+        if name and views.get(name):
+            return str(name)
+        return None
+
+    def _preview_image_rect(
+        self, name: str
+    ) -> Optional[Tuple[float, float, float, float]]:
+        """Viewport rectangle of one feed picture.
+
+        The dock is a tab bar now, so the picture's origin is whatever DPG laid
+        out -- a computed strip position would be wrong the moment the tab bar
+        scrolls or the window is resized.  The stored fallback only exists for
+        a widget DPG cannot report yet (first frame / bare test double).
+        """
+        get_min = getattr(self.dpg, "get_item_rect_min", None)
+        get_size = getattr(self.dpg, "get_item_rect_size", None)
+        if get_min is not None and get_size is not None:
+            try:
+                origin = get_min(f"img_{name}")
+                size = get_size(f"img_{name}")
+                width, height = float(size[0]), float(size[1])
+                if width > 8.0 and height > 8.0:
+                    return (float(origin[0]), float(origin[1]), width, height)
+            except Exception:  # pragma: no cover - item not laid out yet
+                pass
+        origins = getattr(self, "_preview_origins", None) or {}
+        origin = origins.get(name)
+        if origin is None:
+            return None
+        return (
+            float(origin[0]),
+            float(origin[1]),
+            float(getattr(self, "_preview_cell_w", 0) or 0),
+            float(getattr(self, "_preview_image_h", 0) or 0),
+        )
+
+    def _preview_at(self, x: float, y: float) -> Optional[str]:
+        """Preview image under a viewport point, or ``None``.
+
+        Only the selected tab is on screen, so only its rectangle can swallow a
+        drag or a wheel event.  A closed feed can never intercept input.
+        """
+        name = self._active_preview()
+        if name is None:
+            # No live tab selection (bare workspace / first frame): fall back to
+            # the static strip map so input routing still works.
+            return _preview_window_at(x, y)
+        rect = self._preview_image_rect(name)
+        if rect is None:
+            return _preview_window_at(x, y)
+        left, top, width, height = rect
+        if left <= x <= left + width and top <= y <= top + height:
+            return name
         return None
 
     def _in_scene(self, x: float, y: float) -> bool:
-        """True when a viewport point belongs to the interactive 3D area."""
+        """True when a viewport point belongs to the interactive 3D area.
+
+        Prefers DearPyGui's own rectangle for the image widget: the toolbar and
+        the banner above it change height with the font, so a computed origin
+        drifts by tens of pixels.  The geometry fallback stays for the first
+        frame and for bare test doubles.
+        """
+        get_min = getattr(self.dpg, "get_item_rect_min", None)
+        get_size = getattr(self.dpg, "get_item_rect_size", None)
+        if get_min is not None and get_size is not None:
+            try:
+                origin = get_min("scene_image")
+                size = get_size("scene_image")
+                if float(size[0]) > 16.0 and float(size[1]) > 16.0:
+                    return (
+                        float(origin[0]) <= x <= float(origin[0]) + float(size[0])
+                        and float(origin[1]) <= y <= float(origin[1]) + float(size[1])
+                    )
+            except Exception:  # pragma: no cover - item not laid out yet
+                pass
         geo = getattr(self, "_geo", None)
         if geo is None:
             return _scene_region_contains(x, y)
@@ -4934,6 +6117,22 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             return
         if not self._in_scene(pos[0], pos[1]):
             return
+        # The navigation cube is painted into the picture, so its cells are hit
+        # tested in canvas pixels before any geometry: a click on 顶 must snap
+        # the camera, never select whatever box sits behind the corner.
+        pixel = self._canvas_pixel(pos[0], pos[1])
+        if pixel is not None:
+            preset = studio_ui.cube_hit(
+                pixel[0],
+                pixel[1],
+                _SCENE_W,
+                _SCENE_H - self._visible_top(),
+                top_edge=self._visible_top(),
+            )
+            if preset is not None:
+                self._preset(preset)
+                self._status_hint = f"视角：{preset}"
+                return
         name = self._pick_object_at(pos[0], pos[1])
         if name is None:
             return
@@ -5456,7 +6655,7 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                     shader,
                     highlight=(highlight == "path" and shader == "defaultUnlit"),
                 )
-        self.scene.set_background([0.09, 0.11, 0.15, 1.0])
+        self.scene.set_background([0.055, 0.062, 0.082, 1.0])
         self.scene.set_lighting(
             self.rendering.Open3DScene.LightingProfile.SOFT_SHADOWS,
             np.array([0.45, -0.65, -0.61], dtype=np.float32),
@@ -6234,6 +7433,11 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                         frame = live
                         camera = self._gizmo_camera()
                 rgb = self._compose_gizmo(rgb, frame, camera)
+        # Layered on top of the manipulator: the selection brackets and the
+        # navigation cube are 2D decorations in canvas pixel space, exactly like
+        # the gizmo, so they survive into headless snapshots and never move with
+        # the renderer's own camera state.
+        rgb = self._compose_overlays(rgb)
         self._upload_canvas(rgb)
         return rgb
 
@@ -7102,20 +8306,11 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             if self.state.station_count > 0 and self.state.station_index >= 0
             else "—"
         )
-        turntable = (
-            f"转台 {float(getattr(self.state, 'turntable_angle_deg', 0.0)):.0f}° | "
-            if getattr(self.state, "turntable_enabled", False)
-            else ""
+        pending = bool(getattr(self.state, "dirty_parameters", False)) or bool(
+            getattr(self, "_params_dirty", False)
         )
-        dpg.set_value(
-            "studio_status",
-            f"覆盖率 {coverage} | 档位 {_display_label(_FIDELITY_LABELS, self.state.fidelity)} | "
-            f"站点 {station} | {turntable}"
-            f"URDF {self.state.urdf_link_count or '—'} links | "
-            f"零件 {Path(self.state.part_path).name or '—'} | "
-            f"{'参数待应用' if self.state.dirty_parameters else '已同步'} | "
-            f"可扫面 {self._scan_percent_text()}",
-        )
+        dpg.set_value("studio_status", self._status_text(pending))
+        self._sync_status_tone(pending)
         # The enum combos hold display labels, so they have to be re-synced from
         # the state after every action (a hotkey or a re-plan can change them).
         for tag, table, value in (
@@ -7131,13 +8326,12 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                 "chk_marker_ids_toolbar",
                 bool(getattr(self.state, "show_marker_ids", True)),
             )
-        hint = getattr(self, "_status_hint", "")
-        dpg.set_value(
-            "studio_hint",
-            f"{hint or '就绪'} · F1 帮助 · F5 重新规划 · F6 取图 · F7 导入零件 · "
-            f"F8 复位视角 · F9 回放",
-        )
+        dpg.set_value("studio_hint", self._hint_text())
+        self._sync_status_row()
         self._refresh_inspector()
+        # A successful import flips the empty-state card off without waiting for
+        # the next layout pass.
+        self._sync_empty_state(self._geometry())
         # A-05: recompute coverage/trajectory validity from the (possibly
         # re-planned) payload instead of leaving static construction-time
         # text behind.
@@ -7192,12 +8386,25 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         dpg.set_value("diag_frame_evidence", f"当前帧证据：{evidence or '—'}")
         dpg.set_value("urdf_path_text", self.state.urdf_path or "未加载")
         dpg.set_value("urdf_link_text", f"link 数：{self.state.urdf_link_count}")
-        dpg.set_value(
-            "param_state",
-            "参数待应用：按「重新规划并应用」(F5)"
-            if self.state.dirty_parameters
-            else "参数已同步",
+        pending_note = (
+            "▲ 参数未同步：按「开始规划」应用（F5）"
+            if (self.state.dirty_parameters or getattr(self, "_params_dirty", False))
+            else "√ 参数已同步"
         )
+        # Two different questions, two different lines: ③ 路径规划 answers
+        # "is there a plan", the pinned band answers "are the parameters in
+        # sync". Printing the same sentence twice was pure noise.
+        plan_note = (
+            f"规划状态：{self.state.station_count} 个测量站"
+            if self.state.station_count > 0
+            else "规划状态：未规划"
+        )
+        dpg.set_value("param_state", plan_note)
+        if self._has_item("plan_bar_state") and not getattr(self, "_replan_future", None):
+            # While a plan runs the action bar owns this caption (progress
+            # text); writing it here would make the two fight each frame.
+            if time.perf_counter() >= float(getattr(self, "_plan_done_until", 0.0)):
+                dpg.set_value("plan_bar_state", pending_note)
         dpg.set_value("scene_station_text", f"站点 {station}")
         geo = getattr(self, "_geo", None)
         if geo is not None:
@@ -7312,9 +8519,9 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         dpg = self.dpg
         has_item = getattr(dpg, "does_item_exist", None)
         for layer_name, enabled in self.state.layers.items():
-            tag = f"layer_chk_{layer_name}"
-            if has_item is None or has_item(tag):
-                dpg.set_value(tag, enabled)
+            for tag in (f"layer_chk_{layer_name}", f"obj_chk_{layer_name}"):
+                if has_item is None or has_item(tag):
+                    dpg.set_value(tag, enabled)
         for node_id, _label, layer in studio_state.SCENE_TREE:
             if not layer:
                 continue
@@ -7334,6 +8541,11 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
     def _apply(self, action: Mapping[str, Any]) -> None:
         studio_state.apply_action(self.state, action)
         kind = action.get("kind")
+        if str(kind) in _PARAM_KINDS:
+            # A semantic planning parameter changed. Until a plan built from the
+            # new values is applied, the status bar must say so instead of
+            # claiming "已同步" over a plan that no longer matches the form.
+            self._params_dirty = True
         if getattr(self, "view_model", None) is not None and kind is not None:
             # Display-only kinds (station, joint, layer, view) are not edits and
             # must not invalidate the plan; DIRTY_KIND_DOMAINS holds the six
@@ -7394,7 +8606,11 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             name = str(action.get("name", ""))
             enabled = bool(self.state.views.get(name))
             self.view_windows[name] = enabled
-            self.dpg.configure_item(f"win_{name}", show=enabled)
+            # Tab visibility is applied by _arrange_previews, which also picks
+            # the next selected tab when the active feed is closed.  Opening a
+            # feed makes it the one on screen: that is what the click meant.
+            if enabled:
+                self._preview_tab = name
             for tag in (f"chk_{name}", f"menu_view_{name}"):
                 exists = getattr(self.dpg, "does_item_exist", None)
                 if exists is None or exists(tag):
@@ -7555,6 +8771,12 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         # that might be flushed during teardown.
         self._pump_keys()
         self._pump_commands()
+        # Collecting a finished plan is a cheap non-blocking check; it must run
+        # before the widgets are refreshed so the bar and the status line agree
+        # within one frame.
+        pump_replan = getattr(self, "_pump_replan", None)
+        if pump_replan is not None:
+            pump_replan()
         # Guarded like the other optional pump stages: bare test workspaces
         # stub only the steps they exercise.
         pump_menu = getattr(self, "_pump_context_menu", None)
@@ -7670,6 +8892,26 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         self._kin_demo = False
         self._traj_player = None
         self._gizmo_drag = None
+        # A worker that is still planning would keep a reference to the
+        # workspace after the context is gone; wait for it (bounded) and drop
+        # the pool. ``shutdown(wait=False)`` alone leaves the thread running.
+        future = getattr(self, "_replan_future", None)
+        if future is not None:
+            try:
+                future.cancel()
+            except Exception:  # pragma: no cover - already running
+                pass
+            self._replan_future = None
+        executor = getattr(self, "_replan_executor", None)
+        if executor is not None:
+            self._replan_executor = None
+            try:
+                executor.shutdown(wait=True, cancel_futures=True)
+            except Exception:  # pragma: no cover - older Python
+                try:
+                    executor.shutdown(wait=False)
+                except Exception:
+                    pass
 
     def _on_replan_clicked(self) -> None:
         if self.on_replan is None:
@@ -7687,10 +8929,107 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             replacement = None
             failure = f"{type(exc).__name__}: {exc}"
             self.state.last_action = f"replan:rejected:{failure}"
+        self._finish_replan(replacement, failure)
+
+    def _request_replan(self) -> None:
+        """Starts a plan off the UI thread and paints the busy state.
+
+        The planner is synchronous and takes seconds.  Called from the button
+        callback it froze the frame: the canvas kept the old picture, the
+        button stayed lit, and nothing on screen said "working".  The call now
+        runs in a single-worker pool; the pump collects the result and the
+        progress strip animates while it runs.  Every path that cannot use the
+        pool (no callback, pool setup failed) falls back to the synchronous
+        call, so the command never silently does nothing.
+        """
+        if getattr(self, "on_replan", None) is None:
+            self._on_replan_clicked()
+            return
+        if getattr(self, "_replan_future", None) is not None:
+            self._status_hint = "规划已在进行中，请稍候"
+            return
+        self._plan_busy_since = time.perf_counter()
+        self._plan_done_until = 0.0
+        self._set_plan_progress(0.08, "规划中…正在评估可达性与可见性")
+        try:
+            if self._replan_executor is None:
+                self._replan_executor = ThreadPoolExecutor(
+                    max_workers=1, thread_name_prefix="inspect-replan"
+                )
+            snapshot = self.state.to_dict()
+            self._replan_future = self._replan_executor.submit(self.on_replan, snapshot)
+        except Exception:  # pragma: no cover - thread pool unavailable
+            self._replan_future = None
+            self._on_replan_clicked()
+
+    def _pump_replan(self) -> None:
+        """Collects a worker result and animates the progress strip."""
+        future = getattr(self, "_replan_future", None)
+        if future is None:
+            # Settle the bar once the "done" window expires.
+            done_until = float(getattr(self, "_plan_done_until", 0.0))
+            if done_until and time.perf_counter() >= done_until:
+                self._plan_done_until = 0.0
+                self._set_plan_progress(0.0, None, hide=True)
+            return
+        elapsed = time.perf_counter() - float(getattr(self, "_plan_busy_since", 0.0))
+        if not future.done():
+            # Indeterminate sweep: the planner reports no progress, so a fixed
+            # 30-80 % band is the honest encoding -- it never claims to be
+            # nearly finished.
+            self._set_plan_progress(
+                0.3 + 0.5 * (0.5 + 0.5 * math.sin(elapsed * 3.2)),
+                "规划中…正在评估可达性与可见性",
+            )
+            return
+        self._replan_future = None
+        failure = ""
+        try:
+            replacement = future.result()
+        except Exception as exc:
+            replacement = None
+            failure = f"{type(exc).__name__}: {exc}"
+            self.state.last_action = f"replan:rejected:{failure}"
+        self._finish_replan(replacement, failure)
+
+    def _set_plan_progress(
+        self, value: float, text: Optional[str], hide: bool = False
+    ) -> None:
+        """Writes the progress strip and the action-bar caption."""
+        dpg = self.dpg
+        set_value = getattr(dpg, "set_value", None)
+        if set_value is not None:
+            try:
+                set_value("plan_progress", max(0.0, min(1.0, float(value))))
+            except Exception:  # pragma: no cover - depends on DPG build
+                pass
+        configure = getattr(dpg, "configure_item", None)
+        if configure is not None:
+            try:
+                configure("plan_progress", show=not hide)
+                idle = bool(hide or getattr(self, "_replan_future", None) is None)
+                configure("btn_replan_primary", enabled=idle)
+                configure("btn_tb_replan", enabled=idle)
+            except Exception:  # pragma: no cover - depends on DPG build
+                pass
+        if text is not None and self._has_item("plan_bar_state"):
+            try:
+                set_value("plan_bar_state", text)
+            except Exception:  # pragma: no cover - depends on DPG build
+                pass
+
+    def _finish_replan(self, replacement: Any, failure: str) -> None:
+        """Shared tail: apply a replacement or report a rejection.
+
+        Extracted from ``_on_replan_clicked`` so the synchronous path (tests,
+        no-pool hosts) and the worker path end in exactly the same state.
+        """
         if replacement is None:
             if not failure:
                 failure = "回调返回空结果"
                 self.state.last_action = "replan:rejected:empty"
+            self._plan_done_until = 0.0
+            self._set_plan_progress(1.0, f"规划失败：{failure}", hide=True)
             if getattr(self, "view_model", None) is not None:
                 self._vm_queue(("plan_failed", {"message": failure}))
             # Do NOT confirm. Confirming clears ``dirty_parameters`` and makes the
@@ -7711,7 +9050,7 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                     expected=False,
                 ),
                 source="plan",
-                retry=self._on_replan_clicked,
+                retry=self._request_replan,
             )
             # The chip carries the code, but the status line must still say
             # *why*: losing the reason was the original defect this path fixed.
@@ -7723,6 +9062,10 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             return
         fingerprint = replacement.get("input_fingerprint") or {}
         snapshot_digest = str(fingerprint.get("digest") or "") or None
+        self._plan_done_until = time.perf_counter() + 1.6
+        self._set_plan_progress(1.0, "规划完成 · 参数已同步", hide=False)
+        # The parameters on screen are now the ones the plan was built from.
+        self._params_dirty = False
         if getattr(self, "view_model", None) is not None:
             # Commit the immutable replacement before changing the rendered
             # scene or clearing the dirty marker.
@@ -7758,13 +9101,17 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         self._reset_scan_overlay()
         self._queue_previews()
         # The first successful planning run turns "开始规划" into a replan
-        # command; the button keeps one tag so F5 and the menu stay in sync.
+        # command; the pinned bar and the toolbar share the wording.
         configure = getattr(self.dpg, "configure_item", None)
-        if configure is not None and self._has_item("btn_replan"):
-            try:
-                configure("btn_replan", label="重新规划并应用")
-            except Exception:  # pragma: no cover - depends on DPG build
-                pass
+        if configure is not None:
+            label = "重新规划  F5" if self._replans else "开始规划  F5"
+            for tag in ("btn_replan_primary", "btn_tb_replan"):
+                if not self._has_item(tag):
+                    continue
+                try:
+                    configure(tag, label=label)
+                except Exception:  # pragma: no cover - depends on DPG build
+                    pass
         self._refresh_labels()
 
     def _on_import_part(self) -> None:

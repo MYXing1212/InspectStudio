@@ -48,10 +48,10 @@ BANNER_COLORS: Dict[str, Tuple[int, int, int]] = {
 #: Severity -> leading glyph.  Colour alone is not an accessible encoding: the
 #: glyph and the headline wording must change together with it.
 _STATUS_GLYPHS: Dict[str, str] = {
-    "ok": "✔",
+    "ok": "√",
     "info": "…",
     "warn": "▲",
-    "error": "✖",
+    "error": "×",
 }
 
 
@@ -79,6 +79,11 @@ _TIME_BASIS_LABELS = {
 
 #: Seconds the pump must not touch the slider after a drag callback.
 SCRUB_LEASE_S = 0.35
+
+#: Banner rows that live above the body.  Their height depends on how many
+#: lines the message wraps to, so a text change invalidates the vertical
+#: layout, not just the pixel content.
+_BANNER_ROWS = frozenset({"vm_banner", "vm_banner_detail", "vm_banner_evidence"})
 
 
 class StudioViewMixin:
@@ -121,8 +126,13 @@ class StudioViewMixin:
                 callback=self._on_export_clicked,
                 width=120,
             )
-        dpg.add_text("", tag="vm_banner_detail", wrap=wrap)
-        dpg.add_text("", tag="vm_banner_evidence", wrap=wrap)
+        caption = getattr(self, "_caption_font", None)
+        for tag in ("vm_banner_detail", "vm_banner_evidence"):
+            item = dpg.add_text("", tag=tag, wrap=wrap)
+            # Evidence is a consult-at-need readout, not a headline: caption
+            # tier keeps it from competing with the plan state above it.
+            if caption is not None:
+                caption(item)
         self._set_disabled_look("btn_export", True)
 
     def _on_banner_action(self) -> None:
@@ -151,19 +161,19 @@ class StudioViewMixin:
             )
             dpg.add_text("时间基准：—", tag="sim_time_basis")
             with dpg.group(horizontal=True):
-                dpg.add_button(label="▶ / ⏸", tag="btn_sim_play", callback=self._on_sim_play)
+                dpg.add_button(label="» / ‖", tag="btn_sim_play", callback=self._on_sim_play)
                 dpg.add_button(
-                    label="▶| 下一站", tag="btn_sim_next", callback=self._on_sim_next
+                    label="»| 下一站", tag="btn_sim_next", callback=self._on_sim_next
                 )
                 dpg.add_button(
-                    label="单帧 ▶", tag="btn_sim_step", callback=self._on_sim_step
+                    label="单帧 »", tag="btn_sim_step", callback=self._on_sim_step
                 )
             with dpg.group(horizontal=True):
                 dpg.add_button(
-                    label="|◀ 上一站", tag="btn_sim_prev", callback=self._on_sim_prev
+                    label="|« 上一站", tag="btn_sim_prev", callback=self._on_sim_prev
                 )
                 dpg.add_button(
-                    label="单帧 ◀", tag="btn_sim_step_back", callback=self._on_sim_step_back
+                    label="单帧 «", tag="btn_sim_step_back", callback=self._on_sim_step_back
                 )
                 dpg.add_button(label="■ 停止", tag="btn_sim_stop", callback=self._on_sim_stop)
             dpg.add_slider_float(
@@ -408,7 +418,7 @@ class StudioViewMixin:
         if configure is not None and self._has_item("btn_sim_play"):
             try:
                 configure(
-                    "btn_sim_play", label="⏸ 暂停" if controls.get("playing") else "▶ 播放"
+                    "btn_sim_play", label="‖ 暂停" if controls.get("playing") else "» 播放"
                 )
             except Exception:  # pragma: no cover - depends on DPG build
                 pass
@@ -466,6 +476,12 @@ class StudioViewMixin:
             dpg.set_value(tag, text)
         except Exception:  # pragma: no cover - depends on DPG build
             return
+        if tag in _BANNER_ROWS:
+            # These rows are fixed chrome above the 3D body: a message that
+            # wraps to one more line changes the vertical budget, and only a
+            # layout pass moves the body up.  Without this the extra line is
+            # paid for by the status bar, which DearPyGui clips silently.
+            self._layout_dirty = True
         if severity is not None:
             color = BANNER_COLORS.get(str(severity))
             configure = getattr(dpg, "configure_item", None)

@@ -69,7 +69,7 @@ class UiError:
 
     @property
     def glyph(self) -> str:
-        return "▲" if self.expected else "✖"
+        return "▲" if self.expected else "×"
 
     @property
     def action_label(self) -> str:

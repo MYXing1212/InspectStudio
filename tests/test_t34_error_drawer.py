@@ -167,7 +167,7 @@ def test_expected_and_unexpected_failures_use_different_glyphs():
         RuntimeError("boom"), code="PLAN", traceback_text="Traceback..."
     )
     ws._report_error(unexpected, traceback_text="Traceback...", source="plan")
-    assert ws._last_error.glyph == "✖"
+    assert ws._last_error.glyph == "×"
     assert ws._last_error.trace_id
 
 
@@ -190,7 +190,7 @@ def test_drawer_lists_reason_recovery_and_one_recovery_button_per_record():
     assert "原因：FileNotFoundError: part.step" in joined
     assert "建议：重新选择文件" in joined
     # Newest first: the capture failure is row 2 and precedes row 1.
-    assert joined.index("2. ✖") < joined.index("1. ▲")
+    assert joined.index("2. ×") < joined.index("1. ▲")
     # One button per record, each bound to its own index.
     buttons = {
         tag: data for tag, data in ws.dpg.callbacks.items() if tag.startswith("error_")

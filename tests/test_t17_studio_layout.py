@@ -148,10 +148,12 @@ def test_larger_client_gives_a_larger_scene_but_capped_side_columns():
 def test_scene_rect_excludes_the_button_rows():
     geo = studio_layout.compute_geometry(2200, 1300)
     left, top, width, height = geo.scene_rect()
-    assert (left, top) == (
-        float(studio_layout.WINDOW_PAD),
-        float(studio_layout.WINDOW_PAD),
-    )
+    # The rail (and, on a wide layout, the tree) sits left of the canvas, so the
+    # rect starts past both columns instead of at the window padding.
+    expected_left = float(studio_layout.WINDOW_PAD + geo.rail_w + studio_layout.GAP)
+    if geo.tree_visible:
+        expected_left += float(geo.tree_w + studio_layout.GAP)
+    assert (left, top) == (expected_left, float(studio_layout.WINDOW_PAD))
     assert height < geo.body_h, "the bottom button rows must not orbit the camera"
     assert width == geo.scene_w
 
@@ -565,12 +567,14 @@ def test_view_toggle_syncs_checkbox_and_menu_entry():
     ws = _workspace()
     ws._apply({"kind": "view", "name": "tracker_left", "value": True})
     assert ws.view_windows["tracker_left"] is True
-    assert ws.dpg.config["win_tracker_left"]["show"] is True
+    # Opening a feed selects its tab; the tab bar is what makes it visible.
+    assert ws._preview_tab == "tracker_left"
     assert ws.dpg.values["chk_tracker_left"] is True
     assert ws.dpg.values["menu_view_tracker_left"] is True
 
     ws._apply({"kind": "view", "name": "tracker_left", "value": False})
-    assert ws.dpg.config["win_tracker_left"]["show"] is False
+    ws._arrange_previews()
+    assert ws.dpg.config["tab_view_tracker_left"]["show"] is False
     assert ws.dpg.values["chk_tracker_left"] is False
 
 
@@ -581,20 +585,24 @@ def test_preview_routing_follows_the_docked_strip():
     ws.view_windows["tracker_left"] = True
     ws.view_windows["scanner_camera"] = True
     ws._arrange_previews()
-    origin = ws._preview_origins["tracker_left"]
-    # Docked cells are smaller than the source texture; hit testing must use
-    # the cell width, otherwise a drag just outside a thumbnail is swallowed.
+    # Exactly one tab is on screen; the hit test follows that picture only.
+    active = ws._preview_tab
+    assert active == "tracker_left"
+    origin = ws._preview_origins[active]
     cell_w = ws._preview_cell_w
-    dock_h = ws._preview_dock_h
-    second = ws._preview_origins["scanner_camera"]
+    image_h = ws._preview_image_h
     assert ws._preview_at(origin[0] + 5, origin[1] + 5) == "tracker_left"
-    assert ws._preview_at(second[0] + 5, second[1] + 5) == "scanner_camera"
-    assert ws._preview_at(second[0] + cell_w + 3, second[1] + 5) is None
-    assert ws._preview_at(origin[0] + 5, origin[1] + dock_h + 3) is None
+    assert ws._preview_at(origin[0] + cell_w + 3, origin[1] + 5) is None
+    assert ws._preview_at(origin[0] + 5, origin[1] + image_h + 3) is None
+    # Selecting the other tab moves the hit test with it.
+    ws._preview_tab = "scanner_camera"
+    ws._arrange_previews()
+    assert ws._preview_at(origin[0] + 5, origin[1] + 5) == "scanner_camera"
     # A closed preview must never swallow a drag.
     ws.view_windows["tracker_left"] = False
+    ws.view_windows["scanner_camera"] = False
     ws._arrange_previews()
-    assert ws._preview_at(origin[0] + 5, origin[1] + 5) != "tracker_left"
+    assert ws._preview_at(origin[0] + 5, origin[1] + 5) is None
 
 
 def test_layout_now_resizes_the_columns_to_the_live_client_area():
