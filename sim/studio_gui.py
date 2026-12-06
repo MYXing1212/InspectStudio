@@ -6163,6 +6163,14 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         if payload is None:
             tag = _SCENE_TEXTURE
             payload = _texture_data(rgb)
+        if tag == _CANVAS_FAST_TEX and len(payload) != _INTERACT_W * _INTERACT_H * 4:
+            # DPG textures are fixed-size: a payload that does not match would
+            # raise out of pump(), and an exception there ends the session with
+            # exit 2. The tier is optional, so drop it instead.
+            tag = _SCENE_TEXTURE
+            payload = _texture_data(rgb)
+            self._canvas_scale = 1.0
+            self._canvas_fast = False
         self.dpg.set_value(tag, payload)
         if getattr(self, "_canvas_texture", _SCENE_TEXTURE) == tag:
             return

@@ -199,6 +199,19 @@ def test_the_settle_frame_swaps_the_widget_back_to_full_quality():
     assert ws._canvas_texture == studio_gui._SCENE_TEXTURE
 
 
+def test_a_frame_that_is_not_the_canvas_size_still_updates_the_canvas():
+    """A mismatched payload must degrade, not raise: an exception out of pump()
+    ends the whole studio session with exit 2."""
+    ws = _canvas_workspace()
+    ws._canvas_scale = studio_gui._INTERACT_SCALE
+    ws._canvas_fast = True
+    odd = np.zeros((12, 16, 3), dtype=np.uint8)  # not 1440x900
+    ws._upload_canvas(odd)
+    assert ws._canvas_scale == 1.0
+    assert ws._canvas_fast is False
+    assert len(ws.dpg.values[studio_gui._SCENE_TEXTURE]) == 12 * 16 * 4
+
+
 def test_a_build_without_runtime_texture_swap_falls_back_to_full_quality():
     class _NoSwap(_CanvasDpg):
         def configure_item(self, tag, **kwargs):
