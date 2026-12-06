@@ -1805,9 +1805,25 @@ def _studio_payload(
         key: value for key, value in native_payload.items()
         if key not in {"result", "verdicts"}
     }
+    trajectory_payload = json.loads(trajectory.to_json())
+    # Readiness is a fail-closed evidence summary, not a verdict: the Studio
+    # banner must say "simulation only / partial proof / unverified calibration"
+    # without the operator opening the diagnostics tab.  ``unresolved`` keeps
+    # its full count; only a short sample of names travels with the payload.
+    unresolved = list(config.unresolved_fields())
+    readiness = {
+        "simulation_only": True,
+        "proof_status": str(trajectory_payload.get("collision_proof_status") or "partial"),
+        "strict_ccd": bool(trajectory_payload.get("strict_ccd", False)),
+        "calibration_status": "unverified",
+        "unresolved_field_count": len(unresolved),
+        "unresolved_fields": unresolved[:32],
+        "collision_mode": str(config.collision_mode()),
+        "fidelity_level": str(fidelity_level),
+    }
     return {
         "coverage_payload": coverage_payload,
-        "trajectory_payload": json.loads(trajectory.to_json()),
+        "trajectory_payload": trajectory_payload,
         "marker_visibility": dict(marker_visibility),
         # The Studio renderer reads camera/workpiece/obstacle/marker geometry
         # exclusively from this dataset. Dropping it silently blanks the fixed
@@ -1840,6 +1856,7 @@ def _studio_payload(
         # Diagnostic mode: an infeasible plan is still worth inspecting in the
         # GUI, but the view model keeps the banner red and the export closed.
         "plan_diagnostic": dict(plan_diagnostic or {}),
+        "readiness": readiness,
     }
 
 

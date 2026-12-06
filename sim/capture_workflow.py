@@ -23,6 +23,8 @@ __all__ = [
     "SOURCE_TRAJECTORY",
     "SOURCES",
     "SOURCE_LABELS",
+    "SOURCE_FIELDS",
+    "CAPTURE_STEPS",
     "VIEW_ORDER",
     "VIEW_LABELS",
     "MODE_ORDER",
@@ -31,7 +33,10 @@ __all__ = [
     "ResolvedCapture",
     "as_index",
     "resolve_selection",
+    "visible_fields",
     "format_caption",
+    "format_preview_evidence",
+    "format_result_metadata",
     "safe_filename",
 ]
 
@@ -44,6 +49,26 @@ SOURCE_LABELS: Mapping[str, str] = {
     SOURCE_STATION: "规划测量站点",
     SOURCE_TRAJECTORY: "示教轨迹点",
 }
+
+#: Which source-specific selectors belong on screen for each source.
+#:
+#: The old panel showed station and trajectory selectors side by side and
+#: merely disabled the irrelevant ones.  A greyed combo still occupies a row,
+#: and on a 1024-px-wide window it pushed the two buttons that actually matter
+#: below the fold, so the wizard hides them instead.
+SOURCE_FIELDS: Mapping[str, Tuple[str, ...]] = {
+    SOURCE_CURRENT: (),
+    SOURCE_STATION: ("station",),
+    SOURCE_TRAJECTORY: ("group", "point"),
+}
+
+#: Caption of the four wizard steps, in order.
+CAPTURE_STEPS: Tuple[Tuple[str, str], ...] = (
+    ("①", "选择来源"),
+    ("②", "定位"),
+    ("③", "预览"),
+    ("④", "捕获"),
+)
 
 VIEW_ORDER: Tuple[str, ...] = (
     "tracker_left",
@@ -188,6 +213,80 @@ def format_caption(
     width, height = int(shape[0]), int(shape[1])
     base = f"取图结果：{resolved.source_label} · {view} · {mode} · {width}×{height}"
     return base + (f" · {detail}" if detail else "")
+
+
+def visible_fields(source: str) -> Tuple[str, ...]:
+    """Source-specific selectors that must be *visible* for ``source``."""
+    return SOURCE_FIELDS.get(str(source), ())
+
+
+def _count_text(value: Any) -> str:
+    if value is None:
+        return "—"
+    try:
+        return f"{int(value)}"
+    except (TypeError, ValueError):
+        return "—"
+
+
+def format_preview_evidence(
+    *,
+    pose_label: str,
+    visible_markers: Optional[int] = None,
+    total_markers: Optional[int] = None,
+    work_distance_mm: Optional[float] = None,
+    valid_points: Optional[int] = None,
+) -> str:
+    """The evidence line of step ③: what the operator is about to capture.
+
+    Everything is optional because the Tracker has no stand-off and a colour
+    capture has no point count; a missing number renders as ``—`` instead of
+    inventing a plausible value, which is the whole point of the fail-closed
+    UI doctrine.
+    """
+    marker_text = (
+        f"marker {_count_text(visible_markers)}/{_count_text(total_markers)}"
+        if total_markers is not None
+        else (f"marker {_count_text(visible_markers)}" if visible_markers is not None else "marker —")
+    )
+    distance_text = (
+        f"工作距 {float(work_distance_mm):.0f} mm"
+        if work_distance_mm is not None
+        else "工作距 —"
+    )
+    points_text = (
+        f"有效点 {int(valid_points)}"
+        if valid_points is not None
+        else "有效点 待捕获实测"
+    )
+    return " · ".join(
+        [str(pose_label), marker_text, distance_text, points_text]
+    )
+
+
+def format_result_metadata(
+    *,
+    at: str,
+    source_label: str,
+    view: str,
+    mode: str,
+    resolution: Tuple[int, int],
+    evidence: str = "已冻结（仿真）",
+) -> str:
+    """The metadata grid of the step-④ result card, on one line."""
+    view_label = VIEW_LABELS.get(view, view)
+    mode_label = MODE_LABELS.get(mode, mode)
+    width, height = int(resolution[0]), int(resolution[1])
+    return " · ".join(
+        [
+            str(at),
+            str(source_label),
+            view_label,
+            mode_label,
+            f"{width}×{height}",
+            str(evidence),
+        ]
+    )
 
 
 def safe_filename(resolved: ResolvedCapture, suffix: str = ".png") -> str:

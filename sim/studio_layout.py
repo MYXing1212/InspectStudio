@@ -41,12 +41,16 @@ __all__ = [
     "MIN_SCENE_W",
     "MIN_TREE_W",
     "MIN_PANEL_W",
+    "MIN_SIDE_W",
+    "COMPACT_MIN_W",
+    "NARROW_MIN_W",
     "MENU_BAR_HEIGHT",
     "StudioGeometry",
     "Arrangement",
     "ViewportPlan",
     "arrange_workspace",
     "compute_geometry",
+    "layout_mode_for",
     "desktop_size",
     "fit_uv",
     "preview_grid",
@@ -91,6 +95,15 @@ MIN_TREE_W = 300
 MIN_PANEL_W = 400
 MIN_BODY_H = 460
 MIN_WINDOW_W = MIN_SCENE_W + MIN_TREE_W + MIN_PANEL_W + 2 * WINDOW_PAD + 2 * GAP
+
+#: Width at which the scene tree stops fitting next to the canvas + controls.
+#: Below this the tree collapses and the operator gets canvas + controls.
+COMPACT_MIN_W = MIN_SCENE_W + MIN_PANEL_W + 2 * WINDOW_PAD + 2 * GAP
+#: Below this even the control panel does not fit; only the 3D canvas stays.
+NARROW_MIN_W = MIN_SCENE_W + 2 * WINDOW_PAD
+#: A side panel forced open by the narrow-screen toggle never shrinks past
+#: this, otherwise its rows become unreadable.
+MIN_SIDE_W = 260
 
 TREE_RATIO = 0.15
 PANEL_RATIO = 0.25
@@ -147,6 +160,14 @@ class StudioGeometry:
     preview_size: Tuple[int, int] = PREVIEW_WINDOW
     #: Texture sub-rectangle ``(u0, v0, u1, v1)`` for the 3D image.
     uv: Tuple[float, float, float, float] = (0.0, 0.0, 1.0, 1.0)
+    #: ``wide`` keeps all three columns, ``compact`` drops the scene tree,
+    #: ``narrow`` keeps the 3D canvas alone.  The caller hides the columns whose
+    #: width is zero instead of squeezing them past the client edge.
+    layout_mode: str = "wide"
+    #: Whether each side column is part of this layout.  A zero width already
+    #: says so; these flags let the widget layer call ``show=False`` explicitly.
+    tree_visible: bool = True
+    panel_visible: bool = True
 
     def scene_rect(self) -> Tuple[float, float, float, float]:
         """Interactive 3D area ``(left, top, width, height)``.
@@ -162,51 +183,102 @@ class StudioGeometry:
         )
 
 
+def layout_mode_for(window_w: int) -> str:
+    """Chooses the column set for a client width.
+
+    The breakpoints exist because the old code *grew* a narrow client to
+    ``MIN_WINDOW_W`` and painted the overflow off-screen.  A layout function
+    must never return a window wider than the client it was handed: on a
+    1024-wide display the operator would lose the control panel and the status
+    bar with no way to scroll them back.
+    """
+    width = max(1, int(window_w))
+    if width >= MIN_WINDOW_W + WINDOW_PAD:
+        return "wide"
+    if width >= COMPACT_MIN_W:
+        return "compact"
+    return "narrow"
+
+
 def compute_geometry(
     window_w: int,
     window_h: int,
     preview_size: Tuple[int, int] = PREVIEW_WINDOW,
     preview_dock_h: int = 0,
+    side: str = "auto",
 ) -> StudioGeometry:
     """Column split and 3D canvas size for one client area.
 
-    The three columns always sum to the available width. Narrow clients lose
-    width from the side columns first and only then from the scene, so nothing
-    is ever pushed outside the window (which is what used to clip the control
-    panel and the status bar).
+    ``window_w``/``window_h`` are hard upper bounds: the returned window never
+    exceeds them.  Narrow clients collapse side columns instead of being grown
+    past the screen; the caller hides whatever comes back with zero width.
 
     ``preview_dock_h`` is the height of the preview strip docked *inside* the
     workspace. It is subtracted from the body so the 3D canvas never grows
     over the strip; the default zero keeps every existing caller unchanged.
+
+    ``side`` forces one side column on narrow layouts (``"tree"``,
+    ``"panel"``, ``"scene"``).  ``"auto"`` keeps the default set for the width.
+    It is ignored on wide layouts, which always show both columns.
     """
     preview_dock_h = max(0, int(preview_dock_h))
-    window_w = max(MIN_WINDOW_W, int(window_w))
-    window_h = max(
-        MIN_BODY_H + STATUS_HEIGHT + MENU_ALLOWANCE + preview_dock_h,
-        int(window_h),
-    )
-    inner_w = window_w - 2 * WINDOW_PAD
+    window_w = max(1, int(window_w))
+    window_h = max(1, int(window_h))
+    inner_w = max(1, window_w - 2 * WINDOW_PAD)
+    body_h = max(1, window_h - MENU_ALLOWANCE - STATUS_HEIGHT - preview_dock_h)
 
-    body_h = window_h - MENU_ALLOWANCE - STATUS_HEIGHT - preview_dock_h
+    mode = layout_mode_for(inner_w)
+    requested = str(side or "auto")
+    if mode == "wide":
+        show_tree = True
+        show_panel = True
+    elif mode == "compact":
+        # Canvas + controls by default; the tree is reachable through the
+        # narrow-screen toggle instead of stealing width from the 3D view.
+        show_tree = requested == "tree"
+        show_panel = requested not in ("tree", "scene")
+    else:
+        show_tree = requested == "tree"
+        show_panel = requested == "panel"
 
-    tree_w = _clamp(inner_w * TREE_RATIO, MIN_TREE_W, MAX_TREE_W)
-    panel_w = _clamp(inner_w * PANEL_RATIO, MIN_PANEL_W, MAX_PANEL_W)
-    scene_w = inner_w - tree_w - panel_w - 2 * GAP
-    if scene_w < MIN_SCENE_W:
-        deficit = MIN_SCENE_W - scene_w
-        trim_tree = min(deficit // 2, max(0, tree_w - MIN_TREE_W))
-        tree_w -= trim_tree
-        deficit -= trim_tree
-        trim_panel = min(deficit, max(0, panel_w - MIN_PANEL_W))
-        panel_w -= trim_panel
+    tree_w = 0
+    panel_w = 0
+    if show_tree and show_panel:
+        tree_w = max(1, min(_clamp(inner_w * TREE_RATIO, MIN_TREE_W, MAX_TREE_W),
+                            max(1, inner_w - MIN_SCENE_W - MIN_PANEL_W - 2 * GAP)))
+        panel_w = max(1, min(_clamp(inner_w * PANEL_RATIO, MIN_PANEL_W, MAX_PANEL_W),
+                             max(1, inner_w - tree_w - MIN_SCENE_W - 2 * GAP)))
         scene_w = inner_w - tree_w - panel_w - 2 * GAP
-        scene_w = max(320, scene_w)
+        if scene_w < MIN_SCENE_W:
+            # Last resort on a wide-but-not-wide-enough client: take the
+            # deficit from the tree first, then from the panel, never by
+            # growing the window.
+            deficit = MIN_SCENE_W - scene_w
+            trim = min(deficit, max(0, tree_w - MIN_SIDE_W))
+            tree_w -= trim
+            deficit -= trim
+            if deficit > 0:
+                panel_w -= min(deficit, max(0, panel_w - MIN_SIDE_W))
+            scene_w = inner_w - tree_w - panel_w - 2 * GAP
+    elif show_tree:
+        tree_w = _clamp(inner_w * TREE_RATIO, MIN_SIDE_W, MAX_TREE_W)
+        tree_w = max(1, min(tree_w, inner_w - 2 * GAP))
+        scene_w = inner_w - tree_w - GAP
+    elif show_panel:
+        panel_w = _clamp(inner_w * PANEL_RATIO, MIN_PANEL_W, MAX_PANEL_W)
+        panel_w = max(1, min(panel_w, inner_w - 2 * GAP))
+        scene_w = inner_w - panel_w - GAP
+    else:
+        scene_w = inner_w
+    scene_w = max(1, scene_w)
 
     # The 3D canvas fills its panel; the render keeps its own aspect and the
     # surplus axis is cropped (see :func:`fit_uv`), so there is no dead band
-    # under the image and no stretched geometry.
-    image_w = max(240, scene_w - 20)
-    image_h = max(160, body_h - SCENE_CHROME_H)
+    # under the image and no stretched geometry.  No fixed floor here: a floor
+    # larger than the client is exactly the overflow this function must not
+    # create.
+    image_w = max(1, scene_w - 20)
+    image_h = max(1, body_h - SCENE_CHROME_H)
 
     return StudioGeometry(
         window_w=window_w,
@@ -219,6 +291,9 @@ def compute_geometry(
         image_h=image_h,
         preview_size=preview_size,
         uv=fit_uv(image_w, image_h),
+        layout_mode=mode,
+        tree_visible=bool(show_tree),
+        panel_visible=bool(show_panel),
     )
 
 
@@ -499,10 +574,19 @@ def plan_viewport(
     min_width: int = 1180,
     reserve_top: int = 0,
 ) -> ViewportPlan:
-    """Sizes the viewport for a display and arranges ``open_previews`` feeds."""
-    desk_w, desk_h = int(desktop[0]), int(desktop[1])
-    width = _clamp(desk_w * max_fraction, min_width, desk_w)
-    height = _clamp(desk_h * max_fraction, 720, desk_h)
+    """Sizes the viewport for a display and arranges ``open_previews`` feeds.
+
+    ``min_width`` is a *preference*, not a floor: on a display narrower than it
+    the viewport takes the whole desktop instead of spilling past the screen
+    edge.  The old unconditional ``max(1180, ...)`` produced a 1180-wide window
+    on a 1024-wide desktop, which is exactly the clipped UI this module exists
+    to prevent.
+    """
+    desk_w, desk_h = max(1, int(desktop[0])), max(1, int(desktop[1]))
+    wanted_w = int(desk_w * max_fraction)
+    width = _clamp(wanted_w, min(max(1, int(min_width)), desk_w), desk_w)
+    wanted_h = int(desk_h * max_fraction)
+    height = _clamp(wanted_h, min(720, desk_h), desk_h)
     names = list(PREVIEW_ORDER)[: max(0, int(open_previews))]
     return ViewportPlan(
         width,

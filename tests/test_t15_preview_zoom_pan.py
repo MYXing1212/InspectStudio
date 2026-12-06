@@ -247,7 +247,7 @@ def test_paint_preview_applies_transform_and_reports_zoom():
     ws.frames["tracker_left"] = camera_sim.ViewFrame(rgb)
     ws._paint_preview("tracker_left")
     original = ws.dpg.values["tex_tracker_left"].copy()
-    assert ws.dpg.values["hud_tracker_left"] == "模式 彩色"
+    assert ws.dpg.values["hud_tracker_left"].startswith("模式 彩色 | 同步帧 1")
 
     ws._preview_transform["tracker_left"] = {"zoom": 2.0, "pan_x": 0.0, "pan_y": 0.0}
     ws._paint_preview("tracker_left")
@@ -257,4 +257,4 @@ def test_paint_preview_applies_transform_and_reports_zoom():
     ws._reset_preview("tracker_left")
     ws._paint_preview("tracker_left")
     assert np.array_equal(ws.dpg.values["tex_tracker_left"], original)
-    assert ws.dpg.values["hud_tracker_left"] == "模式 彩色"
+    assert ws.dpg.values["hud_tracker_left"].startswith("模式 彩色 | 同步帧 1")

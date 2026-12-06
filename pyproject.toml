@@ -58,3 +58,9 @@ wheel.packages = ["python/inspect_studio"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 python_files = ["test_*.py"]
+# A ROS install on the same machine registers ``launch_pytest`` (and friends)
+# globally; its autoload used to abort collection with a missing ``lark``.
+# Disabling the known offenders keeps the suite reproducible without requiring
+# every developer to export PYTEST_DISABLE_PLUGIN_AUTOLOAD. Unknown ``-p no:``
+# names are harmless, so this stays safe on a machine without ROS.
+addopts = "-p no:launch_pytest -p no:launch_testing -p no:launch_ros"

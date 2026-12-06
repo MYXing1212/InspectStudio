@@ -17,6 +17,7 @@ import math
 import os
 import sys
 import time
+import traceback
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
@@ -30,6 +31,7 @@ if _ROOT not in sys.path:
 from sim import (  # noqa: E402
     camera_sim,
     capture_workflow,
+    studio_errors,
     studio_log,
     interactive,
     preview_transform,
@@ -260,6 +262,60 @@ _PREVIEW_TITLES: Dict[str, str] = {
 #: Fallback 3D interaction area. A live workspace derives the real rectangle
 #: from its computed geometry instead of a constant tuned for one monitor.
 _SCENE_REGION = (0.0, 0.0, 850.0, 730.0)
+#: Minimum body height the preview dock must leave for the 3D canvas. Below
+#: this the canvas is no longer an interactive view, so the dock yields.
+_MIN_SCENE_BODY_H = 240
+#: A dock shorter than this cannot show a readable thumbnail; hide the strip
+#: instead of painting a squashed sliver (the view tab can reopen a feed).
+_MIN_PREVIEW_DOCK_H = 120
+#: Pointer travel (viewport px) below which a press+release is a click, not an
+#: orbit. Small enough to feel like a click, large enough to survive a shaky
+#: hand on a trackpad.
+_CLICK_SLOP_PX = 6.0
+#: Orbit distance limits when a double-click frames one object.
+_MIN_FOCUS_DISTANCE_MM = 600.0
+_MAX_FOCUS_DISTANCE_MM = 3200.0
+#: Layer id -> scene-tree node that represents it. The tree is the single
+#: selection model; a 3D pick resolves to one of these nodes.
+_LAYER_NODE: Dict[str, str] = {
+    layer: node_id
+    for node_id, _label, layer in studio_state.SCENE_TREE
+    if layer
+}
+#: Width the persistent error chip reserves on the hint row. It has to fit a
+#: headline plus a code ("未预期的内部错误 · CAPTURE-RENDER-UNKNOWN").
+_ERROR_CHIP_W = 300
+#: Characters that fit in that width at the default UI font. The *code* is
+#: never truncated; the headline shortens instead.
+_ERROR_CHIP_CHARS = 22
+#: Feeds opened when the caller asks for none. The Tracker stereo pair is the
+#: pose reference every other judgement depends on, and it is the pair an
+#: operator checks first; the Scanner feeds are one click away in the view tab.
+_DEFAULT_PREVIEW_GROUP: Tuple[str, ...] = ("tracker_left", "tracker_right")
+#: How many structured failures the drawer keeps. Older ones are still in the
+#: console log; the drawer is for "what just went wrong", not an archive.
+_ERROR_RECORDS_MAX = 20
+
+
+def _initial_preview_dock_height(geo: Any) -> int:
+    """Construction-time dock height, capped so the 3D body stays usable.
+
+    The first frame is built before the real client size is known; using the
+    uncapped four-feed height there made a 576 px tall window start with a
+    1 px canvas until the first pump re-flowed it.
+    """
+    _, _, dock_h = studio_layout.docked_preview_geometry(
+        max(600, int(getattr(geo, "window_w", 1600)) - 2 * studio_layout.WINDOW_PAD),
+        len(studio_layout.PREVIEW_ORDER),
+    )
+    available_h = max(1, int(getattr(geo, "window_h", 1000)))
+    reserve = (
+        studio_layout.STATUS_HEIGHT
+        + studio_layout.MENU_ALLOWANCE
+        + _MIN_SCENE_BODY_H
+    )
+    dock_h = min(dock_h, max(0, available_h - reserve))
+    return dock_h if dock_h >= _MIN_PREVIEW_DOCK_H else 0
 
 
 def _preview_window_at(x: float, y: float) -> Optional[str]:
@@ -435,6 +491,10 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         self.dpg = dpg
         self.o3d = o3d
         self.rendering = rendering
+        # ``--views`` with no value used to mean "no preview at all", leaving a
+        # four-feed-width band of empty dock below the canvas. The task default
+        # is the Tracker stereo pair; 收起全部 still gives a clean canvas.
+        initial_views = tuple(initial_views) or _DEFAULT_PREVIEW_GROUP
         self.payload = dict(payload)
         self.on_replan = on_replan
         self._replans = 0
@@ -498,6 +558,15 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         self.frames: Dict[str, camera_sim.ViewFrame] = {}
         self.detections: Dict[str, Any] = {}
         self._drag_pos: Optional[Tuple[float, float]] = None
+        #: World-space AABB of every prop added to the Open3D scene. The 3D
+        #: picker projects these boxes; it deliberately does *not* re-render an
+        #: ID buffer, so a click costs no GPU read-back.
+        self._prop_boxes: Dict[str, Tuple[np.ndarray, np.ndarray]] = {}
+        #: Viewport point where the current button press started. A release
+        #: within a few pixels of it is a click (selection); anything further
+        #: is an orbit/pan drag.
+        self._press_pos: Optional[Tuple[float, float]] = None
+        self._pick_pending = False
         #: Console window state: visible flag plus the paint cursor into
         #: ``studio_log.LOG`` (seq of the last rendered entry, and the buffer
         #: revision that produced it).
@@ -536,11 +605,26 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         self._capture_selection = capture_workflow.CaptureSelection()
         self._capture_result: Optional[Dict[str, Any]] = None
         self._capture_view_active = False
+        #: One frozen image on the main canvas, from a focused preview feed.
+        self._canvas_freeze: Optional[Dict[str, Any]] = None
+        self._preview_focus: Optional[str] = None
         self._capture_tool_override: Optional[np.ndarray] = None
         self._capture_frames_override: Optional[List[Any]] = None
         self._capture_group_items: Tuple[str, ...] = ()
         self._capture_point_items: Tuple[str, ...] = ()
         self._capture_station_items: Tuple[str, ...] = ()
+        # Last structured failure of the capture wizard, rendered as a card
+        # inside the tab instead of a one-line hint that the next action
+        # overwrites (audit UI-006/UI-008).
+        self._capture_error: Optional[studio_errors.UiError] = None
+        self._capture_located_at: str = ""
+        #: Recent structured errors, newest last: ``(UiError, traceback, retry)``.
+        self._error_records: List[Tuple[studio_errors.UiError, str, Any]] = []
+        self._last_error: Optional[studio_errors.UiError] = None
+        self._error_revision = 0
+        self._error_drawer_visible = False
+        self._error_drawer_revision = -1
+        self._error_drawer_tick = 0.0
         # Per-preview view transform lives in the workspace, never in
         # StudioState, so the CLI/JSON payload stays byte-for-byte unchanged.
         self._preview_transform: Dict[str, Dict[str, float]] = {
@@ -568,6 +652,10 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         self._preview_image_h = 0
         self._layout_dirty = False   # a resize landed; re-flow on the next pump
         self._last_layout_tick = 0.0
+        #: Narrow layouts collapse the scene tree / control panel. ``"auto"``
+        #: keeps the default set for the width; ``"tree"`` / ``"panel"`` pins
+        #: one side column open via the toolbar toggle.
+        self._side_pref = "auto"
         self._docked = True          # previews are a dock inside the workspace
         # Keyboard shortcuts are queued here and dispatched from pump(): a key
         # handler must not open dialogs or re-plan on DPG's callback thread.
@@ -820,7 +908,9 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         )
         self._plan = plan
         self._geo = studio_layout.compute_geometry(
-            plan.arrangement.app_w, plan.arrangement.app_h
+            plan.arrangement.app_w,
+            plan.arrangement.app_h,
+            side=getattr(self, "_side_pref", "auto"),
         )
         self._build_menu_bar()
 
@@ -887,6 +977,7 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             # "规划已失效" without opening a tab.  It has to live inside the
             # window — a group created at viewport scope is invalid.
             self._build_status_banner()
+            self._build_side_toggle()
             with dpg.group(horizontal=True):
                 with dpg.child_window(
                     label="3D 场景",
@@ -964,7 +1055,7 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                     with dpg.child_window(
                         tag="control_scroll",
                         width=geo.panel_w - 26,
-                        height=max(200, geo.body_h - 46),
+                        height=max(120, geo.body_h - 46),
                         border=False,
                     ):
                         with dpg.tab_bar(tag="studio_tabs"):
@@ -984,19 +1075,34 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             # its own parent, so docking removes the z-order failure mode.
             with dpg.child_window(
                 tag="preview_dock",
-                height=studio_layout.docked_preview_geometry(
-                    max(600, geo.window_w - 2 * studio_layout.WINDOW_PAD), 4
-                )[2],
+                height=_initial_preview_dock_height(geo),
                 border=True,
                 no_scrollbar=True,
             ):
                 with dpg.group(horizontal=True, tag="preview_dock_row"):
                     self._build_preview_windows()
             dpg.add_text("状态：初始化", tag="studio_status", wrap=geo.window_w - 40)
-            dpg.add_text("", tag="studio_hint", wrap=geo.window_w - 40)
+            # The persistent error chip shares the hint row: the status row is
+            # already a dense readout, and the hint is secondary text, so the
+            # chip gets the width it needs and the hint wraps earlier.
+            with dpg.group(horizontal=True):
+                dpg.add_button(
+                    label="✖ 无错误",
+                    tag="btn_error_chip",
+                    width=_ERROR_CHIP_W,
+                    show=False,
+                    callback=lambda: self._queue_command("errors"),
+                )
+                dpg.add_text(
+                    "", tag="studio_hint", wrap=geo.window_w - 40 - _ERROR_CHIP_W
+                )
 
         self._build_help_window()
         self._build_console_window()
+        self._build_error_drawer()
+        # Apply the initial geometry so a narrow first frame already hides the
+        # columns it collapsed instead of drawing a zero-width border.
+        self._apply_geometry(geo)
         # Deep link for automated runs: open with the log already visible, the
         # same way INSPECT_STUDIO_TAB opens a ribbon page.
         if os.environ.get("INSPECT_STUDIO_CONSOLE", "").strip().lower() in (
@@ -1019,6 +1125,66 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         if geo is not None:
             return geo
         return studio_layout.compute_geometry(1600, 1000)
+
+    def _build_side_toggle(self) -> None:
+        """Toolbar entry points for the two collapsible side columns.
+
+        On a wide layout the row is hidden: both columns are already visible
+        and a toggle would only add noise.  On compact/narrow layouts the
+        operator gets one button per column and at most one column is open at a
+        time, so the 3D canvas keeps a usable width instead of being squeezed
+        to a few hundred pixels.
+        """
+        dpg = self.dpg
+        with dpg.group(horizontal=True, tag="side_toggle_row"):
+            dpg.add_button(
+                label="场景树",
+                tag="btn_side_tree",
+                callback=lambda: self._toggle_side("tree"),
+            )
+            dpg.add_button(
+                label="控制面板",
+                tag="btn_side_panel",
+                callback=lambda: self._toggle_side("panel"),
+            )
+            dpg.add_text("", tag="side_toggle_hint")
+        self._sync_side_toggle(self._geometry())
+
+    def _toggle_side(self, side: str) -> None:
+        """Flips the pinned side column; the re-flow happens inside pump().
+
+        A DPG callback must not reconfigure the widget tree, so this only sets
+        state and raises the layout flag.
+        """
+        current = str(getattr(self, "_side_pref", "auto") or "auto")
+        wanted = "auto" if current == str(side) else str(side)
+        self._side_pref = wanted
+        self._layout_dirty = True
+
+    def _sync_side_toggle(self, geo: Any) -> None:
+        """Shows the toggle row and marks the pinned column, when applicable."""
+        configure = getattr(self.dpg, "configure_item", None)
+        exists = getattr(self.dpg, "does_item_exist", None)
+        if configure is None:
+            return
+        wide = str(getattr(geo, "layout_mode", "wide")) == "wide"
+        try:
+            configure("side_toggle_row", show=not wide)
+        except Exception:  # pragma: no cover - depends on DPG build
+            return
+        if wide:
+            return
+        for tag, side, label in (
+            ("btn_side_tree", "tree", "场景树"),
+            ("btn_side_panel", "panel", "控制面板"),
+        ):
+            if exists is not None and not exists(tag):
+                continue
+            mark = " ✓" if str(getattr(self, "_side_pref", "auto")) == side else ""
+            try:
+                configure(tag, label=label + mark)
+            except Exception:  # pragma: no cover - depends on DPG build
+                pass
 
     def _wrap(self) -> int:
         """Text wrap width for a control-panel row.
@@ -1067,9 +1233,24 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             configure(tag, **kwargs)
 
         resize("scene_panel", geo.scene_w, geo.body_h)
-        resize("tree_panel", geo.tree_w, geo.body_h)
-        resize("control_panel", geo.panel_w, geo.body_h)
-        resize("control_scroll", geo.panel_w - 26, max(200, geo.body_h - 46))
+        if geo.tree_visible:
+            resize("tree_panel", geo.tree_w, geo.body_h)
+        # A collapsed column must be *hidden*, not merely narrowed: a zero-width
+        # child window still draws its border and steals a row of pixels from
+        # the canvas.  ``show=False`` removes it from the layout entirely.
+        for tag, visible in (
+            ("tree_panel", geo.tree_visible),
+            ("control_panel", geo.panel_visible),
+        ):
+            if exists is not None and not exists(tag):
+                continue
+            try:
+                configure(tag, show=bool(visible))
+            except Exception:  # pragma: no cover - depends on DPG build
+                pass
+        if geo.panel_visible:
+            resize("control_panel", geo.panel_w, geo.body_h)
+            resize("control_scroll", geo.panel_w - 26, max(120, geo.body_h - 46))
         if exists is None or exists("scene_image"):
             # uv crops the render to the canvas aspect instead of stretching the
             # scene; a failure here is cosmetic only, so never abort the layout.
@@ -1086,10 +1267,11 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         for tag, wrap in (
             ("scene_hint", geo.scene_w - 28),
             ("studio_status", geo.window_w - 40),
-            ("studio_hint", geo.window_w - 40),
+            ("studio_hint", geo.window_w - 40 - _ERROR_CHIP_W),
         ):
             if exists is None or exists(tag):
                 configure(tag, wrap=int(wrap))
+        self._sync_side_toggle(geo)
         self._geo = geo
 
     def _menu_bar_height(self) -> int:
@@ -1132,6 +1314,7 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             client_h - band,
             self._preview_size(),
             preview_dock_h=dock_h,
+            side=str(getattr(self, "_side_pref", "auto") or "auto"),
         )
         self._apply_geometry(geo)
         configure = getattr(self.dpg, "configure_item", None)
@@ -1347,6 +1530,16 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                 self._show_help()
             elif action == "replan":
                 self._on_replan_clicked()
+            elif str(action).startswith("error_action:"):
+                try:
+                    index = int(str(action).split(":", 1)[1])
+                except (IndexError, ValueError):
+                    continue
+                self._run_error_action(index)
+            elif str(action).startswith("focus_preview:"):
+                self._focus_preview(str(action).split(":", 1)[1])
+            elif str(action).startswith("views:"):
+                self._apply_preview_group(str(action).split(":", 1)[1])
             elif action == "import_part":
                 self._on_import_part()
             elif action == "reset_view":
@@ -1356,16 +1549,28 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                 # camera; the handler is viewport-wide, so test the pointer.
                 pos = self._pointer()
                 if pos is not None and self._in_scene(pos[0], pos[1]):
-                    self._on_reset_view()
+                    # Double-click on an object frames it; empty space resets
+                    # the whole cell -- the industrial-viewer convention.
+                    if not self._focus_at(pos[0], pos[1]):
+                        self._on_reset_view()
             elif action == "play":
                 self._toggle_playback()
             elif action == "console":
                 self._toggle_console()
+            elif action == "errors":
+                self._toggle_error_drawer()
             elif action == "capture_tab":
                 if self.dpg.set_value is not None:
                     self.dpg.set_value("studio_tabs", _TAB_TAGS["取图"])
                 self.state.active_tab = "取图"
                 self._status_hint = "取图工作台：选来源 → 定位 → 选视图 → 捕获"
+            elif action in ("diagnostics", "simulation"):
+                label = "诊断" if action == "diagnostics" else "仿真"
+                tag = _TAB_TAGS.get(label)
+                if tag and self.dpg.set_value is not None:
+                    self.dpg.set_value("studio_tabs", tag)
+                self.state.active_tab = label
+                self._status_hint = f"已切到「{label}」页：查看阻断原因与证据"
             elif action == "gizmo_frame_toggle":
                 # W only matters while the manipulator is on screen. Ignored
                 # otherwise, exactly like the other canvas shortcuts.
@@ -1675,6 +1880,13 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                         )
             dpg.add_separator()
             dpg.add_text("选中：未选择", tag="tree_selected_text", wrap=width - 24)
+            dpg.add_separator()
+            dpg.add_text("对象检查器", tag="inspector_title")
+            dpg.add_text("名称：—", tag="inspector_name", wrap=width - 24)
+            dpg.add_text("图层：—", tag="inspector_layer", wrap=width - 24)
+            dpg.add_text("可见：—", tag="inspector_visible", wrap=width - 24)
+            dpg.add_text("包围盒：—", tag="inspector_box", wrap=width - 24)
+            dpg.add_text("位姿中心：—", tag="inspector_pose", wrap=width - 24)
             dpg.add_text(
                 "支持 STL / OBJ / PLY / STEP / IGES", wrap=width - 24
             )
@@ -1701,7 +1913,46 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             node_id,
         )
         self.dpg.set_value("tree_selected_text", f"选中：{label}")
+        self._refresh_inspector()
         self._scene_dirty = True  # re-render on the next pump, not in a DPG callback
+
+    def _refresh_inspector(self) -> None:
+        """Writes the selected node's layer, visibility and world bounds.
+
+        The same selection model drives the tree and the 3D picker: this panel
+        is the read side of it, so an operator who clicked an object in the
+        canvas sees exactly what the tree would have told them.
+        """
+        set_value = getattr(self.dpg, "set_value", None)
+        if set_value is None:
+            return
+        node = str(getattr(self.state, "selected", "") or "")
+        entry = next((item for item in studio_state.SCENE_TREE if item[0] == node), None)
+        label = entry[1] if entry is not None else ""
+        layer = entry[2] if entry is not None else ""
+        boxes = getattr(self, "_prop_boxes", None) or {}
+        members = [name for name in boxes if layer and _layer_group(name) == layer]
+        visible = bool(self.state.layers.get(layer, True)) if layer else False
+        box_text = "—"
+        centre_text = "—"
+        if members:
+            lows = np.array([boxes[name][0] for name in members], dtype=float)
+            highs = np.array([boxes[name][1] for name in members], dtype=float)
+            size = highs.max(axis=0) - lows.min(axis=0)
+            centre = 0.5 * (lows.min(axis=0) + highs.max(axis=0))
+            box_text = f"{size[0]:.1f} × {size[1]:.1f} × {size[2]:.1f} mm"
+            centre_text = f"({centre[0]:.1f}, {centre[1]:.1f}, {centre[2]:.1f}) mm"
+        for tag, text in (
+            ("inspector_name", f"名称：{label or '未选择'}"),
+            ("inspector_layer", f"图层：{layer or '—'}（{len(members)} 个对象）"),
+            ("inspector_visible", f"可见：{'是' if visible else '否'}"),
+            ("inspector_box", f"包围盒：{box_text}"),
+            ("inspector_pose", f"位姿中心：{centre_text}"),
+        ):
+            try:
+                set_value(tag, text)
+            except Exception:  # pragma: no cover - widget not built yet
+                pass
 
     def _on_show_all_layers(self) -> None:
         """Recovery affordance: an operator who hid everything gets it back."""
@@ -1759,6 +2010,26 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                 "传感器预览停靠条（主画布下方 · 可单独关闭 · 可切模式 · 滚轮缩放）",
                 wrap=self._wrap(),
             )
+            # One click per task group: four equal-weight feeds made the main
+            # canvas small and forced the operator to hunt for the pair that
+            # matters for the current task (audit UI-005).
+            with dpg.group(horizontal=True, tag="preview_group_row"):
+                dpg.add_button(
+                    label="Tracker 双目", tag="btn_views_tracker", width=112,
+                    callback=lambda: self._queue_command("views:tracker"),
+                )
+                dpg.add_button(
+                    label="Scanner", tag="btn_views_scanner", width=88,
+                    callback=lambda: self._queue_command("views:scanner"),
+                )
+                dpg.add_button(
+                    label="全部", tag="btn_views_all", width=64,
+                    callback=lambda: self._queue_command("views:all"),
+                )
+                dpg.add_button(
+                    label="收起全部", tag="btn_views_none", width=88,
+                    callback=lambda: self._queue_command("views:none"),
+                )
             for name, text in (
                 ("tracker_left", "Tracker 左目"),
                 ("tracker_right", "Tracker 右目"),
@@ -1779,21 +2050,65 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                 callback=self._on_arrange_previews, width=220,
             )
             dpg.add_text(
-                "预览固定停靠在主画布下方，拖拽视角或切换页签都不会遮挡。",
+                "预览固定停靠在主画布下方；关闭全部后停靠条自动收起，画布取回高度。",
                 wrap=self._wrap(),
             )
 
-    def _build_capture_tab(self) -> None:
-        """One linear workflow: pick a source, locate, capture, inspect/export."""
+    def _card_container(self, tag: str, *, show: bool = False) -> Any:
+        """A bordered card that collapses completely when hidden.
+
+        A real ``child_window`` gives the result card the frame that makes it
+        read as one artefact rather than four loose lines. Test harnesses and
+        older DPG builds may not expose it, so the fallback is a plain group:
+        the layout still works, only the border is missing.
+        """
         dpg = self.dpg
+        # DearPyGui's container context managers are the ``*_window``/``group``
+        # entry points, *not* ``add_child_window`` (that one returns a tag
+        # string and cannot be used in a ``with`` statement).
+        maker = getattr(dpg, "child_window", None)
+        width = max(220, int(self._geometry().panel_w) - 60)
+        if maker is None:
+            return dpg.group(tag=tag, show=show)
+        return maker(
+            tag=tag,
+            show=show,
+            width=width,
+            height=0,
+            autosize_y=True,
+            border=True,
+            no_scrollbar=True,
+        )
+
+    def _step_header(self, glyph: str, title: str, hint: str = "") -> None:
+        """One numbered wizard step: separator, caption, optional guidance."""
+        dpg = self.dpg
+        dpg.add_separator()
+        dpg.add_text(f"{glyph} {title}")
+        if hint:
+            dpg.add_text(hint, wrap=self._wrap())
+
+    def _build_capture_tab(self) -> None:
+        """Four explicit steps: source, locate, preview, capture.
+
+        The previous panel showed every selector at once and merely greyed out
+        the irrelevant ones, so on a narrow window the two buttons that do the
+        work sat below the fold. Each step now owns only the fields it needs,
+        carries its own evidence line, and ends in a result or a failure card.
+        """
+        dpg = self.dpg
+        selection = self._capture_selection
+        shown = capture_workflow.visible_fields(selection.source)
         with dpg.tab(label="取图", tag="tab_capture"):
             dpg.add_text(
-                "① 选位姿来源 → ② 定位 → ③ 选相机/模式 → ④ 捕获并查看结果",
+                "选来源 → 定位 → 预览 → 捕获。取图只复制仿真结果，不会改动规划载荷。",
                 wrap=self._wrap(),
             )
-            dpg.add_text("取图只复制仿真结果，不会改动规划载荷。", wrap=self._wrap())
-            dpg.add_separator()
-            dpg.add_text("① 位姿来源")
+
+            # -- ① source ------------------------------------------------
+            self._step_header(
+                "①", "选择来源", "只显示与该来源相关的字段，其余字段不占位置。"
+            )
             self._form_row(
                 "来源",
                 lambda width: dpg.add_combo(
@@ -1801,59 +2116,69 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                         capture_workflow.SOURCE_LABELS[value]
                         for value in capture_workflow.SOURCES
                     ],
-                    default_value=capture_workflow.SOURCE_LABELS[
-                        self._capture_selection.source
-                    ],
+                    default_value=capture_workflow.SOURCE_LABELS[selection.source],
                     width=width,
                     tag="cap_source",
                     callback=self._on_capture_source,
                 ),
             )
-            self._form_row(
-                "站点",
-                lambda width: dpg.add_combo(
-                    items=["（无测量站点）"],
-                    default_value="（无测量站点）",
-                    width=width,
-                    tag="cap_station",
-                    callback=self._on_capture_station,
-                ),
-            )
-            self._form_row(
-                "轨迹组",
-                lambda width: dpg.add_combo(
-                    items=[self.state.trajectory.group().name],
-                    default_value=self.state.trajectory.group().name,
-                    width=width,
-                    tag="cap_group",
-                    callback=self._on_capture_group,
-                ),
-            )
-            self._form_row(
-                "轨迹点",
-                lambda width: dpg.add_combo(
-                    items=[_NO_TRAJ_POINTS],
-                    default_value=_NO_TRAJ_POINTS,
-                    width=width,
-                    tag="cap_point",
-                    callback=self._on_capture_point,
-                ),
-            )
+            with dpg.group(tag="cap_row_station", show="station" in shown):
+                self._form_row(
+                    "站点",
+                    lambda width: dpg.add_combo(
+                        items=["（无测量站点）"],
+                        default_value="（无测量站点）",
+                        width=width,
+                        tag="cap_station",
+                        callback=self._on_capture_station,
+                    ),
+                )
+            with dpg.group(tag="cap_row_group", show="group" in shown):
+                self._form_row(
+                    "轨迹组",
+                    lambda width: dpg.add_combo(
+                        items=[self.state.trajectory.group().name],
+                        default_value=self.state.trajectory.group().name,
+                        width=width,
+                        tag="cap_group",
+                        callback=self._on_capture_group,
+                    ),
+                )
+            with dpg.group(tag="cap_row_point", show="point" in shown):
+                self._form_row(
+                    "轨迹点",
+                    lambda width: dpg.add_combo(
+                        items=[_NO_TRAJ_POINTS],
+                        default_value=_NO_TRAJ_POINTS,
+                        width=width,
+                        tag="cap_point",
+                        callback=self._on_capture_point,
+                    ),
+                )
             dpg.add_text("来源不可用：—", tag="cap_source_status", wrap=self._wrap())
-            dpg.add_button(
-                label="定位到该位姿", tag="btn_capture_locate",
-                callback=lambda: self._queue_command("capture_locate"),
-                width=220,
+
+            # -- ② locate -------------------------------------------------
+            self._step_header(
+                "②", "定位", "把该位姿应用到实时机械臂，预览才会跟着动。"
             )
-            dpg.add_separator()
-            dpg.add_text("② 相机与显示模式")
+            dpg.add_text("姿态：—", tag="cap_locate_summary", wrap=self._wrap())
+            with dpg.group(horizontal=True):
+                dpg.add_button(
+                    label="定位到该位姿", tag="btn_capture_locate",
+                    callback=lambda: self._queue_command("capture_locate"),
+                    width=200,
+                )
+                dpg.add_text("未定位", tag="cap_locate_state")
+
+            # -- ③ preview ------------------------------------------------
+            self._step_header(
+                "③", "预览", "证据行来自当前来源与已解析姿态，缺数据时显示「—」。"
+            )
             self._form_row(
                 "相机",
                 lambda width: dpg.add_combo(
                     items=list(capture_workflow.VIEW_LABELS.values()),
-                    default_value=capture_workflow.VIEW_LABELS[
-                        self._capture_selection.view
-                    ],
+                    default_value=capture_workflow.VIEW_LABELS[selection.view],
                     width=width,
                     tag="cap_view",
                     callback=self._on_capture_view,
@@ -1863,33 +2188,64 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                 "模式",
                 lambda width: dpg.add_combo(
                     items=list(capture_workflow.MODE_LABELS.values()),
-                    default_value=capture_workflow.MODE_LABELS[
-                        self._capture_selection.mode
-                    ],
+                    default_value=capture_workflow.MODE_LABELS[selection.mode],
                     width=width,
                     tag="cap_mode",
                     callback=self._on_capture_mode,
                 ),
             )
             dpg.add_text(
+                "— · marker — · 工作距 — · 有效点 待捕获实测",
+                tag="cap_preview_evidence",
+                wrap=self._wrap(),
+            )
+            dpg.add_text(
                 "Scanner 视场点云固定使用点云模式；其余相机可切彩色/灰度/深度/点云。",
                 wrap=self._wrap(),
             )
+
+            # -- ④ capture ------------------------------------------------
+            self._step_header("④", "捕获", "捕获会冻结当前帧；导出只对冻结结果有效。")
             dpg.add_button(
                 label="捕获并在画布查看", tag="btn_capture",
                 callback=lambda: self._queue_command("capture"),
                 width=220,
             )
             dpg.add_text("结果：尚未捕获", tag="cap_result", wrap=self._wrap())
-            with dpg.group(horizontal=True):
-                dpg.add_button(
-                    label="查看结果", tag="btn_capture_show", width=104,
-                    callback=lambda: self._queue_command("capture_show"),
-                )
-                dpg.add_button(
-                    label="导出 PNG…", tag="btn_capture_save", width=112,
-                    callback=lambda: dpg.configure_item("capture_save_dialog", show=True),
-                )
+            with self._card_container("cap_result_card"):
+                dpg.add_text("已捕获", tag="cap_result_title")
+                dpg.add_text("", tag="cap_result_meta", wrap=self._wrap())
+                dpg.add_text("", tag="cap_result_detail", wrap=self._wrap())
+                with dpg.group(horizontal=True):
+                    dpg.add_button(
+                        label="查看结果", tag="btn_capture_show", width=104,
+                        callback=lambda: self._queue_command("capture_show"),
+                    )
+                    dpg.add_button(
+                        label="导出 PNG…", tag="btn_capture_save", width=112,
+                        callback=lambda: dpg.configure_item(
+                            "capture_save_dialog", show=True
+                        ),
+                    )
+            with self._card_container("cap_error_card"):
+                dpg.add_text("✖ 取图失败", tag="cap_error_title")
+                # (the glyph becomes ▲ for an expected, operator-fixable cause)
+                dpg.add_text("", tag="cap_error_detail", wrap=self._wrap())
+                dpg.add_text("", tag="cap_error_recovery", wrap=self._wrap())
+                dpg.add_text("", tag="cap_error_code", wrap=self._wrap())
+                with dpg.group(horizontal=True):
+                    dpg.add_button(
+                        label="重试", tag="btn_capture_retry", width=88,
+                        callback=lambda: self._queue_command("capture"),
+                    )
+                    dpg.add_button(
+                        label="重选来源", tag="btn_capture_reselect", width=104,
+                        callback=self._on_capture_retry_source,
+                    )
+                    dpg.add_button(
+                        label="打开日志", tag="btn_capture_log", width=104,
+                        callback=lambda: self._queue_command("console"),
+                    )
             dpg.add_separator()
             dpg.add_text(
                 "捕获后主画布显示冻结的结果；点画布中的「返回 3D 场景」继续调姿态。",
@@ -2030,6 +2386,20 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         set_value(
             "cap_mode", capture_workflow.MODE_LABELS.get(selection.mode, "彩色")
         )
+        # Source-specific fields are *hidden*, not greyed out: a disabled combo
+        # still consumes a row and pushed the action buttons off a 1024-px
+        # panel (audit UI-006).
+        fields = capture_workflow.visible_fields(selection.source)
+        if configure is not None:
+            for field, tag in (
+                ("station", "cap_row_station"),
+                ("group", "cap_row_group"),
+                ("point", "cap_row_point"),
+            ):
+                try:
+                    configure(tag, show=field in fields)
+                except Exception:  # pragma: no cover - depends on DPG build
+                    pass
         resolved, reason = self._capture_resolved()
         if resolved is not None:
             status = (
@@ -2040,23 +2410,278 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         else:
             status = f"来源不可用：{reason}"
         set_value("cap_source_status", status)
+        set_value("cap_locate_summary", self._capture_locate_summary(resolved))
+        set_value(
+            "cap_locate_state",
+            f"已定位 {self._capture_located_at}"
+            if str(getattr(self, "_capture_located_at", "") or "")
+            else "未定位",
+        )
+        set_value(
+            "cap_preview_evidence",
+            self._capture_preview_evidence(resolved)
+            if resolved is not None
+            else "— · marker — · 工作距 — · 有效点 待捕获实测",
+        )
         result = getattr(self, "_capture_result", None)
-        set_value("cap_result", result["caption"] if result else "结果：尚未捕获")
-        for tag, disabled in (
-            ("cap_station", selection.source != capture_workflow.SOURCE_STATION),
-            ("cap_group", selection.source != capture_workflow.SOURCE_TRAJECTORY),
-            ("cap_point", selection.source != capture_workflow.SOURCE_TRAJECTORY),
-            ("btn_capture_show", result is None),
-            ("btn_capture_save", result is None),
+        error = getattr(self, "_capture_error", None)
+        if error is not None:
+            set_value("cap_result", f"取图失败：{error.chip_text()}")
+        else:
+            set_value("cap_result", result["caption"] if result else "结果：尚未捕获")
+        self._sync_capture_cards(result, error)
+
+    # -- capture wizard helpers -----------------------------------------
+    def _capture_locate_summary(
+        self, resolved: Optional[capture_workflow.ResolvedCapture]
+    ) -> str:
+        """Step ②: which pose is targeted and where the live arm actually is."""
+        if resolved is None:
+            return "姿态：—"
+        angles = list(getattr(getattr(self, "state", None), "joint_angles", ()) or ())
+        try:
+            degrees = " · ".join(
+                f"{math.degrees(float(angle)):.0f}°" for angle in angles[:6]
+            )
+        except (TypeError, ValueError):  # pragma: no cover - malformed state
+            degrees = ""
+        return f"目标：{resolved.source_label}｜当前臂：{degrees or '—'}"
+
+    def _capture_marker_counts(
+        self, resolved: capture_workflow.ResolvedCapture
+    ) -> Tuple[Optional[int], Optional[int]]:
+        """``(visible, total)`` cage markers for the resolved station.
+
+        A Tracker capture is only worth anything if enough markers are in the
+        cone, so the evidence line has to come from the planner's own verdict
+        for *that* station -- never the union over all stations.
+        """
+        dataset = self.payload.get("scene_dataset") or {}
+        stored = dataset.get("markers") or dataset.get("ball_cage") or {}
+        ids = list(stored.get("ids") or [])
+        total = len(ids) or None
+        visibility = self.payload.get("marker_visibility") or {}
+        by_station = visibility.get("by_station") or []
+        if (
+            resolved.source == capture_workflow.SOURCE_STATION
+            and 0 <= resolved.station_index < len(by_station)
         ):
-            self._set_disabled_look(tag, disabled)
+            visible = list(by_station[resolved.station_index].get("visible_ids") or [])
+        else:
+            visible = list(visibility.get("visible_ids") or [])
+        visible_count = len(visible) if (visible or total is not None) else None
+        return visible_count, total
+
+    def _capture_work_distance(
+        self, resolved: capture_workflow.ResolvedCapture
+    ) -> Optional[float]:
+        """Nominal stand-off from the sensor origin to the workpiece centre."""
+        if not str(resolved.view).startswith("scanner"):
+            return None
+        try:
+            tool, _frames = self._capture_pose_source(resolved)
+            if tool is None:
+                current = getattr(self, "_current_frames", None)
+                frames = list(current() or []) if callable(current) else []
+                tool = frames[-1] if frames else None
+            if tool is None:
+                return None
+            origin = np.asarray(tool, dtype=float).reshape(4, 4)[:3, 3]
+            focus = np.asarray(self._scene_focus(), dtype=float).reshape(3)
+            return float(np.linalg.norm(origin - focus))
+        except Exception:  # pragma: no cover - evidence must never raise
+            return None
+
+    def _capture_preview_evidence(
+        self, resolved: capture_workflow.ResolvedCapture
+    ) -> str:
+        """Step ③ evidence line: pose label, markers, stand-off, valid points.
+
+        Memoised on a cheap signature: ``_refresh_labels`` runs on every pump
+        tick, and the stand-off needs the workpiece centre, whose computation
+        walks every imported vertex. The signature includes the joint angles
+        and the payload identity, so a moved arm or a fresh plan recomputes and
+        an idle frame does not.
+        """
+        angles = tuple(
+            round(float(angle), 3)
+            for angle in (getattr(getattr(self, "state", None), "joint_angles", ()) or ())
+        )
+        signature = (
+            resolved.pose_key(),
+            resolved.view,
+            resolved.mode,
+            angles,
+            id(self.payload),
+        )
+        memo = getattr(self, "_capture_evidence_memo", None)
+        if memo is None:
+            memo = self._capture_evidence_memo = {"signature": None, "text": ""}
+        if memo.get("signature") == signature:
+            return str(memo.get("text") or "")
+        visible, total = self._capture_marker_counts(resolved)
+        valid_points: Optional[int] = None
+        result = getattr(self, "_capture_result", None)
+        if (
+            result is not None
+            and result.get("pose_key") == resolved.pose_key()
+            and str(result.get("mode")) == "pointcloud"
+        ):
+            valid_points = result.get("points")
+        text = capture_workflow.format_preview_evidence(
+            pose_label=resolved.source_label,
+            visible_markers=visible,
+            total_markers=total,
+            work_distance_mm=self._capture_work_distance(resolved),
+            valid_points=valid_points,
+        )
+        memo["signature"] = signature
+        memo["text"] = text
+        return text
+
+    def _sync_capture_cards(
+        self,
+        result: Optional[Mapping[str, Any]],
+        error: Optional[studio_errors.UiError],
+    ) -> None:
+        """Step ④: exactly one of the result card and the failure card.
+
+        Both are *collapsed* rather than greyed out.  A failure hides the
+        result card because the previous frozen artefact is no longer what the
+        operator just asked for; the artefact itself is kept in
+        ``_capture_result`` so a successful retry brings it straight back.
+        """
+        dpg = self.dpg
+        configure = getattr(dpg, "configure_item", None)
+        exists = getattr(dpg, "does_item_exist", None)
+
+        def present(tag: str) -> bool:
+            return exists is None or bool(exists(tag))
+
+        def show(tag: str, visible: bool) -> None:
+            if configure is None or not present(tag):
+                return
+            try:
+                configure(tag, show=bool(visible))
+            except Exception:  # pragma: no cover - depends on DPG build
+                pass
+
+        def text(tag: str, value: Any) -> None:
+            if present(tag) and getattr(dpg, "set_value", None) is not None:
+                dpg.set_value(tag, value)
+
+        show("cap_result_card", result is not None and error is None)
+        show("cap_error_card", error is not None)
+        if result is not None:
+            text("cap_result_title", f"已捕获 · {result.get('source', '—')}")
+            text(
+                "cap_result_meta",
+                result.get("meta")
+                or capture_workflow.format_result_metadata(
+                    at=str(result.get("at", "—")),
+                    source_label=str(result.get("source", "—")),
+                    view=str(result.get("view", "")),
+                    mode=str(result.get("mode", "")),
+                    resolution=tuple(result.get("resolution") or (0, 0)),
+                ),
+            )
+            text("cap_result_detail", str(result.get("detail") or ""))
+        if error is not None:
+            text("cap_error_title", f"{error.glyph} {error.title}")
+            text("cap_error_detail", f"原因：{error.detail}")
+            text("cap_error_recovery", f"建议：{error.recovery}")
+            code_line = f"{error.code}"
+            if error.trace_id:
+                code_line += f" · 编号 {error.trace_id}"
+            if error.action_label:
+                code_line += f" · 推荐动作：{error.action_label}"
+            text("cap_error_code", code_line)
+
+    def _on_capture_retry_source(self) -> None:
+        """Failure-card action: drop the error and re-pick a usable source.
+
+        The callback only clears state; the combo the operator needs is right
+        above the card, and ``_sync_capture_panel`` re-shows the source rows.
+        """
+        self._capture_error = None
+        self._capture_selection = replace(
+            self._capture_selection,
+            source=capture_workflow.SOURCE_CURRENT,
+            station_index=0,
+            point_index=0,
+        )
+        self._status_hint = "已切回当前位姿，重新选择来源后再次取图"
+        self._sync_capture_panel()
+        self._refresh_labels()
+
+    def _report_error(
+        self,
+        error: studio_errors.UiError,
+        *,
+        traceback_text: str = "",
+        source: str = "studio",
+        capture: bool = False,
+        retry: Optional[Callable[[], Any]] = None,
+    ) -> studio_errors.UiError:
+        """Records a structured failure: chip text, console line, ring buffer.
+
+        One entry point so every failing flow leaves the same trail: the chip
+        carries ``code`` and ``trace_id``, the console carries the traceback,
+        and ``_error_records`` keeps the last 20 for the error drawer, each with
+        the recovery verb and (optionally) the callable that retries it.
+
+        An *expected* failure (moved file, denied write, bad input) logs at
+        WARN and needs no trace id; anything else logs at ERROR with its
+        traceback, which is the split the audit asked for.
+        """
+        self._last_error = error
+        records = getattr(self, "_error_records", None)
+        if records is None:
+            records = self._error_records = []
+        records.append((error, traceback_text, retry))
+        del records[:-_ERROR_RECORDS_MAX]
+        self._error_revision = getattr(self, "_error_revision", 0) + 1
+        if capture:
+            self._capture_error = error
+        self._status_hint = error.chip_text()
+        self._log_event(
+            "WARN" if error.expected else "ERROR",
+            f"{error.chip_text()} · {error.detail}",
+            source=source,
+        )
+        if traceback_text:
+            self._log_event(
+                "DEBUG", f"traceback[{error.trace_id}]\n{traceback_text.rstrip()}",
+                source=source,
+            )
+        return error
+
+    def _clear_capture_error(self) -> None:
+        """Forgets the capture failure once a capture succeeds again.
+
+        The global chip (``_last_error``) deliberately stays: a failure that
+        happened is evidence, and clearing it on an unrelated success is how
+        the old transient status line lost track of faults.
+        """
+        self._capture_error = None
 
     def _run_capture_locate(self) -> None:
         """Applies the selected station or trajectory point to the live arm."""
         resolved, reason = self._capture_resolved()
         if resolved is None:
-            self._status_hint = f"无法定位：{reason}"
-            self._log_event("WARN", self._status_hint, source="capture")
+            self._report_error(
+                studio_errors.error_from_reason(
+                    code="CAPTURE-LOCATE",
+                    title="无法定位：来源不可用",
+                    detail=reason,
+                    recovery="切换到可用来源，或先完成一次规划/示教后重新定位。",
+                    action="reselect_source",
+                    context={"source": self._capture_selection.source},
+                ),
+                source="capture",
+                capture=True,
+            )
+            self._sync_capture_panel()
             self._refresh_labels()
             return
         self._capture_selection = replace(
@@ -2079,6 +2704,8 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                 self._apply(
                     {"kind": "joint_vector", "value": list(point.q), "mode": "traj"}
                 )
+        self._clear_capture_error()
+        self._capture_located_at = time.strftime("%H:%M:%S")
         if (
             resolved.source == capture_workflow.SOURCE_TRAJECTORY
             and getattr(self, "_robot_kin", None) is None
@@ -2089,6 +2716,7 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         else:
             self._status_hint = f"已定位到 {resolved.source_label}"
         self._log_event("INFO", self._status_hint, source="capture")
+        self._sync_capture_panel()
         self._refresh_labels()
 
     def _capture_pose_source(
@@ -2115,8 +2743,19 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         """Renders the selected view for the selected source and freezes it."""
         resolved, reason = self._capture_resolved()
         if resolved is None:
-            self._status_hint = f"无法取图：{reason}"
-            self._log_event("WARN", self._status_hint, source="capture")
+            self._report_error(
+                studio_errors.error_from_reason(
+                    code="CAPTURE-UNRESOLVED",
+                    title="无法取图：来源不可用",
+                    detail=reason,
+                    recovery="切回「当前位姿」并重试，或先完成规划/示教再选站点或轨迹点。",
+                    action="reselect_source",
+                    context={"source": self._capture_selection.source},
+                ),
+                source="capture",
+                capture=True,
+            )
+            self._sync_capture_panel()
             self._refresh_labels()
             return
         tool, frames = self._capture_pose_source(resolved)
@@ -2132,13 +2771,39 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             )
             self._render_preview_view(resolved.view, context)
         except Exception as exc:  # pragma: no cover - renderer/driver failure
-            self._status_hint = f"取图失败：{type(exc).__name__}"
-            self._log_event("ERROR", self._status_hint, source="capture")
+            self._report_error(
+                studio_errors.error_from_exception(
+                    exc,
+                    code="CAPTURE-RENDER",
+                    context={
+                        "source": resolved.source,
+                        "view": resolved.view,
+                        "mode": resolved.mode,
+                    },
+                    traceback_text=traceback.format_exc(),
+                ),
+                traceback_text=traceback.format_exc(),
+                source="capture",
+                capture=True,
+            )
+            self._sync_capture_panel()
             self._refresh_labels()
             return
         frame = self.frames.get(resolved.view)
         if frame is None:
-            self._status_hint = "取图失败：没有拿到完整仿真帧"
+            self._report_error(
+                studio_errors.error_from_reason(
+                    code="CAPTURE-NO_FRAME",
+                    title="没有拿到完整仿真帧",
+                    detail="渲染调用返回了，但这个相机的帧没有写回（可能上一帧被丢弃）。",
+                    recovery="重试一次；仍失败时打开日志确认渲染是否报错，或先切到「当前位姿」。",
+                    action="retry",
+                    context={"view": resolved.view},
+                ),
+                source="capture",
+                capture=True,
+            )
+            self._sync_capture_panel()
             self._refresh_labels()
             return
         frozen = camera_sim.ViewFrame(
@@ -2154,22 +2819,24 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         )
         image = self._image_for_frame(resolved.view, frozen, resolved.mode, transform=False)
         detail = ""
+        valid_points: Optional[int] = None
         if resolved.mode == "pointcloud":
             points, _colours = camera_sim.depth_to_points(frozen)
-            detail = f"有效点 {len(points)}"
+            valid_points = int(len(points))
+            detail = f"有效点 {valid_points}"
         else:
             distance = self._median_work_distance(frozen.depth_mm)
             if distance is not None:
                 detail = f"中心距 {distance:.0f} mm"
-        caption = capture_workflow.format_caption(
-            resolved, (int(image.shape[1]), int(image.shape[0])), detail
-        )
+        resolution = (int(image.shape[1]), int(image.shape[0]))
+        caption = capture_workflow.format_caption(resolved, resolution, detail)
         from PIL import Image
 
         resample = getattr(getattr(Image, "Resampling", Image), "LANCZOS", 3)
         texture = np.asarray(
             Image.fromarray(image).resize((_SCENE_W, _SCENE_H), resample)
         ).astype(np.uint8)
+        grabbed_at = time.strftime("%H:%M:%S")
         self._capture_result = {
             "source": resolved.source_label,
             "view": resolved.view,
@@ -2179,14 +2846,33 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             "caption": caption,
             "detail": detail,
             "pose": dict(frozen.pose),
+            # Card metadata: the operator has to be able to tell *when* and
+            # *with which sensor settings* an exported PNG was taken.
+            "at": grabbed_at,
+            "resolution": resolution,
+            "points": valid_points,
+            "pose_key": resolved.pose_key(),
+            "meta": capture_workflow.format_result_metadata(
+                at=grabbed_at,
+                source_label=resolved.source_label,
+                view=resolved.view,
+                mode=resolved.mode,
+                resolution=resolution,
+            ),
         }
+        self._clear_capture_error()
         self._show_capture_result()
         self._status_hint = "已捕获结果并显示在画布"
         self._log_event("INFO", f"{caption}（已冻结，可导出）", source="capture")
+        self._sync_capture_panel()
         self._refresh_labels()
 
     def _show_capture_result(self) -> None:
         result = getattr(self, "_capture_result", None)
+        # A capture is the newer artefact: drop any focused-feed freeze so the
+        # canvas cannot show a stale feed while the result card says otherwise.
+        self._canvas_freeze = None
+        self._preview_focus = None
         if result is None:
             self._status_hint = "尚无取图结果"
             self._refresh_labels()
@@ -2205,6 +2891,8 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
 
     def _return_to_3d_scene(self) -> None:
         self._capture_view_active = False
+        self._canvas_freeze = None
+        self._preview_focus = None
         configure = getattr(self.dpg, "configure_item", None)
         if configure is not None and self._has_item("btn_capture_back"):
             configure("btn_capture_back", show=False)
@@ -2220,7 +2908,18 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
     def _on_capture_saved(self, _sender: Any, app_data: Any) -> None:
         result = getattr(self, "_capture_result", None)
         if result is None:
-            self._status_hint = "尚无取图结果可导出"
+            self._report_error(
+                studio_errors.error_from_reason(
+                    code="CAPTURE-EXPORT-EMPTY",
+                    title="没有可导出的冻结结果",
+                    detail="导出只对已捕获的冻结帧有效，当前还没有结果。",
+                    recovery="先点「捕获并在画布查看」，确认结果卡片出现后再导出。",
+                    action="retry",
+                ),
+                source="capture",
+                capture=True,
+            )
+            self._sync_capture_panel()
             self._refresh_labels()
             return
         path = app_data.get("file_path") if isinstance(app_data, dict) else app_data
@@ -2238,9 +2937,19 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             Image.fromarray(result["image"]).save(path)
             self._status_hint = f"取图结果已导出：{path}"
             self._log_event("INFO", self._status_hint, source="capture")
-        except OSError as exc:  # pragma: no cover - depends on host filesystem
-            self._status_hint = f"导出失败：{exc}"
-            self._log_event("ERROR", self._status_hint, source="capture")
+        except (OSError, ValueError) as exc:  # pragma: no cover - host filesystem
+            self._report_error(
+                studio_errors.error_from_exception(
+                    exc,
+                    code="CAPTURE-EXPORT",
+                    context={"path": str(path)},
+                    traceback_text=traceback.format_exc(),
+                ),
+                traceback_text=traceback.format_exc(),
+                source="capture",
+                capture=True,
+            )
+        self._sync_capture_panel()
         self._refresh_labels()
 
     def _build_urdf_tab(self) -> None:
@@ -2799,6 +3508,15 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                         width=64,
                     )
                     dpg.add_button(
+                        label="聚焦",
+                        tag=f"focus_{name}",
+                        callback=lambda _s, _v, view: self._queue_command(
+                            f"focus_preview:{view}"
+                        ),
+                        user_data=name,
+                        width=56,
+                    )
+                    dpg.add_button(
                         label="收起",
                         tag=f"close_{name}",
                         callback=lambda _s, _v, view: self._apply(
@@ -2842,6 +3560,256 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         except OSError:
             # A bad path must not spam the buffer it is supposed to record.
             self._log_file_tick = now + 30.0
+
+    def _build_error_drawer(self) -> None:
+        """The error drawer: recent structured failures plus recovery verbs.
+
+        The console is the *technical* log; this window is the operator-facing
+        record.  It is a floating window like the console and the help window —
+        docking it inside the workspace would eat canvas height that the
+        hard-bounded layout has already allocated.
+        """
+        dpg = self.dpg
+        exists = getattr(dpg, "does_item_exist", None)
+        if exists is not None and exists("error_drawer"):
+            return
+        with dpg.window(
+            label="错误抽屉 · 最近失败与恢复动作",
+            tag="error_drawer",
+            show=False,
+            width=760,
+            height=360,
+            pos=[96, 200],
+        ):
+            dpg.add_text("最近错误：无", tag="error_drawer_summary")
+            dpg.add_text(
+                "每条记录都带稳定编号；技术细节（traceback）在 Console 日志里。",
+                wrap=700,
+            )
+            with dpg.group(tag="error_drawer_list"):
+                pass
+            with dpg.group(horizontal=True):
+                dpg.add_button(
+                    label="导出错误报告…", tag="btn_error_export", width=150,
+                    callback=self._on_export_error_report,
+                )
+                dpg.add_button(
+                    label="打开 Console", tag="btn_error_console", width=130,
+                    callback=lambda: self._toggle_console(True),
+                )
+                dpg.add_button(
+                    label="清空", tag="btn_error_clear", width=80,
+                    callback=self._on_clear_errors,
+                )
+                dpg.add_button(
+                    label="关闭", tag="btn_error_close", width=80,
+                    callback=lambda: self._toggle_error_drawer(False),
+                )
+
+    def _toggle_error_drawer(self, show: Optional[bool] = None) -> None:
+        """Opens/closes the drawer; the paint happens on the next pump tick."""
+        dpg = self.dpg
+        if show is None:
+            show = not getattr(self, "_error_drawer_visible", False)
+        self._error_drawer_visible = bool(show)
+        configure = getattr(dpg, "configure_item", None)
+        if configure is None:
+            return
+        try:
+            configure("error_drawer", show=self._error_drawer_visible)
+        except Exception:  # pragma: no cover - drawer not built
+            return
+        if self._error_drawer_visible:
+            self._error_drawer_revision = -1  # full repaint on open
+            self._sync_error_chip()
+
+    def _sync_error_chip(self) -> None:
+        """Writes the persistent chip: one line, clickable, never transient.
+
+        The status hint is overwritten by the next action, so a failure that
+        only lived there was gone within a second (audit UI-008). The chip
+        stays until the operator clears it or a later record replaces it.
+        """
+        dpg = self.dpg
+        configure = getattr(dpg, "configure_item", None)
+        exists = getattr(dpg, "does_item_exist", None)
+        if configure is None or (exists is not None and not exists("btn_error_chip")):
+            return
+        error = getattr(self, "_last_error", None)
+        if error is None:
+            label, show = "✖ 无错误", False
+        else:
+            # Never truncate the code: it is the part the operator quotes.
+            room = max(6, _ERROR_CHIP_CHARS - len(error.code) - 5)
+            title = error.title
+            if len(title) > room:
+                title = title[: max(1, room - 1)] + "…"
+            label = f"{error.glyph} {title} · {error.code}"
+            show = True
+        try:
+            configure("btn_error_chip", label=label, show=show)
+        except Exception:  # pragma: no cover - depends on DPG build
+            pass
+
+    def _pump_errors(self) -> None:
+        """Repaints the chip, and the drawer body only when it changed."""
+        self._sync_error_chip()
+        if not getattr(self, "_error_drawer_visible", False):
+            return
+        dpg = self.dpg
+        exists = getattr(dpg, "does_item_exist", None)
+        if exists is not None and not exists("error_drawer_list"):
+            return
+        now = time.monotonic()
+        if now - getattr(self, "_error_drawer_tick", 0.0) < 0.2:
+            return
+        self._error_drawer_tick = now
+        revision = getattr(self, "_error_revision", 0)
+        if revision == getattr(self, "_error_drawer_revision", -1):
+            return
+        self._error_drawer_revision = revision
+        self._rebuild_error_drawer()
+
+    def _rebuild_error_drawer(self) -> None:
+        """Recreates the drawer rows.  Main loop only — never in a callback."""
+        dpg = self.dpg
+        delete = getattr(dpg, "delete_item", None)
+        if delete is not None:
+            try:
+                delete("error_drawer_list", children_only=True)
+            except Exception:  # pragma: no cover - drawer not built
+                return
+        records = list(getattr(self, "_error_records", []) or [])
+        if not records:
+            if getattr(dpg, "set_value", None) is not None:
+                dpg.set_value("error_drawer_summary", "最近错误：无")
+            return
+        dpg.set_value(
+            "error_drawer_summary",
+            f"最近错误 {len(records)} 条（最新在上）· 编号用于回报缺陷",
+        )
+        for index in range(len(records) - 1, -1, -1):
+            error, _traceback_text, _retry = records[index]
+            # ``parent`` is explicit: this method runs from pump(), where no
+            # container is on DearPyGui's implicit stack, and an unparented
+            # ``group()`` is rejected outright ("Parent could not be deduced").
+            with dpg.group(parent="error_drawer_list"):
+                head = f"{index + 1}. {error.glyph} {error.title} · {error.code}"
+                if error.trace_id:
+                    head += f" · #{error.trace_id}"
+                dpg.add_text(head, wrap=700)
+                dpg.add_text(f"原因：{error.detail}", wrap=700)
+                dpg.add_text(f"建议：{error.recovery}", wrap=700)
+                with dpg.group(horizontal=True):
+                    dpg.add_text(
+                        time.strftime("%H:%M:%S", time.localtime(error.at or time.time()))
+                    )
+                    if error.action_label:
+                        dpg.add_button(
+                            label=f"恢复：{error.action_label}",
+                            width=150,
+                            user_data=int(index),
+                            callback=self._on_error_action_item,
+                        )
+                dpg.add_separator()
+
+    def _on_error_action_item(self, _sender: Any, _app_data: Any, user_data: Any) -> None:
+        """Drawer button: queue the recovery, never execute it in a callback."""
+        try:
+            index = int(user_data)
+        except (TypeError, ValueError):
+            return
+        self._pending_keys.append(f"error_action:{index}")
+
+    def _run_error_action(self, index: int) -> None:
+        """Dispatches one recovery verb for the failure at ``index``."""
+        records = list(getattr(self, "_error_records", []) or [])
+        if not (0 <= index < len(records)):
+            return
+        error, _traceback_text, retry = records[index]
+        action = str(error.action or "")
+        if action == "retry":
+            if callable(retry):
+                self._toggle_error_drawer(False)
+                retry()
+                return
+            self._status_hint = (
+                f"{error.code} 没有可自动重试的动作；按建议修正后重做该操作"
+            )
+        elif action == "reselect_file":
+            self._toggle_error_drawer(False)
+            dialog = str(error.context.get("dialog") or "")
+            if dialog == "urdf":
+                self._on_import_urdf()
+            elif dialog == "part":
+                self._on_import_part()
+            else:
+                self._status_hint = "请从「文件」菜单重新选择文件"
+        elif action == "reselect_source":
+            self._toggle_error_drawer(False)
+            self._on_capture_retry_source()
+            self._pending_keys.append("capture_tab")
+        elif action == "rollback":
+            self._toggle_error_drawer(False)
+            self._return_to_3d_scene()
+        elif action == "diagnostics":
+            self._toggle_error_drawer(False)
+            self._pending_keys.append("diagnostics")
+        elif action == "export_report":
+            self._on_export_error_report()
+            return
+        else:  # open_log and anything unknown lands in the technical log
+            self._toggle_console(True)
+            return
+        self._refresh_labels()
+
+    def _on_clear_errors(self) -> None:
+        """Clears the chip and the drawer.  The console log is untouched."""
+        self._error_records = []
+        self._last_error = None
+        self._capture_error = None
+        self._error_revision = getattr(self, "_error_revision", 0) + 1
+        self._status_hint = "错误记录已清空（Console 日志仍保留技术细节）"
+        self._sync_error_chip()
+        self._sync_capture_panel()
+        self._refresh_labels()
+
+    def _on_export_error_report(self) -> None:
+        """Writes the recent failures, with tracebacks, to ``results/``."""
+        import json
+
+        records = list(getattr(self, "_error_records", []) or [])
+        payload = {
+            "generated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "count": len(records),
+            "errors": [
+                dict(error.to_dict(), traceback=traceback_text)
+                for error, traceback_text, _retry in records
+            ],
+        }
+        root = Path(_ROOT) / "results"
+        path = root / f"error-report-{time.strftime('%Y%m%d-%H%M%S')}.json"
+        try:
+            root.mkdir(parents=True, exist_ok=True)
+            path.write_text(
+                json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
+            )
+        except (OSError, TypeError, ValueError) as exc:
+            self._report_error(
+                studio_errors.error_from_exception(
+                    exc,
+                    code="ERROR-REPORT",
+                    context={"path": str(path)},
+                    traceback_text=traceback.format_exc(),
+                ),
+                traceback_text=traceback.format_exc(),
+                source="errors",
+            )
+            self._refresh_labels()
+            return
+        self._status_hint = f"错误报告已导出：{path}"
+        self._log_event("INFO", self._status_hint, source="errors")
+        self._refresh_labels()
 
     def _build_console_window(self) -> None:
         """Floating console that mirrors the runtime log and stderr.
@@ -3133,6 +4101,31 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         cell_w, image_h, dock_h = studio_layout.docked_preview_geometry(
             available_w, len(studio_layout.PREVIEW_ORDER)
         )
+        # The dock must never eat the 3D canvas. On a 1024x576 client the four
+        # equal-weight thumbnails reserved 228 px and left the canvas one pixel
+        # tall. Reserve a usable body first, then hand the remainder to the
+        # dock; below a readable minimum the strip is hidden instead of being
+        # squashed into an unusable sliver (the view tab can still open feeds).
+        available_h = max(1, client_h - band)
+        reserve = (
+            studio_layout.STATUS_HEIGHT
+            + studio_layout.MENU_ALLOWANCE
+            + _MIN_SCENE_BODY_H
+        )
+        max_dock_h = max(0, available_h - reserve)
+        if dock_h > max_dock_h:
+            dock_h = max_dock_h
+            image_h = max(0, dock_h - studio_layout.DOCK_CHROME_H)
+            if dock_h < _MIN_PREVIEW_DOCK_H:
+                dock_h = 0
+                image_h = 0
+        if not names:
+            # No feed is open: collapse the strip and hand the height back to
+            # the 3D canvas. It used to keep reserving a full four-feed band of
+            # empty border, which is why closing every preview never made the
+            # viewport bigger (audit UI-005).
+            dock_h = 0
+            image_h = 0
         self._preview_dock_h = dock_h
         self._preview_cell_w = cell_w
         self._preview_image_h = image_h
@@ -3142,7 +4135,10 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
 
         configure = getattr(self.dpg, "configure_item", None)
         if configure is not None:
-            configure("preview_dock", height=dock_h)
+            try:
+                configure("preview_dock", height=dock_h, show=bool(dock_h))
+            except Exception:  # pragma: no cover - depends on DPG build
+                configure("preview_dock", height=dock_h)
             image_w = max(80, cell_w - 2 * studio_layout.WINDOW_PAD)
             for name in studio_state.VIEW_NAMES:
                 configure(f"win_{name}", width=cell_w, height=dock_h)
@@ -3793,6 +4789,7 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             # Skipped over a preview window (and over the tree/sliders, which
             # the region test inside the hit chain rejects) so a pan never pays
             # for a DPG rect query.
+            self._press_pos = (x, y)
             pixel = self._canvas_pixel(x, y)
             if pixel is not None and self._gizmo_drag_begin(pixel):
                 self._drag_pos = (x, y)
@@ -3809,8 +4806,122 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
 
     def _on_mouse_release(self) -> None:
         """Ends any interaction that a button release must terminate."""
+        # A release that ends a gizmo grab is not a click; every other release
+        # asks pump() to decide between "orbit drag" and "select object".
+        if getattr(self, "_gizmo_drag", None) is None:
+            self._pick_pending = True
         self._drag_pos = None
         self._gizmo_drag = None
+
+    def _pump_pick(self) -> None:
+        """Turns a press/release without movement into an object selection.
+
+        Runs in pump() because it needs the pointer and the canvas rect, both
+        of which are DPG queries that must not happen on the callback thread.
+        A drag that moved further than the click slop is an orbit, not a pick.
+        """
+        if not getattr(self, "_pick_pending", False):
+            return
+        self._pick_pending = False
+        press = getattr(self, "_press_pos", None)
+        self._press_pos = None
+        if press is None:
+            return
+        pos = self._pointer()
+        if pos is None:
+            return
+        if math.hypot(pos[0] - press[0], pos[1] - press[1]) > _CLICK_SLOP_PX:
+            return
+        if not self._in_scene(pos[0], pos[1]):
+            return
+        name = self._pick_object_at(pos[0], pos[1])
+        if name is None:
+            return
+        layer = _layer_group(name)
+        node = _LAYER_NODE.get(layer, "")
+        if not node:
+            return
+        self._apply({"kind": "select", "name": node})
+        self._status_hint = f"已选中：{_prop_label(name)}（{layer}）"
+
+    def _pick_object_at(self, x: float, y: float) -> Optional[str]:
+        """Viewport point -> concrete prop name, or ``None``."""
+        pixel = self._canvas_pixel(x, y)
+        if pixel is None:
+            return None
+        return self._scene_pick(pixel)
+
+    def _focus_at(self, x: float, y: float) -> bool:
+        """Frames the prop under the pointer. Returns False when nothing hit.
+
+        A double-click on empty space keeps the old reset-the-cell behaviour;
+        on an object it centres the orbit target and sizes the distance from
+        the object's own diagonal, so a small marker cluster and a whole arm
+        both end up filling a sensible part of the view.
+        """
+        name = self._pick_object_at(x, y)
+        if name is None:
+            return False
+        box = (getattr(self, "_prop_boxes", None) or {}).get(name)
+        if box is None:
+            return False
+        low, high = box
+        low = np.asarray(low, dtype=float)
+        high = np.asarray(high, dtype=float)
+        diagonal = float(np.linalg.norm(high - low))
+        if diagonal <= 1e-9:
+            return False
+        self._center = 0.5 * (low + high)
+        self._distance = max(
+            _MIN_FOCUS_DISTANCE_MM,
+            min(_MAX_FOCUS_DISTANCE_MM, diagonal * 2.2),
+        )
+        self._scene_dirty = True
+        self._status_hint = f"聚焦：{_prop_label(name)}"
+        return True
+
+    def _scene_pick(self, pixel: Tuple[float, float]) -> Optional[str]:
+        """Box-projected pick: nearest prop whose screen AABB contains a pixel.
+
+        Cheap and deterministic, and it never needs a GPU read-back. A future
+        ID-buffer picker can replace this behind the same signature.
+        """
+        boxes = getattr(self, "_prop_boxes", None) or {}
+        if not boxes:
+            return None
+        camera = self._gizmo_camera()
+        px, py = float(pixel[0]), float(pixel[1])
+        best_name: Optional[str] = None
+        best_depth = float("inf")
+        for name, (low, high) in boxes.items():
+            if float(np.linalg.norm(high - low)) <= 1e-9:
+                continue
+            corners = np.array(
+                [
+                    [corner_x, corner_y, corner_z]
+                    for corner_x in (low[0], high[0])
+                    for corner_y in (low[1], high[1])
+                    for corner_z in (low[2], high[2])
+                ],
+                dtype=float,
+            )
+            projected, visible = camera.project(corners)
+            mask = np.asarray(visible, dtype=bool)
+            if not bool(mask.any()):
+                continue
+            points = np.asarray(projected, dtype=float)[mask]
+            if points.size == 0:
+                continue
+            if not (points[:, 0].min() <= px <= points[:, 0].max()):
+                continue
+            if not (points[:, 1].min() <= py <= points[:, 1].max()):
+                continue
+            centre = 0.5 * (np.asarray(low) + np.asarray(high))
+            depth = float(np.linalg.norm(centre - camera.eye))
+            if depth < best_depth:
+                best_depth = depth
+                best_name = str(name)
+        return best_name
 
     def _preview_state(self, name: str) -> Dict[str, float]:
         transforms = getattr(self, "_preview_transform", None)
@@ -3925,6 +5036,22 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                 0.34 * gain, 0.20 * gain, 0.06 * gain, 1.0,
             ]
         self.scene.add_geometry(name, geometry, material)
+        # Cache the world-space box for the click picker. Geometry is already
+        # baked into world coordinates by the builders, so no extra transform
+        # is applied here; a rebuild clears the cache with the scene.
+        get_box = getattr(geometry, "get_axis_aligned_bounding_box", None)
+        if get_box is not None:
+            try:
+                box = get_box()
+                boxes = getattr(self, "_prop_boxes", None)
+                if boxes is None:
+                    boxes = self._prop_boxes = {}
+                boxes[str(name)] = (
+                    np.asarray(box.min_bound, dtype=float),
+                    np.asarray(box.max_bound, dtype=float),
+                )
+            except Exception:  # pragma: no cover - geometry without a bound
+                pass
         # Kept so a sensor preview can hide its own housing for one frame and
         # put it straight back (see _hide_props / _restore_props).
         props = getattr(self, "_added_props", None)
@@ -4024,6 +5151,8 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         # The prop cache mirrors the live scene, so it must be dropped with it.
         if getattr(self, "_added_props", None) is not None:
             self._added_props.clear()
+        if getattr(self, "_prop_boxes", None) is not None:
+            self._prop_boxes.clear()
         # The teaching model owns the displayed arm pose: it uses the standard
         # URDF frame order so every visual link stays attached when a joint
         # moves.  The planner's own frames are only a fallback before a URDF
@@ -5112,20 +6241,7 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         mode = self.state.view_modes.get(name, "rgb")
         image = self._image_for_frame(name, frame, mode)
         self.dpg.set_value(f"tex_{name}", _texture_data(image))
-        detail = ""
-        if name.startswith("tracker") and self.detections:
-            side = "left" if name == "tracker_left" else "right"
-            detail = (
-                f" | 检测 {len(self.detections.get(side) or [])}"
-                f" | 匹配 {len(self.detections.get('matched') or [])}"
-            )
-        elif name == "scanner_camera":
-            distance = self._median_work_distance(frame.depth_mm)
-            if distance is not None:
-                detail = f" | 工作距 {distance:.0f} mm"
-            result = getattr(self, "_scan_result", None)
-            if result is not None and result.available:
-                detail += f" | 覆盖率 {result.percent:.1f}%"
+        detail = self._preview_hud_detail(name, frame)
         transform = (getattr(self, "_preview_transform", {}) or {}).get(name) or {}
         zoom = float(transform.get("zoom", 1.0))
         zoomed = not preview_transform.is_default_transform(
@@ -5138,6 +6254,132 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             f"hud_{name}",
             f"模式 {_display_label(_VIEW_MODE_LABELS, mode)}{detail}{zoom_text}",
         )
+
+    def _preview_hud_detail(self, name: str, frame: Any) -> str:
+        """Feed-specific numbers: what this camera actually tells the operator.
+
+        A generic "模式 彩色" HUD made the four feeds interchangeable. The
+        Tracker pair answers "do I still see the cage", the Scanner answers
+        "how far away and how much is covered, how many points did I get" --
+        those are the questions the operator judges a pose by (audit UI-005).
+        """
+        if name.startswith("tracker"):
+            side = "left" if name == "tracker_left" else "right"
+            detected = len(self.detections.get(side) or [])
+            matched = len(self.detections.get("matched") or [])
+            visible = self.detections.get("visible_ids") or []
+            station = (
+                f" | 站点 {self.state.station_index + 1}/{self.state.station_count}"
+                if getattr(self.state, "station_count", 0) > 0
+                and getattr(self.state, "station_index", -1) >= 0
+                else " | 站点 —"
+            )
+            return (
+                f" | 同步帧 1 | 检测 {detected} | 匹配 {matched}"
+                f" | 可见 marker {len(visible)}{station}"
+            )
+        if name == "scanner_camera":
+            detail = ""
+            distance = self._median_work_distance(frame.depth_mm)
+            if distance is not None:
+                detail = f" | 工作距 {distance:.0f} mm"
+            result = getattr(self, "_scan_result", None)
+            if result is not None and result.available:
+                detail += f" | 覆盖率 {result.percent:.1f}%"
+            return detail
+        if name == "scanner_pointcloud":
+            detail = ""
+            if frame.depth_mm is not None:
+                valid = int(np.count_nonzero(np.isfinite(np.asarray(frame.depth_mm))))
+                detail = f" | 有效点 {valid}"
+            distance = self._median_work_distance(frame.depth_mm)
+            if distance is not None:
+                detail += f" | 工作距 {distance:.0f} mm"
+            return detail
+        return ""
+
+    def _focus_preview(self, name: str) -> None:
+        """Promotes one feed to the main canvas; the rest stay in the strip.
+
+        The capture result and a focused feed are mutually exclusive: the
+        canvas holds exactly one frozen image, and whichever the operator
+        asked for last wins. Both are dismissed by the same「返回 3D 场景」
+        button, so there is one way back instead of two.
+        """
+        if name not in studio_state.VIEW_NAMES:
+            return
+        frame = self.frames.get(name)
+        if frame is None:
+            self._report_error(
+                studio_errors.error_from_reason(
+                    code="PREVIEW-NO_FRAME",
+                    title=f"「{_PREVIEW_TITLES[name]}」还没有可用帧",
+                    detail="该路预览尚未渲染成功，没有可聚焦的画面。",
+                    recovery="先在视图页打开这一路，等缩略图出现后再次聚焦。",
+                    action="retry",
+                    context={"view": name},
+                ),
+                source="preview",
+                retry=lambda: self._focus_preview(name),
+            )
+            self._refresh_labels()
+            return
+        mode = self.state.view_modes.get(name, "rgb")
+        image = self._image_for_frame(name, frame, mode)
+        from PIL import Image
+
+        resample = getattr(getattr(Image, "Resampling", Image), "LANCZOS", 3)
+        texture = np.asarray(
+            Image.fromarray(image).resize((_SCENE_W, _SCENE_H), resample)
+        ).astype(np.uint8)
+        self._canvas_freeze = {
+            "texture": texture,
+            "image": image,
+            "source": name,
+            "mode": mode,
+        }
+        self._preview_focus = name
+        self._capture_view_active = False
+        self._scene_dirty = False
+        self.dpg.set_value("studio_scene_tex", _texture_data(texture))
+        configure = getattr(self.dpg, "configure_item", None)
+        if configure is not None and self._has_item("btn_capture_back"):
+            configure("btn_capture_back", show=True)
+        self.dpg.set_value(
+            "scene_hint",
+            f"聚焦预览：{_PREVIEW_TITLES[name]}（{_display_label(_VIEW_MODE_LABELS, mode)}）"
+            " · 点「返回 3D 场景」回到三维视图",
+        )
+        self._status_hint = f"已聚焦 {_PREVIEW_TITLES[name]}"
+        self._log_event("INFO", self._status_hint, source="preview")
+        self._refresh_labels()
+
+    def _apply_preview_group(self, group: str) -> None:
+        """Shows one task-relevant group of feeds, or all/none of them.
+
+        Driven from pump(), not from the button callback: this writes four
+        checkboxes, four child-window visibilities and the plan of the dock.
+        """
+        groups = {
+            "tracker": ("tracker_left", "tracker_right"),
+            "scanner": ("scanner_camera", "scanner_pointcloud"),
+            "all": tuple(studio_state.VIEW_NAMES),
+            "none": (),
+            "default": _DEFAULT_PREVIEW_GROUP,
+        }
+        wanted = groups.get(str(group))
+        if wanted is None:
+            return
+        for name in studio_state.VIEW_NAMES:
+            self._apply({"kind": "view", "name": name, "value": name in wanted})
+        self._status_hint = {
+            "tracker": "已切到 Tracker 双目预览",
+            "scanner": "已切到 Scanner 预览",
+            "all": "已打开全部四路预览",
+            "none": "预览已全部收起（停靠条收起，画布取回高度）",
+            "default": "预览已恢复默认分组",
+        }.get(str(group), "预览分组已切换")
+        self._refresh_labels()
 
     def _on_view_mode(self, name: str, mode: str) -> None:
         # The combo holds the Chinese label; the state stores the wire value.
@@ -5652,6 +6894,7 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             f"{hint or '就绪'} · F1 帮助 · F5 重新规划 · F6 取图 · F7 导入零件 · "
             f"F8 复位视角 · F9 回放",
         )
+        self._refresh_inspector()
         # A-05: recompute coverage/trajectory validity from the (possibly
         # re-planned) payload instead of leaving static construction-time
         # text behind.
@@ -6082,12 +7325,18 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         self._pump_window_state()
         self._pump_layout()
         self._pump_drag()
+        pump_pick = getattr(self, "_pump_pick", None)
+        if pump_pick is not None:
+            pump_pick()
         self._pump_wheel()
         # Same guard as the trajectory tick below: the pump tests build a bare
         # object with only the steps they exercise.
         pump_console = getattr(self, "_pump_console", None)
         if pump_console is not None:
             pump_console()
+        pump_errors = getattr(self, "_pump_errors", None)
+        if pump_errors is not None:
+            pump_errors()
         pump_log_file = getattr(self, "_pump_log_file", None)
         if pump_log_file is not None:
             pump_log_file()
@@ -6115,6 +7364,7 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         if (
             getattr(self, "_scene_dirty", False)
             and not getattr(self, "_capture_view_active", False)
+            and getattr(self, "_canvas_freeze", None) is None
         ):
             stamp = time.perf_counter()
             if (stamp - getattr(self, "_last_scene_paint", 0.0)) >= _SCENE_MIN_REPAINT_S:
@@ -6177,9 +7427,27 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             # status bar say "已同步", but nothing was applied -- the scene is
             # still the previous plan. Keeping the dirty flag is the honest state
             # and keeps the replan button meaningful.
+            error = self._report_error(
+                studio_errors.error_from_reason(
+                    code="PLAN-REJECTED",
+                    title="重新规划被拒绝",
+                    detail=failure,
+                    recovery=(
+                        "按诊断页的阻断原因修改参数后再次规划；当前场景仍是"
+                        "上一次结果，未做任何改动。"
+                    ),
+                    action="retry",
+                    context={"last_action": self.state.last_action},
+                    expected=False,
+                ),
+                source="plan",
+                retry=self._on_replan_clicked,
+            )
+            # The chip carries the code, but the status line must still say
+            # *why*: losing the reason was the original defect this path fixed.
             self._status_hint = (
                 f"重新规划被拒绝：{failure}"
-                "（参数未应用，当前场景仍是上一次结果）"
+                f"（参数未应用，当前场景仍是上一次结果）· {error.code}"
             )
             self._refresh_labels()
             return
@@ -6256,8 +7524,22 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             )
         except Exception as exc:
             self.state.last_action = f"part:failed:{type(exc).__name__}"
+            error = self._report_error(
+                studio_errors.error_from_exception(
+                    exc,
+                    code="PART-IMPORT",
+                    context={"path": path, "dialog": "part"},
+                    traceback_text=traceback.format_exc(),
+                    action="reselect_file"
+                    if isinstance(exc, (OSError, ValueError))
+                    else None,
+                ),
+                traceback_text=traceback.format_exc(),
+                source="part",
+                retry=lambda: self._load_part(path),
+            )
             self.dpg.set_value("part_path_text", f"导入失败：{type(exc).__name__}")
-            self._status_hint = f"零件导入失败：{type(exc).__name__}"
+            self._status_hint = f"零件导入失败：{error.detail} · {error.code}"
             self._refresh_labels()
             return
         vertices = np.asarray(data.vertices, dtype=float).reshape(-1, 3)
@@ -6323,7 +7605,24 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             robot = urdf_visual.parse_urdf_visual(path)
         except (ValueError, OSError) as exc:
             self.state.last_action = f"urdf:failed:{type(exc).__name__}"
-            self._status_hint = f"URDF 解析失败：{type(exc).__name__}"
+            error = self._report_error(
+                studio_errors.error_from_exception(
+                    exc,
+                    code="URDF",
+                    context={"path": path, "dialog": "urdf"},
+                    traceback_text=traceback.format_exc(),
+                    action="reselect_file",
+                    title=(
+                        "URDF 文件不存在或不可读"
+                        if isinstance(exc, OSError)
+                        else "URDF 解析失败：格式不满足"
+                    ),
+                ),
+                traceback_text=traceback.format_exc(),
+                source="urdf",
+                retry=lambda: self._load_urdf(path),
+            )
+            self._status_hint = f"{error.title}：{error.detail} · {error.code}"
             self._refresh_labels()
             return
         self._urdf = robot
@@ -6644,6 +7943,34 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         }
 
 
+def _prop_label(name: str) -> str:
+    """Human label for a picked prop, used in the status hint and inspector."""
+    if name.startswith("urdf:"):
+        parts = str(name).split(":")
+        return f"机械臂 {parts[1]}" if len(parts) > 1 else str(name)
+    overrides = {
+        "workpiece": "工件",
+        "__imported_part__": "导入工件",
+        "__grid__": "地面网格",
+        "tracker_cameras": "Tracker 双目",
+    }
+    if name in overrides:
+        return overrides[str(name)]
+    if name.startswith("scanner"):
+        return "末端 Scanner"
+    if name.startswith("cage"):
+        return "Scanner 球笼"
+    if name.startswith("tracker"):
+        return "Tracker 支架"
+    if name.startswith("marker"):
+        return "球笼标志点"
+    if name.startswith("turntable"):
+        return "工件转台"
+    if name.startswith("path") or name.startswith("collision"):
+        return "轨迹"
+    return str(name)
+
+
 def _layer_group(name: str) -> str:
     """Maps a concrete geometry layer onto its visibility group.
 
@@ -6676,12 +8003,38 @@ def _complete_paint(workspace: Any, attempts: int = 8) -> np.ndarray:
         result = getattr(workspace, "_capture_result", None)
         if result is not None:
             return result["texture"]
+    freeze = getattr(workspace, "_canvas_freeze", None)
+    if freeze is not None:
+        return freeze["texture"]
     frame = workspace.render_scene()
     for _ in range(max(0, attempts - 1)):
         if not getattr(workspace, "_damage_streak", 0):
             break
         frame = workspace.render_scene()
     return frame
+
+
+def _parse_viewport_override(value: str) -> Optional[Tuple[int, int]]:
+    """Parses ``"1024x576"`` (or ``"1024,576"``) into a viewport size.
+
+    Used only by ``INSPECT_STUDIO_VIEWPORT`` so an acceptance run can force the
+    audit's exact client size instead of inheriting the developer's monitor.
+    Malformed values are ignored rather than aborting the launch.
+    """
+    text = str(value or "").strip().lower()
+    if not text:
+        return None
+    for separator in ("x", ",", " ", "×"):
+        if separator in text:
+            left, _, right = text.partition(separator)
+            try:
+                width, height = int(left.strip()), int(right.strip())
+            except ValueError:
+                return None
+            if width >= 480 and height >= 360:
+                return width, height
+            return None
+    return None
 
 
 def run_studio(
@@ -6716,7 +8069,13 @@ def run_studio(
         # Size the window from the actual display. The sensor feeds are now a
         # dock inside the workspace, so no screen space is reserved for
         # floating windows: --views only decides which thumbnails are shown.
-        plan = studio_layout.plan_viewport(studio_layout.desktop_size(), 0)
+        # ``INSPECT_STUDIO_VIEWPORT=1024x576`` forces a size for acceptance
+        # snapshots and small-screen reproductions; without it the display wins.
+        desktop = studio_layout.desktop_size()
+        override = _parse_viewport_override(os.environ.get("INSPECT_STUDIO_VIEWPORT", ""))
+        if override is not None:
+            desktop = override
+        plan = studio_layout.plan_viewport(desktop, 0)
         workspace._plan = plan
         dpg.create_viewport(
             title="InspectStudio Studio",

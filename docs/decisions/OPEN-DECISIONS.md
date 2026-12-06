@@ -798,3 +798,49 @@ eye-to-hand 精确；异常样本可被识别并剔除。
 - 新增 T30（13 例）：状态往返、绕枢轴旋转、世界/局部帧、拖拽写夹具姿态、Scanner 世界拖拽的 IK 目标、道具矩阵通道、预览相机刚体跟随、右键菜单（含无树选择时按预览推断目标）与 W 切换。
 - 全量 **1336 passed / 7 skipped**。
 - 本机 GUI 离屏快照仍复现 HEAD 已有的 Filament `AABB can't be empty` 启动错误（基线 worktree 同错，已在 `f7af47d` 验证），因此本轮交互以纯状态 / 数学 / 假 DPG 测试验收，不把该环境错误算作本次回归。
+
+### 2026-12-06：全项目审计整改（P0 + P1 交互增强）
+
+用户确认范围：**P0 全部 + P1 交互增强**（不含 P2 的设计系统/类拆分），窄屏（<1100 px）侧栏收纳采用**顶部按钮切换**。审计输入见 `.agents/tasks/full-project-audit-2026-12-06.md`。
+
+**P0-1 布局硬上限（`sim/studio_layout.py`）**
+- 新增 `COMPACT_MIN_W` / `NARROW_MIN_W` / `MIN_SIDE_W = 260` 与 `layout_mode_for()`；`compute_geometry()` 把客户区当**硬上限**，不再 `max(MIN_WINDOW_W, …)` 把窗口顶出屏幕；取消 `max(240/160)` 的图像下限（那是窄屏下 3D 画布被挤成 1 px 的直接原因）。
+- `StudioGeometry` 增 `layout_mode` / `tree_visible` / `panel_visible`；`plan_viewport()` 的 `min_width` 降级为**期望值**。
+- 窄屏互斥：`wide` 双列；`compact` 画布+控制栏（tree 通过按钮临时切换）；`narrow` 只留画布，侧栏按 `_side_pref` 单列展开。`_apply_geometry()` 对折叠列 **`show=False`**，零宽 child_window 仍会画边框、偷一行像素。
+- `_arrange_previews()` 先给画布预留 `_MIN_SCENE_BODY_H=240` 再给停靠条；停靠条 <120 px 直接隐藏。实测 1024×576：`app=1002x486 scene=568 panel=400 body=350 image=548x198 dock=0`（此前 `image=548x1`）。
+
+**P0-2 状态横幅与证据（`studio_view_model.py` / `studio_view.py` / `cli.py`）**
+- `_build_studio_payload()` 输出 `readiness`：`simulation_only / proof_status / strict_ccd / calibration_status / unresolved_field_count(+前 32 项) / collision_mode / fidelity_level`。
+- ViewModel `install_readiness()` + `_evidence()`，`banner()` 增 `next_action` / `evidence`，`to_dict()`/`hud()` 带 readiness。
+- 横幅四区：图标（✔/…/▲/✖ 不靠颜色）+ 标题 + 主行动按钮 + 证据行；「仿真可行」与「生产可交付」是两个状态，导出被阻断时按钮灰显且给出原因。
+
+**P0-3 pytest 插件隔离（`pyproject.toml` / `scripts/run_tests.py`）**
+- `addopts = -p no:launch_pytest -p no:launch_testing -p no:launch_ros`；`scripts/run_tests.py` 额外设 `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1` 并把 `<repo>/python` 前置到 PYTHONPATH。外部 ROS/launch 插件曾让收集阶段直接崩。
+
+**P1-4 3D 点选与选择模型（UI-004，T32）**
+- 渲染期记录每个道具的 AABB（`_prop_boxes`），点击做**屏幕空间盒投影**最近命中，不读 GPU ID buffer（≈70% 读回损坏率下不可靠）。
+- 6 px `_CLICK_SLOP_PX` 区分点击/轨道拖拽；双击按命中对象 `_focus_at()` 取景；树选择、画布选择、Gizmo 目标、inspector 共用一个 selection model；`_LAYER_NODE` 把图层映射到树节点。
+
+**P1-5 取图四步向导（UI-006，T33）**
+- `capture_workflow` 新增 `SOURCE_FIELDS` / `CAPTURE_STEPS` / `visible_fields()` / `format_preview_evidence()` / `format_result_metadata()`。
+- 面板改为 ①②③④ 四步：来源字段按来源 **隐藏**（不再灰显占位）；第②步显示目标位姿 + 当前六轴角 + 「已定位 HH:MM:SS」；第③步证据行 = 站点/来源 · `marker 可见/总数` · 工作距 · 有效点（缺失显示「—」「待捕获实测」，绝不编数字，且按 `(pose_key, view, mode, 关节角, id(payload))` 记忆化，避免每帧遍历工件顶点）。
+- 第④步结果卡片（时间/来源/相机/模式/分辨率/证据状态，导出按钮只在卡片内→无结果即不可见）与失败卡片（原因/建议/编号/推荐动作 + 重试·重选来源·打开日志）互斥。
+
+**P1-6 结构化错误与恢复动作（UI-008，T33/T34）**
+- 新模块 `sim/studio_errors.py`（纯逻辑，无 DPG/numpy）：`UiError{code,title,detail,recovery,action,context,trace_id,expected}`、`classify_exception()`、`error_from_exception()`、`error_from_reason()`、`ACTION_LABELS`（retsy/reselect_source/reselect_file/rollback/diagnostics/open_log/export_report）。
+- 预期失败（文件不存在/无权限/磁盘满/输入越界/载荷缺字段）标 `expected=True` → WARN + ▲，不占 trace id；其余 → ERROR + ✖ + 8 位 `trace_id`（同一失败在同构建下稳定），traceback 以 `traceback[<id>]` 写进 Console。
+- 首屏持久错误 chip（保留错误码，只截断标题）→ 点击打开错误抽屉（最近 20 条：原因/建议/时间/「恢复：动作」按钮）；抽屉按钮只入队 `error_action:<i>`，由 pump 分发（重试调用记录下来的可重试闭包）。附「导出错误报告」JSON（含 traceback）到 `results/`。
+- 已接入流程：取图（取图/定位/导出/无帧）、零件导入、URDF 解析、重规划被拒。状态栏仍保留**失败原因原文 + 错误码**（不让 chip 顶掉原因）。
+
+**P1-7 预览聚焦与默认分组（UI-005，T35）**
+- `_DEFAULT_PREVIEW_GROUP = (tracker_left, tracker_right)`：`--views` 未指定时默认打开 Tracker 双目（此前是「什么都不开，却仍占一条四路宽度空停靠条」）。
+- 每张卡片加「聚焦」→ `focus_preview:<name>` 入队，由 pump 把该路帧缩放到画布尺寸冻结到主画布（`_canvas_freeze`），与其他预览同帧；`_complete_paint()` 优先返回冻结纹理（截图也一致）；「返回 3D 场景」统一解冻；捕获结果优先于聚焦（`_show_capture_result()` 清 freeze）。
+- 视图页新增「Tracker 双目 / Scanner / 全部 / 收起全部」分组按钮；`_apply_preview_group()` 在 pump 内同步四个 checkbox + 窗口显隐 + `_layout_dirty`。
+- 停靠条在**没有任何一路打开时高度归零**并隐藏（此前固定预留 4 路宽度 ~408 px，画布被压到 543 px）。
+- HUD 改为任务相关：Tracker「同步帧/检测/匹配/可见 marker/站点 i/n」；Scanner 相机「工作距/覆盖率」；Scanner 点云「有效点/工作距」。
+
+**验收**
+- 全量 `PYTHONPATH= python -m pytest`：**1428 passed / 8 skipped**（P0 阶段 1358 → +T31 11 例、T32 15 例、T33 19 例、T34 21 例、T35 15 例）。
+- 实跑 `INSPECT_STUDIO_CAPTURE=1` 深链取图成功，冻结帧落在主画布；`INSPECT_STUDIO_LAYOUT_TRACE=1` 在 1600×1000 与 1024×576 两种尺寸下 `scene/body/image` 均可用。
+- 遗留（未在本轮做）：P2 design system/无障碍基线、`studio_gui.py` 拆 mixin；1024×576 下停靠条仍按「保留 ≥240 px 画布」策略隐藏（可用「聚焦」或视图页单独开一路）。
+

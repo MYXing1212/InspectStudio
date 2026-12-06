@@ -82,6 +82,17 @@ _HEADLINE: Dict[TopStatus, str] = {
     TopStatus.SIM_FAILED: "规划可用，仿真未通过",
 }
 
+#: One primary action per status.  The banner shows it as a real button so the
+#: operator never has to guess that F5 is the only way forward.
+_NEXT_ACTION: Dict[TopStatus, Tuple[str, str]] = {
+    TopStatus.NO_PLAN: ("准备输入并规划", "replan"),
+    TopStatus.PLANNING: ("等待规划完成", ""),
+    TopStatus.STALE: ("重新规划并应用", "replan"),
+    TopStatus.PROOF_INCOMPLETE: ("查看证明范围", "diagnostics"),
+    TopStatus.SIM_FAILED: ("查看仿真失败原因", "simulation"),
+    TopStatus.EXPORTABLE: ("导出报告", "export"),
+}
+
 _DOMAIN_LABELS: Dict[str, str] = {
     DirtyDomain.SCANNER.value: "Scanner 参数",
     DirtyDomain.TARGET.value: "目标/覆盖要求",
@@ -313,6 +324,11 @@ class StudioViewModel:
         # on screen so the operator can inspect it, but it can never become a
         # deliverable result: the gate stays closed while this is populated.
         self._diagnostic: Dict[str, Any] = {}
+        #: Evidence summary from the host payload (``simulation_only``,
+        #: ``proof_status``, ``calibration_status``, ``unresolved_field_count``).
+        #: Empty means "the host supplied no evidence", which the banner reports
+        #: as unknown instead of inventing a green ready state.
+        self._readiness: Dict[str, Any] = {}
 
     # -- accessors ---------------------------------------------------------
     @property
@@ -354,6 +370,18 @@ class StudioViewModel:
         self._time_basis = basis
         return True
 
+    def install_readiness(self, payload: Mapping[str, Any]) -> None:
+        """Records the host's fail-closed evidence summary.
+
+        ``readiness`` is authored by the CLI from the real config/plan state:
+        simulation-only, proof scope, calibration status and the unresolved
+        placeholder count.  An absent block leaves the previous summary in
+        place rather than fabricating a ready state.
+        """
+        raw = payload.get("readiness")
+        if isinstance(raw, Mapping):
+            self._readiness = dict(raw)
+
     def install_diagnostic(self, payload: Mapping[str, Any]) -> None:
         """Publishes the host's infeasibility evidence for the banner.
 
@@ -373,6 +401,7 @@ class StudioViewModel:
         with an explicit diagnostic banner and a closed gate.
         """
         self.install_diagnostic(payload)
+        self.install_readiness(payload)
         summary = plan_summary_from_payload(payload, plan_version=plan_version)
         if summary.station_count <= 0 and not _mapping(payload.get("coverage_payload")):
             # Nothing was planned (empty payload): staying in NO_PLAN is the
@@ -477,6 +506,7 @@ class StudioViewModel:
             # capture: open a generation for the replacement snapshot.
             generation = self._controller.request_replan(snapshot_digest)
         self.install_diagnostic(payload)
+        self.install_readiness(payload)
         summary = plan_summary_from_payload(payload, generation_id=generation)
         outcome = self._controller.commit(
             generation, snapshot_digest=snapshot_digest, summary=summary
@@ -622,6 +652,30 @@ class StudioViewModel:
     def _plan_payload(self) -> Dict[str, Any]:
         return self._controller.view_model()
 
+    def _evidence(self) -> Dict[str, Any]:
+        """Fail-closed evidence summary the banner always shows.
+
+        ``simulation_only``/``partial``/``unverified`` are the honest defaults
+        when the host supplied no readiness block: the absence of evidence must
+        never render as a green "ready".
+        """
+        raw = self._readiness
+        gate = self._gate()
+        return {
+            "simulation_only": bool(raw.get("simulation_only", True)),
+            "proof_status": str(raw.get("proof_status") or "partial"),
+            "strict_ccd": bool(raw.get("strict_ccd", False)),
+            "calibration": str(raw.get("calibration_status") or "unverified"),
+            "unresolved": _count(raw.get("unresolved_field_count")),
+            "collision_mode": str(raw.get("collision_mode") or ""),
+            "export_allowed": bool(gate.get("allowed")),
+            "export_reasons": list(gate.get("blocking_reasons") or []),
+        }
+
+    def _next_action(self, status: TopStatus) -> Dict[str, str]:
+        label, command = _NEXT_ACTION.get(status, ("", ""))
+        return {"label": label, "command": command}
+
     def _gate(self) -> Dict[str, Any]:
         allowed = bool(self._controller.export_allowed())
         reasons = list(self._controller.export_blocking_reasons())
@@ -748,6 +802,8 @@ class StudioViewModel:
             "planning": planning,
             "detail": detail,
             "blocking_reasons": reasons,
+            "next_action": self._next_action(status),
+            "evidence": self._evidence(),
         }
 
     def export_enabled(self) -> bool:
@@ -776,6 +832,7 @@ class StudioViewModel:
             "planning": controller.planning,
             "banner": self.banner(),
             "export_gate": self._gate(),
+            "readiness": self._evidence(),
             "simulation_controls": self._simulation_controls(),
             "timeline_cursor": self._timeline_cursor(),
         }
@@ -804,6 +861,7 @@ class StudioViewModel:
             "export_gate": self._gate(),
             "export_enabled": self.export_enabled(),
             "banner": self.banner(),
+            "readiness": self._evidence(),
             "simulation_controls": self._simulation_controls(),
             "timeline_cursor": self._timeline_cursor(),
             "backend_status": backend,

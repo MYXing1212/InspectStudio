@@ -40,17 +40,81 @@ from sim import interactive, studio_gui, studio_layout, studio_state  # noqa: E4
         (1600, 1000),
         (1280, 800),    # small laptop
         (1024, 720),    # below every minimum; must still not overflow
+        (1024, 576),    # the audit screenshot: narrow *and* short
     ],
 )
 def test_columns_never_overflow_the_client_area(client):
     geo = studio_layout.compute_geometry(*client)
     inner = geo.window_w - 2 * studio_layout.WINDOW_PAD
-    used = geo.scene_w + geo.tree_w + geo.panel_w + 2 * studio_layout.GAP
+    columns = 1 + int(geo.tree_visible) + int(geo.panel_visible)
+    gaps = studio_layout.GAP * (columns - 1)
+    used = geo.scene_w + geo.tree_w + geo.panel_w + gaps
     assert used <= inner, "the control panel used to be pushed past the edge"
+    # The audit's P0: the returned window must fit the client it was handed.
+    # The old code grew a 1024-wide client to 1264 and painted the rest
+    # off-screen, so the operator lost the panel and the status bar.
+    assert geo.window_w <= client[0]
+    assert geo.window_h <= client[1]
     assert geo.scene_w >= 320
-    assert geo.tree_w >= studio_layout.MIN_TREE_W
-    assert geo.panel_w >= studio_layout.MIN_PANEL_W
+    if geo.tree_visible:
+        assert geo.tree_w >= studio_layout.MIN_SIDE_W
+    else:
+        assert geo.tree_w == 0
+    if geo.panel_visible:
+        assert geo.panel_w >= studio_layout.MIN_PANEL_W
+    else:
+        assert geo.panel_w == 0
     assert geo.body_h > 0
+
+
+@pytest.mark.parametrize(
+    "client, mode, tree, panel",
+    [
+        ((1920, 1080), "wide", True, True),
+        ((1280, 800), "compact", False, True),
+        ((1024, 576), "compact", False, True),
+        ((900, 600), "narrow", False, False),
+        ((700, 500), "narrow", False, False),
+    ],
+)
+def test_breakpoints_collapse_side_columns_instead_of_growing_the_window(
+    client, mode, tree, panel
+):
+    geo = studio_layout.compute_geometry(*client)
+    assert geo.layout_mode == mode
+    assert geo.tree_visible is tree
+    assert geo.panel_visible is panel
+    assert geo.window_w <= client[0]
+    assert geo.window_h <= client[1]
+
+
+def test_narrow_toggle_can_pin_one_side_column():
+    """The toolbar toggle pins a column instead of squeezing all three in."""
+    assert studio_layout.compute_geometry(1024, 576, side="tree").tree_visible
+    assert not studio_layout.compute_geometry(1024, 576, side="tree").panel_visible
+    pinned_panel = studio_layout.compute_geometry(1024, 576, side="panel")
+    assert pinned_panel.panel_visible and not pinned_panel.tree_visible
+    only_scene = studio_layout.compute_geometry(1024, 576, side="scene")
+    assert not only_scene.tree_visible and not only_scene.panel_visible
+    assert only_scene.scene_w > studio_layout.compute_geometry(1024, 576).scene_w
+
+
+def test_pinned_side_column_stays_inside_the_client():
+    for client in ((1024, 576), (900, 600), (700, 500)):
+        for side in ("tree", "panel"):
+            geo = studio_layout.compute_geometry(*client, side=side)
+            inner = geo.window_w - 2 * studio_layout.WINDOW_PAD
+            columns = 1 + int(geo.tree_visible) + int(geo.panel_visible)
+            used = geo.scene_w + geo.tree_w + geo.panel_w + studio_layout.GAP * (columns - 1)
+            assert used <= inner
+            assert geo.window_w <= client[0]
+
+
+def test_plan_viewport_never_exceeds_a_small_desktop():
+    """1024x576 used to plan a 1180x720 viewport that ran off the screen."""
+    plan = studio_layout.plan_viewport((1024, 576), 4)
+    assert plan.width <= 1024
+    assert plan.height <= 576
 
 
 def test_3d_canvas_fills_the_panel_and_crops_instead_of_stretching():
@@ -548,6 +612,54 @@ def test_layout_now_resizes_the_columns_to_the_live_client_area():
     assert ws.dpg.config["control_panel"]["width"] == geo.panel_w
     assert ws.dpg.config["scene_image"]["width"] == geo.image_w
     assert ws.dpg.config["scene_image"]["height"] == geo.image_h
+
+
+def test_narrow_layout_hides_the_tree_and_keeps_the_main_window_on_screen():
+    """1024x576 must not plan a 1264-wide window that runs off the screen."""
+    ws = _workspace()
+    ws.dpg.get_viewport_client_width = lambda: 1024
+    ws.dpg.get_viewport_client_height = lambda: 576
+    ws._geo = studio_layout.compute_geometry(1600, 1000)
+    ws._layout_now()
+    geo = ws._geo
+    assert geo.window_w <= 1024 and geo.window_h <= 576 - studio_layout.MENU_BAR_HEIGHT
+    assert ws.dpg.config["studio_main"]["width"] <= 1024
+    # The tree collapses instead of being squeezed; the panel stays.
+    assert geo.layout_mode == "compact"
+    assert ws.dpg.config["tree_panel"]["show"] is False
+    assert ws.dpg.config["control_panel"]["show"] is True
+    assert ws.dpg.config["control_panel"]["width"] >= studio_layout.MIN_PANEL_W
+
+
+def test_side_toggle_pins_a_column_and_reflows_inside_the_client():
+    ws = _workspace()
+    ws.dpg.get_viewport_client_width = lambda: 1024
+    ws.dpg.get_viewport_client_height = lambda: 576
+    ws._geo = studio_layout.compute_geometry(1600, 1000)
+    ws._layout_now()
+    ws._toggle_side("tree")
+    assert ws._side_pref == "tree"
+    assert ws._layout_dirty is True
+    ws._layout_now()
+    assert ws.dpg.config["tree_panel"]["show"] is True
+    assert ws.dpg.config["control_panel"]["show"] is False
+    ws._toggle_side("tree")   # second press returns to auto
+    assert ws._side_pref == "auto"
+    ws._layout_now()
+    assert ws.dpg.config["tree_panel"]["show"] is False
+    assert ws.dpg.config["control_panel"]["show"] is True
+
+
+def test_side_toggle_row_is_hidden_on_a_wide_layout():
+    ws = _workspace()
+    ws._geo = studio_layout.compute_geometry(2000, 1100)
+    ws._layout_now()
+    assert ws.dpg.config["side_toggle_row"]["show"] is False
+    ws.dpg.get_viewport_client_width = lambda: 1024
+    ws.dpg.get_viewport_client_height = lambda: 576
+    ws._layout_dirty = True
+    ws._layout_now()
+    assert ws.dpg.config["side_toggle_row"]["show"] is True
 
 
 def test_menu_bar_band_keeps_every_window_below_the_menu():

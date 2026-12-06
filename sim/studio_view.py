@@ -45,6 +45,31 @@ BANNER_COLORS: Dict[str, Tuple[int, int, int]] = {
     "error": (208, 84, 84),
 }
 
+#: Severity -> leading glyph.  Colour alone is not an accessible encoding: the
+#: glyph and the headline wording must change together with it.
+_STATUS_GLYPHS: Dict[str, str] = {
+    "ok": "✔",
+    "info": "…",
+    "warn": "▲",
+    "error": "✖",
+}
+
+
+def _format_evidence(evidence: Mapping[str, Any]) -> str:
+    """One-line fail-closed evidence summary for the banner."""
+    if not evidence:
+        return "证据：未提供（按仿真专用 · 证明 partial · 标定未验证处理）"
+    scope = "仿真专用" if evidence.get("simulation_only", True) else "实机"
+    proof = str(evidence.get("proof_status") or "partial")
+    strict = "严格 CCD" if evidence.get("strict_ccd") else "近似 swept"
+    calibration = str(evidence.get("calibration") or "unverified")
+    unresolved = evidence.get("unresolved", 0)
+    export = "放行" if evidence.get("export_allowed") else "阻断"
+    return (
+        f"证据：{scope} · 证明 {proof}（{strict}）· 标定 {calibration} · "
+        f"未解析 {unresolved} 项 · 导出{export}"
+    )
+
 _TIME_BASIS_LABELS = {
     "motion_timing": "运动学时序（s）",
     "complete": "运动学时序（s）",
@@ -71,11 +96,25 @@ class StudioViewMixin:
         self._vm_last_hud: Optional[Dict[str, Any]] = None
 
     def _build_status_banner(self) -> None:
-        """Top-of-window plan/gate banner plus the export button."""
+        """Top-of-window plan/gate banner plus the export button.
+
+        Four zones: a status icon, the Chinese headline, one primary next
+        action, and the export button; the reason and evidence summary sit on
+        the lines below.  Colour is never the only carrier -- the icon glyph and
+        the wording both change with severity, so a red/green-blind operator can
+        still read the state.
+        """
         dpg = self.dpg
         wrap = max(280, self._geometry().window_w - 40)
         with dpg.group(horizontal=True, tag="vm_banner_row"):
+            dpg.add_text("●", tag="vm_banner_icon")
             dpg.add_text("规划状态：—", tag="vm_banner")
+            dpg.add_button(
+                label="重新规划",
+                tag="btn_banner_action",
+                callback=self._on_banner_action,
+                width=140,
+            )
             dpg.add_button(
                 label="导出…",
                 tag="btn_export",
@@ -83,7 +122,24 @@ class StudioViewMixin:
                 width=120,
             )
         dpg.add_text("", tag="vm_banner_detail", wrap=wrap)
+        dpg.add_text("", tag="vm_banner_evidence", wrap=wrap)
         self._set_disabled_look("btn_export", True)
+
+    def _on_banner_action(self) -> None:
+        """Queues the banner's primary action; never runs it on this thread."""
+        hud = getattr(self, "_vm_last_hud", None) or {}
+        action = (hud.get("banner") or {}).get("next_action") or {}
+        command = str(action.get("command") or "")
+        if command == "export":
+            self._on_export_clicked()
+            return
+        if command not in ("replan", "diagnostics", "simulation"):
+            self._status_hint = "当前状态没有可执行的下一步"
+            return
+        pending = getattr(self, "_pending_keys", None)
+        if pending is None:
+            pending = self._pending_keys = []
+        pending.append(command)
 
     def _build_simulation_tab(self) -> None:
         """§8.3 playback panel.  Every control only queues an action."""
@@ -326,11 +382,27 @@ class StudioViewMixin:
         self._vm_set_text(
             "vm_banner", f"规划状态：{banner.get('text', '—')}", banner.get("severity")
         )
+        severity = banner.get("severity")
+        self._vm_set_text(
+            "vm_banner_icon", str(_STATUS_GLYPHS.get(str(severity), "●")), severity
+        )
+        next_action = banner.get("next_action") or {}
+        self._set_banner_action(
+            str(next_action.get("label") or "下一步"),
+            bool(next_action.get("command")),
+        )
         detail = list(banner.get("detail") or [])
         reasons = list(gate.get("blocking_reasons") or [])
         if reasons:
             detail.append("导出阻断：" + "、".join(reasons))
+        if next_action.get("label"):
+            detail.append("下一步：" + str(next_action["label"]))
         self._vm_set_text("vm_banner_detail", "；".join(detail), None)
+        self._vm_set_text(
+            "vm_banner_evidence",
+            _format_evidence(banner.get("evidence") or {}),
+            None,
+        )
         self._set_disabled_look("btn_export", not bool(gate.get("allowed")))
         configure = getattr(dpg, "configure_item", None)
         if configure is not None and self._has_item("btn_sim_play"):
@@ -360,6 +432,25 @@ class StudioViewMixin:
         self._vm_set_text("sim_readout", text, None)
         gate_text = "" if gate.get("allowed") else "导出保持关闭：" + "、".join(reasons)
         self._vm_set_text("sim_gate_reasons", gate_text, None)
+
+    def _set_banner_action(self, label: str, enabled: bool) -> None:
+        """Labels the primary action and greys it out when it cannot run."""
+        if not self._has_item("btn_banner_action"):
+            return
+        configure = getattr(self.dpg, "configure_item", None)
+        if configure is None:
+            return
+        cache = getattr(self, "_vm_action_cache", None)
+        if cache is None:
+            cache = self._vm_action_cache = {}
+        key = (str(label), bool(enabled))
+        if cache.get("btn_banner_action") != key:
+            cache["btn_banner_action"] = key
+            try:
+                configure("btn_banner_action", label=str(label))
+            except Exception:  # pragma: no cover - depends on DPG build
+                pass
+        self._set_disabled_look("btn_banner_action", not bool(enabled))
 
     def _vm_set_text(self, tag: str, text: str, severity: Optional[str]) -> None:
         if not self._has_item(tag):

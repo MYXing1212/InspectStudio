@@ -89,6 +89,12 @@ echo          dearpygui==2.3.1, urdf_parser_py, and a kernel built from the
 echo          current C++ sources.
 if defined PYFAIL echo          Rejected candidates ^(missing packages or stale kernel^):!PYFAIL!
 echo.
+echo          FASTEST FIX: recreate the project-local venv from the project root:
+echo            1^) python -m venv .venv
+echo            2^) .venv\Scripts\python.exe -m pip install scikit-build-core cmake ninja pybind11
+echo            3^) .venv\Scripts\python.exe -m pip install -e . --no-build-isolation
+echo          This launcher picks .venv automatically once it is healthy.
+echo.
 echo          A common cause is an inspect_core .pyd older than cpp/:
 echo            1^) build: python -m cmake --build build\skbuild --config Release --target inspect_core
 echo            2^) copy build\skbuild\Release\inspect_core.cp313-win_amd64.pyd
