@@ -946,3 +946,41 @@ AttributeError: 'open3d.pybind.visualization.rendering.MaterialRecord'
 - 新增 `tests/test_t38_ui_design_system.py`（25 例）：调色板/字号比例/语义色与字形一一对应、工具轨 id 与命令唯一、字形在真实字体中有覆盖、立方体十字与 `top_edge` 位移及命中、`chrome_budget` 算式与 `compute_geometry(chrome_h=)` 的差值守恒、状态栏最小高度、状态行 spacer 算式与 chip 占位、窄屏文本降级、空状态卡实测高度与居中、`_visible_top` 跟随 uv。
 - 全量：**1484 passed / 8 skipped**。
 - 实跑整窗截图（3587×1974）：工具栏 / 顶部横幅 / 工具轨 / 树 / 画布（含导航立方体与空状态卡）/ 右面板三组折叠 + 常驻主按钮 / 底部页签 / 状态栏全部就位；运行时矩形探针确认 `body_row y=172、body 1382、dock 320、status 1888..1932、client 1940`，垂直方向恰好填满且状态栏不再被裁。
+
+
+### 2026-12-07（第二轮）：视觉降噪与细节打磨
+
+用户诉求：从「好用」到「专业且精致」，在视觉降噪、组件规范、细节打磨上做深水区优化；**不改底层逻辑**。七个维度的要求逐条落地。
+
+**收敛色彩（只保留一个强调色）**
+- 折叠面板标题从实心青绿改成 `bg_panel_alt` 深灰 + 灰白文字（`studio_theme_section`）；青绿只留给「开始规划」主按钮、导航立方体当前面和选中态。
+- 开关「● 开」从整块青绿改成中性底 + `ok` 绿字，`CheckMark` 改 `text_dim`；空状态卡按钮改 ghost 主题。
+- 新增 `studio_theme_tree_selected`（蓝灰整行高亮）、`studio_theme_glass`（磨砂卡片）、`studio_theme_capsule`（胶囊播放条）、`studio_theme_status_dim`、`studio_theme_dock_tabs`（`TabSelectedOverline` 青绿高亮线）、`studio_theme_label`。
+- 网格线从线性 30/255 降到 10/255 并加径向 fade。**关键修复**：Open3D `LineSet.colors` 是**逐线**颜色，此前按逐顶点给数组被静默丢弃，调暗调色板毫无效果；改为每条线一个平均采样后才真正生效。
+
+**术语与字体**
+- 全仓用户可见文本统一「工件」（原「导入零件 / 零件：未导入」等）；README 同步。
+- 新增 `_resolve_mono_font()` + `_mono_font()`，三个数值控件绑定 Consolas；表单标签改为固定宽度 button（`studio_theme_label` + `ButtonTextAlign` 左对齐），实现严格 40/60 栅格 —— `add_text` 按字形宽度占位，做不到控件左边缘对齐。
+
+**左侧**
+- 工具轨从竖排汉字「选/移/转/…」改为纯符号 `◎ → ◌ ⊕ ◇ □ ◆ » ‹ ›`，完整名称进 tooltip；每个字形都用 PIL 比对 `.notdef` 位图验证字体覆盖。
+- 场景树组头与子节点加线框徽标（`TREE_ICONS`），子节点前加 `│` 层级引导线；选中时整行蓝灰高亮，画布点选 → 树高亮 → 右侧检查器三者联动（`_sync_tree_selection`）。
+
+**中央视口**
+- 空状态卡改磨砂半透明圆角玻璃（可见背后网格与机械臂），标题/说明/按钮不重叠。
+- ViewCube 从 118 px 五汉字缩到 84 px 纯几何面：顶/底菱形、左/右箭头、前青绿方块；命中表与绘制仍共用 `cube_zones`，加 `top_edge` 不受 cover-fit 裁剪影响。
+- 播放条从散落在视口的文字按钮改成底部居中的半透明胶囊，按钮符号化，`btn_capture_back` 出现时胶囊自动加宽。
+
+**右侧与底部**
+- 同步状态从「√ 参数已同步」改成语义圆点 + 文字（未同步橙色），两处不同文案不再互相抢写；主按钮加 `[F5]` 键帽徽章。
+- 无工件时「开始规划」与工具栏规划按钮**置灰不可点**（`_sync_primary_enabled`；`_set_plan_progress` 完成时也遵守同一条件）。
+- 底部 Tabs 改深灰条 + 选中青绿高亮线；每路工具栏保持纯图标；未接入相机显示灰色相机线框 + 「等待接入」占位图，不再是纯黑。
+
+**顶部 / 状态栏**
+- 顶部黄色长横幅（headline + detail + evidence）整体移到底部状态栏最左侧：截断到 `BANNER_ECHO_MAX=30` 字，颜色随严重度变化；原控件保留在树里供视图模型与测试寻址，但 `show=False` 不占高度。**必须在 text 子项创建之后再隐藏**——先 configure 不存在的 tag 是静默 no-op。
+- 状态栏其余文本绑定 caption 字号与 `text_dim`，快捷键提示更小更暗；顶部横坐标实际占位从 172 px 降到 51 px。
+
+**验收与取舍**
+- 新增 `tests/test_t39_ui_refinement.py`（16 例）：字形覆盖、术语统一、强调色收敛、40/60 栅格、等宽字段、防呆禁用、立方体无文字、玻璃/胶囊、横幅迁移、占位图、选中联动。
+- 全量 **1500 passed / 8 skipped**；整窗截图 3587×1974 逐区确认。
+- 未做项不变：规划轨迹动态生成动画（内核无中间几何，凭空画等于谎报进度）；超宽客户区下停靠条单画面靠左（DPG 无水平居中容器）；右侧七个页签在 450 px 面板仍需横向滚动。

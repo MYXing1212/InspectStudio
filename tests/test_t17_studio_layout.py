@@ -547,7 +547,7 @@ def test_station_buttons_are_disabled_without_measurement_stations():
     ws._refresh_labels()
     for tag in ("btn_prev_station", "btn_next_station", "btn_play"):
         assert ws.dpg.themes[tag] == studio_gui._DISABLED_THEME
-    assert ws.dpg.config["btn_play"]["label"] == "播放"
+    assert ws.dpg.config["btn_play"]["label"] == "» 播放"
 
 
 def test_play_button_mirrors_the_playback_state():
@@ -557,10 +557,10 @@ def test_play_button_mirrors_the_playback_state():
     ws._playing = True
     ws._refresh_labels()
     assert ws.dpg.themes["btn_play"] == 0, "a live button must not look disabled"
-    assert ws.dpg.config["btn_play"]["label"] == "暂停"
+    assert ws.dpg.config["btn_play"]["label"] == "‖ 暂停"
     ws._playing = False
     ws._refresh_labels()
-    assert ws.dpg.config["btn_play"]["label"] == "播放"
+    assert ws.dpg.config["btn_play"]["label"] == "» 播放"
 
 
 def test_view_toggle_syncs_checkbox_and_menu_entry():

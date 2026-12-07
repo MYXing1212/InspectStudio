@@ -22,6 +22,7 @@ import time
 from typing import Any, Dict, Mapping, Optional, Sequence, Tuple
 
 from inspect_studio.replanning import DirtyDomain
+from sim import studio_ui
 
 __all__ = ["DIRTY_KIND_DOMAINS", "StudioViewMixin"]
 
@@ -133,6 +134,19 @@ class StudioViewMixin:
             # tier keeps it from competing with the plan state above it.
             if caption is not None:
                 caption(item)
+        # The banner used to own a paragraph of yellow text in the middle of
+        # the top chrome.  Its state now lives at the far left of the bottom
+        # status bar; the widgets stay in the tree because the view model and
+        # its tests address them by tag, but they cost no vertical space.
+        # Hiding must happen *after* the two text items are created -- asking
+        # DPG to configure a tag that does not exist yet is a silent no-op.
+        configure = getattr(dpg, "configure_item", None)
+        if configure is not None:
+            for tag in ("vm_banner_row", "vm_banner_detail", "vm_banner_evidence"):
+                try:
+                    configure(tag, show=False)
+                except Exception:  # pragma: no cover - depends on DPG build
+                    pass
         self._set_disabled_look("btn_export", True)
 
     def _on_banner_action(self) -> None:
@@ -389,8 +403,14 @@ class StudioViewMixin:
         controls = hud.get("simulation_controls") or {}
         cursor = hud.get("timeline_cursor") or {}
 
+        headline = f"规划状态：{banner.get('text', '—')}"
+        self._vm_set_text("vm_banner", headline, banner.get("severity"))
+        # One line, bottom-left, always present: the same authoritative text
+        # from the view model, cut to a status-sized headline.
         self._vm_set_text(
-            "vm_banner", f"规划状态：{banner.get('text', '—')}", banner.get("severity")
+            "status_banner_echo",
+            headline[: studio_ui.BANNER_ECHO_MAX],
+            banner.get("severity"),
         )
         severity = banner.get("severity")
         self._vm_set_text(
@@ -472,6 +492,12 @@ class StudioViewMixin:
         if cache.get(tag) == text:
             return
         cache[tag] = text
+        if tag == "status_banner_echo":
+            # The echo sits in a measured, right-aligned row; a longer state
+            # must re-settle the spacer or it will push the hint off-screen.
+            sync_row = getattr(self, "_sync_status_row", None)
+            if sync_row is not None:
+                sync_row()
         try:
             dpg.set_value(tag, text)
         except Exception:  # pragma: no cover - depends on DPG build

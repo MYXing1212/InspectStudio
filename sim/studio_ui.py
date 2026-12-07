@@ -29,6 +29,9 @@ __all__ = [
     "FONT_UI",
     "FONT_MONO",
     "TOOL_RAIL",
+    "TREE_ICONS",
+    "TREE_GUIDE",
+    "BANNER_ECHO_MAX",
     "CUBE_SIZE",
     "CUBE_MARGIN",
     "CUBE_FACES",
@@ -71,8 +74,11 @@ PALETTE: Dict[str, Tuple[int, int, int]] = {
     "info": (86, 156, 232),
     "select": (255, 204, 92),        # #FFCC5C  selection brackets
     "scene_bg": (16, 18, 25),        # rendered viewport background
-    "grid": (34, 38, 47),
-    "grid_axis": (58, 66, 82),
+    # LineSet vertex colours are linear: 30/255 still tone-mapped to a light
+    # grey on screen.  These values land near #222222 / #303642 after the
+    # renderer's gamma, so the grid stops competing with the robot.
+    "grid": (10, 11, 14),
+    "grid_axis": (22, 25, 31),
 }
 
 #: Severity -> (colour, glyph).  Red is reserved for a hard failure; a stale
@@ -110,23 +116,43 @@ RAIL_W = 48
 #: ``(id, glyph, tooltip, command)``.  ``command`` is drained by
 #: :meth:`_StudioWorkspace._run_rail_command`, never executed in a callback.
 TOOL_RAIL: Tuple[Tuple[str, str, str, str], ...] = (
-    ("select", "选", "选择：点模型选中，Esc 取消（左键点选）", "select_mode"),
-    ("move", "移", "平移手柄：拖动末端工具坐标系", "gizmo_translate"),
-    ("rotate", "转", "旋转手柄：绕轴旋转当前目标", "gizmo_rotate"),
-    ("focus", "焦", "聚焦选中对象（双击模型同效）", "focus_selection"),
-    ("iso", "等", "等轴视角（F8 复位）", "preset_iso"),
-    ("top", "顶", "顶视", "preset_top"),
-    ("front", "前", "正视", "preset_front"),
-    ("play", "播", "播放 / 暂停轨迹（F9）", "play"),
+    # Symbols, not CJK words: a vertical stack of "选/移/转" reads as a line
+    # of prose turned sideways.  Every glyph here is verified against the
+    # actual UI font by tests/test_t38_ui_design_system.py -- notdef glyphs
+    # silently render as "?".  The full name lives in the tooltip.
+    ("select", "◎", "选择：点模型选中，Esc 取消（左键点选）", "select_mode"),
+    ("move", "→", "平移手柄：拖动末端工具坐标系", "gizmo_translate"),
+    ("rotate", "◌", "旋转手柄：绕轴旋转当前目标", "gizmo_rotate"),
+    ("focus", "⊕", "聚焦选中对象（双击模型同效）", "focus_selection"),
+    ("iso", "◇", "等轴视角（F8 复位）", "preset_iso"),
+    ("top", "□", "顶视", "preset_top"),
+    ("front", "◆", "正视", "preset_front"),
+    ("play", "»", "播放 / 暂停轨迹（F9）", "play"),
     ("prev", "‹", "上一测量站点", "prev_station"),
     ("next", "›", "下一测量站点", "next_station"),
 )
 
+#: Minimal line-art badges for the scene tree.  A tree made only of words asks
+#: the operator to read every row before he knows which subsystem it is.
+TREE_ICONS: Dict[str, str] = {
+    "root_arm": "◆", "root_scene": "□", "root_external": "→",
+    "root_sensors": "◎", "root_path": "◇", "root_ref": "⊕",
+    "arm": "◆", "workpiece": "□", "scan_coverage": "◇", "markers": "◎",
+    "heatmap": "■", "obstacles": "■", "turntable": "◌", "stations": "□",
+    "tracker": "◎", "scanner": "⊕", "path": "→", "grid": "⊕",
+}
+#: Vertical guide printed before a child row; the font covers box drawing.
+TREE_GUIDE = "│"
+#: Longest headline echoed from the plan banner into the status bar.  The
+#: banner itself is a paragraph; the status line is a *status*, not a second
+#: place to read the same paragraph.
+BANNER_ECHO_MAX = 30
+
 # ---------------------------------------------------------------------------
 # Viewport navigation cube
 # ---------------------------------------------------------------------------
-CUBE_SIZE = 118       # outer square, viewport pixels
-CUBE_MARGIN = 16      # inset from the canvas' top-right corner
+CUBE_SIZE = 84        # outer square, viewport pixels (was 118: too loud)
+CUBE_MARGIN = 14      # inset from the canvas' top-right corner
 
 #: Face id -> (glyph, preset).  The cube is a cross: the four sides surround a
 #: centre cell, with 顶/底 above and below.  ``preset`` values are the camera

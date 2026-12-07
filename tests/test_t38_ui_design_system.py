@@ -258,6 +258,7 @@ def test_status_row_pins_the_hint_with_the_remaining_width():
     inner = 3600 - 4 * studio_layout.WINDOW_PAD_X
     dpg = _MeasuringDpg(
         sizes={
+            "status_banner_echo": (180, 22),
             "status_dot": (26, 26),
             "studio_status": (900, 26),
             "studio_hint": (700, 22),
@@ -268,7 +269,11 @@ def test_status_row_pins_the_hint_with_the_remaining_width():
     ws._sync_status_row()
     gap = dpg.config["status_gap"]["width"]
     chip_slot = studio_gui._ERROR_CHIP_W + studio_gui._ITEM_SPACING_X
-    assert gap == inner - 26 - 900 - chip_slot - 700 - 4 * studio_gui._ITEM_SPACING_X
+    # The banner echo owns the first column of the status row now.
+    echo = 180
+    assert gap == (
+        inner - echo - 26 - 900 - chip_slot - 700 - 5 * studio_gui._ITEM_SPACING_X
+    )
     assert gap > 0
     # The chip is not shown, so its slot is reserved by the spacer instead:
     # the hint never jumps sideways when an error appears or is cleared.
@@ -277,7 +282,10 @@ def test_status_row_pins_the_hint_with_the_remaining_width():
 
 def test_status_row_gives_the_chip_its_slot_back_when_an_error_is_live():
     dpg = _MeasuringDpg(
-        sizes={"status_dot": (26, 26), "studio_status": (900, 26), "studio_hint": (700, 22)}
+        sizes={
+            "status_banner_echo": (180, 22), "status_dot": (26, 26),
+            "studio_status": (900, 26), "studio_hint": (700, 22),
+        }
     )
     ws = _workspace(dpg)
     ws._last_error = object()
@@ -287,7 +295,7 @@ def test_status_row_gives_the_chip_its_slot_back_when_an_error_is_live():
     inner = 3600 - 4 * studio_layout.WINDOW_PAD_X
     chip_slot = studio_gui._ERROR_CHIP_W + studio_gui._ITEM_SPACING_X
     assert dpg.config["status_gap"]["width"] == (
-        inner - 26 - 900 - chip_slot - 700 - 4 * studio_gui._ITEM_SPACING_X
+        inner - 180 - 26 - 900 - chip_slot - 700 - 5 * studio_gui._ITEM_SPACING_X
     )
 
 
