@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import inspect
 import sys
+import types
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -127,6 +128,50 @@ def test_3d_canvas_fills_the_panel_and_crops_instead_of_stretching():
         visible_h = (v1 - v0) * 1.0
         # The visible texture area keeps the render aspect: no stretching.
         assert visible_w / visible_h == pytest.approx(geo.image_w / geo.image_h, rel=0.03)
+
+
+def test_measured_scene_chrome_fills_the_canvas_panel():
+    """A stale 152 px reserve left a dead band under the 3D render.
+
+    The live workspace measures the hint row + paddings and passes it in; the
+    image must then fill the rest of the panel instead of stopping ~90 px short.
+    """
+    geo = studio_layout.compute_geometry(1600, 1000, scene_chrome_h=64)
+    assert geo.scene_chrome_h == 64
+    assert geo.image_h == geo.body_h - 64
+    # The uv still covers the widget: filling the panel never stretches.
+    u0, v0, u1, v1 = geo.uv
+    assert (u1 - u0) > 0 and (v1 - v0) > 0
+
+    # A user-dragged column width must not silently drop back to the constant.
+    out = studio_layout.apply_split_overrides(geo, {"tree": 360})
+    assert out.scene_chrome_h == 64
+    assert out.image_h == out.body_h - 64
+
+
+def test_default_scene_chrome_matches_the_measured_truth():
+    geo = studio_layout.compute_geometry(1600, 1000)
+    assert geo.scene_chrome_h == studio_layout.SCENE_CHROME_H
+    # The old 152 reserved two button rows that are no longer in flow.
+    assert studio_layout.SCENE_CHROME_H < 120
+
+
+def test_measure_scene_chrome_reads_the_image_offset_and_bottom_pad():
+    ws = object.__new__(studio_gui._StudioWorkspace)
+    ws.dpg = types.SimpleNamespace(
+        get_item_pos=lambda tag: (0, 56),
+        get_item_rect_size=lambda tag: (632, 342),
+        does_item_exist=lambda tag: True,
+    )
+    assert ws._measure_scene_chrome() == 56 + studio_layout.WINDOW_PAD_Y
+
+    # Before the first layout the image reports 0: fall back to the constant.
+    ws.dpg = types.SimpleNamespace(
+        get_item_pos=lambda tag: (0, 0),
+        get_item_rect_size=lambda tag: (0, 0),
+        does_item_exist=lambda tag: True,
+    )
+    assert ws._measure_scene_chrome() is None
 
 
 def test_fit_uv_crops_the_surplus_axis_only():

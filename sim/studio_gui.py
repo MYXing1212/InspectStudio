@@ -32,6 +32,7 @@ if _ROOT not in sys.path:
 from sim import (  # noqa: E402
     camera_sim,
     capture_workflow,
+    file_drop,
     studio_errors,
     studio_log,
     interactive,
@@ -92,6 +93,14 @@ _INTERACT_W, _INTERACT_H = int(_SCENE_W * _INTERACT_SCALE), int(_SCENE_H * _INTE
 #: bridge the gap between two drag events (a slow mouse reports at ~60 Hz) and
 #: short enough that stopping the drag settles into full quality immediately.
 _INTERACT_HOLD_S = 0.22
+#: A pump() exception is reported at most once per interval when the failure
+#: repeats.  It must be a diagnostic, never a per-frame flood that hides the
+#: operator's own console output.
+_PUMP_FAILURE_LOG_S = 5.0
+#: No input event for this long while a gesture flag still claims a button is
+#: held means DPG lost the release (or the viewport lost focus mid-drag).
+#: Reconciliation then drops the stale gesture so the next press re-anchors.
+_GESTURE_STALE_S = 3.0
 #: Texture tag of the interactive tier (the full-size one is
 #: ``studio_scene_tex``, created first so ``scene_image`` starts on it).
 _CANVAS_FAST_TEX = "studio_scene_tex_fast"
@@ -153,6 +162,49 @@ _NEAR_MM, _FAR_MM = 10.0, 20000.0
 #: stays strictly inside +-pi/2 so the world-Z projection used for ``up``
 #: never degenerates (see :func:`_scene_camera_up`).
 _PITCH_LIMIT = 1.4
+#: Camera envelope that keeps Filament's read-back reliable.
+#:
+#: Measured with a live DPG window: a normal view repaints in ~70 ms and its
+#: read-back is a complete frame; dragging pitch to the 1.4 rad pole AND
+#: zooming inside ~1100 mm slows one paint to 160-250 ms, after which
+#: ``render_to_image`` returns an unwritten all-zero buffer on *every* tick.
+#: The damaged-frame guard then keeps the previous picture, the retry streak
+#: exceeds its budget and the canvas stops repainting forever -- even after
+#: F8 restores the exact initial camera.  Keeping user input inside this
+#: envelope prevents the renderer from ever entering that sticky state.
+_PITCH_DRAG_LIMIT = 1.15
+_MIN_ORBIT_DISTANCE_MM = 1600.0
+_MAX_ORBIT_DISTANCE_MM = 3200.0
+#: A single frame of pointer/wheel input cannot jump the whole envelope.
+#: Live probes: a middle-drag that moved the orbit target >250 mm in one frame
+#: made Filament's read-back return an all-zero buffer on every later tick
+#: (irreversible), while the same total travel spread over smaller steps was
+#: fine.  This is the real "large pan freezes the canvas" mechanism.
+_MAX_GESTURE_DELTA_PX = 160.0
+_MAX_WHEEL_NOTCHES = 3.0
+_MAX_PAN_STEP_MM = 80.0
+#: Absolute orbit-target bound shared by every entry point (drag, focus,
+#: part fit, presets).  Keeps the workcell inside the view frustum.
+_PAN_HARD_LIMIT_MM = 900.0
+#: A stuck read-back is retried at a low rate instead of never again.
+_RENDER_HEALTH_RETRY_S = 0.4
+_RENDER_HEALTH_DECAY_S = 1.5
+_DAMAGE_HEALTH_THRESHOLD = 12
+#: Once the read-back has been damaged this long without a single complete
+#: frame, the GPU channel is declared dead.  Live probes on the reference
+#: machine (DPG 2.3.1 / D3D11 + Open3D 0.20 / Filament Vulkan) showed the
+#: failure is *process-wide and irreversible*: after ~100 paints every later
+#: ``render_to_image`` returns an all-zero buffer, a brand-new Filament engine
+#: reads all-zero too, and destroying the old one aborts the process.  Smaller
+#: textures, fresh buffers, throttled uploads and frame interleaving only
+#: delayed it.  No in-process recovery exists, so the canvas drops to a CPU
+#: wireframe rebuilt from the live camera on every gesture -- orbit, zoom and
+#: pan therefore stay visibly responsive instead of freezing on a stale frame.
+_NAV_FALLBACK_STREAK = 24
+_NAV_FALLBACK_AFTER_S = 1.5
+#: While in wireframe mode, spend one GPU read every few seconds: a driver
+#: that recovers on its own restores the full 3D view without a restart.
+_NAV_RECOVERY_PROBE_S = 3.0
 #: Left-hand label column and control width used by every parameter row. The
 #: two numbers are fixed so labels line up down the panel; they are sized for
 #: the 26 px CJK font (7 glyphs) and must not be derived from the panel width,
@@ -259,6 +311,34 @@ def _yes_no(value: Any) -> str:
     return "—" if value is None else str(value)
 
 
+def _dialog_path(app_data: Any) -> str:
+    """Extract the chosen path from a DPG file-dialog callback.
+
+    DearPyGui 2.3.1 passes ``{'file_path_name': <full path>, 'file_name': ...,
+    'current_path': ..., 'selections': ...}`` -- **there is no ``file_path``
+    key**.  Older DPG builds (and the unit-test doubles) used ``file_path``
+    as the directory plus ``file_name`` as the leaf.  Reading only
+    ``file_path`` silently produced an empty path in the real GUI: the
+    importer never ran and the "尚未导入工件" card stayed on screen with no
+    error.  Accept every shape so the dialog and the tests agree.
+    """
+    if not isinstance(app_data, dict):
+        return str(app_data) if app_data else ""
+    full = app_data.get("file_path_name") or app_data.get("file_path") or ""
+    name = app_data.get("file_name") or ""
+    if full:
+        # ``file_path_name`` is the complete path; ``file_path`` may be a
+        # directory in older builds.  Only join when it is clearly a folder
+        # (no suffix) and a separate leaf was supplied.
+        if name and not os.path.splitext(str(full))[1]:
+            return os.path.join(str(full), str(name))
+        return str(full)
+    directory = app_data.get("current_path") or ""
+    if directory and name:
+        return os.path.join(str(directory), str(name))
+    return str(name) if name else ""
+
+
 #: Console filter: label -> minimum level.  A combo of level names alone reads
 #: like a developer switch; the operator thinks "show me the problems".
 _CONSOLE_LEVELS: Dict[str, str] = {
@@ -299,6 +379,10 @@ _MIN_SCENE_BODY_H = 240
 #: A dock shorter than this cannot show a readable thumbnail; hide the strip
 #: instead of painting a squashed sliver (the view tab can reopen a feed).
 _MIN_PREVIEW_DOCK_H = 120
+#: Draggable separators. They live in the item-spacing gaps, so the pure layout
+#: function subtracts ``width + GAP`` for each visible separator.
+_SPLITTER_W = studio_layout.SPLITTER_W
+_SPLITTER_H = studio_layout.SPLITTER_H
 #: Pointer travel (viewport px) below which a press+release is a click, not an
 #: orbit. Small enough to feel like a click, large enough to survive a shaky
 #: hand on a trackpad.
@@ -306,6 +390,23 @@ _CLICK_SLOP_PX = 6.0
 #: Orbit distance limits when a double-click frames one object.
 _MIN_FOCUS_DISTANCE_MM = 600.0
 _MAX_FOCUS_DISTANCE_MM = 3200.0
+#: Hit-test tolerance around the 3D image. The image widget is a few pixels
+#: narrower than the panel the operator sees as "the viewport"; without this
+#: margin a press right on the frame is silently ignored, which reads as a dead
+#: canvas.
+_SCENE_HIT_MARGIN = 8.0
+#: How far the orbit centre may wander from its home when panning. Bounded so
+#: a long middle-drag cannot lose the workcell entirely; F8 brings it home.
+#: The old 3200 mm limit was several times the workcell radius: a large pan
+#: put every object behind the camera, which is one more way to get an empty
+#: (and therefore "damaged"-looking) read-back.
+_PAN_LIMIT_MM = 900.0
+#: When the render-health watchdog has to recover a stuck camera, it pulls
+#: the orbit target much closer to home than a normal pan allows.
+_PAN_RECOVERY_RADIUS_MM = 300.0
+#: Safety net for the vertical FOV -> world-units-per-pixel conversion used by
+#: the pan. Only consulted when DPG cannot report the image widget's height.
+_PAN_FALLBACK_HEIGHT = 900.0
 #: Layer id -> scene-tree node that represents it. The tree is the single
 #: selection model; a 3D pick resolves to one of these nodes.
 _LAYER_NODE: Dict[str, str] = {
@@ -580,6 +681,47 @@ def _grid_lineset(o3d: Any, half: float = 1600.0, step: float = 200.0) -> Any:
     return grid
 
 
+def _wrap_angle(angle: float) -> float:
+    """Fold an accumulated orbit angle back into ``(-pi, pi]``.
+
+    A long left-drag used to add to ``_yaw`` forever.  Besides losing float
+    precision after a few thousand radians, an unbounded angle made the same
+    view produce different camera matrices on different runs.  Wrapping keeps
+    the representation canonical without changing the picture.
+    """
+    try:
+        value = float(angle)
+    except Exception:  # pragma: no cover - defensive
+        return -0.85
+    if not math.isfinite(value):
+        return -0.85
+    return float(math.remainder(value, 2.0 * math.pi))
+
+
+#: Edges of an axis-aligned box, indexed by ``(x, y, z)`` corner order
+#: ``(low/high)`` loops -- see :meth:`_StudioWorkspace._navigation_frame`.
+_BOX_EDGES = (
+    (0, 1), (0, 2), (0, 4), (1, 3), (1, 5), (2, 3),
+    (2, 6), (3, 7), (4, 5), (4, 6), (5, 7), (6, 7),
+)
+
+
+def _navigation_colour(name: Any) -> Tuple[int, int, int]:
+    """Wireframe tint for one scene prop, by name (no GPU state involved)."""
+    text = str(name).lower()
+    if "workpiece" in text or "part" in text:
+        return (96, 214, 236)
+    if "tracker" in text:
+        return (126, 196, 255)
+    if "scanner" in text or "fov" in text:
+        return (240, 188, 92)
+    if any(key in text for key in ("arm", "link", "urdf", "skeleton")):
+        return (238, 150, 92)
+    if any(key in text for key in ("grid", "traj", "path")):
+        return (104, 190, 140)
+    return (130, 150, 176)
+
+
 def _scene_view_direction(yaw: float, pitch: float) -> np.ndarray:
     """Unit vector from the orbit centre towards the eye (world Z-up)."""
     return np.array(
@@ -689,6 +831,11 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         #: The status bar turns amber until the next successful plan.
         self._params_dirty = False
         self._pending_part_path: Optional[str] = None
+        # OS file drops are recorded by the Win32 WndProc and drained in pump(),
+        # never handled inline: the B-rep triangulation / GPU upload belongs to
+        # the render thread, exactly like the file dialog callback.
+        self._pending_drops: List[str] = []
+        self._file_drop: Optional[file_drop.WinFileDrop] = None
         self._imported_mesh: Optional[Any] = None
         self._imported_bounds: Optional[Tuple[np.ndarray, np.ndarray]] = None
         self._imported_geometry: Optional[Dict[str, Any]] = None  # vertices/triangles for previews
@@ -726,7 +873,42 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         self._render_stale = 0
         self._damage_streak = 0
         self._center = _CENTER.copy()
+        #: Orbit target the F8 reset returns to. Re-seeded whenever a focus or
+        #: an imported part deliberately re-centres the view, so reset never
+        #: yanks the camera back to an unrelated default.
+        self._center_home = _CENTER.copy()
         self._drag_mouse: Optional[Tuple[float, float]] = None
+        # --- deferred camera navigation -------------------------------------
+        # DPG 2.3.1 fires mouse_down on *every* frame a button is held, while
+        # mouse_drag only starts after ImGui's 10 px threshold. A short probe
+        # drag used to produce exactly one drag callback, and that callback
+        # only anchored the pointer -- the camera never moved, which reads as
+        # "rotation/pan/zoom is dead". The press edge now anchors immediately
+        # and each move/held frame feeds pump(), so any pointer delta is used.
+        self._mouse_left_down = False
+        self._mouse_middle_down = False
+        self._mouse_move_pending = False
+        self._mouse_held_pending = False
+        self._drag_anchor_pending = False
+        #: A gesture that began inside the 3D canvas keeps owning the pointer
+        # until release, even if it strays a few pixels past the frame.
+        self._camera_drag_active = False
+        self._camera_pan_mode = False
+        #: Physical button state sampled in pump(). ImGui dispatches the global
+        # release handler only while the pointer stays inside the viewport, so
+        # a separator/gizmo grab that ends outside can leave the gesture flags
+        # set forever. The real button edges are the authority used to heal
+        # them (and to anchor a new gesture) instead of trusting callbacks.
+        self._physical_left_down = False
+        self._physical_middle_down = False
+        # User-resized panel splits. They are desired widths, not raw DPG item
+        # sizes: the pure layout function clamps them against the live client
+        # on every re-flow, so shrinking the window never hides a control.
+        self._split_overrides: Dict[str, int] = {}
+        self._dock_height_override: Optional[int] = None
+        self._splitter_press_pending = False
+        self._splitter_drag: Optional[Dict[str, Any]] = None
+        self._splitter_hot: Optional[str] = None
         self.view_windows: Dict[str, bool] = {}
         #: Which feed tabs are currently materialised in the dock.  Kept apart
         #: from ``view_windows`` (the intent) so a re-flow never re-shows a tab
@@ -1114,6 +1296,20 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                 palette["text_dim"],
             ),
             (
+                # Column separators are thin but must be *found* by the mouse:
+                # a neutral hairline at rest, the brand accent under the cursor.
+                "studio_theme_splitter",
+                dpg.mvChildWindow,
+                (palette["border_strong"], palette["border_strong"], palette["border_strong"]),
+                palette["text_muted"],
+            ),
+            (
+                "studio_theme_splitter_hot",
+                dpg.mvChildWindow,
+                (palette["accent"], palette["accent_hover"], palette["accent_active"]),
+                palette["text"],
+            ),
+            (
                 # Fixed-width label masquerading as text.  A real add_text
                 # only occupies its glyph width, which made every field start
                 # at a different x; a button has an exact width.
@@ -1194,6 +1390,16 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                                 enum = getattr(dpg, role, None)
                                 if enum is not None:
                                     dpg.add_theme_color(enum, base)
+                        elif tag in ("studio_theme_splitter", "studio_theme_splitter_hot"):
+                            child_bg = getattr(dpg, "mvThemeCol_ChildBg", None)
+                            if child_bg is not None:
+                                dpg.add_theme_color(child_bg, base)
+                            border = getattr(dpg, "mvThemeCol_Border", None)
+                            if border is not None:
+                                dpg.add_theme_color(border, base)
+                            padding = getattr(dpg, "mvStyleVar_WindowPadding", None)
+                            if padding is not None:
+                                dpg.add_theme_style(padding, 0, 0)
                         elif tag == "studio_theme_dock_tabs":
                             for role, colour in (
                                 ("mvThemeCol_Tab", base),
@@ -1311,13 +1517,41 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         # Handler registries must be created at viewport scope, not inside a
         # window/child-window context, or DPG rejects their children.
         with dpg.handler_registry(tag="studio_scene_handlers"):
+            # threshold=0: ImGui's default 10 px gate meant a small probe drag
+            # delivered one callback (anchor only) and the camera never moved.
             dpg.add_mouse_drag_handler(
-                button=dpg.mvMouseButton_Left, callback=self._on_scene_drag
+                button=dpg.mvMouseButton_Left, threshold=0.0,
+                callback=self._on_scene_drag,
             )
             dpg.add_mouse_release_handler(
                 button=dpg.mvMouseButton_Left,
                 callback=lambda _s, _d, _u: self._on_mouse_release(),
             )
+            # A press on a column separator is decided in pump() from the live
+            # pointer position; the callback itself must not query DPG.
+            mouse_down = getattr(dpg, "add_mouse_down_handler", None)
+            if mouse_down is not None:
+                mouse_down(
+                    button=dpg.mvMouseButton_Left,
+                    callback=lambda _s, _d, _u: self._on_mouse_down(),
+                )
+            # Move events keep the gesture alive between drag callbacks: DPG
+            # may coalesce a fast drag into one frame, and a button held still
+            # still needs the quality tier to settle. The callback only queues.
+            mouse_move = getattr(dpg, "add_mouse_move_handler", None)
+            if mouse_move is not None:
+                mouse_move(callback=lambda *_a: self._on_mouse_move())
+            # Middle drag = camera pan (right click stays the gizmo menu).
+            middle = getattr(dpg, "mvMouseButton_Middle", None)
+            if middle is not None and mouse_down is not None:
+                mouse_down(
+                    button=middle,
+                    callback=lambda _s, _d, _u: self._on_middle_down(),
+                )
+                dpg.add_mouse_release_handler(
+                    button=middle,
+                    callback=lambda _s, _d, _u: self._on_middle_release(),
+                )
             dpg.add_mouse_wheel_handler(callback=self._on_scene_wheel)
             # Right-click asks for the gizmo menu. The callback must not query
             # the pointer or open a popup: both are deferred to pump().
@@ -1386,6 +1620,17 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                 ):
                     self._build_tool_rail(geo.body_h)
                 self._build_tree_panel(width=geo.tree_w, height=geo.body_h)
+                # Draggable separator: tree | scene. It replaces the bare
+                # item-spacing gap, so the pure layout bills one ``GAP`` plus
+                # this width for each visible side column.
+                dpg.add_child_window(
+                    tag="tree_splitter",
+                    width=_SPLITTER_W,
+                    height=geo.body_h,
+                    border=True,
+                    no_scrollbar=True,
+                )
+                self._apply_item_theme("tree_splitter", "studio_theme_splitter")
                 # ---- centre: the 3D canvas --------------------------------
                 with dpg.child_window(
                     label="3D 场景",
@@ -1397,7 +1642,7 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                     self._caption_font(
                         dpg.add_text(
                             "工件 / 标志点 / Tracker / 末端 Scanner / 轨迹 / URDF 机械臂"
-                            "（左键拖拽旋转 · 滚轮缩放 · F8 复位）",
+                            "（左键旋转 · 中键拖拽平移 · 滚轮缩放 · F8 复位）",
                             tag="scene_hint",
                             wrap=geo.scene_w - 28,
                         )
@@ -1457,6 +1702,15 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                             )
                             if dpg.configure_item is not None:
                                 dpg.configure_item(back, show=False)
+                # Draggable separator: scene | controls.
+                dpg.add_child_window(
+                    tag="panel_splitter",
+                    width=_SPLITTER_W,
+                    height=geo.body_h,
+                    border=True,
+                    no_scrollbar=True,
+                )
+                self._apply_item_theme("panel_splitter", "studio_theme_splitter")
                 # ---- right: grouped property panel + pinned primary action --
                 with dpg.child_window(
                     label="控制面板",
@@ -1485,6 +1739,16 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                     # Pinned below the scroll area: "the action" never scrolls
                     # out of reach no matter which tab is open.
                     self._build_action_bar(geo)
+            # ---- bottom: draggable separator above the feed dock ----------
+            dpg.add_child_window(
+                tag="dock_splitter",
+                width=max(320, geo.window_w - 2 * studio_layout.WINDOW_PAD),
+                height=_SPLITTER_H,
+                border=True,
+                no_scrollbar=True,
+                show=False,
+            )
+            self._apply_item_theme("dock_splitter", "studio_theme_splitter")
             # ---- bottom: one tabbed feed dock, collapsed by default --------
             # Four side-by-side thumbnails were unreadable (each ~300 px) and
             # reserved a full strip even when one feed was in use. One tab per
@@ -1727,6 +1991,7 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                 lows = np.array([self._prop_boxes[n][0] for n in names], dtype=float)
                 highs = np.array([self._prop_boxes[n][1] for n in names], dtype=float)
                 self._center = 0.5 * (lows.min(axis=0) + highs.max(axis=0))
+                self._center_home = np.asarray(self._center, dtype=float).copy()
                 diagonal = float(np.linalg.norm(highs.max(axis=0) - lows.min(axis=0)))
                 self._distance = max(
                     _MIN_FOCUS_DISTANCE_MM,
@@ -2267,9 +2532,22 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         # A collapsed column must be *hidden*, not merely narrowed: a zero-width
         # child window still draws its border and steals a row of pixels from
         # the canvas.  ``show=False`` removes it from the layout entirely.
+        # Separators shrink with their columns and disappear with a collapsed
+        # side, so a narrow layout never pays for a handle it cannot use.
+        resize("tree_splitter", _SPLITTER_W, geo.body_h)
+        resize("panel_splitter", _SPLITTER_W, geo.body_h)
+        dock_open = int(getattr(self, "_preview_dock_h", 0) or 0) > 0
+        resize(
+            "dock_splitter",
+            max(320, geo.window_w - 2 * studio_layout.WINDOW_PAD),
+            _SPLITTER_H,
+        )
         for tag, visible in (
             ("tree_panel", geo.tree_visible),
             ("control_panel", geo.panel_visible),
+            ("tree_splitter", geo.tree_visible),
+            ("panel_splitter", geo.panel_visible),
+            ("dock_splitter", dock_open),
         ):
             if exists is not None and not exists(tag):
                 continue
@@ -2349,6 +2627,34 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         # constant is better than a body that swallows the status bar.
         return y if y >= 40 else None
 
+    def _measure_scene_chrome(self) -> Optional[int]:
+        """In-panel chrome above the 3D image, measured from the live widgets.
+
+        The scene panel stacks a caption hint row and then the image; the
+        transport capsule floats and the capture-back button is hidden, so no
+        button row is in flow.  Reading the image's own offset (plus the bottom
+        window padding) is exact and independent of the font, of how many lines
+        the hint wraps to and of the panel width.  ``None`` on the first frame,
+        when the child windows are not laid out yet.
+        """
+        get_pos = getattr(self.dpg, "get_item_pos", None)
+        get_size = getattr(self.dpg, "get_item_rect_size", None)
+        exists = getattr(self.dpg, "does_item_exist", None)
+        if get_pos is None or get_size is None:
+            return None
+        if exists is not None and not exists("scene_image"):
+            return None
+        try:
+            top = int(list(get_pos("scene_image"))[1])
+            hint = int(list(get_size("scene_hint"))[1])
+        except Exception:  # pragma: no cover - depends on DPG build
+            return None
+        # A not-yet-laid-out image reports 0; the hint may legitimately be one
+        # or two lines, so only reject values that cannot be real.
+        if top < 24 or hint <= 0:
+            return None
+        return top + studio_layout.WINDOW_PAD_Y
+
     def _vertical_budget(self) -> int:
         """Everything above, beside and below the body, in client units.
 
@@ -2401,6 +2707,10 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         client_w, client_h = self._viewport_client()
         band = int(arrangement.app_top)
         dock_h = int(getattr(self, "_preview_dock_h", 0))
+        # The horizontal separator sits between the body and the dock, and DPG
+        # puts an item-spacing gap on both sides of it. Charge the same budget
+        # the body would have lost if the dock itself were taller.
+        dock_budget = dock_h + (_SPLITTER_H + studio_layout.GAP if dock_h else 0)
         # ``client_h - band`` is already the workspace window height, so the
         # menu band is not part of the budget any more -- it used to be
         # subtracted twice, which is why the old numbers only *looked* right.
@@ -2409,9 +2719,14 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             client_w,
             client_h - band,
             self._preview_size(),
-            preview_dock_h=dock_h,
+            preview_dock_h=dock_budget,
             side=str(getattr(self, "_side_pref", "auto") or "auto"),
             chrome_h=self._chrome_h,
+            splitter_w=_SPLITTER_W,
+            scene_chrome_h=self._measure_scene_chrome(),
+        )
+        geo = studio_layout.apply_split_overrides(
+            geo, getattr(self, "_split_overrides", None)
         )
         self._apply_geometry(geo)
         configure = getattr(self.dpg, "configure_item", None)
@@ -2472,6 +2787,208 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         self._layout_dirty = False
         self._last_layout_tick = now
         self._layout_now()
+
+    # ------------------------------------------------------------------
+    # Draggable separators
+    # ------------------------------------------------------------------
+    def _on_mouse_down(self) -> None:
+        """Queue a press; the hit test needs pointer/rect DPG reads.
+
+        DPG fires this handler on *every* frame the button stays down. Only the
+        first edge is a press: repeating it would restart a separator grab and
+        re-anchor the camera mid-gesture. Held frames still queue a pump
+        request, so a short drag no longer depends on ImGui's 10 px threshold.
+        """
+        self._mouse_held_pending = True
+        if getattr(self, "_mouse_left_down", False):
+            return
+        self._mouse_left_down = True
+        self._splitter_press_pending = True
+        self._drag_anchor_pending = True
+
+    def _on_mouse_move(self) -> None:
+        """Queue a pointer move; pump() turns it into a camera delta."""
+        self._mouse_move_pending = True
+
+    def _on_middle_down(self) -> None:
+        """Middle press starts a pan gesture (never a pick or a separator)."""
+        if getattr(self, "_mouse_middle_down", False):
+            return
+        self._mouse_middle_down = True
+        self._drag_anchor_pending = True
+        self._camera_pan_mode = True
+        self._splitter_press_pending = False
+
+    def _on_middle_release(self) -> None:
+        """End a pan without turning it into a selection click."""
+        self._mouse_middle_down = False
+        self._camera_pan_mode = False
+        self._camera_drag_active = False
+        self._drag_anchor_pending = False
+        self._drag_pos = None
+        self._mouse_move_pending = False
+        self._mouse_held_pending = False
+
+    def _workspace_origin(self) -> Tuple[float, float]:
+        """Viewport origin of the workspace window (below the menu band)."""
+        get_pos = getattr(self.dpg, "get_item_pos", None)
+        if get_pos is not None:
+            try:
+                pos = get_pos("studio_main")
+                if pos:
+                    return float(pos[0]), float(pos[1])
+            except Exception:  # pragma: no cover - window not laid out yet
+                pass
+        return 0.0, float(self._menu_bar_height())
+
+    def _splitter_rects(self) -> Dict[str, Tuple[float, float, float, float]]:
+        """Viewport rectangles of the visible separators.
+
+        DPG 2.3.1's ``get_item_rect_min`` raises ``KeyError('rect_min')`` for
+        child windows, so it cannot be used here.  ``get_item_pos`` is reliable:
+        for a child it is relative to the parent window's content origin, and
+        the workspace is a direct child of the viewport, so adding the parent
+        window's viewport position gives the same space as ``get_mouse_pos``.
+        Comparing those two spaces used to be off by the whole toolbar/banner
+        stack (~39 px), which made the grab zone miss the painted divider.
+        """
+        geo = self._geometry()
+        origin_x, origin_y = self._workspace_origin()
+        scene_left, _, _, _ = geo.scene_rect()
+        fallbacks: Dict[str, Tuple[float, float, float, float]] = {}
+        if geo.tree_visible and geo.tree_w > 0:
+            fallbacks["tree_splitter"] = (
+                origin_x + scene_left - studio_layout.GAP - _SPLITTER_W,
+                origin_y + studio_layout.WINDOW_PAD,
+                float(_SPLITTER_W),
+                float(geo.body_h),
+            )
+        if geo.panel_visible and geo.panel_w > 0:
+            fallbacks["panel_splitter"] = (
+                origin_x + scene_left + geo.scene_w + studio_layout.GAP,
+                origin_y + studio_layout.WINDOW_PAD,
+                float(_SPLITTER_W),
+                float(geo.body_h),
+            )
+        if int(getattr(self, "_preview_dock_h", 0) or 0) > 0:
+            fallbacks["dock_splitter"] = (
+                origin_x + studio_layout.WINDOW_PAD,
+                origin_y + studio_layout.WINDOW_PAD + geo.body_h + studio_layout.GAP,
+                float(max(320, geo.window_w - 2 * studio_layout.WINDOW_PAD)),
+                float(_SPLITTER_H),
+            )
+
+        rects: Dict[str, Tuple[float, float, float, float]] = {}
+        get_pos = getattr(self.dpg, "get_item_pos", None)
+        get_size = getattr(self.dpg, "get_item_rect_size", None)
+        exists = getattr(self.dpg, "does_item_exist", None)
+        configure = getattr(self.dpg, "get_item_configuration", None)
+        for tag, fallback in fallbacks.items():
+            if exists is not None and not exists(tag):
+                continue
+            if configure is not None:
+                try:
+                    if not bool(configure(tag).get("show", True)):
+                        continue
+                except Exception:  # pragma: no cover - fake DPG/legacy build
+                    pass
+            if get_pos is not None and get_size is not None:
+                try:
+                    pos = list(get_pos(tag))
+                    size = list(get_size(tag))
+                    if size and size[0] > 0 and size[1] > 0:
+                        rects[tag] = (
+                            origin_x + float(pos[0]), origin_y + float(pos[1]),
+                            float(size[0]), float(size[1]),
+                        )
+                        continue
+                except Exception:  # pragma: no cover - not laid out yet
+                    pass
+            rects[tag] = fallback
+        return rects
+
+    def _splitter_at(self, x: float, y: float) -> Optional[str]:
+        """Separator under a viewport point, with a small grab margin."""
+        for tag, (left, top, width, height) in self._splitter_rects().items():
+            if (left - 4 <= x <= left + width + 4
+                    and top - 4 <= y <= top + height + 4):
+                return tag
+        return None
+
+    def _splitter_cursor(self) -> Optional[str]:
+        """Resize cursor direction for the current separator gesture (Win32).
+
+        Called on every ``WM_SETCURSOR`` message, so it must stay allocation
+        free and never touch DPG.  An active drag keeps its cursor even when
+        the pointer slips a few pixels off the thin divider.
+        """
+        drag = getattr(self, "_splitter_drag", None)
+        name = drag.get("name") if drag else getattr(self, "_splitter_hot", None)
+        if name == "dock_splitter":
+            return "ns"
+        if name in ("tree_splitter", "panel_splitter"):
+            return "ew"
+        return None
+
+    def _set_splitter_hot(self, name: Optional[str]) -> None:
+        if name == getattr(self, "_splitter_hot", None):
+            return
+        previous = getattr(self, "_splitter_hot", None)
+        if previous:
+            self._apply_item_theme(previous, "studio_theme_splitter")
+        if name:
+            self._apply_item_theme(name, "studio_theme_splitter_hot")
+        self._splitter_hot = name
+        hook = getattr(self, "_file_drop", None)
+        refresher = getattr(hook, "refresh_cursor", None)
+        if refresher is not None:
+            refresher()  # WM_SETCURSOR is not sent again until the mouse moves
+
+    def _pump_splitter(self) -> None:
+        """Turns a press/drag on a separator into a clamped layout override."""
+        pos = self._pointer()
+        self._set_splitter_hot(self._splitter_at(*pos) if pos else None)
+
+        if getattr(self, "_splitter_press_pending", False):
+            self._splitter_press_pending = False
+            name = self._splitter_at(*pos) if pos else None
+            if name is not None:
+                geo = self._geometry()
+                self._splitter_drag = {
+                    "name": name,
+                    "x": pos[0],
+                    "y": pos[1],
+                    "start_tree": int(geo.tree_w),
+                    "start_panel": int(geo.panel_w),
+                    "start_dock": int(getattr(self, "_preview_dock_h", 0) or 0),
+                    "dx": 0.0,
+                    "dy": 0.0,
+                }
+                # A separator grab must never also orbit the camera or select
+                # an object when the button is released.
+                self._drag_pos = None
+                self._press_pos = None
+                self._pick_pending = False
+
+        drag = getattr(self, "_splitter_drag", None)
+        if drag is None or pos is None:
+            return
+        dx, dy = pos[0] - drag["x"], pos[1] - drag["y"]
+        if abs(dx - drag["dx"]) < 1.0 and abs(dy - drag["dy"]) < 1.0:
+            return
+        drag["dx"], drag["dy"] = dx, dy
+        name = drag["name"]
+        if name == "tree_splitter":
+            self._split_overrides["tree"] = int(drag["start_tree"] + dx)
+        elif name == "panel_splitter":
+            # The panel sits to the right of the handle: dragging right makes
+            # the canvas wider and the panel correspondingly narrower.
+            self._split_overrides["panel"] = int(drag["start_panel"] - dx)
+        elif name == "dock_splitter":
+            # The dock sits below the handle: dragging up makes it taller.
+            self._dock_height_override = int(drag["start_dock"] - dy)
+        self._last_layout_tick = 0.0  # no 0.15 s throttle while dragging
+        self._layout_dirty = True
 
     # ------------------------------------------------------------------
     # Menu + hotkeys
@@ -2693,12 +3210,14 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             elif action == "import_part":
                 self._on_import_part()
             elif action == "reset_view":
+                self._ensure_3d_scene()
                 self._on_reset_view()
             elif action == "reset_view_hit":
                 # A double-click on a slider or the tree must not move the
                 # camera; the handler is viewport-wide, so test the pointer.
                 pos = self._pointer()
                 if pos is not None and self._in_scene(pos[0], pos[1]):
+                    self._ensure_3d_scene()
                     # Double-click on an object frames it; empty space resets
                     # the whole cell -- the industrial-viewer convention.
                     if not self._focus_at(pos[0], pos[1]):
@@ -4230,7 +4749,8 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         if configure is not None and self._has_item("btn_capture_back"):
             configure("btn_capture_back", show=True)
         self.dpg.set_value(
-            "scene_hint", result["caption"] + " · 点「返回 3D 场景」继续调姿态"
+            "scene_hint",
+            result["caption"] + " · 旋转 / 平移 / 缩放 / 点「返回 3D 场景」继续调姿态"
         )
         self.dpg.set_value(
             "scene_station_text", f"取图结果：{result['source']}"
@@ -4246,7 +4766,7 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         self.dpg.set_value(
             "scene_hint",
             "工件 / 标志点 / Tracker / 末端 Scanner / 轨迹 / URDF 机械臂"
-            "（左键拖拽旋转 · 滚轮缩放 · F8 复位）",
+            "（左键旋转 · 中键拖拽平移 · 滚轮缩放 · F8 复位）",
         )
         self._scene_dirty = True
         self.render_scene()
@@ -4269,7 +4789,7 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             self._sync_capture_panel()
             self._refresh_labels()
             return
-        path = app_data.get("file_path") if isinstance(app_data, dict) else app_data
+        path = _dialog_path(app_data)
         if isinstance(path, (list, tuple)):
             path = path[0] if path else ""
         if not path:
@@ -4866,11 +5386,23 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                                 width=44,
                             )
                             self._add_tip(item, tip)
-                    dpg.add_image(
-                        f"tex_{name}", tag=f"img_{name}",
-                        width=image_w, height=image_h,
-                    )
-                    dpg.add_text("模式：彩色", tag=f"hud_{name}", wrap=inner_w)
+                    # A single feed is narrower than the full-width dock, so a
+                    # left-aligned picture left a huge dead band on the right.
+                    # A leading spacer centres the picture; ``_arrange_previews``
+                    # keeps it equal to ``(dock_w - image_w) / 2`` on every
+                    # resize.  Fakes without ``add_spacer`` simply skip it.
+                    spacer = getattr(dpg, "add_spacer", None)
+                    with dpg.group(horizontal=True, tag=f"imgrow_{name}"):
+                        if spacer is not None:
+                            spacer(tag=f"imgpad_{name}", width=0)
+                        with dpg.group(tag=f"imgcol_{name}"):
+                            dpg.add_image(
+                                f"tex_{name}", tag=f"img_{name}",
+                                width=image_w, height=image_h,
+                            )
+                            dpg.add_text(
+                                "模式：彩色", tag=f"hud_{name}", wrap=inner_w
+                            )
             self.view_windows[name] = False
             if getattr(self, "view_tabs_shown", None) is None:
                 self.view_tabs_shown = {}
@@ -5369,7 +5901,7 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         ):
             dpg.add_text("鼠标")
             for line in (
-                "3D 场景：左键拖拽旋转 · 滚轮缩放 · 双击复位（F8）",
+                "3D 场景：左键旋转 · 中键拖拽平移 · 滚轮缩放 · F8 复位",
                 "传感器预览：滚轮缩放 · 左键拖拽平移 · 「重置」还原",
                 "场景树：勾选框切换图层 · 组名整组开关 · 名称选中高亮",
             ):
@@ -5455,6 +5987,18 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                 max_h=min(320, max_dock_h),
                 chrome_h=studio_ui.DOCK_TAB_CHROME_H,
             )
+            override = getattr(self, "_dock_height_override", None)
+            if override is not None and max_dock_h >= _MIN_PREVIEW_DOCK_H:
+                # A dragged separator is a *desired* height: clamp it to what
+                # this client can spare, then keep the native preview aspect.
+                dock_h = studio_layout.clamp_dock_height(
+                    override, max_dock_h, _MIN_PREVIEW_DOCK_H
+                )
+                image_h = max(60, dock_h - studio_ui.DOCK_TAB_CHROME_H)
+                image_w = min(
+                    max(160, available_w - 2 * studio_layout.WINDOW_PAD),
+                    int(round(image_h * studio_layout.PREVIEW_ASPECT)),
+                )
             if dock_h < _MIN_PREVIEW_DOCK_H:
                 dock_h = image_h = 0
         else:
@@ -5502,6 +6046,12 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                 try:
                     configure(f"img_{name}", width=image_w, height=image_h)
                     configure(f"hud_{name}", wrap=image_w)
+                    # Centre the picture in the full-width dock instead of
+                    # leaving all the slack on its right.
+                    configure(
+                        f"imgpad_{name}",
+                        width=max(0, (available_w - image_w) // 2),
+                    )
                 except Exception:  # pragma: no cover - depends on DPG build
                     pass
             if active is not None:
@@ -5835,15 +6385,11 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         window comes from the live layout, which is what the image is actually
         drawn with.
         """
-        get_min = getattr(self.dpg, "get_item_rect_min", None)
-        get_size = getattr(self.dpg, "get_item_rect_size", None)
-        if get_min is None or get_size is None:
+        rect = self._scene_widget_rect()
+        if rect is None:
             return None
-        try:
-            origin = get_min("scene_image")
-            size = get_size("scene_image")
-        except Exception:  # pragma: no cover - item not laid out yet
-            return None
+        origin = (rect[0], rect[1])
+        size = (rect[2], rect[3])
         geo = getattr(self, "_geo", None)
         uv = geo.uv if geo is not None else (0.0, 0.0, 1.0, 1.0)
         pixel = _pixel_from_rect(
@@ -6238,6 +6784,11 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         return [list(row) for row in rotated]
 
     def _on_reset_view(self) -> None:
+        # A pan moves the orbit target, not just the angles; F8 must bring the
+        # whole view home (the last deliberate focus/part fit is "home").
+        self._center = np.asarray(
+            getattr(self, "_center_home", _CENTER), dtype=float
+        ).copy()
         self._preset("iso")
 
     def _preset(self, name: str) -> None:
@@ -6334,6 +6885,12 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         Only the selected tab is on screen, so only its rectangle can swallow a
         drag or a wheel event.  A closed feed can never intercept input.
         """
+        # A collapsed dock has no picture on screen. The module-level static
+        # strip map describes the old floating-window layout and must not
+        # swallow input over the (now larger) 3D canvas. Bare workspaces have
+        # no _preview_dock_h at all and keep their test-double fallback.
+        if getattr(self, "_preview_dock_h", None) == 0:
+            return None
         name = self._active_preview()
         if name is None:
             # No live tab selection (bare workspace / first frame): fall back to
@@ -6347,13 +6904,16 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             return name
         return None
 
-    def _in_scene(self, x: float, y: float) -> bool:
-        """True when a viewport point belongs to the interactive 3D area.
+    def _scene_widget_rect(self) -> Optional[Tuple[float, float, float, float]]:
+        """Viewport rectangle of the 3D image widget, in DPG mouse space.
 
-        Prefers DearPyGui's own rectangle for the image widget: the toolbar and
-        the banner above it change height with the font, so a computed origin
-        drifts by tens of pixels.  The geometry fallback stays for the first
-        frame and for bare test doubles.
+        ``get_item_rect_min`` is exact for an image but raises ``KeyError`` for
+        child windows on DPG 2.3.1.  When it is unavailable, adding the parent
+        windows' ``get_item_pos`` chain reproduces the same viewport space; the
+        old ``geo.scene_rect()`` fallback was off by the whole hint/padding
+        stack (~138 px), so a press on the visible picture was rejected and the
+        camera looked dead.  Only DPG queries are used here -- the caller keeps
+        the geometry fallback for bare test doubles.
         """
         get_min = getattr(self.dpg, "get_item_rect_min", None)
         get_size = getattr(self.dpg, "get_item_rect_size", None)
@@ -6363,11 +6923,44 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                 size = get_size("scene_image")
                 if float(size[0]) > 16.0 and float(size[1]) > 16.0:
                     return (
-                        float(origin[0]) <= x <= float(origin[0]) + float(size[0])
-                        and float(origin[1]) <= y <= float(origin[1]) + float(size[1])
+                        float(origin[0]), float(origin[1]),
+                        float(size[0]), float(size[1]),
                     )
             except Exception:  # pragma: no cover - item not laid out yet
                 pass
+        get_pos = getattr(self.dpg, "get_item_pos", None)
+        if get_pos is not None and get_size is not None:
+            try:
+                x = y = 0.0
+                for tag in ("studio_main", "scene_panel", "scene_image"):
+                    pos = get_pos(tag)
+                    if pos:
+                        x += float(pos[0])
+                        y += float(pos[1])
+                size = get_size("scene_image")
+                if float(size[0]) > 16.0 and float(size[1]) > 16.0:
+                    return (x, y, float(size[0]), float(size[1]))
+            except Exception:  # pragma: no cover - fake DPG / first frame
+                pass
+        return None
+
+    def _in_scene(self, x: float, y: float) -> bool:
+        """True when a viewport point belongs to the interactive 3D area.
+
+        Prefers DearPyGui's own rectangle for the image widget: the toolbar and
+        the banner above it change height with the font, so a computed origin
+        drifts by tens of pixels.  A few pixels of tolerance keep the visible
+        frame clickable.  The geometry fallback stays for the first frame and
+        for bare test doubles.
+        """
+        margin = _SCENE_HIT_MARGIN
+        rect = self._scene_widget_rect()
+        if rect is not None:
+            left, top, width, height = rect
+            return (
+                left - margin <= x <= left + width + margin
+                and top - margin <= y <= top + height + margin
+            )
         geo = getattr(self, "_geo", None)
         if geo is None:
             return _scene_region_contains(x, y)
@@ -6375,19 +6968,323 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         # The 3D area is measured from the workspace window's own origin, which
         # sits below the viewport menu bar; ask DPG where the window really is
         # instead of assuming (0, 0).
-        origin_x, origin_y = 0.0, 0.0
-        get_pos = getattr(self.dpg, "get_item_pos", None)
-        if get_pos is not None:
-            try:
-                pos = get_pos("studio_main")
-                if pos:
-                    origin_x, origin_y = float(pos[0]), float(pos[1])
-            except Exception:  # pragma: no cover - window not created yet
-                pass
+        origin_x, origin_y = self._workspace_origin()
         return (
-            origin_x + left <= x <= origin_x + left + width
-            and origin_y + top <= y <= origin_y + top + height
+            origin_x + left - margin <= x <= origin_x + left + width + margin
+            and origin_y + top - margin <= y <= origin_y + top + height + margin
         )
+
+    def _physical_button(self, constant: str) -> Optional[bool]:
+        """Live button state, queried in pump() (never in a DPG callback)."""
+        check = getattr(self.dpg, "is_mouse_button_down", None)
+        key = getattr(self.dpg, constant, None)
+        if check is None or key is None:
+            return None
+        try:
+            return bool(check(key))
+        except Exception:  # pragma: no cover - DPG build dependent
+            return None
+
+    def _reconcile_input_state(self) -> None:
+        """Heal gesture flags against the physical mouse buttons.
+
+        ImGui only dispatches the global release handler while the pointer is
+        inside the viewport. A separator or gizmo grab that ends outside can
+        therefore leave ``_splitter_drag`` / ``_gizmo_drag`` /
+        ``_mouse_left_down`` set forever: the first two swallow every later
+        orbit, and the last stops the next press from re-anchoring, so the
+        camera spins by the whole distance back to a stale pointer position
+        (hundreds of pixels in one frame). The physical press edge is also an
+        authoritative anchor, independent of DPG's coalesced callbacks.
+
+        Bare test doubles have no ``is_mouse_button_down``; they keep using the
+        callback-driven path unchanged.
+
+        A *middle* drag owns ``_drag_pos`` / ``_camera_pan_mode`` /
+        ``_drag_anchor_pending`` while the LEFT button is up.  Treating "left
+        is up" as a dropped left-release used to clear those flags every frame,
+        so the pan never advanced past its anchor frame and looked completely
+        dead.  Reconciliation therefore only heals left-button leftovers when
+        no middle gesture is in progress.
+        """
+        # Input watchdog.  reconcile() runs at the top of pump(), before the
+        # deferred requests are consumed, so the pending flags are a reliable
+        # "an input event just arrived" signal without touching any callback.
+        # If a gesture flag still claims a button is held but nothing has been
+        # queued for _GESTURE_STALE_S, DPG lost the release (window lost focus
+        # mid-drag, or its physical button state stuck).  Clear the stale
+        # gesture: otherwise every later move/held frame is ignored, the press
+        # edge never re-anchors, and all three camera verbs look dead until the
+        # application is restarted.
+        inputs_pending = (
+            getattr(self, "_drag_mouse", None) is not None
+            or getattr(self, "_wheel_request", 0.0) != 0.0
+            or getattr(self, "_mouse_move_pending", False)
+            or getattr(self, "_mouse_held_pending", False)
+            or getattr(self, "_drag_anchor_pending", False)
+        )
+        if inputs_pending:
+            self._last_input_at = time.perf_counter()
+        stale_gesture = (
+            getattr(self, "_mouse_left_down", False)
+            or getattr(self, "_mouse_middle_down", False)
+            or getattr(self, "_splitter_drag", None) is not None
+            or getattr(self, "_gizmo_drag", None) is not None
+        )
+        last_input = float(getattr(self, "_last_input_at", 0.0))
+        if stale_gesture and last_input > 0.0 and (
+            time.perf_counter() - last_input > _GESTURE_STALE_S
+        ):
+            self._mouse_left_down = False
+            self._mouse_middle_down = False
+            self._splitter_drag = None
+            self._gizmo_drag = None
+            self._drag_pos = None
+            self._drag_anchor_pending = False
+            self._camera_drag_active = False
+            self._camera_pan_mode = False
+            self._mouse_held_pending = False
+            self._splitter_press_pending = False
+            self._physical_left_down = False
+            self._physical_middle_down = False
+            self._last_input_at = 0.0
+
+        left = self._physical_button("mvMouseButton_Left")
+        middle = self._physical_button("mvMouseButton_Middle")
+        if left is None:
+            return
+        middle_held = (
+            bool(middle) if middle is not None
+            else bool(getattr(self, "_mouse_middle_down", False))
+        )
+        prev_left = getattr(self, "_physical_left_down", left)
+        if not left and not middle_held:
+            # A release DPG never delivered. Drop every gesture flag, but leave
+            # _press_pos/_pick_pending alone so a plain click still selects.
+            if (
+                getattr(self, "_mouse_left_down", False)
+                or getattr(self, "_splitter_drag", None) is not None
+                or getattr(self, "_gizmo_drag", None) is not None
+                or getattr(self, "_drag_pos", None) is not None
+            ):
+                self._mouse_left_down = False
+                self._splitter_drag = None
+                self._gizmo_drag = None
+                self._drag_pos = None
+                self._drag_anchor_pending = False
+                self._camera_drag_active = False
+                self._camera_pan_mode = False
+                self._mouse_held_pending = False
+        elif not prev_left and left and not middle_held:
+            # Authoritative press edge: always start from a fresh anchor even
+            # if a stale flag claimed the button was already held.
+            self._drag_pos = None
+            self._drag_anchor_pending = True
+            self._splitter_press_pending = True
+            self._camera_drag_active = False
+            self._camera_pan_mode = False
+            self._gizmo_drag = None
+            self._mouse_left_down = True
+        self._physical_left_down = left
+        if middle is not None:
+            prev_middle = getattr(self, "_physical_middle_down", middle)
+            if not middle and getattr(self, "_mouse_middle_down", False):
+                self._mouse_middle_down = False
+                self._camera_pan_mode = False
+                self._camera_drag_active = False
+                self._drag_anchor_pending = False
+                self._drag_pos = None
+            self._physical_middle_down = middle
+
+    def _ensure_3d_scene(self) -> bool:
+        """Camera input in a frozen 2D view first returns to the live 3D scene.
+
+        A focused preview or a capture result pins a still image to the
+        canvas, and pump() deliberately skips ``render_scene()`` while it is
+        showing. Orbit/pan/zoom used to keep mutating the camera underneath
+        that still picture: the operator saw *no* response to any of the three
+        gestures, and the view jumped the moment they pressed「返回 3D 场景」.
+        Dismissing the still image here keeps gesture and picture in sync --
+        the same drag that closes it now rotates the 3D view immediately.
+        """
+        frozen = (
+            getattr(self, "_capture_view_active", False)
+            or getattr(self, "_canvas_freeze", None) is not None
+        )
+        if not frozen:
+            return False
+        self._return_to_3d_scene()
+        return True
+
+    def _sanitize_camera(self) -> bool:
+        """Keep the orbit angles finite without disturbing the framing.
+
+        Called before every ``setup_camera`` so a NaN from any input path can
+        never reach Filament: a poisoned lookAt basis returns an all-zero
+        read-back on every subsequent frame.  ``_distance`` and ``_center``
+        are deliberately left alone here -- double-click focus and part
+        fitting legitimately choose their own framing.
+        """
+        changed = False
+        old_yaw = getattr(self, "_yaw", -0.85)
+        yaw = _wrap_angle(old_yaw)
+        if yaw != old_yaw:
+            self._yaw = yaw
+            changed = True
+        old_pitch = getattr(self, "_pitch", 0.42)
+        try:
+            pitch = float(old_pitch) if math.isfinite(float(old_pitch)) else 0.42
+        except Exception:  # pragma: no cover - defensive
+            pitch = 0.42
+        pitch = max(-_PITCH_LIMIT, min(_PITCH_LIMIT, pitch))
+        if pitch != old_pitch:
+            self._pitch = pitch
+            changed = True
+        old_distance = getattr(self, "_distance", 2250.0)
+        try:
+            distance = (
+                float(old_distance)
+                if math.isfinite(float(old_distance))
+                else 2250.0
+            )
+        except Exception:  # pragma: no cover - defensive
+            distance = 2250.0
+        if distance != old_distance:
+            self._distance = distance
+            changed = True
+        center = np.asarray(getattr(self, "_center", _CENTER), dtype=float)
+        home = np.asarray(getattr(self, "_center_home", _CENTER), dtype=float)
+        if center.shape != (3,) or not np.all(np.isfinite(center)):
+            self._center = home.copy()
+            changed = True
+        else:
+            # Every entry point -- double-click focus and part fitting included
+            # -- must keep the orbit target near the workcell.  A far-away
+            # target leaves the frustum empty and the read-back comes back
+            # unwritten, which is the sticky black-canvas failure.
+            span = float(np.linalg.norm(center - home))
+            if math.isfinite(span) and span > _PAN_HARD_LIMIT_MM:
+                self._center = home + (center - home) * (
+                    _PAN_HARD_LIMIT_MM / span
+                )
+                changed = True
+        return changed
+
+    def _safe_camera_frame(self) -> bool:
+        """Pull a stuck camera back into the envelope that paints cleanly.
+
+        Used only by the render-health watchdog, never by ordinary input: it
+        overrides a framing the operator chose, but only after the canvas has
+        already stopped updating (which is strictly worse).
+        """
+        changed = self._sanitize_camera()
+        distance = max(
+            _MIN_ORBIT_DISTANCE_MM,
+            min(_MAX_ORBIT_DISTANCE_MM, float(self._distance)),
+        )
+        if distance != self._distance:
+            self._distance = distance
+            changed = True
+        pitch = max(
+            -_PITCH_DRAG_LIMIT, min(_PITCH_DRAG_LIMIT, float(self._pitch))
+        )
+        if pitch != self._pitch:
+            self._pitch = pitch
+            changed = True
+        home = np.asarray(getattr(self, "_center_home", _CENTER), dtype=float)
+        center = np.asarray(self._center, dtype=float)
+        offset = center - home
+        span = float(np.linalg.norm(offset))
+        if math.isfinite(span) and span > _PAN_RECOVERY_RADIUS_MM:
+            self._center = home + offset * (_PAN_RECOVERY_RADIUS_MM / span)
+            changed = True
+        elif not math.isfinite(span):
+            self._center = home.copy()
+            changed = True
+        return changed
+
+    def _log_render_health(self, level: str, message: str) -> None:
+        log_event = getattr(self, "_log_event", None)
+        if log_event is None:
+            return
+        try:
+            log_event(level, message, source="render")
+        except Exception:  # pragma: no cover - diagnostics never fail
+            pass
+
+    def _pump_render_health(self) -> None:
+        """Break the sticky damaged-frame deadlock without spinning the GPU.
+
+        ``_safe_render`` deliberately stops re-arming the paint after a short
+        streak of damaged read-backs (an idle window must settle).  But the
+        streak only resets on a *complete* frame.  If the camera sits in a
+        region where every read-back is unwritten, no complete frame is ever
+        attempted again: the canvas freezes forever, and even F8 restoring the
+        exact initial camera cannot revive it.  Live probes measured streaks
+        of 90+ and zero repaints over 40 idle frames after a large gesture.
+
+        Retry at a low rate (one paint per window), decay a quiet streak, and
+        pull the camera into the safe envelope on the first long streak.  Once
+        the damage is clearly permanent, hand the canvas to the CPU wireframe
+        (see :data:`_NAV_FALLBACK_STREAK`); a frozen last-good picture is the
+        exact symptom this stage exists to prevent.
+        """
+        if getattr(self, "_nav_fallback", False):
+            # _safe_navigation_render owns the GPU probe cadence from here on;
+            # re-arming a paint every window would only add redundant uploads.
+            return
+        streak = int(getattr(self, "_damage_streak", 0))
+        if streak <= _DAMAGE_RETRY_TICKS:
+            return
+        now = time.perf_counter()
+        if now - getattr(self, "_render_health_at", 0.0) < _RENDER_HEALTH_RETRY_S:
+            return
+        self._render_health_at = now
+        last_damage = getattr(self, "_last_damage_at", 0.0)
+        still_damaged = bool(last_damage) and (
+            now - last_damage <= _RENDER_HEALTH_DECAY_S
+        )
+        damage_since = float(getattr(self, "_damage_since", 0.0))
+        if (
+            streak >= _NAV_FALLBACK_STREAK
+            and damage_since
+            and now - damage_since >= _NAV_FALLBACK_AFTER_S
+        ):
+            # No in-process GPU recovery exists on this driver stack. Switch
+            # to a picture that is recomputed from the live camera, so the
+            # operator keeps seeing rotation / zoom / pan respond.
+            self._nav_fallback = True
+            self._nav_probe_at = now
+            self._status_hint = (
+                "3D 渲染读回不可用，已切换线框导航（旋转/缩放/平移仍可用）"
+            )
+            self._log_render_health("WARN", self._status_hint)
+            self._scene_dirty = True
+            self._last_scene_paint = 0.0
+            return
+        if last_damage and not still_damaged:
+            self._damage_streak = max(_DAMAGE_RETRY_TICKS, streak // 2)
+        if still_damaged and streak >= _DAMAGE_HEALTH_THRESHOLD:
+            # A long black run is aggravated by the low-resolution texture tier
+            # swapping DPG textures on every repaint.  Pin the canvas to the
+            # single full-size texture until a complete frame comes back.
+            if getattr(self, "_canvas_fast", False):
+                self._canvas_fast = False
+                self._canvas_scale = 1.0
+                self._log_render_health(
+                    "WARN", "渲染读回持续损坏，已固定全分辨率纹理并低速重试"
+                )
+        if not getattr(self, "_render_health_warned", False):
+            self._render_health_warned = True
+            if self._safe_camera_frame():
+                self._status_hint = "渲染读回持续损坏，视角已自动回稳"
+                self._log_render_health(
+                    "WARN", "连续渲染帧损坏，已把视角拉回安全范围并低速重试"
+                )
+        # One attempt per window, not one per frame: the GPU stays free and
+        # the rest of the UI keeps responding while the read-back recovers.
+        self._scene_dirty = True
+        self._last_scene_paint = 0.0
 
     def _pump_wheel(self) -> None:
         """Route a deferred wheel event to the preview under the cursor."""
@@ -6395,6 +7292,9 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         self._wheel_request = 0.0
         if not delta:
             return
+        # A burst of wheel events queued in one frame must not teleport the
+        # camera straight through the safe distance envelope.
+        delta = max(-_MAX_WHEEL_NOTCHES, min(_MAX_WHEEL_NOTCHES, float(delta)))
         pos = self._pointer()
         if pos is None:
             return
@@ -6405,7 +7305,11 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             return
         if not self._in_scene(x, y):
             return  # a wheel over the sliders/tree must not change the camera
-        self._distance = max(600.0, min(3200.0, self._distance - delta * 80.0))
+        self._ensure_3d_scene()
+        self._distance = max(
+            _MIN_ORBIT_DISTANCE_MM,
+            min(_MAX_ORBIT_DISTANCE_MM, self._distance - delta * 80.0),
+        )
         self._scene_dirty = True
         self._mark_interacting()
 
@@ -6417,6 +7321,77 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         """
         self._interact_until = time.perf_counter() + _INTERACT_HOLD_S
 
+    def _shift_down(self) -> bool:
+        """Whether Shift is held, queried in pump() (never in a callback).
+
+        Kept as a diagnostic/utility query only.  It deliberately does NOT
+        route camera gestures any more: a modifier that can be held while
+        typing or selecting must never decide whether a left drag rotates or
+        pans (see :meth:`_pump_drag`).
+        """
+        checker = getattr(self.dpg, "is_key_down", None)
+        if checker is None:
+            return False
+        for name in ("mvKey_ModShift", "mvKey_LShift", "mvKey_RShift"):
+            key = getattr(self.dpg, name, None)
+            if key is None:
+                continue
+            try:
+                if bool(checker(key)):
+                    return True
+            except Exception:  # pragma: no cover - DPG build dependent
+                continue
+        return False
+
+    def _pan_camera(self, dx: float, dy: float) -> None:
+        """Screen drag -> orbit-target translation, 1:1 with the pointer.
+
+        ``up`` and the eye direction come from the same helpers that aim the
+        offscreen camera, so the pan basis never disagrees with the picture.
+        A bounded offset keeps a long drag from losing the workcell; F8 resets
+        it.  The world-units-per-pixel term uses the vertical FOV and the live
+        widget height, which is what makes the move feel attached to the cursor.
+        """
+        direction = _scene_view_direction(self._yaw, self._pitch)
+        up = _scene_camera_up(self._yaw, self._pitch)
+        right = np.cross(up, direction)
+        length = float(np.linalg.norm(right))
+        if length < 1e-9:
+            return
+        right = right / length
+        rect = self._scene_widget_rect()
+        height = float(rect[3]) if rect is not None else _PAN_FALLBACK_HEIGHT
+        world_per_px = (
+            2.0 * self._distance
+            * math.tan(math.radians(_SCENE_FOV_DEG) / 2.0)
+            / max(1.0, height)
+        )
+        delta = (-float(dx) * right + float(dy) * up) * world_per_px
+        # One frame may not move the orbit target more than a small step.  A
+        # coalesced / very fast middle-drag used to jump >250 mm per frame;
+        # Filament then returned unwritten read-backs forever.  Spreading the
+        # same total travel over frames keeps the camera matrix continuous.
+        step = float(np.linalg.norm(delta))
+        if math.isfinite(step) and step > _MAX_PAN_STEP_MM:
+            delta = delta * (_MAX_PAN_STEP_MM / step)
+        elif not math.isfinite(step):
+            delta = np.zeros(3, dtype=float)
+        home = np.asarray(getattr(self, "_center_home", _CENTER), dtype=float)
+        center = np.asarray(self._center, dtype=float) + delta
+        if not np.all(np.isfinite(center)):
+            # A NaN orbit target poisons the lookAt basis and never recovers:
+            # Filament then returns an all-zero read-back on every frame.
+            center = home.copy()
+        offset = center - home
+        span = float(np.linalg.norm(offset))
+        if math.isfinite(span) and span > _PAN_LIMIT_MM:
+            center = home + offset * (_PAN_LIMIT_MM / span)
+        elif not math.isfinite(span):
+            center = home.copy()
+        self._center = center
+        self._scene_dirty = True
+        self._mark_interacting()
+
     def _pump_drag(self) -> None:
         """Resolve a deferred drag request from the main render loop.
 
@@ -6424,10 +7399,30 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         sensor preview pans that preview, a drag that started on a gizmo
         handle moves the tool frame, and a drag anywhere else -- notably the
         teach sliders -- does neither.
+
+        The press edge anchors immediately and every move/held frame feeds
+        this stage, so a 3 px probe drag rotates the camera instead of being
+        swallowed by DPG's 10 px drag threshold (which used to deliver a single
+        callback that only anchored the pointer).
         """
         request = getattr(self, "_drag_mouse", None)
         self._drag_mouse = None
-        if not request:
+        move = getattr(self, "_mouse_move_pending", False)
+        held = getattr(self, "_mouse_held_pending", False)
+        anchor = getattr(self, "_drag_anchor_pending", False)
+        self._mouse_move_pending = False
+        self._mouse_held_pending = False
+        self._drag_anchor_pending = False
+        button_held = bool(
+            getattr(self, "_mouse_left_down", False)
+            or getattr(self, "_mouse_middle_down", False)
+        )
+        active = bool(request) or anchor or ((move or held) and button_held)
+        if getattr(self, "_splitter_drag", None) is not None:
+            # A separator owns the gesture; consuming the request here stops
+            # the same movement from orbiting the 3D camera.
+            return
+        if not active:
             return
         pos = self._pointer()
         if pos is None:
@@ -6445,30 +7440,73 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             self._drag_pos = (x, y)
             return
         name = self._preview_at(x, y)
-        if self._drag_pos is None and name is None:
-            # First event of a drag: a hit on a manipulator handle must not
-            # also start an orbit, so this test comes before the camera path.
-            # Skipped over a preview window (and over the tree/sliders, which
-            # the region test inside the hit chain rejects) so a pan never pays
-            # for a DPG rect query.
+        if name is None and self._in_scene(x, y):
+            # A frozen feed/capture still image must not swallow the gesture.
+            self._ensure_3d_scene()
+        if anchor or self._drag_pos is None:
+            # First frame of a gesture: a hit on a manipulator handle must not
+            # also start an orbit, and a gesture begun over a preview/slider
+            # must never borrow the camera later in the same drag.
             self._press_pos = (x, y)
-            pixel = self._canvas_pixel(x, y)
-            if pixel is not None and self._gizmo_drag_begin(pixel):
-                self._drag_pos = (x, y)
-                return
-        if self._drag_pos is not None:
-            dx, dy = x - self._drag_pos[0], y - self._drag_pos[1]
-            if name is not None:
-                self._pan_preview(name, dx, dy)
-            elif self._in_scene(x, y):
-                self._yaw -= dx * 0.006
-                self._pitch = max(-_PITCH_LIMIT, min(_PITCH_LIMIT, self._pitch + dy * 0.006))
+            self._drag_pos = (x, y)
+            self._camera_drag_active = self._in_scene(x, y)
+            # A middle press is always a pan: it must not be captured by a
+            # manipulator handle sitting under the cursor.
+            if name is None and not getattr(self, "_mouse_middle_down", False):
+                pixel = self._canvas_pixel(x, y)
+                if pixel is not None and self._gizmo_drag_begin(pixel):
+                    return
+            # Pan belongs to the middle button ONLY.  A held modifier must
+            # never change what the left button does: when Shift used to flip
+            # orbit into pan, simply holding Shift (typing, multi-select, a
+            # stuck key state) made rotation look dead and took zoom/pan down
+            # with it.  Orbit and wheel zoom stay modifier-independent.
+            self._camera_pan_mode = bool(getattr(self, "_mouse_middle_down", False))
+            return
+        dx, dy = x - self._drag_pos[0], y - self._drag_pos[1]
+        if dx == 0.0 and dy == 0.0:
+            # Held frames queue a request even when the pointer is still; do
+            # not repaint (or re-arm the fast tier) for a zero delta.
+            return
+        # One frame of pointer travel cannot move the orbit state across the
+        # whole safe envelope (a coalesced burst or an OS-level jump used to
+        # land the camera straight in the near/pole region that makes Filament
+        # return unwritten read-backs).
+        step_x = max(-_MAX_GESTURE_DELTA_PX, min(_MAX_GESTURE_DELTA_PX, dx))
+        step_y = max(-_MAX_GESTURE_DELTA_PX, min(_MAX_GESTURE_DELTA_PX, dy))
+        if name is not None:
+            self._pan_preview(name, dx, dy)
+        elif getattr(self, "_camera_drag_active", False) or self._in_scene(x, y):
+            if getattr(self, "_camera_pan_mode", False):
+                self._pan_camera(step_x, step_y)
+            else:
+                self._yaw = _wrap_angle(self._yaw - step_x * 0.006)
+                self._pitch = max(
+                    -_PITCH_DRAG_LIMIT,
+                    min(_PITCH_DRAG_LIMIT, self._pitch + step_y * 0.006),
+                )
                 self._scene_dirty = True
                 self._mark_interacting()
         self._drag_pos = (x, y)
 
     def _on_mouse_release(self) -> None:
         """Ends any interaction that a button release must terminate."""
+        self._mouse_left_down = False
+        self._mouse_held_pending = False
+        self._mouse_move_pending = False
+        self._drag_anchor_pending = False
+        self._camera_drag_active = False
+        self._camera_pan_mode = False
+        # A press+release delivered before the next pump never becomes a drag.
+        self._splitter_press_pending = False
+        # A release over a separator is a resize, never a pick. The drag state
+        # is already consumed by _pump_splitter; only the gesture flag remains.
+        if getattr(self, "_splitter_drag", None) is not None:
+            self._splitter_drag = None
+            self._drag_pos = None
+            self._press_pos = None
+            self._pick_pending = False
+            return
         # A release that ends a gizmo grab is not a click; every other release
         # asks pump() to decide between "orbit drag" and "select object".
         if getattr(self, "_gizmo_drag", None) is None:
@@ -6497,6 +7535,7 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             return
         if not self._in_scene(pos[0], pos[1]):
             return
+        self._ensure_3d_scene()
         # The navigation cube is painted into the picture, so its cells are hit
         # tested in canvas pixels before any geometry: a click on 顶 must snap
         # the camera, never select whatever box sits behind the corner.
@@ -6556,6 +7595,7 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         if diagonal <= 1e-9:
             return False
         self._center = 0.5 * (low + high)
+        self._center_home = np.asarray(self._center, dtype=float).copy()
         self._distance = max(
             _MIN_FOCUS_DISTANCE_MM,
             min(_MAX_FOCUS_DISTANCE_MM, diagonal * 2.2),
@@ -7479,6 +8519,10 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         ``__init__``. It never replaces or rebuilds the renderer, including on
         black frames or render exceptions (see :meth:`_safe_render`).
         """
+        # Every entry point (drag, wheel, focus, part fit, preset, watchdog)
+        # passes through here.  Sanitising right before the native call is the
+        # last line of defence against a NaN / unbounded yaw reaching Filament.
+        self._sanitize_camera()
         direction = _scene_view_direction(self._yaw, self._pitch)
         eye = self._center + self._distance * direction
         up = _scene_camera_up(self._yaw, self._pitch)
@@ -7571,6 +8615,132 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             return f"torn {unlit:.0%}"
         return ""
 
+    def _navigation_frame(self) -> np.ndarray:
+        """A CPU wireframe of the workcell drawn from the *live* camera.
+
+        This is the canvas' last line of defence.  The GPU read-back failure
+        measured on the reference machine is process-wide and irreversible,
+        and keeping the last complete frame on screen is exactly what the
+        operator reported as "旋转 / 缩放 / 平移用了几次就不动了".  Drawing
+        the cached world-space bounding boxes through the same pinhole model
+        the gizmo uses produces a picture that changes on *every* gesture, so
+        navigation can never look frozen again.
+
+        The frame keeps the full render size, so the gizmo, the 2D overlays,
+        picking and the existing texture upload all stay in their normal
+        coordinate system. PIL is already a project dependency; the whole
+        draw is a couple of milliseconds and touches no GPU state.
+        """
+        try:
+            from PIL import Image, ImageDraw, ImageFont
+
+            image = Image.new("RGB", (_SCENE_W, _SCENE_H), _SCENE_BG_RGB)
+            draw = ImageDraw.Draw(image)
+            yaw = float(getattr(self, "_yaw", -0.85))
+            pitch = float(getattr(self, "_pitch", 0.42))
+            distance = float(getattr(self, "_distance", 2250.0))
+            center = np.asarray(getattr(self, "_center", _CENTER), dtype=float)
+            direction = _scene_view_direction(yaw, pitch)
+            eye = center + distance * direction
+            camera = tool_gizmo.GizmoCamera.from_eye(
+                eye,
+                center,
+                _scene_camera_up(yaw, pitch),
+                _SCENE_FOV_DEG,
+                _SCENE_W,
+                _SCENE_H,
+            )
+            limit = 8.0 * max(_SCENE_W, _SCENE_H)
+
+            def segment(a: Sequence[float], b: Sequence[float],
+                        colour: Tuple[int, int, int], width: int = 1) -> None:
+                pixels, visible = camera.project([a, b])
+                if not bool(np.all(visible)):
+                    return
+                x0, y0 = float(pixels[0][0]), float(pixels[0][1])
+                x1, y1 = float(pixels[1][0]), float(pixels[1][1])
+                if not all(
+                    math.isfinite(v) and abs(v) < limit
+                    for v in (x0, y0, x1, y1)
+                ):
+                    return
+                draw.line((x0, y0, x1, y1), fill=colour, width=width)
+
+            grid_colour = (44, 58, 74)
+            span, step = 1600.0, 200.0
+            for index in range(-int(span / step), int(span / step) + 1):
+                value = float(index * step)
+                segment((value, -span, 0.0), (value, span, 0.0), grid_colour)
+                segment((-span, value, 0.0), (span, value, 0.0), grid_colour)
+
+            boxes = getattr(self, "_prop_boxes", None) or {}
+            for name, box in boxes.items():
+                try:
+                    low = np.asarray(box[0], dtype=float).reshape(3)
+                    high = np.asarray(box[1], dtype=float).reshape(3)
+                except Exception:  # pragma: no cover - malformed cache entry
+                    continue
+                if not (np.all(np.isfinite(low)) and np.all(np.isfinite(high))):
+                    continue
+                colour = _navigation_colour(name)
+                xs = (float(low[0]), float(high[0]))
+                ys = (float(low[1]), float(high[1]))
+                zs = (float(low[2]), float(high[2]))
+                corners = [(x, y, z) for x in xs for y in ys for z in zs]
+                for i, j in _BOX_EDGES:
+                    segment(corners[i], corners[j], colour)
+
+            # PIL's built-in font is ASCII-only; the Chinese explanation lives
+            # in the status hint and the console, both of which use the CJK
+            # font the rest of the UI already loads.
+            label = "WIREFRAME NAVIGATION - 3D READ-BACK OFFLINE"
+            font = ImageFont.load_default()
+            try:
+                bounds = draw.textbbox((0, 0), label, font=font)
+                tw, th = bounds[2] - bounds[0], bounds[3] - bounds[1]
+            except Exception:  # pragma: no cover - older Pillow
+                tw, th = 8 * len(label), 12
+            pad = 10
+            draw.rectangle(
+                (pad, pad, pad * 3 + tw, pad * 3 + th),
+                fill=(22, 27, 36),
+                outline=(224, 168, 78),
+            )
+            draw.text((pad * 2, pad * 2), label, fill=(240, 196, 120), font=font)
+            return np.asarray(image, dtype=np.uint8)
+        except Exception:  # pragma: no cover - always keep a paintable frame
+            return self._placeholder_frame()
+
+    def _safe_navigation_render(self) -> np.ndarray:
+        """Paint the CPU wireframe; probe the GPU once per recovery window.
+
+        While the wireframe owns the canvas, no ``render_to_image`` call is
+        made except the periodic probe. That both keeps the UI cheap and gives
+        the driver an idle window in which it may recover; a complete read-back
+        switches straight back to the real 3D view.
+        """
+        now = time.perf_counter()
+        if now - getattr(self, "_nav_probe_at", 0.0) >= _NAV_RECOVERY_PROBE_S:
+            self._nav_probe_at = now
+            probe = self._grab_frame()
+            if probe is not None and not self._frame_problem(probe):
+                self._nav_fallback = False
+                self._damage_streak = 0
+                self._damage_since = 0.0
+                self._last_good_scene = probe
+                self._last_good_scene_at = now
+                self._last_frame_problem = ""
+                self._frame_current = True
+                self._frame_placeholder = False
+                self._status_hint = "3D 渲染读回已恢复，已切回实时画面"
+                self._log_render_health("INFO", self._status_hint)
+                return probe
+        frame = self._navigation_frame()
+        self._frame_current = True
+        self._frame_placeholder = False
+        self._last_frame_problem = ""
+        return frame
+
     def _safe_render(self) -> np.ndarray:
         """Render the current scene. The renderer is never replaced at runtime.
 
@@ -7606,10 +8776,24 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         # Do not let a stale fallback frame inherit the current gizmo.  This is
         # set back to True only after a complete read-back succeeds below.
         self._frame_current = False
+        if getattr(self, "_nav_fallback", False):
+            # The GPU read-back is dead for this process.  Hand the canvas a
+            # CPU wireframe instead of the stale last-good picture: it is
+            # rebuilt from the live camera, so a gesture always changes it.
+            return self._safe_navigation_render()
         fallback: Optional[np.ndarray] = None
         problem = "no-frame"
         previous = ""
-        for attempt in range(1, _RENDER_ATTEMPTS + 1):
+        # A long damaged streak means the read-back is stuck, not merely flaky:
+        # two attempts per paint doubled the cost of a frame that produced
+        # nothing (measured 160-250 ms), which is what made the whole UI feel
+        # frozen.  Drop to one attempt until the watchdog recovers a frame.
+        attempts = (
+            1
+            if int(getattr(self, "_damage_streak", 0)) > _DAMAGE_HEALTH_THRESHOLD
+            else _RENDER_ATTEMPTS
+        )
+        for attempt in range(1, attempts + 1):
             rgb = self._grab_frame()
             if rgb is None:
                 continue
@@ -7626,15 +8810,23 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                     )
                     self._last_frame_problem = ""
                 self._damage_streak = 0
+                self._damage_since = 0.0
+                self._render_health_warned = False
                 self._last_good_scene = rgb
+                self._last_good_scene_at = time.perf_counter()
                 self._frame_current = True
                 return rgb
             previous = problem
             self._render_damaged = getattr(self, "_render_damaged", 0) + 1
+            self._last_damage_at = time.perf_counter()
         # Every attempt was damaged.  Keep the last complete frame: a stale
         # picture of the real scene beats a half-written one, and the operator
         # can still act on it.
-        self._damage_streak = getattr(self, "_damage_streak", 0) + 1
+        streak = int(getattr(self, "_damage_streak", 0))
+        if streak == 0:
+            self._damage_since = time.perf_counter()
+        self._damage_streak = streak + 1
+        self._last_damage_at = time.perf_counter()
         if problem != getattr(self, "_last_frame_problem", ""):
             self._last_frame_problem = problem
             self._log_event(
@@ -7755,7 +8947,24 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             payload = _texture_data(rgb)
             self._canvas_scale = 1.0
             self._canvas_fast = False
-        self.dpg.set_value(tag, payload)
+        try:
+            self.dpg.set_value(tag, payload)
+        except Exception:
+            # DPG textures are fixed-size: a payload/tag mismatch raises a
+            # native exception.  That used to escape pump() and end the whole
+            # session with exit 2 (see the loop guard in run_studio).  Fall
+            # back to the full-size texture, and if even that fails simply
+            # skip this frame -- a missing frame is recoverable, a dead render
+            # loop is not.
+            self._canvas_scale = 1.0
+            self._canvas_fast = False
+            self._canvas_texture = _SCENE_TEXTURE
+            tag = _SCENE_TEXTURE
+            try:
+                payload = _texture_data(rgb)
+                self.dpg.set_value(tag, payload)
+            except Exception:  # pragma: no cover - driver dependent
+                return
         if getattr(self, "_canvas_texture", _SCENE_TEXTURE) == tag:
             return
         configure = getattr(self.dpg, "configure_item", None)
@@ -8180,7 +9389,7 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         self.dpg.set_value(
             "scene_hint",
             f"聚焦预览：{_PREVIEW_TITLES[name]}（{_display_label(_VIEW_MODE_LABELS, mode)}）"
-            " · 点「返回 3D 场景」回到三维视图",
+            " · 旋转 / 平移 / 缩放 / 点「返回 3D 场景」回到三维视图",
         )
         self._status_hint = f"已聚焦 {_PREVIEW_TITLES[name]}"
         self._log_event("INFO", self._status_hint, source="preview")
@@ -9143,6 +10352,74 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         self._queue_previews()
         self._refresh_labels()
 
+    def _recover_from_pump_failure(self, exc: BaseException) -> None:
+        """Keep the session alive after one bad ``pump()`` frame.
+
+        The manual render loop used to call ``pump()`` bare.  Any exception --
+        a texture payload that does not match its tag, a widget closed
+        mid-frame, a preview renderer hiccup -- bubbled out of ``run_studio()``,
+        destroyed the DPG context and ended the session with exit 2.  To the
+        operator that looks exactly like "orbit / zoom / pan worked at first,
+        then the whole window stopped responding": the camera is fine, the loop
+        that reads its input is gone.  A transient failure must cost one frame,
+        not the whole session.
+
+        This runs on the render thread after the exception.  It only resets
+        state and writes diagnostics, and must never raise itself.  Repeated
+        identical failures are throttled so a persistent problem produces one
+        readable line every few seconds instead of flooding the console.
+        """
+        import traceback
+
+        key = f"{type(exc).__name__}:{str(exc)[:120]}"
+        now = time.perf_counter()
+        count = int(getattr(self, "_pump_failure_count", 0)) + 1
+        self._pump_failure_count = count
+        previous = getattr(self, "_pump_failure_key", None)
+        reported_at = float(getattr(self, "_pump_failure_at", 0.0))
+        self._pump_failure_key = key
+        if key != previous or now - reported_at >= _PUMP_FAILURE_LOG_S:
+            self._pump_failure_at = now
+            try:
+                detail = "".join(
+                    traceback.format_exception(
+                        type(exc), exc, exc.__traceback__, limit=6
+                    )
+                ).strip()
+                print(
+                    f"[studio] pump() frame failed ({key}); recovering:\n{detail}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                self._log_event(
+                    "ERROR",
+                    f"渲染帧异常已自动恢复（第 {count} 次）：{key}",
+                    source="pump",
+                )
+                self._status_hint = f"渲染帧已自动恢复：{type(exc).__name__}"
+            except Exception:  # pragma: no cover - diagnostics never fail
+                pass
+        # Minimal, side-effect-free reset.  Deliberately do NOT touch any
+        # gesture flag: a failure during a drag must not amputate the gesture
+        # the operator is still holding (a live-DPG probe showed that clearing
+        # _drag_pos mid-drag silently dropped that orbit).  Stale gestures are
+        # already healed by _reconcile_input_state() + the input watchdog on
+        # the next frame.  Only the paint state is forced: one full-resolution
+        # repaint on the next tick, with the half-written preview queue dropped.
+        # Leaving _canvas_texture alone lets _upload_canvas() realign the widget
+        # with the full texture through its normal configure_item path.
+        for name, value in (
+            ("_canvas_scale", 1.0),
+            ("_last_scene_paint", 0.0),
+            ("_scene_dirty", True),
+            ("_previews_dirty", False),
+            ("_previews_pending", None),
+        ):
+            try:
+                setattr(self, name, value)
+            except Exception:  # pragma: no cover - defensive
+                pass
+
     def pump(self) -> None:
         """Called once per frame by the manual render loop.
 
@@ -9176,12 +10453,27 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         if pump_view is not None:
             pump_view()
         self._pump_window_state()
+        # Physical button edges are the authority for gesture state: DPG can
+        # drop a release that ends outside the viewport, which would otherwise
+        # leave a separator/gizmo grab swallowing every later camera drag.
+        reconcile = getattr(self, "_reconcile_input_state", None)
+        if reconcile is not None:
+            reconcile()
+        splitter = getattr(self, "_pump_splitter", None)
+        if splitter is not None:
+            splitter()
         self._pump_layout()
         self._pump_drag()
         pump_pick = getattr(self, "_pump_pick", None)
         if pump_pick is not None:
             pump_pick()
         self._pump_wheel()
+        # A long run of damaged read-backs is retried at a low rate instead of
+        # staying frozen forever.  It must run before the repaint gate below
+        # so the frame it re-arms is consumed in this very tick.
+        render_health = getattr(self, "_pump_render_health", None)
+        if render_health is not None:
+            render_health()
         # Same guard as the trajectory tick below: the pump tests build a bare
         # object with only the steps they exercise.
         pump_console = getattr(self, "_pump_console", None)
@@ -9193,6 +10485,11 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         pump_log_file = getattr(self, "_pump_log_file", None)
         if pump_log_file is not None:
             pump_log_file()
+        # Explorer drops are drained before the dialog slot: both feed the same
+        # _load_part path, so the triangulation still runs on this thread.
+        pump_drops = getattr(self, "_pump_drops", None)
+        if pump_drops is not None:
+            pump_drops()
         pending = getattr(self, "_pending_part_path", None)
         if pending:
             self._pending_part_path = None
@@ -9223,10 +10520,29 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             or getattr(self, "_drag_pos", None) is not None
             or getattr(self, "_gizmo_drag", None) is not None
         )
-        if interacting and not getattr(self, "_canvas_fast", False):
+        # While the read-back is stuck, stay on the single full-size texture:
+        # swapping between two DPG textures on every repaint was one of the
+        # aggravating factors measured during large combined gestures.
+        health_lock = (
+            int(getattr(self, "_damage_streak", 0)) > _DAMAGE_HEALTH_THRESHOLD
+        )
+        if getattr(self, "_nav_fallback", False):
+            # The wireframe is cheap to draw but still has to reach the screen.
+            # Keep it on the small texture: one 5 MB upload instead of 20 MB
+            # per gesture, and no texture churn while the GPU is untrusted.
+            if not getattr(self, "_canvas_fast", False):
+                self._canvas_fast = True
+                self._canvas_scale = _INTERACT_SCALE
+        elif (
+            interacting
+            and not health_lock
+            and not getattr(self, "_canvas_fast", False)
+        ):
             self._canvas_fast = True
             self._canvas_scale = _INTERACT_SCALE
-        elif not interacting and getattr(self, "_canvas_fast", False):
+        elif (not interacting or health_lock) and getattr(
+            self, "_canvas_fast", False
+        ):
             self._canvas_fast = False
             self._canvas_scale = 1.0
             self._scene_dirty = True
@@ -9239,7 +10555,14 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             and getattr(self, "_canvas_freeze", None) is None
         ):
             stamp = time.perf_counter()
-            if (stamp - getattr(self, "_last_scene_paint", 0.0)) >= _SCENE_MIN_REPAINT_S:
+            # A slow paint (near/pole camera, heavy overdraw) must not be
+            # followed immediately by another one: back-to-back 160-250 ms
+            # frames starve DPG's own event loop and read as a frozen UI.
+            interval = _SCENE_MIN_REPAINT_S
+            spent = float(getattr(self, "_paint_ms", 0.0))
+            if spent > 0.09:
+                interval = max(interval, min(0.2, spent * 1.2))
+            if (stamp - getattr(self, "_last_scene_paint", 0.0)) >= interval:
                 self._scene_dirty = False
                 self._last_scene_paint = stamp
                 self.render_scene()
@@ -9278,6 +10601,12 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         self._kin_demo = False
         self._traj_player = None
         self._gizmo_drag = None
+        # Restore the original WndProc while the HWND is still alive; leaving
+        # the subclass installed would call into Python after DPG tears down.
+        hook = getattr(self, "_file_drop", None)
+        if hook is not None:
+            hook.uninstall()
+            self._file_drop = None
         # A worker that is still planning would keep a reference to the
         # workspace after the context is gone; wait for it (bounded) and drop
         # the pool. ``shutdown(wait=False)`` alone leaves the thread running.
@@ -9511,13 +10840,74 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
     def _on_part_selected(self, _sender: Any, app_data: Any) -> None:
         # File dialogs run on DPG's callbacks: only stash the path, the actual
         # B-rep triangulation and GPU work happen in pump().
-        if isinstance(app_data, dict):
-            directory = str(app_data.get("file_path", ""))
-            name = str(app_data.get("file_name", ""))
-            if directory and name:
-                self._pending_part_path = os.path.join(directory, name)
-        elif app_data:
-            self._pending_part_path = str(app_data)
+        path = _dialog_path(app_data)
+        if path:
+            self._pending_part_path = path
+
+    def _install_file_drop(self) -> None:
+        """Arm Explorer -> viewport drops once the OS window exists.
+
+        Called from :func:`run_studio` immediately after ``show_viewport``.
+        A failure is non-fatal: the toolbar / menu / F7 import still works.
+        """
+        if not file_drop.available():
+            return
+        handle = file_drop.find_viewport_handle()
+        if handle is None:
+            return
+        hook = file_drop.WinViewportHooks(
+            handle, self._on_files_dropped,
+            cursor_provider=self._splitter_cursor,
+            wheel_callback=self._on_horizontal_wheel,
+        )
+        if hook.install():
+            self._file_drop = hook
+
+    def _on_horizontal_wheel(self, delta: float) -> None:
+        """WndProc callback: queue a Shift+wheel step; pump() applies it.
+
+        Windows delivers Shift+wheel as ``WM_MOUSEHWHEEL``, which DPG's wheel
+        handler ignores.  Recording it here (and nothing else) keeps zoom
+        alive while a modifier is held, with the same routing as a normal
+        wheel event.
+        """
+        try:
+            step = float(delta)
+        except (TypeError, ValueError):
+            return
+        if step:
+            self._wheel_request = getattr(self, "_wheel_request", 0.0) + step
+
+    def _on_files_dropped(self, paths: Sequence[str]) -> None:
+        """WndProc callback: only queue paths, never touch meshes or DPG here."""
+        if not paths:
+            return
+        pending = getattr(self, "_pending_drops", None)
+        if pending is None:
+            pending = []
+            self._pending_drops = pending
+        for path in paths:
+            pending.append(str(path))
+
+    def _pump_drops(self) -> None:
+        """Turn queued drop paths into the same deferred import the dialog uses."""
+        pending = getattr(self, "_pending_drops", None)
+        if not pending:
+            return
+        dropped = list(pending)
+        pending.clear()
+        part = file_drop.pick_part(dropped, _PART_EXTENSIONS)
+        if part is None:
+            self._status_hint = (
+                "拖入的文件不是工件格式（仅 STL / OBJ / PLY / STEP / IGES）"
+            )
+            refresh = getattr(self, "_refresh_labels", None)
+            if refresh is not None:
+                refresh()
+            studio_log.LOG.warn(f"拖入文件被拒绝：{dropped}", source="studio")
+            return
+        # Reuse the dialog's deferred slot: pump() below loads it this frame.
+        self._pending_part_path = part
 
     def _load_part(self, path: str) -> None:
         """Imports a workpiece using the project's exact B-rep/mesh loader."""
@@ -9575,6 +10965,7 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             bounds.min(axis=0), bounds.max(axis=0),
             minimum_mm=1200.0, maximum_mm=2400.0,
         )
+        self._center_home = np.asarray(self._center, dtype=float).copy()
         studio_state.apply_action(
             self.state,
             {"kind": "part", "value": path, "triangles": len(data.triangles)},
@@ -9593,13 +10984,9 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         self.dpg.show_item("urdf_dialog")
 
     def _on_urdf_selected(self, _sender: Any, app_data: Any) -> None:
-        if isinstance(app_data, dict):
-            path = str(app_data.get("file_path", ""))
-            name = str(app_data.get("file_name", ""))
-            if path and name:
-                self._load_urdf(os.path.join(path, name))
-        elif app_data:
-            self._load_urdf(str(app_data))
+        path = _dialog_path(app_data)
+        if path:
+            self._load_urdf(path)
 
     def _on_load_demo_urdf(self) -> None:
         self._load_urdf(str(Path(_ROOT) / "configs" / "demo_arm.urdf"))
@@ -10101,6 +11488,10 @@ def run_studio(
         if set_resize is not None and on_resize is not None:
             set_resize(on_resize)
         dpg.show_viewport()
+        # The native HWND exists only now: subclass it for Explorer drops.
+        install_drop = getattr(workspace, "_install_file_drop", None)
+        if install_drop is not None:
+            install_drop()
         # The client size is only known once the viewport exists: re-flow the
         # columns from it, position the workspace, then paint the scene into the
         # final texture size.
@@ -10138,7 +11529,20 @@ def run_studio(
         # callbacks during viewport teardown and a tick firing there touches an
         # unadopted thread -> native abort (getState "thread not adopted").
         while dpg.is_dearpygui_running():
-            workspace.pump()
+            # One transient frame failure used to bubble out of this loop and
+            # destroy the context (cli exit 2): orbit / zoom / pan then looked
+            # permanently dead even though the camera state was fine.  Keep the
+            # session alive; the workspace resets its half-written state and
+            # repaints on the next tick.
+            try:
+                workspace.pump()
+            except Exception as exc:
+                recover = getattr(workspace, "_recover_from_pump_failure", None)
+                if recover is not None:
+                    try:
+                        recover(exc)
+                    except Exception:  # pragma: no cover - recovery never raises
+                        pass
             dpg.render_dearpygui_frame()
             if snapshot_pending and time.perf_counter() >= snapshot_due:
                 snapshot_pending = False

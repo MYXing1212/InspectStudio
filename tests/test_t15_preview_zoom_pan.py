@@ -191,11 +191,15 @@ def test_wheel_routes_to_preview_scene_or_nowhere_by_cursor():
     assert ws._distance == 1650.0
     assert ws._previews_dirty is False  # pump consumed the queued repaint
 
-    # Over the 3D scene: normal orbit zoom, preview state untouched.
+    # Over the 3D scene: normal orbit zoom, preview state untouched.  The
+    # camera safety envelope added in T45/T47 clamps the near distance at
+    # _MIN_ORBIT_DISTANCE_MM, so a notch from 1650 lands on 1600 rather than
+    # the old unbounded 1570.
     ws.dpg.mouse = (400.0, 300.0)
     ws._on_scene_wheel(None, 1.0, None)
     ws.pump()
-    assert ws._distance == pytest.approx(1570.0)
+    assert ws._distance == pytest.approx(studio_gui._MIN_ORBIT_DISTANCE_MM)
+    assert ws._distance == pytest.approx(1600.0)
     assert ws._preview_transform["tracker_left"]["zoom"] == pytest.approx(1.1)
 
     # Over the teach sliders: neither camera nor preview reacts.

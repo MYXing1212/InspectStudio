@@ -31,8 +31,8 @@ Sizes are in DearPyGui client units, i.e. the same space as
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import Dict, List, Optional, Sequence, Tuple
+from dataclasses import dataclass, replace
+from typing import Dict, List, Mapping, Optional, Sequence, Tuple
 
 __all__ = [
     "PREVIEW_WINDOW",
@@ -71,6 +71,10 @@ __all__ = [
     "ITEM_SPACING_Y",
     "docked_preview_width",
     "docked_preview_geometry",
+    "SPLITTER_W",
+    "SPLITTER_H",
+    "apply_split_overrides",
+    "clamp_dock_height",
 ]
 
 #: Sensor preview window size (a 640x400 image plus title/controls chrome).
@@ -86,6 +90,11 @@ PREVIEW_ORDER: Tuple[str, ...] = (
 
 WINDOW_PAD = 12          # legacy horizontal pad estimate (see WINDOW_PAD_X)
 GAP = 10                 # dpg.mvStyleVar_ItemSpacing.x
+#: Width/height of the draggable separators between the columns and above the
+#: preview dock. Each horizontal separator consumes its own width *plus the two
+#: item-spacing gaps DPG inserts around it* (see ``compute_geometry``).
+SPLITTER_W = 6
+SPLITTER_H = 6
 #: Live theme paddings, in DPG client units.  They are part of the vertical
 #: budget: a child window insets its content by ``2 * WINDOW_PAD_Y`` and two
 #: stacked items are separated by ``ITEM_SPACING_Y``.  Ignoring them is what
@@ -114,7 +123,14 @@ STATUS_HEIGHT = 96       # two status lines at the 26 px UI font
 #: Renderer aspect (1440x900). The canvas keeps it by cropping, never by
 #: stretching -- a square workpiece must look square in a metrology tool.
 SCENE_ASPECT = 1440.0 / 900.0
-SCENE_CHROME_H = 152     # hint text + two button rows inside the 3D panel
+#: Fallback in-panel chrome above the 3D image.  The caption hint row and the
+#: window paddings are the only things that still take flow space: the transport
+#: capsule floats (absolute ``pos``) and the capture-back button is hidden on
+#: the normal page.  The live workspace measures this instead of trusting the
+#: constant -- the old 152 reserved two button rows that no longer exist and
+#: left a ~90 px dead band under the render.  Pure-math callers keep the
+#: constant, which is close to the measured value on a stock font.
+SCENE_CHROME_H = 72
 
 #: Left tool rail.  A fixed narrow strip of glyph buttons that never grows with
 #: the window: it is the primary interaction surface (select / gizmo / views),
@@ -205,6 +221,13 @@ class StudioGeometry:
     #: says so; these flags let the widget layer call ``show=False`` explicitly.
     tree_visible: bool = True
     panel_visible: bool = True
+    #: How much a draggable separator consumed in this geometry (0 when the
+    #: caller is a pure-math test that does not build the splitters).
+    splitter_w: int = 0
+    #: In-panel chrome above the image (hint row + paddings).  Kept so
+    #: :func:`apply_split_overrides` can recompute ``image_h`` with the same
+    #: number the live workspace measured.
+    scene_chrome_h: int = SCENE_CHROME_H
 
     def scene_rect(self) -> Tuple[float, float, float, float]:
         """Interactive 3D area ``(left, top, width, height)``.
@@ -216,12 +239,20 @@ class StudioGeometry:
         """
         left = WINDOW_PAD + self.rail_w + GAP
         if self.tree_visible and self.tree_w > 0:
+            # tree -> splitter -> scene: with a real separator, DPG also puts
+            # an item-spacing gap on either side of it. Geometry-only callers
+            # pass ``splitter_w=0`` and keep the historical two-column gap.
             left += self.tree_w + GAP
+            if self.splitter_w > 0:
+                left += self.splitter_w + GAP
         return (
             float(left),
             float(WINDOW_PAD),
             float(self.scene_w),
-            float(max(120, self.body_h - 96)),
+            # Match the visible image: the old fixed -96 reserved two button
+            # rows that are no longer in flow, so the pickable band stopped
+            # short of the rendered pixels.
+            float(max(120, self.image_h)),
         )
 
 
@@ -276,6 +307,8 @@ def compute_geometry(
     preview_dock_h: int = 0,
     side: str = "auto",
     chrome_h: Optional[int] = None,
+    splitter_w: int = 0,
+    scene_chrome_h: Optional[int] = None,
 ) -> StudioGeometry:
     """Column split and 3D canvas size for one client area.
 
@@ -295,6 +328,11 @@ def compute_geometry(
     :func:`chrome_budget`).  ``None`` keeps the historical fixed estimate so
     pure-math callers stay stable; the live workspace passes the measured
     value, which is the only way the status bar can be guaranteed to fit.
+
+    ``splitter_w`` is the width of each draggable column separator.  DPG puts
+    an item-spacing gap on both sides of a separator, so every visible side
+    column costs ``splitter_w + GAP`` extra client units.  The default zero
+    keeps every existing geometry caller unchanged.
     """
     preview_dock_h = max(0, int(preview_dock_h))
     window_w = max(1, int(window_w))
@@ -312,7 +350,6 @@ def compute_geometry(
     # The rail is the leftmost column and is always present; one gap separates
     # it from whatever comes next.
     rail_w = min(TOOL_RAIL_W, inner_w)
-    usable_w = max(1, inner_w - rail_w - GAP)
 
     mode = layout_mode_for(inner_w)
     requested = str(side or "auto")
@@ -327,6 +364,13 @@ def compute_geometry(
     else:
         show_tree = requested == "tree"
         show_panel = requested == "panel"
+
+    # Each visible side column owns one separator.  The separator's own width
+    # is not enough: DPG inserts an item-spacing gap on both of its sides, so
+    # the column budget loses ``splitter_w + GAP`` per separator.
+    n_splitters = int(show_tree) + int(show_panel)
+    separator_cost = n_splitters * (max(0, int(splitter_w)) + GAP)
+    usable_w = max(1, inner_w - rail_w - GAP - separator_cost)
 
     tree_w = 0
     panel_w = 0
@@ -365,7 +409,10 @@ def compute_geometry(
     # larger than the client is exactly the overflow this function must not
     # create.
     image_w = max(1, scene_w - 20)
-    image_h = max(1, body_h - SCENE_CHROME_H)
+    scene_chrome = (
+        SCENE_CHROME_H if scene_chrome_h is None else max(0, int(scene_chrome_h))
+    )
+    image_h = max(1, body_h - scene_chrome)
 
     return StudioGeometry(
         window_w=window_w,
@@ -378,11 +425,105 @@ def compute_geometry(
         image_h=image_h,
         rail_w=rail_w,
         preview_size=preview_size,
+        scene_chrome_h=scene_chrome,
         uv=fit_uv(image_w, image_h),
         layout_mode=mode,
         tree_visible=bool(show_tree),
         panel_visible=bool(show_panel),
+        splitter_w=max(0, int(splitter_w)),
     )
+
+
+def apply_split_overrides(
+    geo: StudioGeometry,
+    overrides: Optional[Mapping[str, int]] = None,
+) -> StudioGeometry:
+    """Rebalances visible columns after a user drags a separator.
+
+    The overrides are *desired* pixel widths; they are clamped against the
+    live client, so a width dragged on a large monitor simply shrinks when the
+    window gets smaller instead of pushing the control panel off-screen.
+    The 3D canvas always absorbs the remainder and is never squeezed below its
+    minimum while the client can still afford one.
+    """
+    if not overrides:
+        return geo
+    sides = [name for name in ("tree", "panel")
+             if (name == "tree" and geo.tree_visible and geo.tree_w > 0)
+             or (name == "panel" and geo.panel_visible and geo.panel_w > 0)]
+    if not sides:
+        return geo
+
+    inner_w = max(1, geo.window_w - 2 * WINDOW_PAD)
+    n_splitters = len(sides)
+    usable_w = max(
+        1,
+        inner_w - geo.rail_w - GAP
+        - n_splitters * (max(0, int(geo.splitter_w)) + GAP),
+    )
+    available = max(1, usable_w - GAP * n_splitters)
+    min_scene = min(MIN_SCENE_W, max(1, available))
+    side_budget = max(0, available - min_scene)
+    if side_budget <= 0:
+        return geo
+
+    minimums = {
+        "tree": MIN_SIDE_W,
+        "panel": MIN_TREE_W if "tree" in sides else MIN_SIDE_W,
+    }
+    if "panel" in sides and "tree" in sides:
+        minimums["panel"] = MIN_PANEL_W
+    mins = {name: min(minimums[name], side_budget) for name in sides}
+    if sum(mins.values()) > side_budget:
+        # A client too small for both minimums: scale them down proportionally
+        # rather than exceeding the hard upper bound.
+        factor = side_budget / float(sum(mins.values()))
+        mins = {name: max(1, int(value * factor)) for name, value in mins.items()}
+
+    current = {"tree": geo.tree_w, "panel": geo.panel_w}
+    widths: Dict[str, int] = {}
+    for name in sides:
+        desired = current[name]
+        if name in overrides:
+            try:
+                desired = int(overrides[name])
+            except (TypeError, ValueError):
+                desired = current[name]
+        others = sum(mins[other] for other in sides if other != name)
+        high = max(mins[name], side_budget - others)
+        widths[name] = int(max(mins[name], min(high, desired)))
+
+    scene = available - sum(widths.values())
+    if scene < min_scene:
+        deficit = min_scene - scene
+        for name in reversed(sides):
+            take = min(deficit, max(0, widths[name] - mins[name]))
+            widths[name] -= take
+            deficit -= take
+            if deficit <= 0:
+                break
+        scene = available - sum(widths.values())
+
+    image_w = max(1, scene - 20)
+    image_h = max(1, geo.body_h - int(getattr(geo, "scene_chrome_h", SCENE_CHROME_H)))
+    return replace(
+        geo,
+        tree_w=widths.get("tree", 0),
+        panel_w=widths.get("panel", 0),
+        scene_w=max(1, scene),
+        image_w=image_w,
+        image_h=image_h,
+        uv=fit_uv(image_w, image_h),
+    )
+
+
+def clamp_dock_height(value: int, max_h: int, min_h: int = 120) -> int:
+    """Keeps a user-dragged preview dock inside the client's vertical budget."""
+    low = max(0, int(min_h))
+    high = int(max_h)
+    if high < low:
+        return 0  # the client cannot afford a readable dock at all
+    return int(max(low, min(high, int(value))))
 
 
 def fit_uv(
