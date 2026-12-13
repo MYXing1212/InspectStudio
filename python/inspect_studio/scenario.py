@@ -828,6 +828,29 @@ def build_targets(
         )
         return spec_targets, target_datasets
 
+    # A configured workpiece and no spec is not a smaller version of a plan, it
+    # is a category error: the reference grid is a 3x3 lattice pinned to the
+    # *reference box* top face at z = PLATE_TOP_Z_MM, and an imported mesh is at
+    # some other place with some other topology. Sampling that grid on a real
+    # part puts points in mid-air or inside the material, and the coverage figure
+    # that comes out describes nothing. Refusing is the only honest answer; the
+    # message names the flag that fixes it.
+    if config.workpiece_mesh_path():
+        raise ConfigError(
+            "a workpiece mesh is configured but no detection target was given: "
+            f"the reference 3x3 grid is defined on the stand-in box top face "
+            f"(z = {PLATE_TOP_Z_MM:g} mm) and does not correspond to an imported "
+            "mesh; pass --target-spec to say which faces/regions of the mesh are "
+            "to be inspected",
+            field="cell.scene.workpiece_mesh_path",
+            violations=[
+                {
+                    "field": "cell.scene.workpiece_mesh_path",
+                    "message": "workpiece mesh requires --target-spec",
+                }
+            ],
+        )
+
     x0, x1 = REFERENCE_TARGET_COLUMNS[0], REFERENCE_TARGET_COLUMNS[-1]
     y0, y1 = REFERENCE_TARGET_ROWS[0], REFERENCE_TARGET_ROWS[-1]
     width = float(x1 - x0)
@@ -904,6 +927,150 @@ def build_targets(
         },
     }
     return [target], [dataset]
+
+
+def _face_normals(
+    vertices: Sequence[Sequence[float]], triangles: Sequence[Sequence[int]]
+) -> List[List[float]]:
+    """Area-weighted per-vertex normals for a triangle mesh without them.
+
+    ``Mesh.normals`` is load bearing: the kernel interpolates it on scene
+    raycasts, so an empty normal array silently degrades every incidence and
+    occlusion verdict. ``SceneBuilder.load_mesh`` only forwards normals the file
+    already carried, and STL never carries vertex normals -- a welded soup would
+    therefore reach the kernel bare.
+
+    STL is a triangle soup (every triangle owns its three vertices), so the
+    accumulation below reproduces the exact face normal per vertex. A welded mesh
+    (PLY/OBJ sharing vertices) gets the usual area-weighted smoothing across
+    shared edges, which is the same approximation Open3D's
+    ``compute_vertex_normals`` makes; edges between smooth and sharp faces are
+    the known cost of accepting n-gon meshes at all.
+
+    Args:
+        vertices: Vertex positions (mm).
+        triangles: Zero-based vertex index triples.
+
+    Returns:
+        One unit normal per vertex, in vertex order.
+    """
+    accumulated = [[0.0, 0.0, 0.0] for _ in vertices]
+    for a, b, c in triangles:
+        p0 = vertices[int(a)]
+        p1 = vertices[int(b)]
+        p2 = vertices[int(c)]
+        ux, uy, uz = (p1[i] - p0[i] for i in range(3))
+        vx, vy, vz = (p2[i] - p0[i] for i in range(3))
+        # Un-normalised cross product: its length is twice the triangle area, so
+        # summing it weights each face by area, as the name says.
+        nx = uy * vz - uz * vy
+        ny = uz * vx - ux * vz
+        nz = ux * vy - uy * vx
+        for index in (int(a), int(b), int(c)):
+            accumulated[index][0] += nx
+            accumulated[index][1] += ny
+            accumulated[index][2] += nz
+    out: List[List[float]] = []
+    for nx, ny, nz in accumulated:
+        length = math.sqrt(nx * nx + ny * ny + nz * nz)
+        if length <= 0.0:
+            # A degenerate fan (collinear vertices) has no direction to report;
+            # +Z keeps the array well-formed instead of injecting NaN.
+            out.append([0.0, 0.0, 1.0])
+        else:
+            out.append([nx / length, ny / length, nz / length])
+    return out
+
+
+def _workpiece_mesh(
+    config: LoadedConfig, dimensions: Dict[str, float]
+) -> Tuple[core.Mesh, Dict[str, Any]]:
+    """Loads ``scene.workpiece_mesh_path``, else builds the reference stand-in box.
+
+    ``docs/design/02-接口契约与配置规范.md`` lists ``scene.workpiece_mesh_path``
+    as a *run* input ("运行前是"), but the planner ignored it: it always built the
+    reference 400x300x200 box. A configuration that pinned a real part therefore
+    planned, measured and reported the stand-in -- the report's
+    ``scene.workpiece`` even named ``workpiece_box`` -- while
+    ``sim.scene_builder`` rendered the configured part in the Studio view. The
+    two halves of the product disagreed about what was being measured.
+
+    An empty value keeps the historic box, so every golden hash stays valid.
+
+    Mesh units are read as millimetres, matching the rest of the configuration
+    (``scene.dimension_scale_mm`` is not applied: it is a hint, not a scale).
+
+    Args:
+        config: The loaded configuration.
+        dimensions: ``workpiece_dimensions_mm``; only the box path uses it.
+
+    Returns:
+        ``(mesh, dataset)``, in the same shape :func:`_box_mesh` returns.
+
+    Raises:
+        ConfigError: When a configured mesh cannot be read or has no triangles.
+    """
+    path = config.workpiece_mesh_path()
+    if not path:
+        return _box_mesh(
+            "workpiece_box",
+            center=(320.0, -130.0, PLATE_TOP_Z_MM - dimensions["height_mm"] * 0.5),
+            half_extents=(
+                dimensions["length_mm"] * 0.5,
+                dimensions["width_mm"] * 0.5,
+                dimensions["height_mm"] * 0.5,
+            ),
+        )
+    try:
+        from sim.scene_builder import SceneBuildError, SceneBuilder
+    except ImportError as exc:  # pragma: no cover - depends on CWD
+        raise ConfigError(
+            "a workpiece mesh is configured but sim.scene_builder is not "
+            "importable; run the CLI from the repository root",
+            field="cell.scene.workpiece_mesh_path",
+        ) from exc
+
+    builder = SceneBuilder(config.brep_triangulation_tolerance_mm())
+    try:
+        loaded = builder.load_mesh(path)
+    except SceneBuildError as exc:
+        raise ConfigError(
+            f"workpiece mesh cannot be loaded: {exc}",
+            field="cell.scene.workpiece_mesh_path",
+            violations=[
+                {"field": "cell.scene.workpiece_mesh_path", "message": str(exc)}
+            ],
+        ) from exc
+
+    vertices = [[float(c) for c in vertex] for vertex in loaded.vertices]
+    triangles = [[int(i) for i in face] for face in loaded.triangles]
+    if not triangles:
+        raise ConfigError(
+            f"workpiece mesh has no triangles: {path}",
+            field="cell.scene.workpiece_mesh_path",
+        )
+    normals = (
+        [[float(c) for c in normal] for normal in loaded.normals]
+        if loaded.normals
+        else _face_normals(vertices, triangles)
+    )
+    if len(normals) != len(vertices):
+        # A partial normal array indexes out of range in the interpolator; the
+        # honest repair is to recompute for every vertex, not to pad with zeros.
+        normals = _face_normals(vertices, triangles)
+
+    mesh = core.Mesh()
+    mesh.id = loaded.id or "workpiece"
+    mesh.vertices = vertices
+    mesh.normals = normals
+    mesh.triangles = triangles
+    dataset = {
+        "id": mesh.id,
+        "vertices": vertices,
+        "triangles": triangles,
+        "source_path": path,
+    }
+    return mesh, dataset
 
 
 def _obstacles(config: LoadedConfig) -> Tuple[List[core.Mesh], List[Dict[str, Any]]]:
@@ -1119,15 +1286,7 @@ def build_scenario(
     cameras, camera_source = _tracker_cameras(config)
 
     dimensions = config.workpiece_dimensions_mm()
-    workpiece, workpiece_dataset = _box_mesh(
-        "workpiece_box",
-        center=(320.0, -130.0, PLATE_TOP_Z_MM - dimensions["height_mm"] * 0.5),
-        half_extents=(
-            dimensions["length_mm"] * 0.5,
-            dimensions["width_mm"] * 0.5,
-            dimensions["height_mm"] * 0.5,
-        ),
-    )
+    workpiece, workpiece_dataset = _workpiece_mesh(config, dimensions)
     obstacles, obstacle_datasets = _obstacles(config)
 
     scene = core.Scene()

@@ -518,8 +518,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--part",
         default=None,
         metavar="PATH",
-        help="workpiece mesh to load into the Studio 3D scene "
-        "(STL/OBJ/PLY/STEP/IGES; requires --studio)",
+        help="workpiece mesh for this run (STL/PLY/OBJ/STEP/IGES). With "
+        "--studio it is what the 3D view shows; without it the mesh becomes "
+        "cell.scene.workpiece_mesh_path, so a headless run plans on the real "
+        "part and requires --target-spec (the reference 3x3 grid belongs to the "
+        "stand-in box)",
     )
     run.add_argument(
         "--views",
@@ -667,6 +670,70 @@ def _resolve_paths(args: argparse.Namespace) -> Tuple[Path, Dict[str, Path]]:
     for root, value in overrides.items():
         paths[root] = Path(value) if value else directory / f"{root}.json"
     return directory, paths
+
+
+#: Mesh extensions ``--part`` accepts, mapped onto the ``scene.workpiece_format``
+#: enum. Two extensions map to one value on purpose (``.STP``/``.STEP``,
+#: ``.IGS``/``.IGES``): the format field describes the container, not the suffix.
+_PART_FORMATS: Dict[str, str] = {
+    ".STL": "STL",
+    ".PLY": "PLY",
+    ".OBJ": "OBJ",
+    ".STEP": "STEP",
+    ".STP": "STEP",
+    ".IGES": "IGES",
+    ".IGS": "IGES",
+}
+
+
+def _apply_part_as_workpiece(args: argparse.Namespace) -> None:
+    """Routes ``--part`` into the planner when the run is not a Studio session.
+
+    ``--part`` was wired only into the Studio 3D view, so
+    ``run --part housing.stl --headless`` accepted the flag, ignored it and
+    produced a report about the reference box -- the operator's own part never
+    entered the pipeline, and nothing in the output said so. The planner reads
+    ``cell.scene.workpiece_mesh_path``, so the flag becomes an override of that
+    field (and of ``workpiece_format``) and the report's ``config`` section
+    records it like any other override.
+
+    Studio sessions keep the old meaning: ``--part`` is what the 3D view shows,
+    optionally a different file from the one being planned.
+
+    Args:
+        args: Parsed CLI namespace; mutated in place.
+
+    Raises:
+        CliError: ``FILE_MISSING`` when the path does not exist,
+            ``CONFIG_INVALID`` when the extension is not a supported mesh.
+    """
+    raw = str(getattr(args, "part", None) or "").strip()
+    if not raw:
+        return
+    if getattr(args, "studio", False) and not args.headless:
+        return
+    path = Path(raw).expanduser()
+    if not path.is_absolute():
+        path = (Path.cwd() / path)
+    if not path.is_file():
+        raise CliError(
+            "FILE_MISSING",
+            f"--part file does not exist: {path}",
+            {"field": "--part", "path": str(path)},
+        )
+    suffix = path.suffix.upper()
+    if suffix not in _PART_FORMATS:
+        raise CliError(
+            "CONFIG_INVALID",
+            f"unsupported --part format {suffix or '(none)'}: expected one of "
+            f"{', '.join(sorted(_PART_FORMATS))}",
+            {"field": "--part", "path": str(path)},
+        )
+    overrides = list(args.overrides or ())
+    overrides.append(f"cell.scene.workpiece_mesh_path={path.as_posix()}")
+    overrides.append(f"cell.scene.workpiece_format={_PART_FORMATS[suffix]}")
+    args.overrides = overrides
+    _log(f"--part routed to cell.scene.workpiece_mesh_path: {path}")
 
 
 def _load(args: argparse.Namespace) -> LoadedConfig:
@@ -1307,13 +1374,21 @@ def _native_coverage_report(
         if not is_covered
     ]
     report.global_coverage = float(sum(covered)) / float(len(covered)) if covered else 0.0
-    report.per_target_coverage = []
+    # Build the whole list first, then assign once. ``CoverageReport`` is a
+    # pybind11 binding whose list properties hand out a *copy*: calling
+    # ``report.per_target_coverage.append(...)`` writes into that copy and is
+    # silently discarded, which is why this field used to be empty in every
+    # report while the summary table asked for it.
+    per_target_coverage: List[float] = []
     offset = 0
     for target in scenario.dataset.get("targets", []):
         count = len(target.get("point_ids", []))
         values = covered[offset:offset + count]
-        report.per_target_coverage.append(float(sum(values)) / float(count) if values else 0.0)
+        per_target_coverage.append(
+            float(sum(values)) / float(count) if values else 0.0
+        )
         offset += count
+    report.per_target_coverage = per_target_coverage
     report.backend_name = str(result.backend_name)
     report.dispatch_log_json = str(getattr(result, "dispatch_json", "{}"))
     report.diagnostic = "native_measurability_authoritative:collision_pending"
@@ -2020,6 +2095,7 @@ def _run_studio_workbench(args: argparse.Namespace, config: LoadedConfig) -> int
 
 def _command_run(args: argparse.Namespace) -> int:
     """``run``: the complete closed loop."""
+    _apply_part_as_workpiece(args)
     config = _load(args)
     backend = _resolve_backend(args.backend)
 
