@@ -68,9 +68,13 @@ def test_single_noun_for_the_imported_model():
 
 def test_grid_recedes_behind_the_robot():
     palette = studio_ui.PALETTE
-    # LineSet colours are linear; these values tone-map to roughly #222 / #303.
-    assert max(palette["grid"]) <= 16
-    assert max(palette["grid_axis"]) < 36
+    # LineSet colours are linear and Filament tone-maps them down hard.  The
+    # old <=16 grid rendered darker than the (16,18,25) background, so the
+    # ground vanished.  Keep the grid clearly above the background but well
+    # below the bright robot, and keep the axis lines a step above the rest.
+    assert max(palette["grid"]) >= 40
+    assert max(palette["grid"]) <= 130
+    assert max(palette["grid_axis"]) < 160
     assert palette["grid_axis"] > palette["grid"]
 
 

@@ -74,11 +74,12 @@ PALETTE: Dict[str, Tuple[int, int, int]] = {
     "info": (86, 156, 232),
     "select": (255, 204, 92),        # #FFCC5C  selection brackets
     "scene_bg": (16, 18, 25),        # rendered viewport background
-    # LineSet vertex colours are linear: 30/255 still tone-mapped to a light
-    # grey on screen.  These values land near #222222 / #303642 after the
-    # renderer's gamma, so the grid stops competing with the robot.
-    "grid": (10, 11, 14),
-    "grid_axis": (22, 25, 31),
+    # LineSet vertex colours are linear and Filament tone-maps them down hard:
+    # the old (10,11,14) / (22,25,31) pair rendered *darker than the 16,18,25
+    # background*, so the ground plane was effectively invisible.  These land
+    # a few steps above the background without competing with the robot.
+    "grid": (44, 52, 68),
+    "grid_axis": (82, 96, 120),
 }
 
 #: Severity -> (colour, glyph).  Red is reserved for a hard failure; a stale

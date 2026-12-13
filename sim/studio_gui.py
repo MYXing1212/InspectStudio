@@ -127,6 +127,14 @@ _SCENE_BG_RGB = (16, 18, 25)
 #: not: 1 attempt gives ~7 complete pictures/s, 2 give ~5.6, 3 give ~3.5.  So
 #: the retry budget belongs to time, not to the millisecond -- one immediate
 #: retry here, the rest via :data:`_DAMAGE_RETRY_TICKS` re-arming the canvas.
+#:
+#: Long-drag note: a plain sequence of read-backs starts returning damaged
+#: buffers after ~400 calls and never recovers (measured on the reference
+#: host).  Orbiting at ~30 fps with two same-millisecond attempts reaches that
+#: point in ~15 s -- the "long orbit turns into wireframe" report.  An active
+#: camera gesture therefore uses one attempt per paint (the second is strongly
+#: correlated and rarely rescues a frame); the next pump tick re-arms an
+#: uncorrelated retry.  Idle/structural paints keep the full budget.
 _RENDER_ATTEMPTS = 2
 #: Consecutive damaged paints after which the canvas stops re-arming itself.
 #: Each re-arm costs one render (45 ms), so an unbounded streak would pin the
@@ -395,6 +403,17 @@ _MAX_FOCUS_DISTANCE_MM = 3200.0
 #: margin a press right on the frame is silently ignored, which reads as a dead
 #: canvas.
 _SCENE_HIT_MARGIN = 8.0
+#: Repaint floor while the camera is actively orbiting. Lower than the 30 fps
+#: idle budget on purpose: a long drag issues a read-back on every paint, and
+#: the measured failure mode is cumulative in the number of read-backs, not in
+#: elapsed time. ~20 fps keeps the orbit smooth while stretching the time
+#: before the driver's read-back starts returning damaged frames.
+_ORBIT_MIN_REPAINT_S = 0.05
+#: Floating windows drawn above the canvas. Their own title bar / controls own
+#: the pointer while visible; the global scene handlers must not treat a drag
+#: of one of these windows as an orbit just because the pointer stays inside
+#: the canvas rectangle (the console is deliberately anchored over it).
+_FLOATING_VIEW_TAGS = ("console_window", "help_window", "error_drawer")
 #: How far the orbit centre may wander from its home when panning. Bounded so
 #: a long middle-drag cannot lose the workcell entirely; F8 brings it home.
 #: The old 3200 mm limit was several times the workcell radius: a large pan
@@ -665,7 +684,11 @@ def _grid_lineset(o3d: Any, half: float = 1600.0, step: float = 200.0) -> Any:
     grid.lines = o3d.utility.Vector2iVector(np.asarray(lines, dtype=int))
     # Distance from the plane centre, normalised: 0 at the origin, 1 at the rim.
     radial = np.linalg.norm(positions[:, :2], axis=1) / float(max(1.0, half))
-    fade = np.clip(1.15 - 1.35 * radial, 0.22, 1.0)
+    # Keep the far rim clearly above the background.  The old 0.22 floor
+    # multiplied an already-too-dark base colour down to ~(2,2,3), which read
+    # as pure black -- the "ground disappeared" symptom.  A 0.55 floor still
+    # fades towards the edge but stays visible.
+    fade = np.clip(1.10 - 0.75 * radial, 0.55, 1.0)
     base = np.asarray(studio_ui.PALETTE["grid"], dtype=float) / 255.0
     axis_rgb = np.asarray(studio_ui.PALETTE["grid_axis"], dtype=float) / 255.0
     # LineSet.colors is **per line**, not per vertex.  The earlier code gave
@@ -894,6 +917,9 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         # until release, even if it strays a few pixels past the frame.
         self._camera_drag_active = False
         self._camera_pan_mode = False
+        #: A press on a floating window's title bar belongs to that window for
+        #: the whole gesture, even if the pointer later leaves its rectangle.
+        self._ui_gesture = False
         #: Physical button state sampled in pump(). ImGui dispatches the global
         # release handler only while the pointer stays inside the viewport, so
         # a separator/gizmo grab that ends outside can leave the gesture flags
@@ -1905,10 +1931,25 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                 "取图工作台：来源 → 定位 → 预览 → 捕获（F6）",
             )
             self._toolbar_divider()  # simulation | view
+
+            def preset_callback(name: str) -> Callable[[], Any]:
+                """Zero-argument callback bound to one preset.
+
+                DearPyGui inspects a callback's signature and passes ``sender``
+                to any callable that declares a positional parameter -- even
+                one with a default.  A ``lambda p=preset: ...`` therefore got
+                the button tag as ``p``, silently falling back to iso: 顶视 /
+                正视 looked dead.  A closure with no parameters receives no
+                sender and keeps the bound name.
+                """
+                def callback() -> None:
+                    self._preset(name)
+                return callback
+
             for label, preset in (("等轴", "iso"), ("顶视", "top"), ("正视", "front")):
                 self._toolbar_button(
                     label, f"btn_tb_view_{preset}",
-                    (lambda p=preset: self._preset(p)),
+                    preset_callback(preset),
                     f"{label}视角（F8 复位为等轴）", width=72,
                 )
             self._toolbar_divider()  # view | playback
@@ -2951,7 +2992,13 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
 
         if getattr(self, "_splitter_press_pending", False):
             self._splitter_press_pending = False
-            name = self._splitter_at(*pos) if pos else None
+            # A press on a floating window above the canvas belongs to that
+            # window, even when it lands on a separator underneath it.
+            name = (
+                None
+                if pos and self._floating_view_at(*pos)
+                else (self._splitter_at(*pos) if pos else None)
+            )
             if name is not None:
                 geo = self._geometry()
                 self._splitter_drag = {
@@ -6799,19 +6846,47 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         elevation, and the distance frames the whole cell -- the same numbers
         the old three-preset table used, extended so the cube has a face for
         every direction an operator asks for.
+
+        Top/bottom deliberately stop at ``_PITCH_DRAG_LIMIT`` (1.15 rad) rather
+        than the old 1.35 rad. The near-pole region is where Filament's
+        ``render_to_image`` starts returning unwritten buffers; once the damage
+        streak crosses its budget the canvas switches to the CPU wireframe.
+        A preset must not jump into that region when a manual drag cannot.
         """
         presets = {
             "iso": (-0.85, 0.42, 2250.0),
-            "top": (-0.90, 1.35, 2300.0),
-            "bottom": (-0.90, -1.35, 2300.0),
+            "top": (-0.90, _PITCH_DRAG_LIMIT, 2300.0),
+            "bottom": (-0.90, -_PITCH_DRAG_LIMIT, 2300.0),
             "front": (-math.pi / 2.0, 0.05, 2250.0),
             "back": (math.pi / 2.0, 0.05, 2250.0),
             "left": (math.pi, 0.05, 2250.0),
             "right": (0.0, 0.05, 2250.0),
         }
-        self._yaw, self._pitch, self._distance = presets.get(name, presets["iso"])
+        # Record the preset actually applied, not an unknown id that happened
+        # to fall back to iso -- the status/inspector must describe the camera.
+        name = name if name in presets else "iso"
+        self._yaw, self._pitch, self._distance = presets[name]
         self.state.last_action = f"view:{name}"
         self._scene_dirty = True
+        # A deliberate view change starts a new rendering chapter. A camera
+        # drag that just happened can leave a partial damage streak behind
+        # (read-back is flaky on some drivers). If that streak survives into
+        # the repaint this preset triggers, the health watchdog reads it as a
+        # permanently dead GPU and drops straight into the CPU wireframe --
+        # which looks exactly like "pressing 顶视 turned the solids into
+        # wireframe". Reset the streak so the new camera gets a clean set of
+        # read-back attempts (full retry budget), and let the watchdog decide
+        # afresh from this view's own frames.
+        if int(getattr(self, "_damage_streak", 0)):
+            self._damage_streak = 0
+            self._damage_since = 0.0
+            self._last_damage_at = 0.0
+            self._render_health_warned = False
+        # If the wireframe fallback is already active, a fresh view is the
+        # natural moment to check whether the GPU read-back has recovered.
+        # Zeroing the probe stamp makes the next paint probe immediately.
+        if getattr(self, "_nav_fallback", False):
+            self._nav_probe_at = 0.0
 
     def _on_scene_drag(self, _sender: Any, _app_data: Any, _user: Any) -> None:
         # Defer both the DPG mouse query and the GPU re-render to pump().
@@ -6944,6 +7019,44 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                 pass
         return None
 
+    def _floating_view_at(self, x: float, y: float) -> bool:
+        """True when a visible floating window covers a viewport point.
+
+        The console, help and error drawer are drawn on top of the canvas, so a
+        coordinate-only scene test cannot tell "pointer over the 3D picture"
+        from "pointer over the window sitting on it".  DPG reports rectangles
+        in the same viewport space as ``get_mouse_pos(local=False)``.
+        """
+        dpg = self.dpg
+        exists = getattr(dpg, "does_item_exist", None)
+        # DPG 2.3.1 has no rect_min/rect_max for windows (KeyError); get_item_pos
+        # plus get_item_rect_size are the supported pair and both are in the
+        # same viewport space as get_mouse_pos(local=False).
+        get_pos = getattr(dpg, "get_item_pos", None)
+        get_size = getattr(dpg, "get_item_rect_size", None)
+        visible = getattr(dpg, "is_item_visible", None)
+        if exists is None or get_pos is None or get_size is None:
+            return False
+        for tag in _FLOATING_VIEW_TAGS:
+            try:
+                if not exists(tag):
+                    continue
+                if visible is not None and not visible(tag):
+                    continue
+                pos, size = get_pos(tag), get_size(tag)
+                if not pos or not size:
+                    continue
+                left, top = float(pos[0]), float(pos[1])
+                width, height = float(size[0]), float(size[1])
+                if width <= 0.0 or height <= 0.0:
+                    continue
+                if (left <= x <= left + width
+                        and top <= y <= top + height):
+                    return True
+            except Exception:  # pragma: no cover - DPG build dependent
+                continue
+        return False
+
     def _in_scene(self, x: float, y: float) -> bool:
         """True when a viewport point belongs to the interactive 3D area.
 
@@ -6953,6 +7066,11 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         frame clickable.  The geometry fallback stays for the first frame and
         for bare test doubles.
         """
+        # A floating window over the canvas owns the pointer even though its
+        # coordinates are still inside the picture. Without this guard, moving
+        # the console/help window rotated the camera underneath it.
+        if self._floating_view_at(x, y):
+            return False
         margin = _SCENE_HIT_MARGIN
         rect = self._scene_widget_rect()
         if rect is not None:
@@ -7428,6 +7546,21 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         if pos is None:
             return
         x, y = pos
+        # A press on a floating window's title bar is owned by that window for
+        # the whole gesture. The pointer can leave the window while it is being
+        # moved and enter the canvas; without a gesture-wide guard the camera
+        # would start orbiting under the moving window.
+        ui_gesture = bool(getattr(self, "_ui_gesture", False))
+        if anchor and self._floating_view_at(x, y):
+            ui_gesture = True
+        if ui_gesture:
+            if button_held:
+                self._ui_gesture = True
+                self._drag_pos = (x, y)
+                self._camera_drag_active = False
+                return
+            ui_gesture = False
+        self._ui_gesture = False
         if getattr(self, "_gizmo_drag", None) is not None:
             # A grab owns the drag until the button is released, even when the
             # cursor leaves the canvas: the handle keeps tracking the ray, and
@@ -7492,6 +7625,7 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
     def _on_mouse_release(self) -> None:
         """Ends any interaction that a button release must terminate."""
         self._mouse_left_down = False
+        self._ui_gesture = False
         self._mouse_held_pending = False
         self._mouse_move_pending = False
         self._drag_anchor_pending = False
@@ -8788,9 +8922,13 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         # two attempts per paint doubled the cost of a frame that produced
         # nothing (measured 160-250 ms), which is what made the whole UI feel
         # frozen.  Drop to one attempt until the watchdog recovers a frame.
+        orbiting = bool(getattr(self, "_canvas_fast", False))
         attempts = (
             1
-            if int(getattr(self, "_damage_streak", 0)) > _DAMAGE_HEALTH_THRESHOLD
+            if (
+                orbiting
+                or int(getattr(self, "_damage_streak", 0)) > _DAMAGE_HEALTH_THRESHOLD
+            )
             else _RENDER_ATTEMPTS
         )
         for attempt in range(1, attempts + 1):
@@ -10562,6 +10700,12 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             spent = float(getattr(self, "_paint_ms", 0.0))
             if spent > 0.09:
                 interval = max(interval, min(0.2, spent * 1.2))
+            if interacting:
+                # Fewer read-backs per second while orbiting is the other half
+                # of keeping the driver healthy.  ~20 fps still reads as a
+                # smooth orbit (the half-res tier carries the detail), but
+                # cuts the render_to_image rate by a third over a long drag.
+                interval = max(interval, _ORBIT_MIN_REPAINT_S)
             if (stamp - getattr(self, "_last_scene_paint", 0.0)) >= interval:
                 self._scene_dirty = False
                 self._last_scene_paint = stamp
