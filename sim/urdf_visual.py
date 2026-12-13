@@ -318,7 +318,25 @@ def build_link_meshes(
 #: Joint-indexed demo limits (radians), matching the tighter planning envelope
 #: in ``configs/robot.json``. Without these the teach sliders allowed the arm
 #: to fold straight through itself while the planner never proposed such a pose.
+#:
+#: J2 is the one axis whose *reachable* range is wider than its *mechanical*
+#: one.  The shoulder really swings the 300 mm upper arm now, so below about
+#: -55 deg the boom's surface overlaps the pedestal (15 mm at -60 deg, coaxial
+#: with the column at -90 deg).  The envelope stays at the planning value
+#: because ``tests/test_t11_gui_audit_fixes.py`` pins the teach model to the
+#: planner's limits, and the planner's own ``joint_limits_rad`` is a placeholder
+#: (``TODO_CONFIRM``) whose tightening already moves a pinned detour
+#: (``test_t04_2b_detour_numbers_are_pinned``).  Fill in the real machine's
+#: envelope before kiosk use; until then J2 < -55 deg shows the boom inside the
+#: base, which is a limits problem, not a kinematic one.
 _DEMO_JOINT_LIMITS = {
+    # Mirrors configs/robot.json::simulation_assumptions.joint_limits_rad.
+    # These are still the placeholder envelope, not a measurement: the measured
+    # feasible ranges are about J2 -50..+150 deg, J3 -150..+40 deg and J4
+    # +-125 deg (see docs/decisions/OPEN-DECISIONS.md, "第十一轮").  Narrowing
+    # them moves ``RobotKinematics.home()`` -- the midpoint of this table -- and
+    # with it every default pose, so it is a re-calibration of the planner
+    # baseline, not a lone edit.
     1: (-3.14159, 3.14159),
     2: (-2.5, 2.5),
     3: (-2.5, 2.5),
@@ -344,20 +362,46 @@ def demo_urdf_text() -> str:
 
     The wrist is a **spherical wrist**: joints 4/5/6 must be three mutually
     perpendicular axes meeting at the wrist centre, or the arm is not a 6-DOF
-    manipulator.  The previous demo model put joint 5 and joint 6 on the *same*
-    line (both rolling about the flange axis), which left the chain rank
-    deficient: translation could be followed but no tool tilt was reachable, so
-    a rotation-only IK target always came back unconverged.
+    manipulator.  The tube's axis is the tool roll (joint 6), so joints 4 and
+    5 have to be the two directions perpendicular to that tube -- world ``+Z``
+    and ``+X`` at ``q = 0``.
 
-    The fix is deliberately *one attribute*: ``JOINT_AXES`` gives joint 5 its
-    own axis instead of the default local ``+Z``.  Rewriting the wrist frames
-    would have worked too, but every link's origin and member direction is a
-    published invariant of this model (``tests/test_t07_urdf_visual.py`` checks
-    them against the frozen planner chain), and moving a joint axis changes
-    none of them.  ``+Y`` is used because it is perpendicular to both the
-    220 mm wrist tube (local ``+Z``) and the world vertical at ``q = 0``, which
-    measured three orders of magnitude better on the Jacobian's smallest
-    singular value than leaving the two rolls coaxial.
+    Joint roles at ``q = 0`` (world axes and pivots, measured from the parsed
+    model)::
+
+        J1  +Z  at (0,0,400)      base yaw, turns the whole arm about the column
+        J2  -Y  at (0,0,400)      shoulder pitch, swings the 300 mm upper arm
+        J3  +X  at (300,0,500)    elbow pitch, folds the forearm in the YZ plane
+        J4  +Z  at (300,-250,500) wrist yaw (perpendicular to the wrist tube)
+        J5  +X  at (300,-250,500) wrist pitch, perpendicular to J4 and J6
+        J6  -Y  at (300,-470,500) tool roll, spins the flange about the tube
+
+    **J2 pivots on the column, not at the end of the upper arm.**  The upper
+    arm used to be a member of ``link_1`` -- i.e. of J1's child -- so J2 sat at
+    its far end and only the 100 mm elbow bridge hung below the axis.  The
+    shoulder then had a 100 mm lever on the flange: 30 degrees moved the tool
+    by 50 mm while it *spun* the forearm about its own axis, which reads in the
+    pendant as "J2 turns the arm the wrong way" (the operator's report).  The
+    reference chain in ``configs/robot.json`` has always had this joint at the
+    column top (316 mm lever at ``q = 0``); the URDF simply put the boom on the
+    wrong side of it.  Moving the boom into ``link_2`` -- J2's child, where a
+    shoulder's upper arm belongs -- gives the same 316 mm lever as the planner,
+    leaves the ``q = 0`` geometry untouched, and leaves J3..J6 alone.
+
+    Each axis is set through ``JOINT_AXES`` (a single ``<axis>`` attribute per
+    joint) and each pivot through the joint origin.  The ``q = 0`` geometry is
+    a published invariant of this model -- ``tests/test_t07_urdf_visual.py``
+    checks the members and the flange at ``(300, -470, 500) mm`` -- because the
+    frozen planner chain and the teaching model must show the same arm.
+
+    The previous model gave joints 1/2/3 distinct directions but left the
+    wrist wrong: joint 3 rolled *about* the forearm (its axis was collinear
+    with the member, so the slider moved the TCP by 0 mm) and joint 5 had been
+    nudged onto ``+Y``, which the joint frame maps to world ``-X`` -- exactly
+    joint 4's axis with the opposite sign.  Two of the six axes therefore did
+    nothing the operator could see and the 6x6 Jacobian had rank 4.  The
+    axis table below is full rank at zero, mid-range and typical poses
+    (``tests/test_t09_robot_kinematics.py`` pins the singular values).
 
     The geometry is illustrative simulation content, not a manufacturer
     model; the Studio labels it as such.
@@ -367,9 +411,14 @@ def demo_urdf_text() -> str:
     orange = "0.95 0.42 0.10 1"
     steel = "0.55 0.60 0.66 1"
     half_pi = 1.5707963267948966
-    #: Joint index (1-based, ``joint_<i>``) -> axis in the *child* frame.  Only
-    #: joint 5 is listed; every other joint keeps the local ``+Z`` default.
-    joint_axes: Dict[int, Tuple[float, float, float]] = {5: (0.0, 1.0, 0.0)}
+    #: Joint index (1-based, ``joint_<i>``) -> axis in the *joint* frame (the
+    #: frame the joint origin's rpy produces).  Only the joints whose default
+    #: local ``+Z`` would land on the wrong world direction are listed.
+    joint_axes: Dict[int, Tuple[float, float, float]] = {
+        3: (0.0, -1.0, 0.0),   # local -Y -> world +X: elbow pitch
+        4: (1.0, 0.0, 0.0),    # local +X -> world +Z: wrist yaw
+        5: (0.0, -1.0, 0.0),   # local -Y -> world +X: wrist pitch
+    }
 
     # (link name, incoming joint xyz in metres, incoming joint rpy in rad).
     links: Tuple[Tuple[str, Optional[Tuple[float, float, float]], Optional[Tuple[float, float, float]]], ...] = (
@@ -383,8 +432,16 @@ def demo_urdf_text() -> str:
         # the rotation is invisible on them -- while giving the chain the
         # missing third translation axis.
         ("link_1", (0.0, 0.0, 0.4), (0.0, 0.0, 0.0)),
-        ("link_2", (0.3, 0.0, 0.0), (half_pi, 0.0, 0.0)),
-        ("link_3", (0.0, 0.1, 0.0), (0.0, 0.0, half_pi)),
+        # Joint 2's origin is the column top as well: the shoulder rotates the
+        # upper arm, so the 300 mm boom has to be link_2's member.  The origin
+        # used to be (0.3, 0, 0) in link_1 -- the far end of the boom -- which
+        # left the joint pivoting 300 mm outboard of the column and the whole
+        # child side (bridge + forearm) lying along the axis it was turning.
+        ("link_2", (0.0, 0.0, 0.0), (half_pi, 0.0, 0.0)),
+        # The elbow therefore sits at (0.3, 0.1, 0) in link_2's frame, i.e. still
+        # at (300, 0, 500) mm in the world: the boom (local +X) plus the bridge
+        # (local +Y, world +Z) are both members of link_2 now.
+        ("link_3", (0.3, 0.1, 0.0), (0.0, 0.0, half_pi)),
         ("link_4", (0.0, 0.0, 0.25), (half_pi, 0.0, 0.0)),
         ("link_5", (0.0, 0.0, 0.0), (-half_pi, 0.0, 0.0)),
         ("tool0", (0.0, 0.0, 0.22), (0.0, 0.0, 0.0)),
@@ -405,24 +462,30 @@ def demo_urdf_text() -> str:
             ('<sphere radius="0.105"/>', (0, 0, 0.400), (0, 0, 0), dark),
         ],
         "link_1": [
-            # Shoulder yoke + upper arm: local +X, 0 → 0.300 m.
+            # Shoulder yoke only.  link_1 is J1's child: it turns with the base
+            # yaw and must *not* carry the upper arm, or J2 has nothing but the
+            # elbow bridge below its axis (see the pivot note in the docstring).
             # No side panels: a thin flat plate bolted 70 mm off a round member
             # protrudes ~12 mm past the member radius, and from the workcell
             # camera it silhouettes *in front of* the arm and reads as a loose
             # slab ("joints not connected") even when it is mathematically
             # embedded. Round members between machined housings read correctly
             # from every angle, so the decoration was dropped rather than tuned.
-            ('<cylinder radius="0.075" length="0.300"/>', (0.150, 0, 0), (0, half_pi, 0), orange),
             ('<cylinder radius="0.108" length="0.080"/>', (0, 0, 0), (0, half_pi, 0), dark),
-            ('<cylinder radius="0.082" length="0.020"/>', (0.040, 0, 0), (0, half_pi, 0), steel),
-            ('<sphere radius="0.088"/>', (0.300, 0, 0), (0, 0, 0), dark),
         ],
         "link_2": [
-            # Elbow bridge: local +Y, 0 → 0.100 m.
-            ('<cylinder radius="0.064" length="0.100"/>', (0, 0.050, 0), (-half_pi, 0, 0), orange),
-            ('<cylinder radius="0.092" length="0.060"/>', (0, 0, 0), (-half_pi, 0, 0), dark),
-            ('<cylinder radius="0.070" length="0.016"/>', (0, 0.020, 0), (-half_pi, 0, 0), steel),
-            ('<sphere radius="0.080"/>', (0, 0.100, 0), (0, 0, 0), dark),
+            # Upper arm (boom, local +X, 0 → 0.300 m) plus the elbow bridge
+            # (local +Y, world +Z, 0.300 → 0.400 m): one rigid body that J2
+            # swings about the column.  link_2's frame is the shoulder, so both
+            # members start at x = 0 or at the boom's far end -- at q = 0 the
+            # metal lands exactly where it did before the split.
+            ('<cylinder radius="0.075" length="0.300"/>', (0.150, 0, 0), (0, half_pi, 0), orange),
+            ('<cylinder radius="0.082" length="0.020"/>', (0.040, 0, 0), (0, half_pi, 0), steel),
+            ('<sphere radius="0.088"/>', (0.300, 0, 0), (0, 0, 0), dark),
+            ('<cylinder radius="0.064" length="0.100"/>', (0.300, 0.050, 0), (-half_pi, 0, 0), orange),
+            ('<cylinder radius="0.092" length="0.060"/>', (0.300, 0, 0), (-half_pi, 0, 0), dark),
+            ('<cylinder radius="0.070" length="0.016"/>', (0.300, 0.020, 0), (-half_pi, 0, 0), steel),
+            ('<sphere radius="0.080"/>', (0.300, 0.100, 0), (0, 0, 0), dark),
         ],
         "link_3": [
             # Forearm: local +Z, 0 → 0.250 m.

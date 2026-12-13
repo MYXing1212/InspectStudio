@@ -64,7 +64,15 @@ def test_build_link_meshes_applies_link_frames_and_colours():
         for tag, _geometry, colour in meshes
     )
     assert meshes[6][0].startswith("urdf:link_1")
-    assert meshes[6][2] == pytest.approx([0.95, 0.42, 0.10])
+    # link_1 is the shoulder yoke only: the 300 mm upper arm belongs to link_2,
+    # J2's child, so that the shoulder pivots on the column (see the pivot note
+    # in ``urdf_visual.demo_urdf_text``).
+    assert meshes[6][2] == pytest.approx([0.16, 0.19, 0.23])
+    assert any(
+        tag.startswith("urdf:link_2")
+        and colour == pytest.approx([0.95, 0.42, 0.10])
+        for tag, _geometry, colour in meshes
+    )
 
 
 def test_mesh_file_missing_is_skipped_not_fatal():
@@ -90,9 +98,10 @@ def test_demo_link_members_follow_the_folded_dh_chain():
     """
     robot = urdf_visual.parse_urdf_visual(str(DEMO))
     # (link index, expected local member direction of its long cylinder)
+    # link 1 has no long member any more: its only cylinder is the shoulder
+    # yoke.  The upper arm is link 2's, so that J2 -- not J1 -- carries the boom.
     expected = {
-        1: (1.0, 0.0, 0.0),   # upper arm along +X
-        2: (0.0, 1.0, 0.0),   # elbow bridge along +Y
+        2: (1.0, 0.0, 0.0),   # upper arm along +X, then the bridge along +Y
         3: (0.0, 0.0, 1.0),   # forearm along +Z
         5: (0.0, 0.0, 1.0),   # wrist along +Z
     }
@@ -106,39 +115,83 @@ def test_demo_link_members_follow_the_folded_dh_chain():
 
 
 def test_demo_primary_members_bridge_consecutive_joint_origins():
-    """Every long link must actually reach its child joint, not float nearby."""
+    """Every link must actually reach its child joint, not float nearby.
+
+    Checked as a *chain of endpoints* rather than one cylinder per link: a link
+    may be an L (link_2 carries the 300 mm upper arm **and** the 100 mm elbow
+    bridge, so that the shoulder pivots on the column), and requiring the first
+    cylinder alone to span the whole gap would force the boom back onto J1's
+    child -- which is exactly the defect this model was fixed for.
+    """
     from sim import robot_kinematics  # noqa: E402
 
     robot = urdf_visual.parse_urdf_visual(str(DEMO))
     kin = robot_kinematics.RobotKinematics(robot)
     frames = kin.link_frames(kin.zero())
-    for index in (1, 2, 3, 5):
-        child_vector = np.linalg.inv(frames[index]) @ frames[index + 1]
-        target = child_vector[:3, 3]
-        member = next(v for v in robot.links[index].visuals if v.kind == "cylinder")
-        direction = urdf_visual._rpy_matrix(member.origin_rpy_rad) @ np.array([0.0, 0.0, 1.0])
-        half = 0.5 * float(member.params["height_mm"])
-        start = np.asarray(member.origin_xyz_mm) - direction * half
-        end = np.asarray(member.origin_xyz_mm) + direction * half
-        assert np.linalg.norm(start) < 1e-3, f"link {index} member does not start at its joint"
-        assert np.linalg.norm(end - target) < 1e-3, f"link {index} member misses its child joint"
+    for index in (2, 3, 5):
+        target = (np.linalg.inv(frames[index]) @ frames[index + 1])[:3, 3]
+        ends = []
+        for member in robot.links[index].visuals:
+            if member.kind != "cylinder":
+                continue
+            direction = urdf_visual._rpy_matrix(member.origin_rpy_rad) @ np.array([0.0, 0.0, 1.0])
+            half = 0.5 * float(member.params["height_mm"])
+            centre = np.asarray(member.origin_xyz_mm, dtype=float)
+            ends.append(centre - direction * half)
+            ends.append(centre + direction * half)
+        assert min(np.linalg.norm(end) for end in ends) < 1e-3, (
+            f"link {index} members do not start at its joint"
+        )
+        assert min(np.linalg.norm(end - target) for end in ends) < 1e-3, (
+            f"link {index} members miss the child joint at {target}"
+        )
 
 
-def test_demo_joint_origins_match_consecutive_dh_frames():
-    """Joint origins are the exact relative transforms of the reference chain."""
+def test_demo_geometry_meets_the_reference_chain_at_zero():
+    """The teaching arm must build the *same machine* as the planner chain.
+
+    ``configs/robot.json`` is the frozen reference; the Studio shows the URDF.
+    Both are sampled at ``q = 0``, where every joint frame of the chain has to
+    be touched by the arm's metal -- a joint origin or a member end.  Pinning
+    the per-joint *origins* instead would go further than the truth: the kernel
+    composes ``R(q) @ T_origin`` (the rotation pivots at the parent frame), the
+    URDF composes ``T_origin @ R(q)`` (it pivots at the joint), so a joint may
+    legitimately sit at the previous frame's origin.  What may never happen is
+    the arm missing part of the reference skeleton.
+    """
     import sys as _sys
     from pathlib import Path as _Path
 
     _sys.path.insert(0, str(_Path(__file__).resolve().parents[1]))
     from inspect_studio.config import load_config  # noqa: E402
     from inspect_studio.scenario import build_kinematics  # noqa: E402
+    from sim import robot_kinematics  # noqa: E402
 
     chain = build_kinematics(load_config(_Path(__file__).resolve().parents[1] / "configs"))
-    frames = [np.asarray(f) for f in chain.link_frames(np.zeros(chain.dof()))]
+    reference = [np.asarray(f)[:3, 3] for f in chain.link_frames(np.zeros(chain.dof()))]
     robot = urdf_visual.parse_urdf_visual(str(DEMO))
-    for index, joint in enumerate(robot.joints):
-        relative = np.linalg.inv(frames[index]) @ frames[index + 1]
-        assert joint.origin_xyz_mm == pytest.approx(relative[:3, 3], abs=1e-3)
+    kin = robot_kinematics.RobotKinematics(robot)
+    frames = kin.link_frames(kin.zero())
+
+    points = [np.asarray(frame[:3, 3]) for frame in frames]
+    for index, link in enumerate(robot.links):
+        origin = frames[index][:3, 3]
+        for member in link.visuals:
+            if member.kind == "sphere":
+                points.append(origin + frames[index][:3, :3] @ np.asarray(member.origin_xyz_mm))
+            elif member.kind == "cylinder":
+                direction = urdf_visual._rpy_matrix(member.origin_rpy_rad) @ np.array([0.0, 0.0, 1.0])
+                half = 0.5 * float(member.params["height_mm"])
+                centre = origin + frames[index][:3, :3] @ np.asarray(member.origin_xyz_mm)
+                points.extend((centre - frames[index][:3, :3] @ direction * half,
+                               centre + frames[index][:3, :3] @ direction * half))
+    for wanted in reference:
+        assert min(np.linalg.norm(point - wanted) for point in points) < 1.0, (
+            f"no arm part reaches the reference chain frame at {np.round(wanted, 1)}"
+        )
+    # ...and the flange itself must land on the published pose.  1e-3 mm: the
+    # URDF stores origins to 1e-6 m, so six compositions drift by 1e-4 mm.
+    assert frames[-1][:3, 3] == pytest.approx([300.0, -470.0, 500.0], abs=1e-3)
 
 
 # ---------------------------------------------------------------------------
@@ -253,7 +306,9 @@ def test_no_arm_part_floats_away_from_the_assembly():
         "stretched": [0.0, 45.0, -60.0, 0.0, 40.0, 0.0],
     }
     slack = 1.0
-    nominal_steps = [400.0, 300.0, 100.0, 250.0, 0.0, 220.0]
+    # link_2 starts where link_1 does (the shoulder pivots on the column) and
+    # reaches the elbow across the boom and the bridge: sqrt(300^2 + 100^2).
+    nominal_steps = [400.0, 0.0, 316.2278, 250.0, 0.0, 220.0]
     for label, joints in poses.items():
         frames = kinematics.link_frames([np.radians(value) for value in joints])
         boxes = []
@@ -286,4 +341,4 @@ def test_no_arm_part_floats_away_from_the_assembly():
             float(np.linalg.norm(frames[k][:3, 3] - frames[k - 1][:3, 3]))
             for k in range(1, len(frames))
         ]
-        assert steps == pytest.approx(nominal_steps, abs=1e-6), f"pose {label}: {steps}"
+        assert steps == pytest.approx(nominal_steps, abs=1e-3), f"pose {label}: {steps}"
