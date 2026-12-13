@@ -263,9 +263,13 @@ def _pump_workspace() -> studio_gui._StudioWorkspace:
     ws._kin_demo = False
     ws._turntable_geometry_stale = False
     ws.painted = []
-    ws.render_scene = lambda: ws.painted.append(ws._canvas_scale) or np.zeros(
+    ws.render_scene = lambda **_: ws.painted.append(ws._canvas_scale) or np.zeros(
         (HEIGHT, WIDTH, 3), dtype=np.uint8
     )
+    ws._pending_upload = None
+    ws._pose_drag_until = 0.0
+    ws._last_preview_paint = 0.0
+    ws._upload_canvas = lambda rgb: None
     return ws
 
 

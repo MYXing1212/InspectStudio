@@ -1480,3 +1480,56 @@ J2 修复本身），基线保持绿。落地方式应当是**一次独立的"�
 重标候选位姿格点与覆盖率期望 → 重生成 `tests/data/golden_trajectory.json` → 重钉 t04_2b 的
 RRT 指纹 → 重钉 CLI 黄金 JSON → 最后全量复核。上面这张 DH 表与三个限位区间已经是可直接落地
 的定稿值，不需要再推导。
+
+## 第十二轮 · 远端 merge 回退了界面层，逐项恢复（2026-12-13 23:5x）
+
+**背景**：用户要求"拉取远端最新更改"。远端 `f401175..243c8bf` 三个提交（相机导航修复、
+`sim/file_drop.py`、`sim/studio_layout.py`、面板宽度可拖拽、13 个新测试文件约 147 例）以
+快进方式合入，本地 0 个未推送提交，**无冲突**。但那个 merge 提交（243c8bf「保留本地工作台
+UI 与相机修复」）以自己的分支为准重写了 `studio_gui.py`（4600 行差），把 2026-12-08/09 以来
+界面层的改动整体丢掉了。用户选择"全部恢复"。
+
+**逐文件核实**（`git diff <版本> HEAD -- <file>` 三态判定）：
+
+| 我们的改动 | 拉取后状态 |
+|---|---|
+| `sim/studio_view.py` | **整体回退**到基线 9f6a574 |
+| `sim/studio_gui.py` / `studio_ui.py` | 混合：我们的函数被删（约 50 个，含 `_build_joint_dock`、`_present_canvas`、`_pose_drag_active`、`_geometry_is_empty`、步骤条/任务卡全套） |
+| `tests/test_t23` / `t37` 性能护栏 | **回退到基线版本**（167 + 98 行） |
+| `tests/test_t40_audit_no_dead_ends`、`t42_right_panel_uniformity` | **被删除**（25 例） |
+| `sim/studio_file_drop.py` | 成孤儿（`studio_gui` 改用 `sim/file_drop.py`） |
+| 运动学（J2 修复、`robot_kinematics` 声明序索引、`demo_arm.urdf`、t43） | 完好 |
+| 规划（`--part` 进规划、pybind11 列表属性、t41）、`studio_state.py`、`camera_sim.py` | 完好 |
+
+**恢复三项（用户选定）**
+
+1. **预览：渲染拍 / 呈现拍分离**。`render_scene(defer_present=True)` 只 `_present_canvas(rgb)`
+   存一份拷贝，pump 开头先呈现上一拍的帧并跳过本拍渲染——一 tick 只做一次 GPU 读回。同时恢复
+   `_pose_drag_active()`（示教拖动占满帧预算、传感器预览等停手）、`_PREVIEW_MOTION_INTERVAL_S`
+   （移动中预览 5 Hz）、以及"示教拖动时重绘不受节流"的预算规则（`interval = 0`）。与远端新增的
+   `_ORBIT_MIN_REPAINT_S`（环视时降低读回频率）并存：原地拖动两者互斥。
+   实测依据仍以 `_present_canvas` 的 docstring 为准（41-49 ms 0% 损坏 / 60 ms 10% / 77 ms 88% /
+   86 ms+ 100%）。
+2. **常驻关节示教带**。滑块从「运动学」页签移到 `joint_dock`，作为 `control_scroll` 与
+   `action_bar` 的兄弟节点；高度与页签滚动区由**同一个** `studio_ui.panel_split()` 切分
+   （新增，含 `MIN_TASK_SCROLL_H = 132` 与 40% 上限），短屏时先压关节带、再保页签下限，保证
+   `pendant + tabs + chrome == body_h`。折叠按钮把高度整块还回页签区。
+3. **入口不留死路（t40/t42 意图重写）**：原 t40 依赖的五步流程条/任务卡/`GATE_ACTIONS` 在新
+   UI 里已整体不存在，无法按原样恢复，故改为与新 UI 等价的守卫（新 `tests/test_t53_...`，24 例）：
+   预算不变式（8 种高度 / 1-9 轴）、折叠还像素、短屏先压关节带、滑块不在页签内、关节带头部
+   三个按钮都有回调、折叠按钮改标签与显隐、主要页签各自建出控件、空层判定（单点/无载荷为
+   空，平面层照画）、回零按钮真的把六轴归零。
+
+**顺带修掉的真实缺陷（我们这批改动里也存在的根因）**：拉取后的 `--studio`（不带 `--urdf`）
+启动一秒后进程被 Filament 的 `AABB can't be empty` 前置条件杀掉——`_add_material` 把空层
+（无 URDF 时的臂骨架、无球笼时的标记层、未规划时的轨迹）直接交给 Filament。把
+`_geometry_is_empty` 提到模块级并在 `_add_material` 入口跳过；已验证 `--studio` 裸启动能出
+快照（`results/_dock_smoke.png`）。这条在基线上同样崩溃（stash 后复现），不是本次恢复引入的。
+
+**清理**：`sim/studio_file_drop.py` 删除（由远端 `sim/file_drop.py` 取代，`studio_gui` 只引用
+后者）。测试编号重号保留现状（`test_t41_dialog_path` ↔ `test_t41_workpiece_mesh_path`、
+`test_t43_camera_navigation` ↔ `test_t43_demo_arm_axis_table`）：pytest 按路径收集，重号不影响
+执行，改名会破坏文档里已有的引用，留待与远端作者统一。
+
+**验证**：全量 **1705 passed / 8 skipped**（拉取后 1676 → 恢复 +24 例新守卫 + 5 例拍分离守卫，
+另有 4 例打桩签名随 `render_scene(defer_present=...)` 更新）。

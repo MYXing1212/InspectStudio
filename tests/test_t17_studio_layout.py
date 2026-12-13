@@ -867,6 +867,9 @@ def test_view_tab_exposes_every_scene_layer():
 def test_teach_pendant_sliders_and_ik_fields_are_legible():
     """The slider text used to sit under the grab and read as "0("."""
     ws = _workspace()
+    # The six sliders live in the always-visible band, not in the 运动学 tab:
+    # that band is what keeps a joint one drag away from any tab.
+    ws._build_joint_dock(ws._geometry())
     ws._build_kinematics_tab()
     for index in range(len(ws.state.joint_angles)):
         assert ws.dpg.kwargs[f"kin_joint_{index}"]["format"] == ""

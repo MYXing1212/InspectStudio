@@ -93,6 +93,13 @@ _INTERACT_W, _INTERACT_H = int(_SCENE_W * _INTERACT_SCALE), int(_SCENE_H * _INTE
 #: bridge the gap between two drag events (a slow mouse reports at ~60 Hz) and
 #: short enough that stopping the drag settles into full quality immediately.
 _INTERACT_HOLD_S = 0.22
+#: How far apart sensor-feed repaints are while a pose is moving.  One feed
+#: costs a full-scene read-back (20 ms) plus a resize and the lens pass
+#: (~17 ms); painting it on the same tick as the canvas is what pushes a tick
+#: past the length where Filament's read-back starts coming back black (see
+#: :meth:`_present_canvas`).  5 Hz still reads as live evidence while the arm
+#: moves, and the feeds catch up the moment it stops.
+_PREVIEW_MOTION_INTERVAL_S = 0.2
 #: A pump() exception is reported at most once per interval when the failure
 #: repeats.  It must be a diagnostic, never a per-frame flood that hides the
 #: operator's own console output.
@@ -790,6 +797,47 @@ def _scene_camera_up(yaw: float, pitch: float) -> np.ndarray:
     return up / length
 
 
+def _geometry_is_empty(geometry: Any) -> bool:
+    """True when the geometry has nothing Filament can put in an AABB.
+
+    A layer with no payload is a normal state, not an error: the no-URDF arm
+    skeleton exists before any link frame does (its points all sit at the
+    origin), the marker layer is empty on a cell without cage data, and a
+    trajectory is empty before the first plan.  Handing one to Filament trips a
+    build-time precondition -- ``AABB can't be empty`` aborts the process, which
+    is how ``--studio`` without ``--urdf`` died a second after the window
+    appeared.  Skipping it is also what the picker wants: an empty box would
+    swallow clicks on nothing.
+
+    Module-level rather than a method: ``_add_material`` also runs on the bare
+    workspaces the tests build with ``object.__new__``, where an attribute lookup
+    would miss it.
+    """
+    counts = []
+    for attribute in ("points", "vertices", "lines", "triangles"):
+        values = getattr(geometry, attribute, None)
+        if values is None:
+            continue
+        try:
+            counts.append(len(values))
+        except TypeError:  # pragma: no cover - exotic buffer types
+            return False
+    if counts and all(count == 0 for count in counts):
+        return True
+    bounds = getattr(geometry, "get_axis_aligned_bounding_box", None)
+    if not callable(bounds):
+        return False
+    try:
+        box = bounds()
+        low = np.asarray(box.get_min_bound(), dtype=float).reshape(-1)
+        high = np.asarray(box.get_max_bound(), dtype=float).reshape(-1)
+    except Exception:  # pragma: no cover - geometry without a bound
+        return False
+    if not (np.isfinite(low).all() and np.isfinite(high).all()):
+        return True
+    return bool(np.all(np.abs(high - low) <= 1e-9))
+
+
 class _StudioWorkspace(studio_view.StudioViewMixin):
     def __init__(
         self,
@@ -840,6 +888,15 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         self._canvas_texture = "studio_scene_tex"
         self._canvas_fast = False
         self._interact_until = 0.0          # wall clock the fast tier expires at
+        #: Wall clock until which a teach drag owns the frame budget. The
+        #: canvas must paint every frame; the sensor previews (one full-scene
+        #: GPU render + resize + lens effects each) wait for the release.
+        self._pose_drag_until = 0.0
+        #: Last time a sensor feed was repainted, for the motion cadence.
+        self._last_preview_paint = 0.0
+        #: Finished canvas picture waiting for a tick that does no read-back
+        #: (see :meth:`_present_canvas`). ``None`` when nothing is queued.
+        self._pending_upload: Optional[np.ndarray] = None
         self._paint_ms = 0.0                # smoothed cost of one canvas paint
         self._turntable_geometry_stale = False  # overlay probes need the new angle
         # --- replan: worker thread + busy/progress state ----------------------
@@ -865,6 +922,11 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         self._scene_signature_cache: Optional[Tuple[Any, ...]] = None
         self._joint_slider_rows = 0   # requested teach-pendant slider count
         self._joint_slider_rows_built = -1  # rows currently built in DPG
+        #: True while the always-visible teach pendant band is expanded.  The
+        #: band sits outside the tab bar and its scroll area (see
+        #: :meth:`_build_joint_dock`), so this flag only changes how much of the
+        #: panel it claims -- the tab content gets the difference back.
+        self._joint_dock_open = True
         self._last_good_scene: Optional[np.ndarray] = None
         #: True while the canvas is showing :meth:`_placeholder_frame` because
         #: no complete read-back exists yet.  The gizmo is skipped then: its
@@ -1751,7 +1813,7 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                     with dpg.child_window(
                         tag="control_scroll",
                         width=geo.panel_w - 24,
-                        height=max(120, geo.body_h - 46 - studio_ui.ACTION_BAR_H),
+                        height=self._joint_scroll_height(geo),
                         border=False,
                     ):
                         with dpg.tab_bar(tag="studio_tabs"):
@@ -1762,6 +1824,10 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                             self._build_urdf_tab()
                             self._build_kinematics_tab()
                             self._build_diagnostic_tab()
+                    # Always-visible teach pendant: outside the tab bar and
+                    # outside its scroll area, so a joint is one drag away no
+                    # matter which tab is open.
+                    self._build_joint_dock(geo)
                     # Pinned below the scroll area: "the action" never scrolls
                     # out of reach no matter which tab is open.
                     self._build_action_bar(geo)
@@ -2604,14 +2670,31 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             resize(
                 "control_scroll",
                 geo.panel_w - 24,
-                max(
-                    120,
-                    geo.body_h
-                    - 2 * studio_layout.WINDOW_PAD_Y
-                    - studio_layout.ITEM_SPACING_Y
-                    - studio_ui.ACTION_BAR_H,
-                ),
+                self._joint_scroll_height(geo),
             )
+            if exists is None or exists("joint_dock"):
+                # The band is capped by the same share the budget used, so its
+                # height is re-read instead of assumed: a collapsed band slides
+                # the tab content down into the space it gives back.
+                try:
+                    configure(
+                        "joint_dock",
+                        height=self._joint_dock_height(geo),
+                        show=bool(getattr(self, "_joint_dock_open", True)),
+                    )
+                except Exception:  # pragma: no cover - depends on DPG build
+                    pass
+                rows_h = max(
+                    studio_ui.JOINT_DOCK_ROW_H,
+                    self._joint_dock_height(geo)
+                    - studio_ui.JOINT_DOCK_HEADER_H
+                    - studio_ui.JOINT_DOCK_PAD_H,
+                )
+                if exists is None or exists("kin_sliders_container"):
+                    try:
+                        configure("kin_sliders_container", height=rows_h)
+                    except Exception:  # pragma: no cover - depends on DPG build
+                        pass
             bar_w = max(160, int(geo.panel_w) - 44)
             for tag in ("plan_progress", "btn_replan_primary"):
                 if exists is None or exists(tag):
@@ -4957,12 +5040,131 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                 delete(tag)
         if hasattr(dpg, "add_slider_float"):
             self._add_joint_slider_rows(parent="kin_sliders_container")
+            # A URDF can change the axis count, and the band's height is a
+            # function of it: relabel and re-budget in the same deferred pass
+            # so a 7-axis import does not leave rows clipped below the band.
+            set_value = getattr(dpg, "set_value", None)
+            configure = getattr(dpg, "configure_item", None)
+            if set_value is not None:
+                try:
+                    set_value("joint_dock_dof", f"{self._joint_dof()} 轴")
+                except Exception:  # pragma: no cover - depends on DPG build
+                    pass
+            if configure is not None:
+                try:
+                    configure("joint_dock", height=self._joint_dock_height())
+                except Exception:  # pragma: no cover - depends on DPG build
+                    pass
         else:  # pragma: no cover - minimal fake without a widget tree
             self._joint_slider_rows = self._joint_dof()
             self._joint_slider_rows_built = self._joint_dof()
 
+    def _joint_dock_chrome(self) -> int:
+        """Everything the panel pins besides the pendant and the tab area."""
+        return (
+            2 * studio_layout.WINDOW_PAD_Y
+            + studio_layout.ITEM_SPACING_Y
+            + studio_ui.ACTION_BAR_H
+        )
+
+    def _joint_scroll_height(self, geometry: Any = None) -> int:
+        """Height the tab scroll area gets once the pendant has its share."""
+        geo = geometry if geometry is not None else self._geometry()
+        return studio_ui.panel_split(
+            getattr(geo, "body_h", 0),
+            self._joint_dof(),
+            joint_open=getattr(self, "_joint_dock_open", True),
+            chrome_h=self._joint_dock_chrome(),
+        )[1]
+
+    def _joint_dock_height(self, geometry: Any = None) -> int:
+        """Height the always-visible pendant claims (0 while collapsed).
+
+        It comes out of :func:`studio_ui.panel_split`, the same function the
+        tab area's height comes out of: two separate subtractions is exactly
+        how a short panel ends up laying out more children than it has pixels.
+        """
+        geo = geometry if geometry is not None else self._geometry()
+        return studio_ui.panel_split(
+            getattr(geo, "body_h", 0),
+            self._joint_dof(),
+            joint_open=getattr(self, "_joint_dock_open", True),
+            chrome_h=self._joint_dock_chrome(),
+        )[0]
+
+    def _build_joint_dock(self, geometry: Any) -> None:
+        """Creates the teach-pendant band that is always on screen.
+
+        It is a sibling of the tab scroll area, not part of a tab: the operator
+        touches joints more than anything else while positioning the arm, and
+        reaching them used to take "switch to the 运动学 tab" first.  The band
+        is subtracted from the scroll area's height, so it can never push the
+        pinned primary action out of the panel.
+        """
+        dpg = self.dpg
+        height = self._joint_dock_height(geometry)
+        with dpg.child_window(
+            tag="joint_dock",
+            height=height,
+            border=True,
+            no_scrollbar=True,
+            show=bool(getattr(self, "_joint_dock_open", True)),
+        ):
+            with dpg.group(horizontal=True, tag="joint_dock_header"):
+                dpg.add_text("关节示教", tag="joint_dock_title")
+                self._caption_font(
+                    dpg.add_text(f"{self._joint_dof()} 轴", tag="joint_dock_dof")
+                )
+                dpg.add_button(
+                    label="回零", tag="btn_joint_home",
+                    callback=self._on_joint_home, width=56,
+                )
+                dpg.add_button(
+                    label="随机", tag="btn_joint_random",
+                    callback=self._on_joint_random, width=56,
+                )
+                dpg.add_button(
+                    label="收起", tag="btn_joint_dock_toggle",
+                    callback=self._toggle_joint_dock, width=56,
+                )
+            # The rows scroll *inside* the band: a 7-axis import on a short
+            # client must not grow the band past its capped share.
+            rows_h = max(
+                studio_ui.JOINT_DOCK_ROW_H,
+                height
+                - studio_ui.JOINT_DOCK_HEADER_H
+                - studio_ui.JOINT_DOCK_PAD_H,
+            )
+            with dpg.child_window(
+                tag="kin_sliders_container", height=rows_h, border=False
+            ):
+                self._add_joint_slider_rows()
+
+    def _toggle_joint_dock(self) -> None:
+        """Collapses / expands the pendant, handing the height to the tabs."""
+        self._joint_dock_open = not self._joint_dock_open
+        configure = getattr(self.dpg, "configure_item", None)
+        exists = getattr(self.dpg, "does_item_exist", None)
+        if configure is not None and (exists is None or exists("joint_dock")):
+            try:
+                configure(
+                    "joint_dock",
+                    show=bool(self._joint_dock_open),
+                    height=self._joint_dock_height(),
+                )
+                configure(
+                    "btn_joint_dock_toggle",
+                    label="收起" if self._joint_dock_open else "展开",
+                )
+            except Exception:  # pragma: no cover - depends on DPG build
+                pass
+        # Re-run the layout so the tab scroll area gets the difference back.
+        apply_geometry = getattr(self, "_apply_geometry", None)
+        if apply_geometry is not None:
+            apply_geometry(self._geometry())
+
     def _build_kinematics_tab(self) -> None:
-        """Industrial-style teach pendant: live joints, TCP readout and IK."""
+        """Industrial-style teach pendant: TCP readout, IK and teach points."""
         dpg = self.dpg
         with dpg.tab(label="运动学", tag="tab_kinematics"):
             dpg.add_text("实时关节控制 · 关节角以度显示 · 限位内有效", wrap=self._wrap())
@@ -4971,18 +5173,12 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             dpg.add_text("状态：手动示教", tag="kin_mode", wrap=self._wrap())
             dpg.add_text("IK：—", tag="kin_ik_status", wrap=self._wrap())
             dpg.add_separator()
-            dpg.add_text("关节轴", tag="kin_joint_header")
-            # R2: the slider count follows the loaded robot's DOF. A stable
-            # container tag lets _rebuild_joint_sliders replace the rows when
-            # a URDF with a different axis count is imported.
-            with dpg.group(tag="kin_sliders_container"):
-                self._add_joint_slider_rows()
-            dpg.add_separator()
+            # The six sliders live in the always-visible band below this tab
+            # (see _build_joint_dock): the pendant must not be one tab-switch
+            # away from the thing an operator touches most.
             with dpg.group(horizontal=True):
-                dpg.add_button(label="回零", callback=self._on_joint_home, width=120)
-                dpg.add_spacer(width=6)
-                dpg.add_button(label="随机位姿", callback=self._on_joint_random, width=120)
-                dpg.add_spacer(width=6)
+                dpg.add_text("关节角在下方常驻面板中调节", tag="kin_dock_hint")
+            with dpg.group(horizontal=True):
                 dpg.add_button(label="记录示教点", callback=self._on_teach_save, width=120)
             with dpg.group(horizontal=True):
                 dpg.add_button(label="演示运动", tag="btn_kin_demo", callback=self._toggle_kin_demo, width=120)
@@ -7439,6 +7635,21 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         """
         self._interact_until = time.perf_counter() + _INTERACT_HOLD_S
 
+    def _pose_drag_active(self) -> bool:
+        """True while a teach drag owns the frame budget (see :meth:`pump`).
+
+        ``INSPECT_STUDIO_VERIFY_DRAG=1`` holds the state on, for acceptance
+        runs only: a slider drag cannot be synthesised from a snapshot test,
+        and the two things worth measuring about it -- the deferred sensor
+        feeds and the interactive canvas tier -- are exactly what that state
+        selects.  See :meth:`_present_canvas` for the numbers it is used to
+        check.
+        """
+        if os.environ.get("INSPECT_STUDIO_VERIFY_DRAG"):
+            self._interact_until = time.perf_counter() + 1.0
+            return True
+        return time.perf_counter() < getattr(self, "_pose_drag_until", 0.0)
+
     def _shift_down(self) -> bool:
         """Whether Shift is held, queried in pump() (never in a callback).
 
@@ -7835,6 +8046,9 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         self._preview_transform[name] = {"zoom": 1.0, "pan_x": 0.0, "pan_y": 0.0}
         self._previews_dirty = True
 
+    #: Kept as a method alias for callers that already reference it.
+    _geometry_is_empty = staticmethod(_geometry_is_empty)
+
     def _add_material(
         self,
         name: str,
@@ -7854,6 +8068,16 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         and wash dark props out to white. Callers used to pass one anyway, which
         suggested a control that did not exist.
         """
+        if _geometry_is_empty(geometry):
+            # An empty layer is a normal state, not an error: the no-URDF arm
+            # skeleton exists before any link frame does, the marker layer is
+            # empty on a cell without cage data, and a trajectory is empty
+            # before the first plan.  Handing one to Filament trips a build-time
+            # precondition -- "AABB can't be empty" aborts the process, which is
+            # how ``--studio`` without ``--urdf`` died a second after the window
+            # appeared.  Skipping it is also what the picker wants: an empty box
+            # would swallow clicks on nothing.
+            return
         material = self.rendering.MaterialRecord()
         material.shader = shader
         # Every solid mesh in this scene is painted with vertex colours (the
@@ -9121,7 +9345,7 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             return
         self._canvas_texture = tag
 
-    def render_scene(self) -> np.ndarray:
+    def render_scene(self, defer_present: bool = False) -> np.ndarray:
         try:
             self._populate_scene()
         except Exception as exc:  # pragma: no cover - depends on scene state
@@ -9170,8 +9394,57 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         # the gizmo, so they survive into headless snapshots and never move with
         # the renderer's own camera state.
         rgb = self._compose_overlays(rgb)
-        self._upload_canvas(rgb)
+        if defer_present:
+            # Interactive frame: hand the picture to the next tick so this one
+            # stays short enough for the read-back to survive it.
+            self._present_canvas(rgb)
+        else:
+            self._upload_canvas(rgb)
         return rgb
+
+    def _present_canvas(self, rgb: np.ndarray) -> None:
+        """Holds a painted frame until a tick that does no read-back shows it.
+
+        This is the fix for the whole "the canvas freezes while I drag a joint"
+        family of reports, and it is a timing fix, not a rendering one.
+
+        Measured on the reference cell (1440x900, full workcell), forcing one
+        repaint per tick with nothing moving -- so only the tick length varies:
+
+        ============  =========
+        tick          read-back
+        ============  =========
+        41-49 ms      0 damaged in 40
+        60 ms         4 in 40
+        77 ms         35 in 40
+        86 ms+        40 in 40 (all black)
+        ============  =========
+
+        A black read is not a rendering failure: the scene is fine on the next
+        shorter tick. It is Filament's read-back losing its buffer when the next
+        request arrives too late after the previous one, and the share of lost
+        frames grows monotonically with that gap.
+
+        The pre-split pipeline had exactly the wrong shape for that curve: one
+        tick did the render (21 ms), the 5 MB float texture pack (4 ms), the
+        upload (3 ms) and the gizmo composite (4 ms), i.e. 30-35 ms of work
+        *plus* a retry render whenever the read came back damaged -- which made
+        the tick 63-68 ms, which is the 100% band. The retry then always failed
+        too, so the canvas kept the old picture: 15 paints/s, 30 renders/s,
+        0 new frames. That is what the operator sees as a frozen viewport.
+
+        Splitting the work is what escapes the feedback loop: the paint tick
+        renders and reads back (25 ms, the 0% band) and only *stashes* the
+        finished picture, and the next tick spends its 10 ms on the pack and
+        the upload without touching the renderer. Both ticks stay under the
+        cliff, so the reads are complete, so there is no retry, so the ticks
+        stay short.
+
+        The cost is one tick of latency (25 ms) on the canvas -- imperceptible
+        next to the 60 ms+ of a single retried paint -- and a 3.9 MB copy, which
+        is the price of not aliasing the renderer's buffer.
+        """
+        self._pending_upload = np.array(rgb, dtype=np.uint8, copy=True)
 
     def _queue_previews(self) -> None:
         """Requests a camera-preview refresh from the main render loop.
@@ -10317,6 +10590,14 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             self._sync_kinematics(sync_sliders=(kind != "joint"))
             # The tool-mounted scanner and its preview follows every joint.
             self._queue_previews()
+            if kind in ("joint", "joint_vector"):
+                # A moving pose owns the frame budget.  The canvas paints the
+                # new pose every tick; the sensor previews (one full-scene
+                # read-back plus resize and lens pass each) wait for the
+                # release, otherwise the arm advances in visible steps.  See
+                # :meth:`_pose_drag_active`.
+                self._mark_interacting()
+                self._pose_drag_until = self._interact_until
         if kind in ("turntable", "turntable_toggle"):
             self._sync_kinematics(sync_sliders=False)
         if kind in (
@@ -10646,7 +10927,12 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             self._sync_scan_geometry()
         # Scan coverage before the paint: the painter only uploads the colours
         # this call writes, and it must not do the kernel evaluation itself.
-        self._update_scan_overlay()
+        # Deferred during a teach drag: the pose key changes on every frame, so
+        # the throttle alone still spends a kernel call every 40 ms on colours
+        # nobody reads while the arm is being positioned.
+        pose_drag = self._pose_drag_active()
+        if not pose_drag:
+            self._update_scan_overlay()
         # Canvas quality tier. Entering it is cheap and quiet; leaving it owes
         # the operator one full-resolution frame, so the picture settles sharp
         # instead of staying soft after the mouse stops. A held button counts
@@ -10685,10 +10971,21 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             self._canvas_scale = 1.0
             self._scene_dirty = True
             self._last_scene_paint = 0.0  # the settle frame must not wait a tick
+        # Present first, and on a tick of its own: the frame painted last tick
+        # goes up now, and this tick does not render (see ``_present_canvas``).
+        pending_upload = getattr(self, "_pending_upload", None)
+        if pending_upload is not None:
+            self._pending_upload = None
+            self._upload_canvas(pending_upload)
+            present_only = True
+        else:
+            present_only = False
         # The 3D canvas repaints at most ~30 fps while a pose changes; the
         # flag stays set and the freshest pose is painted on the next tick.
+        painted_pose = False
         if (
-            getattr(self, "_scene_dirty", False)
+            not present_only
+            and getattr(self, "_scene_dirty", False)
             and not getattr(self, "_capture_view_active", False)
             and getattr(self, "_canvas_freeze", None) is None
         ):
@@ -10700,7 +10997,15 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             spent = float(getattr(self, "_paint_ms", 0.0))
             if spent > 0.09:
                 interval = max(interval, min(0.2, spent * 1.2))
-            if interacting:
+            if pose_drag:
+                # A teach drag is a real-time loop and the dirty flag *is* the
+                # frame: the operator is asking to see the newest pose now, and
+                # each paint already costs a frame of its own, so a gate would
+                # only add latency (a 20 ms paint behind a 33 ms gate paints
+                # every second tick).  The read-back stays healthy because the
+                # upload moved to its own tick (see ``_present_canvas``).
+                interval = 0.0
+            elif interacting:
                 # Fewer read-backs per second while orbiting is the other half
                 # of keeping the driver healthy.  ~20 fps still reads as a
                 # smooth orbit (the half-res tier carries the detail), but
@@ -10709,15 +11014,33 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             if (stamp - getattr(self, "_last_scene_paint", 0.0)) >= interval:
                 self._scene_dirty = False
                 self._last_scene_paint = stamp
-                self.render_scene()
+                # The upload moves to the next tick: one tick renders, the next
+                # presents.  Keeping them apart is what keeps the read-back
+                # complete -- see ``_present_canvas`` for the measurements.
+                self.render_scene(defer_present=True)
+                painted_pose = True
                 spent = time.perf_counter() - stamp
                 # Smoothed cost of one canvas paint, reported next to the
                 # read-back counters: a number above the 1/30 s budget is the
                 # difference the operator feels as "orbiting is laggy".
                 previous = getattr(self, "_paint_ms", 0.0)
                 self._paint_ms = spent if previous <= 0.0 else previous * 0.85 + spent * 0.15
-        if getattr(self, "_previews_dirty", False):
+        if getattr(self, "_previews_dirty", False) and not pose_drag:
             skip = False
+            if painted_pose:
+                # One GPU read-back per tick. A sensor feed is a full scene
+                # read-back of its own (20 ms render + resize + lens pass), and
+                # pairing it with the canvas paint is what pushes a tick past
+                # the length where Filament's read-back starts coming back
+                # black (see ``_present_canvas``). The canvas keeps the tick it
+                # already paid for; the feeds get the next one -- at least
+                # ``_PREVIEW_MOTION_INTERVAL_S`` apart while the pose is moving,
+                # so a moving arm still gets live evidence at ~5 Hz instead of
+                # none, and the feeds catch up the moment it stops.
+                if (stamp - getattr(self, "_last_preview_paint", 0.0)) < (
+                    _PREVIEW_MOTION_INTERVAL_S
+                ):
+                    skip = True
             if getattr(self, "_gizmo_drag", None) is not None:
                 # Every other tick during a grab: the pending list keeps the
                 # request alive and both eyes are still painted together from
@@ -10726,6 +11049,7 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                 self._drag_preview_tick = not skip
             if not skip:
                 self.refresh_previews()
+                self._last_preview_paint = time.perf_counter()
                 # One camera render per tick: more pending slices keep the
                 # flag armed for the next frame, an empty queue settles it.
                 self._previews_dirty = bool(getattr(self, "_previews_pending", None))

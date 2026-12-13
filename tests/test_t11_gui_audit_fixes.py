@@ -273,7 +273,12 @@ def test_add_material_default_unlit_sets_point_size_for_point_clouds():
     marker/heat-map points rendered at the default tiny size."""
     ws, o3d = _scene_workspace()
     cloud = o3d.geometry.PointCloud()
-    cloud.points = o3d.utility.Vector3dVector(np.array([[0.0, 0.0, 0.0]]))
+    # Two points, not one: a cloud collapsed to a single repeated point has a
+    # zero-extent AABB, which Filament rejects as a fatal precondition, so
+    # _add_material deliberately skips it (see test_t53's empty-layer case).
+    cloud.points = o3d.utility.Vector3dVector(
+        np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]])
+    )
     ws._add_material("__points__", cloud, "defaultUnlit")
     material = ws.scene.items["__points__"]
     assert float(material.point_size) == pytest.approx(
@@ -366,7 +371,7 @@ def test_pump_wires_deferred_drag_into_render_scene():
     ws._kin_demo = False
     ws._pending_part_path = None
     calls = []
-    ws.render_scene = lambda: calls.append(True)
+    ws.render_scene = lambda **_: calls.append(True)
     ws.pump()
     assert calls == [True], "pump must render the resolved drag"
     assert ws._yaw != 0.0

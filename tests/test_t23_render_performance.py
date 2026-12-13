@@ -41,6 +41,13 @@ class _PumpWorkspace:
         self._previews_pending = []
         self._scene_dirty = False
         self._last_scene_paint = 0.0
+        # The render/present split: pump uploads a stashed frame on its own
+        # tick, so a bare workspace needs both slots and the upload stub.
+        self._pending_upload = None
+        self._pose_drag_until = 0.0
+        self._last_preview_paint = 0.0
+        self._canvas_uploads = []
+        self._upload_canvas = lambda rgb: self._canvas_uploads.append(rgb)
         self._kin_demo = False
         self._playing = False
         self._turntable_geometry_stale = False
@@ -57,7 +64,7 @@ class _PumpWorkspace:
         self._pump_wheel = lambda: None
         self._kin_demo_step = lambda: None
         self._load_part = lambda path: None
-        self.render_scene = lambda: self._scene_renders.__setitem__(0, self._scene_renders[0] + 1)
+        self.render_scene = lambda **_: self._scene_renders.__setitem__(0, self._scene_renders[0] + 1)
         self._preview_context = lambda: {"ctx": True}
         self._render_preview_view = (
             lambda name, ctx: self._preview_renders.append(name)
@@ -68,6 +75,7 @@ class _PumpWorkspace:
         # safe on a bare workspace; everything else keeps its stub above.
         for name in (
             "pump",
+            "_pose_drag_active",
             "_queue_previews",
             "_requeue_failed_preview",
             "refresh_previews",
@@ -399,3 +407,113 @@ def test_failed_preview_is_requeued_with_a_hard_cap():
     assert ws._previews_pending.count("tracker_left") == 1
     assert ws._preview_retry_streak["tracker_left"] == 3
     assert ws._previews_dirty is True
+
+
+# ---------------------------------------------------------------------------
+# Render / present split (2026-12-09, restored after the 2026-12-13 merge)
+#
+# Filament's read-back loses its buffer when the next request arrives too late
+# after the previous one: measured on the reference cell, a 41-49 ms tick never
+# returns a black frame, 60 ms returns 4 in 40, 77 ms returns 35 in 40 and
+# 86 ms+ returns nothing but black.  One tick that both renders and uploads
+# sits in that last band, so the canvas keeps showing the old picture -- the
+# "the viewport is frozen" report.  These tests pin the two half-ticks that
+# keep every read-back inside the 0% band.
+# ---------------------------------------------------------------------------
+
+
+class _PaintWorkspace(_PumpWorkspace):
+    """Workspace whose real ``render_scene`` runs against stubbed scene stages."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._populate_scene = lambda: None
+        self._update_pose_transforms = lambda: None
+        self._set_scene_camera = lambda: None
+        self._safe_render = lambda: np.zeros((4, 4, 3), dtype=np.uint8)
+        self._compose_overlays = lambda rgb: rgb
+        self._compose_gizmo = lambda rgb, *_: rgb
+        self._frame_placeholder = False
+        self._frame_current = False
+        self._gizmo_last_frame = None
+        self._real_render_scene = studio_gui._StudioWorkspace.render_scene.__get__(self)
+        self.render_scene = self._counting_render_scene
+        self._present_canvas = studio_gui._StudioWorkspace._present_canvas.__get__(self)
+
+    def _counting_render_scene(self, defer_present: bool = False) -> np.ndarray:
+        """Real paint, plus the counter the pump tests assert on."""
+        self._scene_renders[0] += 1
+        return self._real_render_scene(defer_present=defer_present)
+
+
+def test_a_deferred_paint_stashes_the_frame_instead_of_uploading_it():
+    ws = _PaintWorkspace()
+    rgb = ws.render_scene(defer_present=True)
+    asr = _PaintWorkspace()
+    assert ws._canvas_uploads == [], "a deferred paint must not touch the texture"
+    assert ws._pending_upload is not None
+    assert np.array_equal(ws._pending_upload, rgb)
+    assert ws._pending_upload is not rgb, "the renderer's buffer must not be aliased"
+    ws.render_scene()
+    assert len(ws._canvas_uploads) == 1, "a plain paint uploads in the same call"
+    assert asr._pending_upload is None
+
+
+def test_the_present_tick_does_not_render():
+    ws = _PaintWorkspace()
+    ws._pending_upload = np.zeros((4, 4, 3), dtype=np.uint8)
+    ws.pump()
+    assert len(ws._canvas_uploads) == 1
+    assert ws._scene_renders[0] == 0, "one read-back per tick"
+    assert ws._pending_upload is None
+
+
+def test_a_render_tick_leaves_the_upload_for_the_next_tick():
+    ws = _PaintWorkspace()
+    ws._scene_dirty = True
+    ws.pump()
+    assert ws._scene_renders[0] == 1
+    assert ws._pending_upload is not None, "this tick rendered; it must not also upload"
+    assert ws._canvas_uploads == []
+    ws.pump()
+    assert len(ws._canvas_uploads) == 1
+    assert ws._scene_renders[0] == 1
+
+
+def test_a_teach_drag_paints_the_canvas_every_tick(monkeypatch):
+    """A slider drag is a real-time loop: the gate must not halve its rate.
+
+    The two half-ticks alternate (paint, present, paint), so what this pins is
+    that no *budget* is added on top: a paint always follows the tick that
+    presented the previous one, even though the previous paint was 5 ms ago.
+    """
+    ws = _PaintWorkspace()
+    clock = {"now": 1000.0}
+    monkeypatch.setattr(studio_gui.time, "perf_counter", lambda: clock["now"])
+    ws._pose_drag_until = clock["now"] + 1.0
+    ws._interact_until = clock["now"] + 1.0
+    ws._last_scene_paint = clock["now"] - 0.001  # a paint just went out
+    ws._scene_dirty = True
+    ws.pump()
+    assert ws._scene_renders[0] == 1, "the newest pose must not wait for a budget"
+    clock["now"] += 0.005
+    ws._scene_dirty = True
+    ws.pump()  # presents the frame painted above
+    assert len(ws._canvas_uploads) == 1
+    assert ws._scene_renders[0] == 1
+    clock["now"] += 0.005
+    ws._scene_dirty = True
+    ws.pump()  # paints again, 10 ms after the first paint
+    assert ws._scene_renders[0] == 2
+
+
+def test_a_teach_drag_keeps_the_sensor_feeds_for_the_settle_frame():
+    ws = _PaintWorkspace()
+    ws._pose_drag_until = time.perf_counter() + 1.0
+    ws._queue_previews()
+    ws.pump()
+    assert ws._preview_renders == [], "a feed costs a read-back of its own"
+    assert ws._previews_dirty is True
+    ws._pose_drag_until = time.perf_counter() - 0.001  # the drag ended
+    ws.pump()
+    assert ws._preview_renders, "the feeds catch up as soon as the arm stops"

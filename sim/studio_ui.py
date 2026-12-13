@@ -41,6 +41,13 @@ __all__ = [
     "RAIL_W",
     "STATUS_BAR_H",
     "ACTION_BAR_H",
+    "JOINT_DOCK_HEADER_H",
+    "JOINT_DOCK_ROW_H",
+    "JOINT_DOCK_PAD_H",
+    "JOINT_DOCK_MAX_SHARE",
+    "joint_dock_height",
+    "panel_split",
+    "MIN_TASK_SCROLL_H",
     "DOCK_TAB_CHROME_H",
     "region_of",
     "clamp_region",
@@ -264,6 +271,84 @@ TOOLBAR_H = 46
 STATUS_BAR_H = 44
 #: Primary-action bar pinned under the right panel's scroll area.
 ACTION_BAR_H = 86
+#: Always-visible teach pendant (joint sliders).  It sits above the pinned
+#: action bar and *outside* both the tab content and its scroll area: reaching
+#: a joint used to take "switch to the 运动学 tab", and the operator touches it
+#: most while positioning the arm.  Its height is subtracted from the tab
+#: scroll area, so the action bar never leaves the panel.
+#: Row height is *measured*, not guessed: consecutive ``kin_joint_row_*`` tops
+#: sat 43 px apart while the row was a full-height slider, and budgeting 24/26
+#: clipped the last three axes of a six-axis arm.
+JOINT_DOCK_HEADER_H = 26
+#: 36 px slider + the 7 px item gap.  DearPyGui fixes a slider's grab height,
+#: so a row cannot be made thinner by asking for ``height``; the budget has to
+#: state what the widget tree actually measures.
+JOINT_DOCK_ROW_H = 43
+JOINT_DOCK_PAD_H = 8
+#: Below this the tab area is one visible row; the pendant gives up its share
+#: first so the pinned action never leaves the panel.
+MIN_TASK_SCROLL_H = 132
+#: Share of the *free* panel height the pendant may claim before it scrolls
+#: instead of growing.  On a 1366x768 client six rows plus the rest of the
+#: chrome would otherwise push the pinned action bar past the panel edge.
+JOINT_DOCK_MAX_SHARE = 0.40
+
+
+def panel_split(
+    body_h: int,
+    dof: int,
+    *,
+    joint_open: bool = True,
+    chrome_h: int = 0,
+) -> Tuple[int, int]:
+    """Splits the right panel's body height into ``(pendant, tab_scroll)``.
+
+    One function, two consumers: the build path and :meth:`_apply_geometry`
+    both have to arrive at the same numbers, and the invariant the audit cares
+    about -- pendant + scroll + chrome never exceed the panel -- is easiest to
+    hold when a single place does the arithmetic.  ``chrome_h`` is everything
+    else that is pinned (``ACTION_BAR_H`` plus the panel's own padding).
+
+    The two returned heights are guaranteed to sum to the space left after
+    every fixed row, so nothing can overlap by construction.  Order of
+    sacrifice when the client is short:
+
+    1. the pendant shrinks to its share of the free height,
+    2. the tab area is never allowed under :data:`MIN_TASK_SCROLL_H`,
+    3. the pendant gives back whatever that floor still needs.
+    """
+    space = max(0, int(body_h) - int(chrome_h))
+    if space <= MIN_TASK_SCROLL_H:
+        return 0, space
+    pendant = joint_dock_height(dof, joint_open, available_h=space)
+    task = space - pendant
+    if task < MIN_TASK_SCROLL_H:
+        pendant = max(0, space - MIN_TASK_SCROLL_H)
+        task = space - pendant
+    return pendant, task
+
+
+def joint_dock_height(
+    dof: int, open_it: bool = True, available_h: Optional[int] = None
+) -> int:
+    """Height the always-visible teach pendant claims in the right panel.
+
+    The caller subtracts exactly this from the tab scroll area, so opening or
+    collapsing the pendant never pushes the pinned primary action out of the
+    panel.  ``available_h`` (the panel's body height) caps the pendant at
+    :data:`JOINT_DOCK_MAX_SHARE` so a 7-axis import on a short client scrolls
+    inside the pendant rather than eating the whole panel.  ``None`` keeps the
+    uncapped value, which is what a pure budget calculation wants.
+    """
+    if not open_it:
+        return 0
+    rows = max(1, int(dof))
+    needed = JOINT_DOCK_HEADER_H + rows * JOINT_DOCK_ROW_H + JOINT_DOCK_PAD_H
+    if available_h is None:
+        return needed
+    floor = JOINT_DOCK_HEADER_H + JOINT_DOCK_ROW_H + JOINT_DOCK_PAD_H
+    cap = max(floor, int(float(available_h) * JOINT_DOCK_MAX_SHARE))
+    return min(needed, cap)
 #: Tab strip + per-feed control row + HUD line inside the bottom dock.
 DOCK_TAB_CHROME_H = 104
 
