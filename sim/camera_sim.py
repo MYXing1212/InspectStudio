@@ -35,6 +35,11 @@ __all__ = [
 
 VIEW_MODES: Tuple[str, ...] = ("rgb", "gray", "depth", "pointcloud")
 
+#: Cached ``(vignette, noise)`` per ``(height, width, seed)`` -- see
+#: :func:`_lens_field`. Bounded: the working set is one entry per feed and
+#: station seed.
+_LENS_FIELDS: Dict[Tuple[int, int, int], Tuple[np.ndarray, np.ndarray]] = {}
+
 _DEPTH_STOPS: Tuple[Tuple[float, Tuple[int, int, int]], ...] = (
     (0.00, (18, 44, 126)),
     (0.25, (28, 168, 214)),
@@ -103,10 +108,20 @@ def project_with_distortion(
     return cx + fx * xd, cy - fy * yd, depth
 
 
-def lens_effects(rgb: np.ndarray, seed: int) -> np.ndarray:
-    """Adds deterministic vignetting and sensor noise to a rendered frame."""
-    image = np.asarray(rgb, dtype=np.uint8)
-    height, width = image.shape[:2]
+def _lens_field(height: int, width: int, seed: int) -> Tuple[np.ndarray, np.ndarray]:
+    """Vignette and noise for one sensor geometry, built once and reused.
+
+    Both terms are functions of ``(height, width, seed)`` only -- the seed is
+    the camera's fixed identity (``studio_gui._seed_for``), not a frame
+    counter. Rebuilding them per frame cost 14 ms per preview (a 2 MB
+    ``mgrid`` plus 256k Gaussian samples), more than the GPU read-back it was
+    decorating, and two previews per pose frame were the largest single cost
+    of a teach drag. The pixels are bit-identical to the uncached version.
+    """
+    key = (int(height), int(width), int(seed) & 0xFFFFFFFF)
+    cached = _LENS_FIELDS.get(key)
+    if cached is not None:
+        return cached
     yy, xx = np.mgrid[0:height, 0:width].astype(np.float32)
     nx = (xx / max(1, width - 1) - 0.5) * 2.0
     ny = (yy / max(1, height - 1) - 0.5) * 2.0
@@ -114,8 +129,26 @@ def lens_effects(rgb: np.ndarray, seed: int) -> np.ndarray:
     vignette = np.clip(1.0 - 0.28 * radius2, 0.55, 1.0)[:, :, None]
     rng = np.random.default_rng(int(seed) & 0xFFFFFFFF)
     noise = rng.normal(0.0, 2.0, size=(height, width, 1)).astype(np.float32)
-    shaded = image.astype(np.float32) * vignette + noise
-    return np.clip(shaded, 0.0, 255.0).astype(np.uint8)
+    if len(_LENS_FIELDS) >= 8:
+        # Four feeds x two station seeds is the honest working set; a URDF or
+        # window-size change is rare enough that dropping everything is fine.
+        _LENS_FIELDS.clear()
+    _LENS_FIELDS[key] = (vignette, noise)
+    return vignette, noise
+
+
+def lens_effects(rgb: np.ndarray, seed: int) -> np.ndarray:
+    """Adds deterministic vignetting and sensor noise to a rendered frame."""
+    image = np.asarray(rgb, dtype=np.uint8)
+    height, width = image.shape[:2]
+    vignette, noise = _lens_field(height, width, int(seed))
+    # In-place: three 640x400 float32 temporaries cost ~1 ms more per preview
+    # than reusing one buffer, and this runs twice per pose frame.
+    shaded = image.astype(np.float32)
+    shaded *= vignette
+    shaded += noise
+    np.clip(shaded, 0.0, 255.0, out=shaded)
+    return shaded.astype(np.uint8)
 
 
 def _visible_set(visible_ids: Optional[Sequence[str]], ids: Sequence[str]) -> set:

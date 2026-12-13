@@ -165,62 +165,155 @@ class StudioViewMixin:
             pending = self._pending_keys = []
         pending.append(command)
 
+    def _on_gate_action(
+        self, _sender: Any = None, _app_data: Any = None, ident: Any = None
+    ) -> None:
+        """Queues the fix a failed gate row offers.  Never runs it inline."""
+        entry = studio_ui.GATE_ACTIONS.get(str(ident or ""))
+        if not entry:
+            return
+        _label, command = entry
+        queue = getattr(self, "_queue_command", None)
+        if queue is not None:
+            queue(command)
+            return
+        pending = getattr(self, "_pending_keys", None)
+        if pending is None:
+            pending = self._pending_keys = []
+        pending.append(command)
+
     def _build_simulation_tab(self) -> None:
-        """§8.3 playback panel.  Every control only queues an action."""
+        """Step ⑤ 规划结果: the gate checklist first, replay controls second.
+
+        The old tab put six transport buttons above one red sentence that said
+        the export was blocked.  A checklist answers "what is missing" in one
+        glance, the export button greys itself out until every row passes, and
+        the replay controls fold away -- they observe, they do not decide.
+        """
         dpg = self.dpg
-        with dpg.tab(label="仿真", tag="tab_simulation"):
-            dpg.add_text(
-                "回放只用于观察：播放不会把规划标为「仿真通过」，导出仍由门禁决定。",
-                wrap=self._wrap(),
-            )
-            dpg.add_text("时间基准：—", tag="sim_time_basis")
-            with dpg.group(horizontal=True):
-                dpg.add_button(label="» / ‖", tag="btn_sim_play", callback=self._on_sim_play)
-                dpg.add_button(
-                    label="»| 下一站", tag="btn_sim_next", callback=self._on_sim_next
+        width = max(160, int(self._geometry().panel_w) - 60)
+        with dpg.group(
+            tag="step_body_export",
+            show=(getattr(self, "_current_step", "plan") == "export"),
+        ):
+            with self._card_container("card_gate", show=True):
+                self._card_title(
+                    "仿真检查",
+                    tip="逐项检查导出前置条件；任一未通过时，导出按钮保持不可用。",
+                    state="0/5 通过",
+                    state_tag="gate_summary",
                 )
-                dpg.add_button(
-                    label="单帧 »", tag="btn_sim_step", callback=self._on_sim_step
+                # A red row that only says "62% < 85%" is blame, not guidance.
+                # Every failing row carries its fix inline (audit §2.3), and the
+                # link is hidden the moment the row passes.
+                for ident, label, _target in studio_ui.GATE_ITEMS:
+                    action_label, _command = studio_ui.GATE_ACTIONS.get(
+                        ident, ("", "")
+                    )
+                    with dpg.group(horizontal=True):
+                        dpg.add_text(
+                            f"○ {label}",
+                            tag=f"gate_row_{ident}",
+                            wrap=max(120, width - 132),
+                        )
+                        if action_label:
+                            fix = dpg.add_button(
+                                label=action_label,
+                                tag=f"gate_act_{ident}",
+                                width=112,
+                                show=False,
+                                callback=self._on_gate_action,
+                                user_data=ident,
+                            )
+                            self._apply_item_theme(fix, "studio_theme_link")
+            with self._card_container("card_export", show=True):
+                self._card_title(
+                    "导出",
+                    tip="导出内容包含轨迹、站点位姿与门禁结论；缺项时整个导出被拒绝。",
                 )
-            with dpg.group(horizontal=True):
-                dpg.add_button(
-                    label="|« 上一站", tag="btn_sim_prev", callback=self._on_sim_prev
+                self._form_row(
+                    "时间基准",
+                    lambda width: dpg.add_text("—", tag="sim_time_basis"),
                 )
-                dpg.add_button(
-                    label="单帧 «", tag="btn_sim_step_back", callback=self._on_sim_step_back
+                readout = dpg.add_text("", tag="sim_readout", wrap=self._wrap())
+                self._caption_font(readout)
+                reasons = dpg.add_text(
+                    "", tag="sim_gate_reasons",
+                    color=studio_ui.PALETTE["text_dim"], wrap=self._wrap(),
                 )
-                dpg.add_button(label="■ 停止", tag="btn_sim_stop", callback=self._on_sim_stop)
-            dpg.add_slider_float(
-                label="时间轴",
-                tag="sim_timeline",
-                default_value=0.0,
-                min_value=0.0,
-                max_value=1.0,
-                format="%.3f",
-                width=self._wrap(),
-                callback=self._on_sim_seek,
-            )
-            dpg.add_combo(
-                label="倍速",
-                tag="combo_sim_speed",
-                items=["0.25×", "0.5×", "1×", "2×", "4×"],
-                default_value="1×",
-                width=140,
-                callback=self._on_sim_speed,
-            )
-            dpg.add_combo(
-                label="视角",
-                tag="combo_sim_view",
-                items=["自由", "跟随 Scanner", "顶视", "正视"],
-                default_value="自由",
-                width=140,
-                callback=self._on_sim_view,
-            )
-            dpg.add_checkbox(
-                label="循环播放", tag="chk_sim_loop", callback=self._on_sim_loop
-            )
-            dpg.add_text("", tag="sim_readout")
-            dpg.add_text("", tag="sim_gate_reasons", wrap=self._wrap())
+                self._caption_font(reasons)
+                export_btn = dpg.add_button(
+                    label="导出结果…",
+                    tag="btn_export_result",
+                    width=width,
+                    height=34,
+                    callback=self._on_export_clicked,
+                )
+                self._apply_item_theme(export_btn, "studio_theme_ghost")
+                self._set_disabled_look("btn_export_result", True)
+                # The blocker is spelled out on the button that is greyed out,
+                # not in a sentence three rows above it.
+                self._add_tip(export_btn, "全部检查通过后才可导出", tag="export_gate_tip")
+            with self._section("回放与时间轴", "sect_replay", open_it=False):
+                # The sentence that used to sit here ("回放只用于观察…") is the
+                # section's own explanation, so it is the section's tooltip in
+                # spirit: it never changes and it costs a row every time.
+                dpg.add_text(
+                    "回放不影响导出判定：门禁通过与否只看检查清单。",
+                    color=studio_ui.PALETTE["text_muted"],
+                    wrap=self._wrap(),
+                )
+                with dpg.group(horizontal=True):
+                    dpg.add_button(
+                        label="» / ‖", tag="btn_sim_play", callback=self._on_sim_play
+                    )
+                    dpg.add_button(
+                        label="»| 下一站", tag="btn_sim_next", callback=self._on_sim_next
+                    )
+                    dpg.add_button(
+                        label="单帧 »", tag="btn_sim_step", callback=self._on_sim_step
+                    )
+                with dpg.group(horizontal=True):
+                    dpg.add_button(
+                        label="|« 上一站", tag="btn_sim_prev", callback=self._on_sim_prev
+                    )
+                    dpg.add_button(
+                        label="单帧 «",
+                        tag="btn_sim_step_back",
+                        callback=self._on_sim_step_back,
+                    )
+                    dpg.add_button(
+                        label="■ 停止", tag="btn_sim_stop", callback=self._on_sim_stop
+                    )
+                dpg.add_slider_float(
+                    label="时间轴",
+                    tag="sim_timeline",
+                    default_value=0.0,
+                    min_value=0.0,
+                    max_value=1.0,
+                    format="%.3f",
+                    width=self._wrap(),
+                    callback=self._on_sim_seek,
+                )
+                dpg.add_combo(
+                    label="倍速",
+                    tag="combo_sim_speed",
+                    items=["0.25×", "0.5×", "1×", "2×", "4×"],
+                    default_value="1×",
+                    width=140,
+                    callback=self._on_sim_speed,
+                )
+                dpg.add_combo(
+                    label="视角",
+                    tag="combo_sim_view",
+                    items=["自由", "跟随 Scanner", "顶视", "正视"],
+                    default_value="自由",
+                    width=140,
+                    callback=self._on_sim_view,
+                )
+                dpg.add_checkbox(
+                    label="循环播放", tag="chk_sim_loop", callback=self._on_sim_loop
+                )
 
     # -- callbacks (queue only) -------------------------------------------
     def _vm_queue(self, *actions: Tuple[str, Dict[str, Any]]) -> None:
@@ -443,7 +536,8 @@ class StudioViewMixin:
             except Exception:  # pragma: no cover - depends on DPG build
                 pass
         basis = _TIME_BASIS_LABELS.get(str(controls.get("time_basis")), "不可用")
-        self._vm_set_text("sim_time_basis", f"时间基准：{basis}", None)
+        # Bare value: the card's label column already prints "时间基准".
+        self._vm_set_text("sim_time_basis", basis, None)
         available = bool(controls.get("available"))
         now = time.monotonic()
         if available and now >= getattr(self, "_vm_scrub_until", 0.0):

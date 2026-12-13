@@ -143,7 +143,8 @@ def test_banner_and_panel_are_built_with_their_tags() -> None:
         "combo_sim_speed", "combo_sim_view", "chk_sim_loop", "sim_readout",
     ):
         assert tag in dpg.items
-    assert "仿真" in dpg.tabs
+    # The 2026-12-07 audit replaced the 仿真 tab with step ⑤'s task card.
+    assert "step_body_export" in dpg.items
     # The export button starts greyed out: nothing was verified yet.
     assert dpg.themes.get("btn_export") == studio_gui._DISABLED_THEME
 
@@ -187,7 +188,10 @@ def test_pump_applies_the_queue_and_writes_the_banner() -> None:
     workspace._pump_view_model()
     assert workspace.view_model.simulation.playing is True
     assert workspace.dpg.values["vm_banner"].startswith("规划状态：")
-    assert workspace.dpg.values["sim_time_basis"].startswith("时间基准：")
+    # The label lives in the card's label column now; the value is bare.
+    # Bare value: the label lives in the card's label column now.
+    assert workspace.dpg.values["sim_time_basis"]
+    assert "时间基准" not in workspace.dpg.values["sim_time_basis"]
     assert "站点" in workspace.dpg.values["sim_readout"]
     # Still blocked: a replay is not a simulation verdict.
     assert workspace.dpg.themes["btn_export"] == studio_gui._DISABLED_THEME
@@ -328,7 +332,7 @@ def test_real_dpg_banner_and_timeline_round_trip() -> None:
         workspace._queue_previews = lambda: None
         workspace.pump()
         assert dpg.get_value("vm_banner").startswith("规划状态：")
-        assert dpg.get_value("sim_time_basis") == "时间基准：运动学时序（s）"
+        assert dpg.get_value("sim_time_basis") == "运动学时序（s）"
         assert "站点 1/4" in dpg.get_value("sim_readout")
 
         workspace._apply({"kind": "target_coverage", "value": 0.8})

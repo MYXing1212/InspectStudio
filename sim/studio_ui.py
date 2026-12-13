@@ -25,6 +25,15 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 __all__ = [
     "PALETTE",
+    "PRIMARY_TEXT",
+    "SPACING",
+    "RADIUS",
+    "TYPE_ROLE_TO_TIER",
+    "STEPS",
+    "STEP_SHORT_LABELS",
+    "STATUS_STRIP",
+    "GATE_ITEMS",
+    "GATE_ACTIONS",
     "STATUS_TONES",
     "FONT_UI",
     "FONT_MONO",
@@ -36,10 +45,23 @@ __all__ = [
     "CUBE_MARGIN",
     "CUBE_FACES",
     "Rect",
+    "app_version",
     "cube_zones",
     "cube_hit",
     "RAIL_W",
     "STATUS_BAR_H",
+    "STEP_BAR_H",
+    "STATUS_STRIP_H",
+    "DIAG_TOGGLE_H",
+    "DIAG_BODY_H",
+    "JOINT_DOCK_HEADER_H",
+    "JOINT_DOCK_ROW_H",
+    "JOINT_DOCK_PAD_H",
+    "JOINT_DOCK_MAX_SHARE",
+    "joint_dock_height",
+    "panel_budget",
+    "CARD_HEAD_H",
+    "MIN_TASK_SCROLL_H",
     "ACTION_BAR_H",
     "DOCK_TAB_CHROME_H",
     "region_of",
@@ -49,36 +71,128 @@ __all__ = [
 # ---------------------------------------------------------------------------
 # Colour: two background ramps, three text tiers, five semantic roles
 # ---------------------------------------------------------------------------
-#: Background ramp.  The app shell is the darkest surface, panels sit one step
-#: above it, and inputs are darker than the panel they live on -- that inverted
-#: third step is what makes a field read as "type here" without a heavy border.
+#: Background ramp, taken verbatim from the 2026-12-07 audit's token table.
+#: The app shell is the darkest surface, panels sit one step above it, and the
+#: raised surface (cards, headers, toolbars) is lighter again -- elevation is
+#: carried by lightness, not by a border on every child window.
 PALETTE: Dict[str, Tuple[int, int, int]] = {
-    "bg_app": (13, 15, 20),          # #0D0F14  window / viewport surround
-    "bg_panel": (21, 24, 32),        # #151820  side panels, dock
-    "bg_panel_alt": (26, 30, 40),    # #1A1E28  banners, headers, toolbars
-    "bg_input": (15, 18, 25),        # #0F1219  combo / input / slider track
-    "bg_hover": (35, 41, 54),        # #232936
-    "bg_active": (44, 52, 68),       # #2C3444
-    "border": (37, 42, 55),          # #252A37  1 px hairlines only
-    "border_strong": (52, 60, 76),   # #343C4C  focus / selected frame
-    "text": (232, 237, 245),         # #E8EDF5  titles, values
-    "text_dim": (158, 168, 184),     # #9EA8B8  secondary labels
-    "text_muted": (104, 114, 132),   # #687284  hints, disabled
-    "accent": (0, 176, 165),         # #00B0A5  brand / primary action
-    "accent_hover": (0, 205, 192),
-    "accent_active": (0, 230, 215),
-    "accent_soft": (0, 116, 110),    # filled row behind a selected tab
-    "ok": (78, 201, 137),
-    "warn": (242, 169, 59),
-    "error": (232, 92, 92),
-    "info": (86, 156, 232),
-    "select": (255, 204, 92),        # #FFCC5C  selection brackets
-    "scene_bg": (16, 18, 25),        # rendered viewport background
-    # LineSet vertex colours are linear: 30/255 still tone-mapped to a light
-    # grey on screen.  These values land near #222222 / #303642 after the
-    # renderer's gamma, so the grid stops competing with the robot.
+    "bg_app": (13, 17, 23),          # #0d1117  window / viewport surround
+    "bg_panel": (22, 27, 34),        # #161b22  side panels, diagnostics
+    "bg_panel_alt": (28, 33, 40),    # #1c2128  cards, headers, toolbars
+    "bg_input": (13, 17, 23),        # #0d1117  combo / input / slider track
+    "bg_hover": (33, 38, 45),        # #21262d
+    "bg_active": (48, 54, 61),       # #30363d
+    "border": (48, 54, 61),          # #30363d  1 px hairlines only
+    "border_strong": (61, 68, 77),   # #3d444d  focus / selected frame
+    "text": (230, 237, 243),         # #e6edf3  titles, values
+    "text_dim": (139, 148, 158),     # #8b949e  secondary labels, keys
+    "text_muted": (110, 118, 129),   # #6e7681  hints, disabled
+    # The audit allows exactly four semantic colours.  ``accent`` is the info
+    # blue: the primary action is blue-on-white, never a second status hue.
+    "accent": (88, 166, 255),        # #58a6ff  primary action / selection
+    "accent_hover": (121, 192, 255),  # #79c0ff
+    "accent_active": (165, 214, 255),  # #a5d6ff
+    "accent_soft": (31, 111, 235),   # #1f6feb  filled row behind a selected tab
+    "ok": (63, 185, 80),             # #3fb950  passed
+    "warn": (210, 153, 34),          # #d29922  warning
+    "error": (248, 81, 73),          # #f85149  blocked
+    "info": (88, 166, 255),          # #58a6ff  information
+    "select": (88, 166, 255),        # selection brackets share the info blue
+    "scene_bg": (13, 17, 23),        # rendered viewport background
+    # LineSet colours are linear: 30/255 still tone-mapped to a light grey on
+    # screen.  These values land near #222222 / #303642 after the renderer's
+    # gamma, so the grid stops competing with the robot.
     "grid": (10, 11, 14),
     "grid_axis": (22, 25, 31),
+}
+
+#: White on the primary fill.  Kept out of ``PALETTE`` because it is a text
+#: colour, not a surface, and the palette contract is about roles.
+PRIMARY_TEXT = (255, 255, 255)
+
+#: The audit's spacing grid.  Every gap in the shell is a multiple of 8, so a
+#: card never floats a pixel off its neighbours: 8 between cards, 12 inside
+#: one, 16 between panel regions.
+SPACING: Dict[str, int] = {
+    "unit": 8,
+    "card_pad": 12,
+    "card_gap": 8,
+    "panel_pad": 16,
+}
+
+#: Corner radii.  Cards and buttons share 6; only text inputs stay tighter so
+#: a field still reads as "type here" rather than as a pill.
+RADIUS: Dict[str, int] = {
+    "card": 6,
+    "button": 6,
+    "input": 4,
+}
+
+#: The audit states px at a 13 px base; this app runs a 26 px UI font, so the
+#: sizes live in :data:`FONT_TIERS` as ratios instead.  This table documents
+#: the mapping so nobody adds a second hard-coded size later.
+TYPE_ROLE_TO_TIER: Dict[str, str] = {
+    "panel_title": "display",   # 14 px / 600
+    "group_title": "caption",   # 12 px / 600, grey
+    "body": "body",             # 13 px
+    "value": "mono",            # 14 px / 600, tabular
+}
+
+#: Five-step workflow, shown as a step bar above the right panel.  The panel
+#: below it switches content with the step, so the operator only ever sees
+#: "what I am doing now" and "what came out of it".
+STEPS: Tuple[Tuple[str, str, str], ...] = (
+    ("import", "① 导入", "导入 STL / STEP / IGES 工件（Ctrl+O）"),
+    ("calibrate", "② 校准", "扫描仪校准与摆放"),
+    ("capture", "③ 取图", "取图工作台：来源 → 定位 → 预览 → 捕获（F6）"),
+    ("plan", "④ 规划", "按当前参数规划（F5）"),
+    ("export", "⑤ 仿真导出", "仿真校验与结果导出"),
+)
+
+#: Two-character name per step, for the chip that is *active*.  Measured at the
+#: 26 px UI font: "① 导入" is 86 px of glyphs, so five named chips need ~540 px
+#: while the control panel is 450 px wide (300 CSS px at 150 % scaling).  The
+#: bar therefore prints numerals for the four steps you are not on and the name
+#: only for the one you are -- full name plus hint stays in ``step_caption``.
+STEP_SHORT_LABELS: Dict[str, str] = {
+    "import": "① 导入",
+    "calibrate": "② 校准",
+    "capture": "③ 取图",
+    "plan": "④ 规划",
+    "export": "⑤ 仿真",
+}
+
+#: Compact status strip under the task panel: ``(id, glyph, label)``.  The
+#: number lives in a neighbouring widget and is written every frame.  ``glyph``
+#: is kept for a future icon column; the strip prints label + value only, since
+#: four glyph/label/value triples measured 479 px against a 401 px panel.
+STATUS_STRIP: Tuple[Tuple[str, str, str], ...] = (
+    ("calib", "◎", "校准"),
+    ("coverage", "■", "覆盖率"),
+    ("occlusion", "×", "遮挡"),
+    ("stations", "◆", "站点"),
+)
+
+#: Export gate as a checklist, in the order an operator fixes it.  ``target``
+#: is the step id a failed row jumps to.
+GATE_ITEMS: Tuple[Tuple[str, str, str], ...] = (
+    ("part", "工件已导入", "import"),
+    ("calib", "扫描仪已校准", "calibrate"),
+    ("coverage", "覆盖率达标", "plan"),
+    ("occlusion", "遮挡判定通过", "plan"),
+    ("collision", "轨迹无碰撞", "plan"),
+)
+
+#: The fix a failed gate row offers inline: ``(label, command)``.  The audit's
+#: rule is that a red row without a next move is just blame -- every failure
+#: carries the shortest path to clearing it.  ``command`` is queued, like every
+#: other button, so no callback ever reads DPG state.
+GATE_ACTIONS: Dict[str, Tuple[str, str]] = {
+    "part": ("去导入 →", "step:import"),
+    "calib": ("去校准 →", "step:calibrate"),
+    "coverage": ("重新规划", "replan"),
+    "occlusion": ("查看遮挡点", "occlusion_view"),
+    "collision": ("重新规划", "replan"),
 }
 
 #: Severity -> (colour, glyph).  Red is reserved for a hard failure; a stale
@@ -166,6 +280,21 @@ CUBE_FACES: Tuple[Tuple[str, str, str], ...] = (
 )
 
 Rect = Tuple[int, int, int, int]   # (x, y, w, h)
+
+
+def app_version() -> str:
+    """Package version for the status bar, without importing the CLI package.
+
+    ``inspect_studio`` imports ``sim`` when it runs, so a module-level import
+    here would be circular.  The fallback keeps the label honest on a bare
+    checkout that never installed the wheel.
+    """
+    try:  # pragma: no cover - depends on install state
+        from inspect_studio import __version__ as version
+
+        return f"v{version}"
+    except Exception:
+        return "v0.1.0"
 
 
 def region_of(box: Rect, width: int, height: int) -> Rect:
@@ -261,16 +390,129 @@ def cube_hit(
 #: scrolling body, so they are subtracted before the columns are split.
 TOOLBAR_H = 46
 STATUS_BAR_H = 44
+
+#: Right-panel chrome introduced by the 2026-12-07 audit: the five-step bar,
+#: the compact status strip and the collapsed diagnostics drawer.  These are
+#: subtracted from the panel height before the task area gets its share, so a
+#: long form scrolls instead of pushing the pinned action out of reach.
+#: Measured on a live 3840x2160 client (INSPECT_STUDIO_PROBE=1): the step bar
+#: is buttons (24) *plus* the caption row, the strip is two rows of 26 plus
+#: spacing.  Guessing 34/60 pushed the pinned action 40 px out of the panel.
+#: The step bar is one row of chips; the step's own sentence is a tooltip on
+#: the chip and on the card header below it.  The caption row that used to sit
+#: under the chips repeated what the active chip already said and cost 36 px of
+#: a panel that is only ~490 px tall on a 1080p client with a preview dock.
+STEP_BAR_H = 34
+#: One row of four ``glyph + label + value`` pairs at the caption tier.
+STATUS_STRIP_H = 30
+DIAG_TOGGLE_H = 32
+DIAG_BODY_H = 280
+#: Always-visible teach pendant (joint sliders).  One header row plus one row
+#: per movable axis.  It sits above the status strip *outside* the scrolling
+#: task area: reaching a joint used to take "open the drawer, expand the URDF
+#: section", which is three clicks away from the thing an operator touches most
+#: while positioning the arm.
+#: Row height is *measured*, not guessed: consecutive ``kin_joint_row_*`` tops
+#: sat 43 px apart while the row was a full-height slider, and budgeting 24/26
+#: clipped the last three axes of a six-axis arm.  The rows are now 22 px tall
+#: (a slider, not a bar) so the six-axis pendant claims 190 px instead of 302.
+JOINT_DOCK_HEADER_H = 26
+#: 36 px slider + the 7 px item gap.  DearPyGui fixes a slider's grab height,
+#: so a row cannot be made thinner by asking for ``height``; the budget has to
+#: state what the widget tree actually measures.
+JOINT_DOCK_ROW_H = 43
+JOINT_DOCK_PAD_H = 8
+#: Share of the *free* panel height the pendant may claim before it scrolls
+#: instead of growing.  On a 1366x768 client six rows plus the rest of the
+#: chrome would otherwise push the pinned action bar past the panel edge.
+JOINT_DOCK_MAX_SHARE = 0.40
 #: Primary-action bar pinned under the right panel's scroll area.
 ACTION_BAR_H = 86
+#: A single card header: caption (left), help glyph, state chip (right).
+CARD_HEAD_H = 26
+#: Below this the task area is one visible row; the pendant gives up its share
+#: first so the pinned action never leaves the panel.
+MIN_TASK_SCROLL_H = 132
 #: Tab strip + per-feed control row + HUD line inside the bottom dock.
 DOCK_TAB_CHROME_H = 104
+
+
+def joint_dock_height(
+    dof: int, open_it: bool = True, available_h: Optional[int] = None
+) -> int:
+    """Height the always-visible teach pendant claims in the right panel.
+
+    The caller subtracts exactly this from the scrolling task area, so opening
+    or collapsing the pendant never pushes the pinned primary action out of the
+    panel -- the failure mode the 2026-12-07 audit called out for the
+    diagnostics drawer, and the reason this is a function of the axis count
+    instead of a constant.
+
+    ``available_h`` (the panel's body height) caps the pendant at
+    :data:`JOINT_DOCK_MAX_SHARE` so a 7-axis import on a short client scrolls
+    inside the pendant rather than eating the whole panel.  ``None`` keeps the
+    uncapped value, which is what a pure budget calculation wants.
+    """
+    if not open_it:
+        return 0
+    rows = max(1, int(dof))
+    needed = JOINT_DOCK_HEADER_H + rows * JOINT_DOCK_ROW_H + JOINT_DOCK_PAD_H
+    if available_h is None:
+        return needed
+    floor = JOINT_DOCK_HEADER_H + JOINT_DOCK_ROW_H + JOINT_DOCK_PAD_H
+    cap = max(floor, int(float(available_h) * JOINT_DOCK_MAX_SHARE))
+    return min(needed, cap)
+
+
+def panel_budget(
+    body_h: int,
+    dof: int,
+    *,
+    joint_open: bool = True,
+    diag_open: bool = False,
+    chrome: int = 0,
+) -> Tuple[int, int]:
+    """Splits the right panel's height into ``(pendant, task_area)``.
+
+    One function owns the arithmetic because three call sites used to compute
+    it separately -- the initial build, the geometry re-flow and the two
+    toggles -- and any disagreement is what lets a 490 px panel lay out 700 px
+    of children: the card's scroll area lands *under* the pendant and the
+    operation "drag a joint" also drags the planning form.
+
+    The two returned heights are guaranteed to sum to the space left after
+    every fixed row, so nothing can overlap by construction.  Order of
+    sacrifice when the client is short:
+
+    1. the pendant shrinks to its share of the free height,
+    2. the task area is never allowed under :data:`MIN_TASK_SCROLL_H`,
+    3. the pendant gives back whatever that floor still needs.
+
+    ``chrome`` is the caller's own padding budget (window + item spacing),
+    which this module cannot know.
+    """
+    fixed = (
+        STEP_BAR_H
+        + STATUS_STRIP_H
+        + DIAG_TOGGLE_H
+        + ACTION_BAR_H
+        + max(0, int(chrome))
+        + (DIAG_BODY_H if diag_open else 0)
+    )
+    space = max(0, int(body_h) - fixed)
+    if space <= MIN_TASK_SCROLL_H:
+        return 0, space
+    pendant = joint_dock_height(dof, joint_open, available_h=space)
+    task = space - pendant
+    if task < MIN_TASK_SCROLL_H:
+        pendant = max(0, space - MIN_TASK_SCROLL_H)
+        task = space - pendant
+    return pendant, task
 
 
 def rail_commands() -> List[str]:
     """Command ids of the tool rail, in display order."""
     return [entry[3] for entry in TOOL_RAIL]
-
 
 def face_glyphs() -> Sequence[Tuple[str, str]]:
     """``(face, glyph)`` pairs, for drawing the cube without the presets."""

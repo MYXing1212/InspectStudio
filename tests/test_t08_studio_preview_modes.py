@@ -102,7 +102,7 @@ def test_drag_callback_only_defers_and_pump_renders():
     """A DPG drag callback must not touch DPG/GPU; the render loop must."""
     ws = _workspace()
     renders = {"n": 0}
-    ws.render_scene = lambda: renders.__setitem__("n", renders["n"] + 1)
+    ws.render_scene = lambda **_: renders.__setitem__("n", renders["n"] + 1)
 
     # Fake DPG reports a mouse position for the deferred pump.
     ws.dpg.get_mouse_pos = lambda local=False: (200.0, 150.0)
@@ -136,7 +136,7 @@ def test_playback_step_never_renders_3d_scene():
     ws = _workspace()
     calls = {"render": 0, "preview": 0}
 
-    def fake_render():
+    def fake_render(defer_present=False):
         calls["render"] += 1
         return np.zeros((2, 2, 3), dtype=np.uint8)
 

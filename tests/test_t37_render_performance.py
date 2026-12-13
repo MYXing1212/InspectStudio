@@ -263,7 +263,7 @@ def _pump_workspace() -> studio_gui._StudioWorkspace:
     ws._kin_demo = False
     ws._turntable_geometry_stale = False
     ws.painted = []
-    ws.render_scene = lambda: ws.painted.append(ws._canvas_scale) or np.zeros(
+    ws.render_scene = lambda **_: ws.painted.append(ws._canvas_scale) or np.zeros(
         (HEIGHT, WIDTH, 3), dtype=np.uint8
     )
     return ws
@@ -316,6 +316,103 @@ def test_a_held_drag_keeps_the_tier_on_between_mouse_events():
     ws._interact_until = time.perf_counter() - 0.001
     ws.pump()
     assert ws.painted == [studio_gui._INTERACT_SCALE, 1.0]
+
+
+# ---------------------------------------------------------------------------
+# A painted frame is presented on its own tick
+# ---------------------------------------------------------------------------
+def _render_stub_workspace() -> studio_gui._StudioWorkspace:
+    """A workspace whose scene pipeline is stubbed down to the upload choice."""
+    ws = _canvas_workspace()
+    ws._pending_upload = None
+    ws._populate_scene = lambda: None
+    ws._update_pose_transforms = lambda: 0
+    ws._set_scene_camera = lambda: None
+    ws._safe_render = lambda: np.full((HEIGHT, WIDTH, 3), 5, dtype=np.uint8)
+    ws._compose_overlays = lambda rgb: rgb
+    ws._frame_placeholder = False
+    ws._frame_current = False
+    ws._gizmo_last_frame = None
+    ws._scene_error_key = None
+    return ws
+
+
+def test_an_interactive_paint_hands_the_upload_to_the_next_tick():
+    """The tick that reads the renderer back must not also upload the texture.
+
+    Measured on the reference cell: the read-back comes back black whenever the
+    tick that contains it grows past ~40 ms, and 100% of the time past ~85 ms.
+    A single tick doing render + 5 MB pack + upload + gizmo cost 30-35 ms plus
+    a retry render (63-68 ms) -- inside the all-black band, so every paint was
+    thrown away and the canvas froze. Splitting the upload into the next tick
+    keeps both ticks short, which is what makes the reads complete.
+    """
+    ws = _render_stub_workspace()
+    ws.render_scene(defer_present=True)
+    assert ws._pending_upload is not None
+    assert ws._pending_upload.shape == (HEIGHT, WIDTH, 3)
+    assert ws.dpg.values == {}, "the paint tick must not upload"
+
+
+def test_the_default_paint_still_uploads_inline_for_snapshots():
+    """Headless snapshots and every direct caller keep the old behaviour."""
+    ws = _render_stub_workspace()
+    ws.render_scene()
+    assert getattr(ws, "_pending_upload", None) is None
+    assert len(ws.dpg.values[studio_gui._SCENE_TEXTURE]) == WIDTH * HEIGHT * 4
+
+
+def test_a_staged_frame_is_a_copy_not_a_view():
+    """The renderer's own buffer is reused by the next render."""
+    ws = _canvas_workspace()
+    frame = np.zeros((HEIGHT, WIDTH, 3), dtype=np.uint8)
+    ws._present_canvas(frame)
+    frame[:, :] = 255
+    assert ws._pending_upload.max() == 0
+
+
+def test_presenting_and_painting_never_share_a_tick():
+    ws = _pump_workspace()
+    ws._pending_upload = np.full((HEIGHT, WIDTH, 3), 7, dtype=np.uint8)
+    ws._scene_dirty = True
+    ws.pump()
+    # This tick presented the staged frame...
+    assert ws._pending_upload is None
+    assert studio_gui._SCENE_TEXTURE in ws.dpg.values
+    # ...and left the repaint for the next one, instead of doing both.
+    assert ws.painted == []
+    assert ws._scene_dirty is True
+    ws.pump()
+    assert ws.painted == [1.0]
+
+
+def test_the_frame_trace_reports_the_damaged_share(capsys):
+    """``INSPECT_STUDIO_FRAME_TRACE`` must show *why* a tick was expensive.
+
+    A paint count without the damaged share hides the whole failure mode this
+    round was about: 15 paints/s looked like a slow renderer, while the truth
+    was 30 renders/s of which 30 came back black and were thrown away.
+    """
+    ws = _canvas_workspace()
+    ws._canvas_scale = studio_gui._INTERACT_SCALE
+    ws._frame_trace_start = 0.0
+    ws._frame_trace_frames = 0
+    ws._frame_trace_pump = 0.0
+    ws._frame_trace_draw = 0.0
+    ws._render_paints = 10
+    ws._render_damaged = 4
+    ws._render_retries = 1
+    ws._render_stale = 2
+    ws._trace_frame(0.02, 0.004)          # seeds the counter baseline
+    ws._frame_trace_start = time.perf_counter() - 1.5
+    ws._render_paints = 20
+    ws._render_damaged = 9
+    ws._render_retries = 3
+    ws._render_stale = 6
+    ws._trace_frame(0.02, 0.004)
+    err = capsys.readouterr().err
+    assert "paints 10 damaged 5 retries 2 stale 4" in err
+    assert f"tier {studio_gui._INTERACT_SCALE:.2f}" in err
 
 
 def test_a_frozen_capture_is_never_shown_through_the_fast_tier():

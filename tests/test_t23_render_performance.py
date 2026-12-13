@@ -21,7 +21,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from sim import scan_coverage, studio_gui, studio_state  # noqa: E402
+from sim import camera_sim, scan_coverage, studio_gui, studio_state  # noqa: E402
 
 
 def _view_windows():
@@ -57,7 +57,11 @@ class _PumpWorkspace:
         self._pump_wheel = lambda: None
         self._kin_demo_step = lambda: None
         self._load_part = lambda path: None
-        self.render_scene = lambda: self._scene_renders.__setitem__(0, self._scene_renders[0] + 1)
+        # A staticmethod: bound with ``__get__`` it would expect two arguments.
+        self._geometry_is_empty = studio_gui._StudioWorkspace._geometry_is_empty
+        self.render_scene = lambda **_: self._scene_renders.__setitem__(
+            0, self._scene_renders[0] + 1
+        )
         self._preview_context = lambda: {"ctx": True}
         self._render_preview_view = (
             lambda name, ctx: self._preview_renders.append(name)
@@ -73,6 +77,7 @@ class _PumpWorkspace:
             "refresh_previews",
             "_scene_signature",
             "_add_material",
+            "_pose_drag_active",
             "_scan_active",
             "_update_scan_overlay",
             "_scan_trace",
@@ -399,3 +404,163 @@ def test_failed_preview_is_requeued_with_a_hard_cap():
     assert ws._previews_pending.count("tracker_left") == 1
     assert ws._preview_retry_streak["tracker_left"] == 3
     assert ws._previews_dirty is True
+
+
+def test_teach_drag_defers_the_sensor_previews_until_the_pointer_stops():
+    """A joint drag owns the frame budget; the feeds catch up on release.
+
+    Measured per preview slice on the reference machine: 20 ms offscreen
+    read-back + 11 ms resize + 13 ms lens pass. Two feeds repainting on every
+    drag frame is what made the arm advance in visible steps while the slider
+    itself moved smoothly. The request is not dropped -- the dirty flag stays
+    armed -- it is only kept out of the drag.
+    """
+    ws = _PumpWorkspace()
+    ws._queue_previews()
+
+    ws._pose_drag_until = time.perf_counter() + 5.0
+    ws.pump()
+    assert ws._preview_renders == []
+    assert ws._previews_dirty is True
+    assert ws._previews_pending  # nothing was consumed
+
+    # Release: the very next tick paints the stereo pair, then the rest.
+    ws._pose_drag_until = 0.0
+    ws.pump()
+    assert ws._preview_renders == ["tracker_left", "tracker_right"]
+
+
+def test_teach_drag_paints_the_canvas_every_tick(monkeypatch):
+    """The 30 fps gate must not add a frame of latency to a live drag.
+
+    A 20 ms paint behind a 33 ms gate paints every second tick; the operator
+    sees half the frame rate the hardware can do. While something is being
+    moved there is nothing to protect -- the paint *is* the frame.
+    """
+    ws = _PumpWorkspace()
+    ws._pose_drag_until = time.perf_counter() + 5.0
+    clock = {"now": 1000.0}
+    monkeypatch.setattr(studio_gui.time, "perf_counter", lambda: clock["now"])
+
+    ws._scene_dirty = True
+    ws.pump()
+    assert ws._scene_renders[0] == 1
+    # 10 ms later -- inside the idle budget -- still paints.
+    ws._scene_dirty = True
+    clock["now"] += 0.010
+    ws.pump()
+    assert ws._scene_renders[0] == 2
+
+    # Idle again: the gate is back in force.
+    ws._pose_drag_until = 0.0
+    ws._scene_dirty = True
+    clock["now"] += 0.010
+    ws.pump()
+    assert ws._scene_renders[0] == 2
+
+
+def test_lens_effects_reuses_one_field_per_sensor():
+    """Vignette and noise depend on (size, seed), not on the frame index.
+
+    The seed is the camera's identity, so the pattern was already identical on
+    every frame -- it was just rebuilt (2 MB mgrid + 256k Gaussian samples,
+    13 ms) on every preview. The cache must return the same arrays and the
+    same pixels.
+    """
+    rgb = (np.arange(400 * 640 * 3, dtype=np.uint32) % 255).astype(np.uint8)
+    rgb = rgb.reshape(400, 640, 3)
+
+    first = camera_sim.lens_effects(rgb, 4242)
+    second = camera_sim.lens_effects(rgb, 4242)
+    assert np.array_equal(first, second)
+
+    a = camera_sim._lens_field(400, 640, 4242)
+    b = camera_sim._lens_field(400, 640, 4242)
+    assert a[0] is b[0] and a[1] is b[1], "the field must be built once"
+
+    # A different sensor seed is a different pattern, not the same cache entry.
+    c = camera_sim._lens_field(400, 640, 7)
+    assert c[1] is not a[1]
+    assert not np.array_equal(
+        camera_sim.lens_effects(rgb, 7), first
+    )
+
+
+def test_a_moving_pose_keeps_the_feeds_on_a_cadence(monkeypatch):
+    """The canvas owns an animated frame; the feeds get ~5 Hz, not every one.
+
+    A sensor feed is a full scene read-back of its own. Before this rule the
+    demo and the trajectory replay painted both Tracker eyes on every animated
+    frame -- 100+ ms of work behind a 25 ms canvas -- and the arm advanced in
+    visible steps. The request is never dropped: the pending list stays armed.
+    """
+    ws = _PumpWorkspace()
+    clock = {"now": 1000.0}
+    monkeypatch.setattr(studio_gui.time, "perf_counter", lambda: clock["now"])
+    # Pretend a feed was just painted, so the cadence starts from "now".
+    ws._last_preview_paint = clock["now"]
+    ws._queue_previews()
+
+    ws._scene_dirty = True
+    ws.pump()
+    assert ws._scene_renders[0] == 1
+    assert ws._preview_renders == []
+    assert ws._previews_pending  # nothing consumed
+
+    clock["now"] += 0.05
+    ws._scene_dirty = True
+    ws.pump()
+    assert ws._preview_renders == []
+
+    clock["now"] += studio_gui._PREVIEW_MOTION_INTERVAL_S
+    ws._scene_dirty = True
+    ws.pump()
+    assert ws._preview_renders == ["tracker_left", "tracker_right"]
+    assert ws._last_preview_paint == clock["now"]
+
+
+def test_a_settled_scene_repaints_the_feeds_immediately(monkeypatch):
+    """No motion, no cadence: an idle request is served on the next tick."""
+    ws = _PumpWorkspace()
+    clock = {"now": 1000.0}
+    monkeypatch.setattr(studio_gui.time, "perf_counter", lambda: clock["now"])
+    ws._last_preview_paint = clock["now"]
+    ws._queue_previews()
+
+    ws._scene_dirty = False  # nothing to paint on the canvas
+    ws.pump()
+    assert ws._preview_renders == ["tracker_left", "tracker_right"]
+
+
+def test_empty_geometry_guard_matches_the_filament_aabb_rule():
+    """Filament aborts the process on a zero-extent AABB, so nothing empty ships.
+
+    ``--studio`` without ``--urdf`` used to die a few seconds after the window
+    appeared: the fallback arm skeleton was twelve points stacked at the origin
+    (no link frames existed yet) and ``add_geometry`` tripped the build-time
+    precondition ``AABB can't be empty``. A layer with nothing to show is a
+    normal state, not a fatal one.
+    """
+    o3d = pytest.importorskip("open3d")
+    is_empty = studio_gui._StudioWorkspace._geometry_is_empty
+
+    assert is_empty(o3d.geometry.LineSet()), "no buffers at all"
+    collapsed = o3d.geometry.LineSet(
+        points=o3d.utility.Vector3dVector(np.zeros((12, 3))),
+        lines=o3d.utility.Vector2iVector(np.array([[0, 1], [2, 3]])),
+    )
+    assert is_empty(collapsed), "twelve coincident points have no AABB"
+
+    # A flat plate is legitimate: zero extent on one axis still draws.
+    plate = o3d.geometry.TriangleMesh()
+    plate.vertices = o3d.utility.Vector3dVector(
+        np.array([[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [10.0, 10.0, 0.0], [0.0, 10.0, 0.0]])
+    )
+    plate.triangles = o3d.utility.Vector3iVector(np.array([[0, 1, 2], [0, 2, 3]]))
+    assert not is_empty(plate)
+    # Vertices without triangles still bound the geometry.
+    loose = o3d.geometry.TriangleMesh()
+    loose.vertices = o3d.utility.Vector3dVector(
+        np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]])
+    )
+    assert not is_empty(loose)

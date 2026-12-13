@@ -114,3 +114,17 @@ def test_tree_visibility_action_drives_layer_and_selection_maps_to_layer():
     assert apply_action(state, {"kind": "select", "name": "not_a_node"}) == "ignored:select"
     apply_action(state, {"kind": "select", "name": ""})
     assert selected_layer(state) == ""
+
+
+def test_joint_home_clamps_zero_into_effective_limits():
+    """A URDF axis that starts above zero must not be homed outside its box."""
+    import math
+
+    state = StudioState()
+    # Axis 2 has a lower bound above zero; homing used to drive it to 0.
+    state.joint_limits = [(-math.pi, math.pi), (0.1, 2.0), (-1.0, 1.0)]
+    state.joint_angles = [0.5, 0.8, -0.2]
+    assert apply_action(state, {"kind": "joint_home"}) == "joint_home"
+    assert state.joint_angles[0] == 0.0
+    assert state.joint_angles[1] == 0.1   # clamped to the lower bound, not 0
+    assert state.joint_angles[2] == 0.0

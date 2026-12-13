@@ -756,12 +756,15 @@ def test_enum_combos_show_chinese_labels_but_keep_wire_values():
     assert studio_gui._wire_value(studio_gui._SENSOR_LABELS, "x") == "x"
 
 
-def test_status_line_shows_the_chinese_fidelity_label():
+def test_fidelity_is_a_segment_control_not_a_status_bar_word():
+    """档位 moved into the planning card (audit §2.4), as 低/中/高."""
     ws = _workspace()
     ws.state.fidelity = "high"
+    ws._sync_gear("fidelity", "high")
     ws._refresh_labels()
-    assert "档位 高" in ws.dpg.values["studio_status"]
-    assert ws.dpg.values["combo_fidelity"] == "高"
+    # The status line no longer carries it; it answers "what is the plan".
+    assert "档位" not in ws.dpg.values["studio_status"]
+    assert "规划：" in ws.dpg.values["studio_status"]
 
 
 # ---------------------------------------------------------------------------
@@ -820,8 +823,17 @@ def test_view_tab_exposes_every_scene_layer():
 
 
 def test_teach_pendant_sliders_and_ik_fields_are_legible():
-    """The slider text used to sit under the grab and read as "0("."""
+    """The slider text used to sit under the grab and read as "0(".
+
+    The joint sliders live in the always-visible teach pendant now
+    (``joint_dock``), not on the drawer's kinematics tab; the IK fields are
+    still built by that tab.
+    """
     ws = _workspace()
+    geo = studio_gui.studio_layout.compute_geometry(2560, 1440)
+    ws._geo = geo
+    ws._joint_dock_open = True
+    ws._build_joint_dock(geo)
     ws._build_kinematics_tab()
     for index in range(len(ws.state.joint_angles)):
         assert ws.dpg.kwargs[f"kin_joint_{index}"]["format"] == ""

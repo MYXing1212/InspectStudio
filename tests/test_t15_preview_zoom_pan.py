@@ -177,7 +177,7 @@ def test_preview_reset_and_mode_callbacks_carry_explicit_user_data():
 def test_wheel_routes_to_preview_scene_or_nowhere_by_cursor():
     ws = _workspace()
     ws.view_windows = {name: True for name in studio_state.VIEW_NAMES}
-    ws.render_scene = lambda: None
+    ws.render_scene = lambda **_: None
     ws.refresh_previews = lambda: None
     ws._playing = False
 

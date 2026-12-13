@@ -258,10 +258,14 @@ def test_status_row_pins_the_hint_with_the_remaining_width():
     inner = 3600 - 4 * studio_layout.WINDOW_PAD_X
     dpg = _MeasuringDpg(
         sizes={
-            "status_banner_echo": (180, 22),
+            "status_banner_echo": (0, 22),
             "status_dot": (26, 26),
-            "studio_status": (900, 26),
+            "studio_status": (300, 26),
+            "status_coverage": (110, 22),
+            "status_stations": (90, 22),
+            "status_sync": (110, 22),
             "studio_hint": (700, 22),
+            "status_version": (60, 22),
         }
     )
     ws = _workspace(dpg)
@@ -269,10 +273,13 @@ def test_status_row_pins_the_hint_with_the_remaining_width():
     ws._sync_status_row()
     gap = dpg.config["status_gap"]["width"]
     chip_slot = studio_gui._ERROR_CHIP_W + studio_gui._ITEM_SPACING_X
-    # The banner echo owns the first column of the status row now.
-    echo = 180
+    # Five segments plus three separators; the version sits at the far right.
+    left = 26 + 300 + 110 + 90 + 110 + 3 * 10
+    # The trailing pad keeps the version's last glyph off the window border,
+    # so it comes out of the gap exactly like the item spacing does.
     assert gap == (
-        inner - echo - 26 - 900 - chip_slot - 700 - 5 * studio_gui._ITEM_SPACING_X
+        inner - left - chip_slot - 700 - 60
+        - 9 * studio_gui._ITEM_SPACING_X - studio_layout.WINDOW_PAD_X
     )
     assert gap > 0
     # The chip is not shown, so its slot is reserved by the spacer instead:
@@ -283,8 +290,10 @@ def test_status_row_pins_the_hint_with_the_remaining_width():
 def test_status_row_gives_the_chip_its_slot_back_when_an_error_is_live():
     dpg = _MeasuringDpg(
         sizes={
-            "status_banner_echo": (180, 22), "status_dot": (26, 26),
-            "studio_status": (900, 26), "studio_hint": (700, 22),
+            "status_banner_echo": (0, 22), "status_dot": (26, 26),
+            "studio_status": (300, 26), "status_coverage": (110, 22),
+            "status_stations": (90, 22), "status_sync": (110, 22),
+            "studio_hint": (700, 22), "status_version": (60, 22),
         }
     )
     ws = _workspace(dpg)
@@ -294,8 +303,10 @@ def test_status_row_gives_the_chip_its_slot_back_when_an_error_is_live():
     # The gap is unchanged: the chip slot is reserved either way.
     inner = 3600 - 4 * studio_layout.WINDOW_PAD_X
     chip_slot = studio_gui._ERROR_CHIP_W + studio_gui._ITEM_SPACING_X
+    left = 26 + 300 + 110 + 90 + 110 + 3 * 10
     assert dpg.config["status_gap"]["width"] == (
-        inner - 180 - 26 - 900 - chip_slot - 700 - 5 * studio_gui._ITEM_SPACING_X
+        inner - left - chip_slot - 700 - 60
+        - 9 * studio_gui._ITEM_SPACING_X - studio_layout.WINDOW_PAD_X
     )
 
 
@@ -311,42 +322,43 @@ def test_status_row_never_goes_negative_on_a_narrow_client():
 
 def test_status_text_keeps_the_columns_the_operator_reads():
     ws = _workspace()
-    ws._scan_percent_text = lambda: "92%"
     text = ws._status_text(pending=False)
-    # These four are the ones the operator acts on; the URDF link count and
-    # the part name live in the tree and the inspector instead.
-    assert "覆盖率" in text and "档位" in text and "站点" in text
-    assert "√ 参数已同步" in text
+    # Segment one is the plan state; coverage / stations / sync are their own
+    # widgets now (audit §5: the row carried eight kinds of information).
+    assert text.startswith("规划：")
+    assert "覆盖率" not in text and "档位" not in text
+    ws._sync_status_segments()
+    assert ws.dpg.values["status_coverage"].startswith("覆盖率")
+    assert ws.dpg.values["status_stations"].startswith("站点")
+    assert "参数已同步" in ws.dpg.values["status_sync"]
     assert "URDF" not in text and "零件" not in text
-    assert "▲ 参数未同步" in ws._status_text(pending=True)
 
 
-def test_status_text_drops_the_long_tail_on_a_narrow_client():
+def test_status_text_is_short_enough_for_a_narrow_client():
     ws = _workspace()
-    ws._scan_percent_text = lambda: "92%"
-    assert "可扫面" in ws._status_text(pending=False)
+    wide = ws._status_text(pending=False)
     ws._geo = studio_layout.compute_geometry(1024, 700, chrome_h=240)
-    # Narrow: the reach readout is the first thing to go, not the state.
-    assert "可扫面" not in ws._status_text(pending=False)
-    assert "覆盖率" in ws._status_text(pending=False)
+    # The state survives at every width; the reach readout moved to the
+    # diagnostics drawer entirely, so nothing has to be dropped here.
+    assert ws._status_text(pending=False) == wide
+    assert "规划：" in ws._status_text(pending=False)
 
 
-def test_hint_shrinks_before_it_wraps():
+def test_hint_is_a_message_not_a_hotkey_crib():
     ws = _workspace()
-    full = ws._hint_text()
-    assert "F7 导入" in full and "F8 复位" in full
-    ws._geo = studio_layout.compute_geometry(1024, 700, chrome_h=240)
-    compact = ws._hint_text()
-    assert len(compact) < len(full)
-    assert "F1 帮助" in compact
-    # A transient status hint is never dropped, only the hotkey crib is.
+    ws._status_hint = ""
+    assert ws._hint_text() == "就绪"
+    # Audit §5: "所有 Fx=功能 提示 → 移除，快捷键在菜单里查".
     ws._status_hint = "无法回放：没有测量站点"
-    assert ws._hint_text().startswith("无法回放")
+    text = ws._hint_text()
+    assert text.startswith("无法回放")
+    assert "F1" not in text and "F7" not in text
 
 
 def test_empty_card_height_is_driven_by_its_children():
     dpg = _MeasuringDpg(
         sizes={
+            "empty_icon": (26, 30),
             "empty_title": (120, 26),
             "empty_body": (300, 44),
             "btn_empty_import": (380, 34),
@@ -355,8 +367,8 @@ def test_empty_card_height_is_driven_by_its_children():
     ws = _workspace(dpg)
     height = ws._empty_card_height()
     assert height == (
-        26 + 44 + 34
-        + 2 * studio_layout.ITEM_SPACING_Y
+        30 + 26 + 44 + 34
+        + 3 * studio_layout.ITEM_SPACING_Y
         + 2 * studio_layout.WINDOW_PAD_Y
         + 4
     )
@@ -374,6 +386,7 @@ def test_empty_card_centres_on_the_image_not_the_panel():
     sizes = {
         "empty_state_card": (440, 150),
         "scene_image": (1000, 600),
+        "empty_icon": (26, 30),
         "empty_title": (120, 26),
         "empty_body": (300, 44),
         "btn_empty_import": (380, 34),

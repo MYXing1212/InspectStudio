@@ -186,7 +186,10 @@ def test_inspector_reports_the_selected_layer_and_bounds():
     assert "工件" in ws.dpg.values["inspector_name"]
     assert "workpiece" in ws.dpg.values["inspector_layer"]
     assert "1 个对象" in ws.dpg.values["inspector_layer"]
-    assert "可见：是" == ws.dpg.values["inspector_visible"]
+    # The card's label column prints the key, the value slot prints only the
+    # value -- "可见 可见：是" was what the prefixed form read like once the
+    # inspector moved onto the shared form grid.
+    assert ws.dpg.values["inspector_visible"] == "是"
     assert "100.0 × 40.0 × 20.0 mm" in ws.dpg.values["inspector_box"]
 
 

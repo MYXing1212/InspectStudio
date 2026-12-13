@@ -95,15 +95,14 @@ def test_station_change_without_a_urdf_leaves_the_teaching_model_alone():
 # ---------------------------------------------------------------------------
 # State mirrors the visible tab
 # ---------------------------------------------------------------------------
-def test_active_tab_follows_the_tab_bar():
-    """Nothing ever wrote ``active_tab``, so snapshots always said "规划"."""
+def test_active_tab_follows_the_step_bar():
+    """The step card owns ``active_tab`` now that the tab bar is gone."""
     ws = _workspace()
-    ws.dpg.set_value("studio_tabs", "tab_view")
 
-    ws._pump_active_tab()
+    ws._set_step("capture")
 
-    assert ws.state.active_tab == "视图"
-    assert ws.state.to_dict()["active_tab"] == "视图"
+    assert ws.state.active_tab == "③ 取图"
+    assert ws.state.to_dict()["active_tab"] == "③ 取图"
 
 
 # ---------------------------------------------------------------------------

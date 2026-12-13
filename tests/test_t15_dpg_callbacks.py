@@ -203,15 +203,33 @@ def test_tree_select_and_mode_combo_resolve_the_right_node_and_view():
 
 
 def test_joint_slider_callback_moves_the_axis_identified_by_user_data():
-    """This is the P0 regression: a swallowed joint action left the arm still."""
+    """This is the P0 regression: a swallowed joint action left the arm still.
+
+    The callback now only records the newest value: a drag fires it on every
+    mouse-move frame, and the old inline apply (~240 widget writes plus a full
+    label refresh) starved the render loop until the preview froze mid-drag.
+    ``_pump_joint_input`` is the pump stage that lands it, so the test drains
+    one frame the same way the render loop does.
+    """
     ws = _workspace()
     _build_all_callbacks(ws)
     assert len(ws.state.joint_angles) == 6
 
     dpg_invoke(ws.dpg.callbacks["kin_joint_2"], 37.5)
+    # Deferred, not swallowed.
+    assert ws.state.joint_angles[2] == 0.0
+    ws._pump_joint_input()
     assert ws.state.joint_angles[2] == pytest.approx(np.radians(37.5), abs=1e-9)
     assert ws.state.joint_angles[0] == 0.0
 
     dpg_invoke(ws.dpg.callbacks["kin_joint_0"], -12.0)
+    ws._pump_joint_input()
     assert ws.state.joint_angles[0] == pytest.approx(np.radians(-12.0), abs=1e-9)
     assert ws.state.joint_angles[2] == pytest.approx(np.radians(37.5), abs=1e-9)
+
+    # Two events inside one frame: only the newest value is applied, so a fast
+    # drag cannot queue up work the canvas has to wait behind.
+    dpg_invoke(ws.dpg.callbacks["kin_joint_2"], 10.0)
+    dpg_invoke(ws.dpg.callbacks["kin_joint_2"], 55.0)
+    ws._pump_joint_input()
+    assert ws.state.joint_angles[2] == pytest.approx(np.radians(55.0), abs=1e-9)
