@@ -607,9 +607,14 @@ def test_follow_pose_keeps_the_seed_branch(kin):
     )
     assert result.success
     assert result.restarts == 0
-    # Same branch: every joint stays near the seed instead of jumping to a
-    # mirrored solution.
-    assert np.allclose(result.q, seed, atol=0.35)
+    # Same branch: no joint jumps to a mirrored solution.  Checked on the elbow
+    # rather than a blanket tolerance on all six -- the damped solve spreads a
+    # 15 mm reach over every axis, so the free tool roll drifts ~0.4 rad while
+    # the arm stays where it is.  A flipped elbow would move J3 by more than a
+    # radian and reverse its sign.
+    assert np.sign(result.q[2]) == np.sign(seed[2])
+    assert abs(result.q[2] - seed[2]) < 0.6
+    assert np.all(abs(np.asarray(result.q) - seed) < 0.6)
 
 
 def test_follow_pose_controls_the_point_off_the_flange(kin):

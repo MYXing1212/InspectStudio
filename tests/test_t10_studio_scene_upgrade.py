@@ -389,7 +389,7 @@ def test_part_dialog_callback_only_defers_and_pump_imports(tmp_path):
     ws._refresh_labels = lambda: None
     # The GPU work is covered by the render tests above; here we only care
     # that the deferred import happened inside pump().
-    ws.render_scene = lambda: np.zeros((2, 2, 3), np.uint8)
+    ws.render_scene = lambda **_: np.zeros((2, 2, 3), np.uint8)
     ws.refresh_previews = lambda: None
     ws._current_frames = lambda: []
     ws._sync_tree_checks = lambda: None

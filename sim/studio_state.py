@@ -538,7 +538,14 @@ def apply_action(state: StudioState, action: Mapping[str, Any]) -> str:
         state.kinematics_mode = str(action.get("mode") or "manual")
         description = "joint_vector:applied"
     elif kind == "joint_home":
-        state.joint_angles = [0.0] * len(state.joint_angles)
+        # Zero must be clamped into the effective teach limits: a URDF whose
+        # axis starts above 0 (e.g. [0.1, 2.0] rad) would otherwise be driven
+        # outside its own envelope, and the slider could never represent it.
+        limits = list(state.joint_limits or ())
+        state.joint_angles = [
+            _clamp(0.0, *limits[i]) if i < len(limits) else 0.0
+            for i in range(len(state.joint_angles))
+        ]
         state.kinematics_mode = "manual"
         state.ik_status = "已回零"
         description = "joint_home"

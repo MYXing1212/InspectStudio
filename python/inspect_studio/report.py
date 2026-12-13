@@ -503,6 +503,43 @@ def _simulation_section(outcome: PlanningOutcome, fingerprint: Any) -> Dict[str,
     return payload
 
 
+def _flag_interpolated_coverage(
+    simulation: Dict[str, Any], coverage: Any
+) -> None:
+    """Explains a replay coverage figure that exceeds the planner's proven bound.
+
+    The simulation samples the trajectory at fixed time steps and evaluates
+    measurability at *every* sample, so an interpolated pose between two stations
+    can score a sample that neither station reaches. Measured on
+    ``configs/demo_part.stl``: the replay reported 0.818182 against 0.772727
+    proven at the stations, one sample being measurable only mid-segment.
+
+    The gate is not affected -- ``ExportGateInput.global_coverage`` comes from the
+    coverage report, the proven lower bound -- but a report must not print two
+    coverage numbers without saying why they differ. This warning is that
+    sentence.  Aligning the two numbers means scoring station frames only inside
+    ``Simulation.cpp``; that needs a kernel rebuild and is recorded in
+    ``docs/decisions/OPEN-DECISIONS.md`` (2026-12-07「仿真覆盖率口径」).
+
+    Args:
+        simulation: The report's ``simulation`` section; mutated in place.
+        coverage: The planner's :class:`inspect_core.CoverageReport`.
+    """
+    replay = simulation.get("coverage")
+    if isinstance(replay, bool) or not isinstance(replay, (int, float)):
+        return
+    proven = float(getattr(coverage, "global_coverage", 0.0) or 0.0)
+    if float(replay) <= proven + 1e-9:
+        return
+    simulation.setdefault("warnings", []).append(
+        "simulation_coverage_uses_interpolated_poses: replay="
+        f"{float(replay):.6f} proven_at_stations={proven:.6f}; the replay scores "
+        "measurability at every timeline sample, including poses interpolated "
+        "between stations, so its coverage is an upper bound. Acceptance uses "
+        "the proven value (export_gate.global_coverage)"
+    )
+
+
 def build_report(outcome: PlanningOutcome) -> Dict[str, Any]:
     """Builds the deterministic report dictionary for one run.
 
@@ -607,6 +644,7 @@ def build_report(outcome: PlanningOutcome) -> Dict[str, Any]:
             scanner_capability_digest=getattr(outcome, "scanner_capability_digest", None),
         )
     report["simulation"] = _simulation_section(outcome, fingerprint)
+    _flag_interpolated_coverage(report["simulation"], outcome.coverage)
     # Design §10.4: plan version, input fingerprint, capability status and the
     # export gate. Appended after the frozen sections so no existing consumer
     # sees a changed field.

@@ -46,18 +46,20 @@
   </link>
   <link name="link_1">
     <visual>
-      <origin xyz="0.150000 0.000000 0.000000" rpy="0.000000 1.570796 0.000000"/>
-      <geometry>
-        <cylinder radius="0.075" length="0.300"/>
-      </geometry>
-      <material name="studio_material"><color rgba="0.95 0.42 0.10 1"/></material>
-    </visual>
-    <visual>
       <origin xyz="0.000000 0.000000 0.000000" rpy="0.000000 1.570796 0.000000"/>
       <geometry>
         <cylinder radius="0.108" length="0.080"/>
       </geometry>
       <material name="studio_material"><color rgba="0.16 0.19 0.23 1"/></material>
+    </visual>
+  </link>
+  <link name="link_2">
+    <visual>
+      <origin xyz="0.150000 0.000000 0.000000" rpy="0.000000 1.570796 0.000000"/>
+      <geometry>
+        <cylinder radius="0.075" length="0.300"/>
+      </geometry>
+      <material name="studio_material"><color rgba="0.95 0.42 0.10 1"/></material>
     </visual>
     <visual>
       <origin xyz="0.040000 0.000000 0.000000" rpy="0.000000 1.570796 0.000000"/>
@@ -73,31 +75,29 @@
       </geometry>
       <material name="studio_material"><color rgba="0.16 0.19 0.23 1"/></material>
     </visual>
-  </link>
-  <link name="link_2">
     <visual>
-      <origin xyz="0.000000 0.050000 0.000000" rpy="-1.570796 0.000000 0.000000"/>
+      <origin xyz="0.300000 0.050000 0.000000" rpy="-1.570796 0.000000 0.000000"/>
       <geometry>
         <cylinder radius="0.064" length="0.100"/>
       </geometry>
       <material name="studio_material"><color rgba="0.95 0.42 0.10 1"/></material>
     </visual>
     <visual>
-      <origin xyz="0.000000 0.000000 0.000000" rpy="-1.570796 0.000000 0.000000"/>
+      <origin xyz="0.300000 0.000000 0.000000" rpy="-1.570796 0.000000 0.000000"/>
       <geometry>
         <cylinder radius="0.092" length="0.060"/>
       </geometry>
       <material name="studio_material"><color rgba="0.16 0.19 0.23 1"/></material>
     </visual>
     <visual>
-      <origin xyz="0.000000 0.020000 0.000000" rpy="-1.570796 0.000000 0.000000"/>
+      <origin xyz="0.300000 0.020000 0.000000" rpy="-1.570796 0.000000 0.000000"/>
       <geometry>
         <cylinder radius="0.070" length="0.016"/>
       </geometry>
       <material name="studio_material"><color rgba="0.55 0.60 0.66 1"/></material>
     </visual>
     <visual>
-      <origin xyz="0.000000 0.100000 0.000000" rpy="0.000000 0.000000 0.000000"/>
+      <origin xyz="0.300000 0.100000 0.000000" rpy="0.000000 0.000000 0.000000"/>
       <geometry>
         <sphere radius="0.080"/>
       </geometry>
@@ -241,29 +241,29 @@
   <joint name="joint_2" type="revolute">
     <parent link="link_1"/>
     <child link="link_2"/>
-    <origin xyz="0.300000 0.000000 0.000000" rpy="1.570796 0.000000 0.000000"/>
+    <origin xyz="0.000000 0.000000 0.000000" rpy="1.570796 0.000000 0.000000"/>
     <axis xyz="0 0 1"/>
     <limit lower="-2.5" upper="2.5" effort="100" velocity="2"/>
   </joint>
   <joint name="joint_3" type="revolute">
     <parent link="link_2"/>
     <child link="link_3"/>
-    <origin xyz="0.000000 0.100000 0.000000" rpy="0.000000 0.000000 1.570796"/>
-    <axis xyz="0 0 1"/>
+    <origin xyz="0.300000 0.100000 0.000000" rpy="0.000000 0.000000 1.570796"/>
+    <axis xyz="0 -1 0"/>
     <limit lower="-2.5" upper="2.5" effort="100" velocity="2"/>
   </joint>
   <joint name="joint_4" type="revolute">
     <parent link="link_3"/>
     <child link="link_4"/>
     <origin xyz="0.000000 0.000000 0.250000" rpy="1.570796 0.000000 0.000000"/>
-    <axis xyz="0 0 1"/>
+    <axis xyz="1 0 0"/>
     <limit lower="-3.14159" upper="3.14159" effort="100" velocity="2"/>
   </joint>
   <joint name="joint_5" type="revolute">
     <parent link="link_4"/>
     <child link="link_5"/>
     <origin xyz="0.000000 0.000000 0.000000" rpy="-1.570796 0.000000 0.000000"/>
-    <axis xyz="0 1 0"/>
+    <axis xyz="0 -1 0"/>
     <limit lower="-2.0" upper="2.0" effort="100" velocity="2"/>
   </joint>
   <joint name="joint_6" type="revolute">

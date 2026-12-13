@@ -100,10 +100,11 @@ def test_marker_id_switch_sits_in_the_canvas_toolbar():
     toolbar = source[start:end]
     assert "chk_marker_ids_toolbar" in toolbar
 
-    # ... and it must not reappear inside the view tab.
-    tab_start = source.index('tag="tab_view"')
-    tab_end = source.index("def _build_capture_tab", tab_start)
-    assert "chk_marker_ids_toolbar" not in source[tab_start:tab_end]
+    # ... and it must not reappear inside the view section (a diagnostics
+    # drawer since the 2026-12-07 audit).
+    view_start = source.index("def _build_view_tab")
+    view_end = source.index("def _build_capture_tab", view_start)
+    assert "chk_marker_ids_toolbar" not in source[view_start:view_end]
 
 
 def test_marker_id_action_still_round_trips_through_the_state():

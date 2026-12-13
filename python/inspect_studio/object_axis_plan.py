@@ -116,19 +116,31 @@ def _merged_filter_report(segments: Sequence[Mapping[str, Any]], poses: Sequence
             rejected.append(index)
         reasons.append(first_reason)
     profile_copied = False
+    merged_warnings: List[str] = []
+    merged_threshold_warnings: List[str] = []
     for segment in segments:
         source = segment["filter_report"]
         if not profile_copied:
             report.effective_thresholds = source.effective_thresholds
             profile_copied = True
+            merged_threshold_warnings.extend(
+                list(report.effective_thresholds.warnings)
+            )
         for warning in list(source.warnings):
-            if warning not in report.warnings:
-                report.warnings.append(warning)
+            if warning not in merged_warnings:
+                merged_warnings.append(warning)
         for warning in list(source.effective_thresholds.warnings):
-            if warning not in report.effective_thresholds.warnings:
-                report.effective_thresholds.warnings.append(warning)
+            if warning not in merged_threshold_warnings:
+                merged_threshold_warnings.append(warning)
         for key, value in json_dispatch(source).items():
             dispatch[key] = dispatch.get(key, 0) + int(value)
+    # Both are pybind11 list properties: they hand back a copy, so appending to
+    # ``report.warnings`` / ``report.effective_thresholds.warnings`` in place is
+    # silently discarded. Accumulate locally and assign once.
+    report.warnings = merged_warnings
+    thresholds = report.effective_thresholds
+    thresholds.warnings = merged_threshold_warnings
+    report.effective_thresholds = thresholds
     report.visible = [pose for index, pose in enumerate(poses) if index not in set(rejected)]
     report.rejected_reasons = reasons
     report.rejected_indices = rejected

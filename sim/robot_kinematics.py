@@ -162,6 +162,12 @@ class RobotKinematics:
         robot: Parsed URDF with links and joints (visual primitives unused).
         tip_link: Link whose frame is reported as the TCP.  Defaults to the
             last link in the URDF, which is ``tool0`` for the demo arm.
+
+    Joint vectors are indexed by **URDF declaration order** (see
+    :attr:`joints`): ``q[k]`` is the k-th movable ``<joint>`` in the file,
+    which is also how the planner kernel's URDF loader numbers them.  The tree
+    walk is used only to compose frames, so a URDF that declares its joints
+    out of chain order still poses correctly.
     """
 
     def __init__(self, robot: Any, tip_link: str = "") -> None:
@@ -205,6 +211,24 @@ class RobotKinematics:
             if name not in visited:
                 walk(name)
 
+        # ``q`` is indexed by **URDF declaration order**, not by tree order.
+        # The tree walk above is only how frames are composed; the vector that
+        # reaches this class comes from the planner kernel, whose URDF loader
+        # reads the ``<joint>`` elements in file order.  A URDF is free to
+        # declare its joints grouped by module (real robot descriptions do),
+        # and indexing by tree order then silently re-labels every axis: the
+        # slider captioned "J2" would drive whichever joint happens to be
+        # second in the walk, and the readouts would fight the arm.  Indexing
+        # by declaration order keeps ``q[k]``, the limits array, ``robot.json``
+        # and the imported URDF talking about the same joint.
+        declaration: Dict[int, int] = {}
+        movable_so_far = 0
+        for joint in robot.joints:
+            if str(getattr(joint, "joint_type", "fixed")) == "fixed":
+                continue
+            declaration[id(joint)] = movable_so_far
+            movable_so_far += 1
+
         joints: List[JointState] = []
         self._all_joints: List[Tuple[JointState, np.ndarray, str]] = []
         for joint, parent_name in ordered:
@@ -215,9 +239,15 @@ class RobotKinematics:
             lower, upper = self._limits(joint, joint_type)
             xyz = [float(value) for value in getattr(joint, "origin_xyz_mm", [0.0] * 3)]
             rpy = [float(value) for value in getattr(joint, "origin_rpy_rad", [0.0] * 3)]
+            is_movable = joint_type != "fixed"
+            # Fixed joints keep a placeholder index (never used: their frames
+            # carry no joint value) so the tuple stays a plain int.
+            index = declaration.get(id(joint), -1) if is_movable else -1
+            if is_movable and index < 0:  # joint not in robot.joints (synthetic)
+                index = len(joints)
             state = JointState(
                 name=str(getattr(joint, "name", f"joint_{len(joints) + 1}")),
-                index=len(joints),
+                index=index,
                 parent=parent_name,
                 child=str(getattr(joint, "child", "")),
                 joint_type=joint_type,
@@ -229,9 +259,10 @@ class RobotKinematics:
             )
             origin = self._origin_matrix(xyz, rpy)
             self._all_joints.append((state, origin, parent_name))
-            if joint_type != "fixed":
+            if is_movable:
                 joints.append(state)
 
+        joints.sort(key=lambda state: state.index)
         self.joints: List[JointState] = joints
         self.dof = len(joints)
         if self.dof == 0:

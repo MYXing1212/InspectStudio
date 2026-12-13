@@ -142,7 +142,8 @@ python -m inspect_studio run --config configs/cell.json \
 | `--time-law off\|trapezoidal\|scurve` | 轨迹时间律 |
 | `calibrate --samples PATH [--convention ...] [--exclude ...] [--out PATH]` | 手眼标定，输出变换、诊断与配置回填片段 |
 | `quality --samples PATH [--no-fit] [--out PATH]` | 拟合 dropout 模型并报告有效覆盖率 |
-| `--studio` / `--urdf PATH` / `--part PATH` | 打开工作台 / 载入模型 / 载入工件 |
+| `--part PATH` | 本次运行的工件网格（STL/OBJ/PLY/STEP/IGES）。与 `--studio` 同时给出时只影响 3D 视图；单独给出时写入 `cell.scene.workpiece_mesh_path`，headless 规划即按真实工件求解，此时必须再给 `--target-spec`（参考 3×3 靶标只定义在替代盒的顶面） |
+| `--studio` / `--urdf PATH` | 打开工作台 / 载入机械臂模型 |
 | `--views ...` | 启动时打开的预览窗口 |
 | `--visualize` / `--headless` / `--screenshot PATH` | 交互窗口 / 不弹窗 / 离屏截图 |
 | `--verify-cuda` | 校验 CUDA 后端一致性 |
@@ -164,9 +165,12 @@ python -m inspect_studio run --config configs/cell.json \
 | `F1` | 帮助窗口 |
 | `F2` | 打开 / 关闭 Console 运行日志 |
 | `F5` | 重新规划并应用 |
+| `F6` | 打开「取图」工作台 |
 | `F7` | 导入工件（也可把 STL / OBJ / PLY / STEP / IGES 文件拖入窗口，等价于 F7） |
 | `F8` | 复位视角（在 3D 区域双击等效） |
 | `F9` | 播放 / 暂停回放 |
+| `F10` | 展开 / 收起诊断面板 |
+| `Ctrl+O` | 导入工件 |
 | `W` | Gizmo 显示时切换世界 / 局部坐标系 |
 
 `--visualize` 打开的 Open3D 窗口另有自己的按键：`1`–`8` 切图层、`0` 全显 / 全隐、`←`/`→` 上下站点、`Space` 回放、`F1`/`F2`/`F3` 请求 low / mid / high 档位、`R` 复位视角、`H` 打印说明。
