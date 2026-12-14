@@ -775,3 +775,92 @@ def test_kernel_self_verdict_on_a_zero_length_link_is_not_accepted():
     # The HUD strip must not receive the phantom penetration either.
     assert all(pair.distance_mm > 0.0 for pair in report.pairs)
 
+
+
+# ---------------------------------------------------------------------------
+# Visual self collision: the geometry the canvas draws is the authority
+# ---------------------------------------------------------------------------
+def _demo_visual_model():
+    from sim import robot_kinematics, urdf_visual
+
+    root = Path(__file__).resolve().parents[1]
+    robot = urdf_visual.parse_urdf_visual(str(root / "configs" / "demo_arm.urdf"))
+    kin = robot_kinematics.RobotKinematics(robot, tip_link="tool0")
+    return pose_probe.VisualSelfCollisionModel(robot), kin, robot
+
+
+def test_visual_self_collision_flags_the_reported_elbow_pose():
+    model, kin, _robot = _demo_visual_model()
+    # The operator's screenshot: J2 61.0, J3 70.1, J4 53.6.  The capsule set
+    # (placeholder radii) stayed 50 mm apart; the URDF visuals interpenetrate.
+    frames = kin.link_frames(np.radians([0.0, 61.0, 70.1, 53.6, 0.0, 0.0]))
+    rows = model.measure(frames)
+    assert rows, "肘部 link_2 与 link_3 的视觉图元已互相穿透，必须报自碰撞"
+    pairs = {(row["link_index"], row["other_index"]): row for row in rows}
+    assert (2, 3) in pairs, "link_3 前臂套筒穿入 link_2 肘关节壳体"
+    assert pairs[(2, 3)]["depth_mm"] > 30.0
+
+
+def test_visual_self_collision_accepts_authored_joint_nesting():
+    model, kin, _robot = _demo_visual_model()
+    # Zero pose, folding away from the elbow knuckle, and joint-only rotations
+    # all keep every overlap inside the joint housing balls.
+    for degrees in (
+        [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        [0.0, 0.0, -45.0, 0.0, 0.0, 0.0],
+        [0.0, 61.0, 0.0, 0.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0, 53.6, 0.0, 0.0],
+        [0.0, 0.0, 0.0, 0.0, 60.0, 0.0],
+        [90.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0, 0.0, 0.0, 90.0],
+    ):
+        rows = model.measure(kin.link_frames(np.radians(degrees)))
+        assert rows == [], f"正常位姿 {degrees} 不得误报：{rows}"
+
+
+def test_visual_self_collision_flags_the_boom_into_the_base():
+    model, kin, _robot = _demo_visual_model()
+    rows = model.measure(kin.link_frames(np.radians([0.0, -90.0, 0.0, 0.0, 0.0, 0.0])))
+    assert rows, "J2=-90 deg 时大臂压进立柱，必须报自碰撞"
+    assert any({row["link_index"], row["other_index"]} == {0, 2} for row in rows)
+
+
+def test_visual_self_collision_refuses_mismatched_frames():
+    model, kin, _robot = _demo_visual_model()
+    frames = kin.link_frames(np.zeros(6))
+    # A frame list that does not match the URDF topology must return None so
+    # the probe falls back instead of scoring a different arm as clear.
+    assert model.measure(frames[:3]) is None
+    bad = [np.full((4, 4), np.nan) for _ in frames]
+    assert model.measure(bad) is None
+
+
+def test_collision_probe_prefers_visual_model_over_phantom_capsules():
+    model, kin, _robot = _demo_visual_model()
+    probe = pose_probe.CollisionProbe()
+    probe._checker = _KernelWithPhantomSelfHit(DEMO_ARM_Q0)
+    probe._core = None
+    probe.available = True
+    probe._visual = model
+    config = pose_score.load_config()
+
+    # Clean pose: the fake kernel still claims a self hit, the visual model
+    # knows the arm is clear, and the phantom is rejected with a reason.
+    report = probe.measure(kin.link_frames(np.zeros(6)), safety_margin_mm=5.0)
+    assert report.available is True
+    assert report.collided is False
+    assert report.pairs == []
+    assert "视觉图元" in report.detail
+    assert pose_score.score_collision(report, config).score == 100.0
+
+    # Screenshot pose: the visual self hit reaches the HUD as a blocking pair.
+    shot = kin.link_frames(np.radians([0.0, 61.0, 70.1, 53.6, 0.0, 0.0]))
+    report = probe.measure(shot, safety_margin_mm=5.0)
+    assert report.collided is True
+    self_pairs = [pair for pair in report.pairs if pair.self_collision]
+    assert self_pairs, "视觉自碰撞必须作为自碰撞对列出"
+    assert any("连杆 3" in pair.target and "连杆 4" in pair.target for pair in self_pairs)
+    assert self_pairs[0].distance_mm < 0.0
+    assert report.min_distance_mm is not None and report.min_distance_mm <= 0.0
+    sub = pose_score.score_collision(report, config)
+    assert sub.score == 0.0 and sub.blocked is True and sub.tone == "error"

@@ -1600,3 +1600,44 @@ UI 与相机修复」）以自己的分支为准重写了 `studio_gui.py`（4600
 - `loop` 实测：1280×720 / 1600×900 均 59 Hz 帧率、11.9–12.0 Hz 评分节拍。
 - 证据截图 `results/pose_score_window.png`、`results/pose_score_hud.png`（卡片 1:1 裁剪）、
   报告 `results/pose_score_report.json`。
+
+## 第十四轮（2026-12-15）：肘部视觉自碰撞不报 —— 评分碰撞项改用 URDF 视觉图元
+
+### 现象与根因
+
+- 截图位姿 `q = [0, 61.0, 70.1, 53.6, 0, 0]°`：画布上 `link_2` 肘部球/鼓与 `link_3` 前臂套筒
+  明显互相穿透，HUD 碰撞项却显示 **100（碰撞 否，最小距离 50.0 mm）**。
+- 根因 1：评分自碰撞走的是内核胶囊 + `configs/robot.json::link_radii_mm = [70,65,55,45,38,32,30]`
+  （`TODO_CONFIRM` 占位值），与 URDF 视觉图元尺寸无关；该位姿胶囊间最小距离仍有 50 mm。
+- 根因 2：胶囊按「共享端点即连接」跳过相邻连杆，肘部 `link_2 ↔ link_3` 本来就不会被检查。
+- 根因 3：不能直接把视觉图元任意重叠都算碰撞——演示臂在关节处本就把球、套筒、轴套深埋在一起
+  （q=0 时 44 对图元重叠，最深 105 mm）。
+
+### 修复
+
+- `sim/pose_probe.py` 新增 `VisualSelfCollisionModel`：对 URDF 视觉图元（sphere/cylinder/box）
+  在连杆局部系按 10 mm 格距采样、随实时连杆帧变换，计算穿透深度（>0 在体内）。
+- 规则：不共享关节枢轴的连杆不得互穿（>10 mm 容差即碰撞）；共享同一关节枢轴的连杆（按枢轴
+  世界坐标分组，零长度连杆链自然并入）只允许在**关节嵌套球**内互穿——球的半径由该模型零位
+  （q=0）时共享该枢轴各连杆已存在的最大互穿半径实测 + 10 mm 容差，不是写死的数字。
+- `CollisionProbe.configure(..., urdf=...)` / `ScoreEngine.configure_scene(..., urdf=...)` 接入
+  URDF；`studio_gui._configure_score_scene` 传 `self._urdf`，`_score_geometry_key` 纳入
+  `id(self._urdf)` 以在加载/更换 URDF 后重建。有 URDF 视觉时以视觉判定为准（内核胶囊自碰撞
+  结论未采纳并在 detail 说明）；无 URDF 或只有 mesh 视觉时退回原胶囊相邻判定，不静默清零。
+- 命中以 `CollisionPair(self_collision=True, distance_mm=-深度)` 进入报告：最小距离变负、碰撞分 0、
+  阻断并出 `collision_blocked` 告警（定位到「关节 3 ↔ 自碰撞」）。
+
+### 验证（实测）
+
+- 位姿 `[0, 61.0, 70.1, 53.6, 0, 0]°`（`INSPECT_STUDIO_Q` + `INSPECT_STUDIO_SCORE_JSON`）：
+  碰撞分 **0**、`blocked=true`、最小距离 **-71.6 mm**、碰撞对 1（连杆 3 与连杆 4）、
+  alert 含 `collision_blocked` + `total_blocked`；报告 `results/pose_score_collision_fix_report.json`。
+- 零位 `[0]*6`：碰撞分 **100**、最小距离 50.0 mm、无碰撞告警、总分 70.0 与修复前一致。
+- 模型直测点（`VisualSelfCollisionModel`）：q=0、J3=-45°、J2=61°、J4=53.6°、J5=60°、J1=90°、
+  J6=90° 均 clean；J3≥约 20° 起 `link_2~link_3` 报穿透；J2=-90° 报 `base_link~link_2` 88 mm。
+- 单次 measure ~10 ms（31 图元 / 55 717 采样点），仅挂在 12 Hz 评分节拍上；几何装配一次性建模型 ~10 ms。
+  模型带“连杆帧未变”缓存（帧按 0.001 四舍五入），静止时 measure 0.0–0.1 ms，不拖累空闲帧率；
+  实测静置 9 s：loop 58.0 Hz / score 11.8 Hz（基线 59.7 / 12.0），拖动时每个评分拍多 ~10 ms。
+- `tests/test_t54_pose_score.py` 新增 5 例（截图位姿必报、关节嵌套不误报、大臂压基座、
+  帧不匹配返回 None、探针优先视觉模型且阻断评分）→ t54 40 passed、t54+t55 61 passed；
+  全量 **1766 passed / 8 skipped**（基线 1761 + 新增 5）。

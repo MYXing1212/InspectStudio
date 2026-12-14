@@ -34,6 +34,7 @@ caller and not run per frame.
 
 from __future__ import annotations
 
+import itertools
 import math
 import time
 from dataclasses import dataclass, field
@@ -43,6 +44,7 @@ import numpy as np
 
 from sim import camera_sim
 from sim import pose_score
+from sim import urdf_visual
 
 __all__ = [
     "DEFAULT_CAMERA_SIZE",
@@ -51,6 +53,7 @@ __all__ = [
     "ContinuityProbe",
     "PoseInputs",
     "ScoreEngine",
+    "VisualSelfCollisionModel",
     "coverage_report",
     "marker_visibility",
     "markers_world_positions",
@@ -294,6 +297,411 @@ def _collision_mode(core: Any, level: str) -> Any:
     return getattr(modes, name, None)
 
 
+#: Lattice spacing (mm) and penetration tolerance (mm) of the visual
+#: self-collision model.  The tolerance absorbs the sampling quantisation (at
+#: most half a lattice cell) and is deliberately larger than the default 5 mm
+#: planning margin so a benign joint housing overlap never flips the score.
+_VISUAL_SAMPLE_SPACING_MM = 10.0
+_VISUAL_CLASH_TOLERANCE_MM = 10.0
+
+
+def _rpy_matrix(rpy: Sequence[float]) -> np.ndarray:
+    """URDF roll-pitch-yaw to a 3x3 rotation (matches ``urdf_visual``)."""
+    roll, pitch, yaw = (float(value) for value in rpy)
+    cr, sr = math.cos(roll), math.sin(roll)
+    cp, sp = math.cos(pitch), math.sin(pitch)
+    cy, sy = math.cos(yaw), math.sin(yaw)
+    return np.array(
+        [
+            [cy * cp, cy * sp * sr - sy * cr, cy * sp * cr + sy * sr],
+            [sy * cp, sy * sp * sr + cy * cr, sy * sp * cr - cy * sr],
+            [-sp, cp * sr, cp * cr],
+        ],
+        dtype=float,
+    )
+
+
+class VisualSelfCollisionModel:
+    """Self-collision measured on the URDF prints the canvas actually draws.
+
+    Why this exists on top of the kernel capsules
+    --------------------------------------------
+    The planner's capsule radii (``configs/robot.json::link_radii_mm``) are
+    placeholder numbers with no relation to the URDF visuals.  Measured on the
+    demo arm at the operator's screenshot pose (q = [0, 61.0, 70.1, 53.6, 0, 0]
+    deg) the capsules stayed 50 mm apart while link_3's forearm sleeve was
+    65 mm inside link_2's elbow knuckle -- so the HUD reported "碰撞 100" on a
+    visibly interpenetrating arm.  The score is supposed to describe what the
+    operator sees, and what the operator sees is the visual primitives.
+
+    Rule
+    ----
+    Every visual primitive (sphere / cylinder / box) is sampled on a 10 mm
+    lattice in its link frame and the lattice is transformed by the live link
+    frames on every measure.  Penetration depth is the largest distance of a
+    sampled point below the other primitive's surface.
+
+    * Links that do not share a joint pivot must not interpenetrate at all.
+    * Two links that share a joint pivot are allowed to interpenetrate inside
+      the *joint housing ball*: a sphere around the pivot whose radius is
+      measured from the model's own zero pose (the furthest point at which any
+      two links of that pivot already overlap at q = 0, plus the tolerance).
+      Real URDF visuals bury the joint knuckle at q = 0 -- the ball is that
+      authored nesting envelope, extended for `tolerance_mm`.  A point further
+      out than the ball that is still inside the other link is the members
+      running into each other (elbow folding into the knuckle, boom folding
+      into the base column, forearm into the upper arm).
+
+    The zero-pose envelope is measured once per URDF load; a measure costs
+    ~4-10 ms on the demo arm (31 primitives, 55 k samples), which is why the
+    engine only calls it on the throttled score tick.
+    """
+
+    def __init__(
+        self,
+        robot: Any,
+        *,
+        spacing_mm: float = _VISUAL_SAMPLE_SPACING_MM,
+        tolerance_mm: float = _VISUAL_CLASH_TOLERANCE_MM,
+    ) -> None:
+        self.robot = robot
+        self.spacing_mm = float(spacing_mm)
+        self.tolerance_mm = float(tolerance_mm)
+        self.links = list(getattr(robot, "links", ()) or ())
+        self.link_names = [str(getattr(link, "name", f"link_{i}")) for i, link in enumerate(self.links)]
+        self.link_index = {name: i for i, name in enumerate(self.link_names)}
+        self.prims: List[List[Tuple[Any, ...]]] = []
+        self.samples: List[List[np.ndarray]] = []
+        self.centres: List[np.ndarray] = []
+        self.bounds: List[List[float]] = []
+        for link in self.links:
+            prims: List[Tuple[Any, ...]] = []
+            samples: List[np.ndarray] = []
+            centres: List[np.ndarray] = []
+            bounds: List[float] = []
+            for visual in getattr(link, "visuals", ()) or ():
+                prim = self._primitive_local(visual)
+                if prim is None:
+                    continue
+                prims.append(prim)
+                samples.append(self._sample_primitive(prim))
+                centres.append(np.asarray(prim[2], dtype=float))
+                bounds.append(self._bound_radius(prim))
+            self.prims.append(prims)
+            self.samples.append(samples)
+            self.centres.append(np.asarray(centres) if centres else np.zeros((0, 3)))
+            self.bounds.append(bounds)
+        self.zero_frames = self._zero_frames(robot)
+        self._pivots = self._pivot_groups(robot)
+        #: ``(i, j) -> (pivot in link i local, housing radius mm)``; a pair is
+        #: joint-connected iff it is in here.
+        self._pair_info: Dict[Tuple[int, int], Tuple[np.ndarray, float]] = {}
+        self._build_pair_info()
+        self.sample_count = sum(len(row) for link in self.samples for row in link)
+        self.available = self.sample_count > 0
+        #: Idle cache: the score tick keeps running while the arm is still, so
+        #: the same frozen link frames must not redo the 10 ms lattice pass.
+        self._cache_key: Optional[Tuple[Any, ...]] = None
+        self._cache_rows: Optional[List[Dict[str, Any]]] = None
+
+    # -- geometry setup --------------------------------------------------
+    @staticmethod
+    def _primitive_local(visual: Any) -> Optional[Tuple[Any, ...]]:
+        kind = str(getattr(visual, "kind", "") or "")
+        params = getattr(visual, "params", {}) or {}
+        try:
+            origin = urdf_visual._visual_origin_matrix(visual)
+        except Exception:  # pragma: no cover - malformed visual origin
+            return None
+        rot, pos = origin[:3, :3], origin[:3, 3]
+        if kind == "sphere":
+            radius = float(params.get("radius_mm", 0.0) or 0.0)
+            if radius <= 0.0:
+                return None
+            return ("sphere", rot, pos, radius)
+        if kind == "cylinder":
+            radius = float(params.get("radius_mm", 0.0) or 0.0)
+            height = float(params.get("height_mm", 0.0) or 0.0)
+            if radius <= 0.0 or height <= 0.0:
+                return None
+            return ("cylinder", rot, pos, radius, height)
+        if kind == "box":
+            size = [float(value) for value in (params.get("size_mm") or (0.0, 0.0, 0.0))]
+            if len(size) != 3 or min(size) <= 0.0:
+                return None
+            return ("box", rot, pos, size[0], size[1], size[2])
+        # ``mesh`` visuals carry no analytic primitive; ignored rather than
+        # approximated, and the model reports available=False if nothing is
+        # left so the caller falls back to the capsule check.
+        return None
+
+    @staticmethod
+    def _bound_radius(prim: Tuple[Any, ...]) -> float:
+        kind = prim[0]
+        if kind == "sphere":
+            return float(prim[3])
+        if kind == "cylinder":
+            return float(math.hypot(prim[3], prim[4] / 2.0))
+        return 0.5 * float(math.sqrt(prim[3] ** 2 + prim[4] ** 2 + prim[5] ** 2))
+
+    def _sample_primitive(self, prim: Tuple[Any, ...]) -> np.ndarray:
+        spacing = max(1e-3, self.spacing_mm)
+        kind, rot, pos = prim[0], prim[1], prim[2]
+        if kind == "sphere":
+            radius = prim[3]
+            n = max(3, int(math.ceil(2.0 * radius / spacing)) + 1)
+            axis = np.linspace(-radius, radius, n)
+            grid_x, grid_y, grid_z = np.meshgrid(axis, axis, axis, indexing="ij")
+            points = np.stack([grid_x.ravel(), grid_y.ravel(), grid_z.ravel()], axis=1)
+            points = points[np.linalg.norm(points, axis=1) <= radius]
+        elif kind == "cylinder":
+            radius, height = prim[3], prim[4]
+            n = max(3, int(math.ceil(2.0 * radius / spacing)) + 1)
+            nz = max(2, int(math.ceil(height / spacing)) + 1)
+            axis = np.linspace(-radius, radius, n)
+            grid_x, grid_y = np.meshgrid(axis, axis, indexing="ij")
+            inside = np.hypot(grid_x.ravel(), grid_y.ravel()) <= radius
+            xy = np.stack([grid_x.ravel()[inside], grid_y.ravel()[inside]], axis=1)
+            points = np.concatenate(
+                [
+                    np.column_stack([xy, np.full(len(xy), z)])
+                    for z in np.linspace(-height / 2.0, height / 2.0, nz)
+                ]
+            )
+        else:
+            sx, sy, sz = prim[3], prim[4], prim[5]
+            nx = max(2, int(math.ceil(sx / spacing)) + 1)
+            ny = max(2, int(math.ceil(sy / spacing)) + 1)
+            nz = max(2, int(math.ceil(sz / spacing)) + 1)
+            grid_x, grid_y, grid_z = np.meshgrid(
+                np.linspace(-sx / 2.0, sx / 2.0, nx),
+                np.linspace(-sy / 2.0, sy / 2.0, ny),
+                np.linspace(-sz / 2.0, sz / 2.0, nz),
+                indexing="ij",
+            )
+            points = np.stack([grid_x.ravel(), grid_y.ravel(), grid_z.ravel()], axis=1)
+        return points @ rot.T + pos
+
+    @staticmethod
+    def _depth(prim: Tuple[Any, ...], points_world_in_local: np.ndarray) -> np.ndarray:
+        """Signed depth (>0 inside) of world points expressed in the link frame."""
+        kind, rot, pos = prim[0], prim[1], prim[2]
+        local = (points_world_in_local - pos) @ rot
+        if kind == "sphere":
+            return prim[3] - np.linalg.norm(local, axis=1)
+        if kind == "cylinder":
+            return np.minimum(
+                prim[3] - np.hypot(local[:, 0], local[:, 1]),
+                prim[4] / 2.0 - np.abs(local[:, 2]),
+            )
+        return np.minimum(
+            np.minimum(prim[3] / 2.0 - np.abs(local[:, 0]), prim[4] / 2.0 - np.abs(local[:, 1])),
+            prim[5] / 2.0 - np.abs(local[:, 2]),
+        )
+
+    def _zero_frames(self, robot: Any) -> List[np.ndarray]:
+        frames: Dict[str, np.ndarray] = {name: np.eye(4) for name in self.link_names}
+        for joint in getattr(robot, "joints", ()) or ():
+            parent = str(getattr(joint, "parent", ""))
+            child = str(getattr(joint, "child", ""))
+            if parent not in frames or child not in frames:
+                continue
+            xyz = [float(value) for value in getattr(joint, "origin_xyz_mm", (0.0, 0.0, 0.0))]
+            rpy = [float(value) for value in getattr(joint, "origin_rpy_rad", (0.0, 0.0, 0.0))]
+            origin = np.eye(4)
+            origin[:3, :3] = _rpy_matrix(rpy)
+            origin[:3, 3] = xyz
+            frames[child] = frames[parent] @ origin
+        return [frames[name] for name in self.link_names]
+
+    def _pivot_groups(self, robot: Any) -> List[Tuple[np.ndarray, List[int]]]:
+        """Joint pivots grouped by world position; members are incident links."""
+        groups: Dict[Tuple[float, float, float], Dict[str, Any]] = {}
+        for joint in getattr(robot, "joints", ()) or ():
+            parent = self.link_index.get(str(getattr(joint, "parent", "")))
+            child = self.link_index.get(str(getattr(joint, "child", "")))
+            if parent is None or child is None:
+                continue
+            xyz = [float(value) for value in getattr(joint, "origin_xyz_mm", (0.0, 0.0, 0.0))]
+            rpy = [float(value) for value in getattr(joint, "origin_rpy_rad", (0.0, 0.0, 0.0))]
+            origin = np.eye(4)
+            origin[:3, :3] = _rpy_matrix(rpy)
+            origin[:3, 3] = xyz
+            world = (self.zero_frames[parent] @ origin)[:3, 3]
+            key = tuple(np.round(world, 3).tolist())
+            entry = groups.get(key)
+            if entry is None:
+                entry = {"world": world, "members": set()}
+                groups[key] = entry
+            entry["members"].update((parent, child))
+        return [(entry["world"], sorted(entry["members"])) for entry in groups.values()]
+
+    def _world_geometry(
+        self, frames: Sequence[np.ndarray]
+    ) -> Tuple[List[np.ndarray], List[List[np.ndarray]]]:
+        centres: List[np.ndarray] = []
+        samples: List[List[np.ndarray]] = []
+        for index, frame in enumerate(frames):
+            rot = frame[:3, :3]
+            pos = frame[:3, 3]
+            centres.append(
+                self.centres[index] @ rot.T + pos
+                if len(self.centres[index])
+                else np.zeros((0, 3))
+            )
+            samples.append(
+                [points @ rot.T + pos if len(points) else points for points in self.samples[index]]
+            )
+        return centres, samples
+
+    def _max_overlap_radius(
+        self,
+        members: Sequence[int],
+        world: np.ndarray,
+        centres: Sequence[np.ndarray],
+        samples: Sequence[Sequence[np.ndarray]],
+        frames: Sequence[np.ndarray],
+    ) -> float:
+        """Furthest point of the zero-pose overlap among links sharing a pivot."""
+        furthest = 0.0
+        for i, j in itertools.combinations(members, 2):
+            if not self.prims[i] or not self.prims[j]:
+                continue
+            for a in range(len(self.prims[i])):
+                for b in range(len(self.prims[j])):
+                    if (
+                        np.linalg.norm(centres[i][a] - centres[j][b])
+                        > self.bounds[i][a] + self.bounds[j][b] + 0.5
+                    ):
+                        continue
+                    for source, prim_a, target, prim_b in (
+                        (i, a, j, b),
+                        (j, b, i, a),
+                    ):
+                        points = samples[source][prim_a]
+                        if not len(points):
+                            continue
+                        target_frame = frames[target]
+                        local = (points - target_frame[:3, 3]) @ target_frame[:3, :3]
+                        depth = self._depth(self.prims[target][prim_b], local)
+                        mask = depth > 0.0
+                        if not np.any(mask):
+                            continue
+                        radius = float(np.linalg.norm(points[mask] - world, axis=1).max())
+                        if radius > furthest:
+                            furthest = radius
+        return furthest
+
+    def _build_pair_info(self) -> None:
+        centres, samples = self._world_geometry(self.zero_frames)
+        for world, members in self._pivots:
+            housing = 0.0
+            if len(members) > 1:
+                housing = self._max_overlap_radius(
+                    members, world, centres, samples, self.zero_frames
+                )
+            radius = float(housing + self.tolerance_mm)
+            for i, j in itertools.combinations(members, 2):
+                frame = self.zero_frames[i]
+                pivot_local = frame[:3, :3].T @ (world - frame[:3, 3])
+                existing = self._pair_info.get((i, j))
+                if existing is None or radius > existing[1]:
+                    self._pair_info[(i, j)] = (pivot_local, radius)
+
+    # -- per-pose measurement -------------------------------------------
+    def measure(
+        self,
+        link_frames: Sequence[Any],
+        *,
+        tolerance_mm: Optional[float] = None,
+    ) -> Optional[List[Dict[str, Any]]]:
+        """Returns one row per colliding link pair, or ``None`` if unusable.
+
+        ``None`` means the frames do not match the URDF topology (or the URDF
+        had no analytic primitives); the caller then falls back to the capsule
+        pass instead of pretending the arm is clear.
+        """
+        if not self.available:
+            return None
+        if len(link_frames) != len(self.links):
+            return None
+        try:
+            frames = [np.asarray(frame, dtype=float).reshape(4, 4) for frame in link_frames]
+        except Exception:
+            return None
+        if not all(np.all(np.isfinite(frame)) for frame in frames):
+            return None
+        tolerance = self.tolerance_mm if tolerance_mm is None else float(tolerance_mm)
+        cache_key = (
+            tolerance,
+            tuple(np.round(np.concatenate([frame.ravel() for frame in frames]), 3).tolist()),
+        )
+        if cache_key == self._cache_key and self._cache_rows is not None:
+            return [dict(row) for row in self._cache_rows]
+        centres, samples = self._world_geometry(frames)
+        hits: Dict[Tuple[int, int], Tuple[float, Tuple[int, int], bool, Optional[float]]] = {}
+        for i, j in itertools.combinations(range(len(self.links)), 2):
+            if not self.prims[i] or not self.prims[j]:
+                continue
+            info = self._pair_info.get((i, j))
+            if info is not None:
+                pivot_local, housing = info
+                pivot = frames[i][:3, :3] @ pivot_local + frames[i][:3, 3]
+            else:
+                pivot = None
+                housing = 0.0
+            ci, cj = centres[i], centres[j]
+            for a in range(len(self.prims[i])):
+                for b in range(len(self.prims[j])):
+                    if (
+                        np.linalg.norm(ci[a] - cj[b])
+                        > self.bounds[i][a] + self.bounds[j][b] + 0.5
+                    ):
+                        continue
+                    deepest = 0.0
+                    for source, prim_a, target, prim_b in (
+                        (i, a, j, b),
+                        (j, b, i, a),
+                    ):
+                        points = samples[source][prim_a]
+                        if not len(points):
+                            continue
+                        target_frame = frames[target]
+                        local = (points - target_frame[:3, 3]) @ target_frame[:3, :3]
+                        depth = self._depth(self.prims[target][prim_b], local)
+                        if pivot is not None and housing > 0.0:
+                            outside = np.linalg.norm(points - pivot, axis=1) > housing
+                            if not np.any(outside):
+                                continue
+                            depth = depth[outside]
+                        if depth.size:
+                            value = float(depth.max())
+                            if value > deepest:
+                                deepest = value
+                    if deepest <= tolerance:
+                        continue
+                    key = (i, j)
+                    previous = hits.get(key)
+                    if previous is None or deepest > previous[0]:
+                        hits[key] = (deepest, (a, b), info is not None, housing)
+        rows = [
+            {
+                "link_index": int(i),
+                "other_index": int(j),
+                "depth_mm": float(depth),
+                "primitives": primitives,
+                "connected": bool(connected),
+                "housing_radius_mm": float(housing),
+            }
+            for (i, j), (depth, primitives, connected, housing) in sorted(
+                hits.items(), key=lambda item: -item[1][0]
+            )
+        ]
+        self._cache_key = cache_key
+        self._cache_rows = rows
+        return [dict(row) for row in rows]
+
+
 class CollisionProbe:
     """Kernel BVH collision over the geometry the viewport is drawing.
 
@@ -312,6 +720,9 @@ class CollisionProbe:
         self._radii: List[float] = []
         #: Obstacle names, in ``mesh_index`` order, so a hit can say which.
         self._names: List[str] = []
+        #: URDF visual-geometry model (None until a URDF is configured, or
+        #: when that URDF has no analytic primitives).
+        self._visual: Optional[VisualSelfCollisionModel] = None
         self.available = True
         self.detail = ""
         self.mode_name = "balanced"
@@ -336,12 +747,17 @@ class CollisionProbe:
         radii_mm: Sequence[float],
         *,
         fidelity: str = "mid",
+        urdf: Any = None,
     ) -> bool:
         """(Re)builds the BVH when the geometry actually changed.
 
         ``configure`` is called from the pump after an import or a replan, i.e.
         on a frame the operator is already waiting on; the signature short-cut
         keeps a re-plan of the same part from paying for the build twice.
+
+        ``urdf`` is the parsed :class:`sim.urdf_visual.UrdfRobotVisual` of the
+        arm on screen.  Its visual primitives become the self-collision model;
+        without it (payload frames only) the capsule self pass stays in charge.
         """
         core = self._import_core()
         if core is None:
@@ -360,6 +776,7 @@ class CollisionProbe:
             tuple(np.round(verts[-1], 3).tolist()),
             tuple(round(float(value), 3) for value in radii_mm),
             len(obstacles),
+            id(urdf) if urdf is not None else 0,
         )
         if signature == self._signature and self._checker is not None:
             return True
@@ -404,6 +821,14 @@ class CollisionProbe:
         self._checker = checker
         self._signature = signature
         self._radii = [float(value) for value in radii_mm]
+        self._visual = None
+        if urdf is not None:
+            try:
+                model = VisualSelfCollisionModel(urdf)
+                if model.available:
+                    self._visual = model
+            except Exception:  # pragma: no cover - malformed URDF visuals
+                self._visual = None
         self.available = True
         self.detail = ""
         self.mode_name = str(fidelity)
@@ -460,10 +885,40 @@ class CollisionProbe:
         try:
             overall = self._checker.query(query)
             collided = bool(overall.collided)
-            self_pairs, self_min, self_note = self._self_collision(
-                capsules, safety_margin_mm
-            )
-            if self_note:
+            self_pairs: List[pose_score.CollisionPair] = []
+            self_min: Optional[float] = None
+            self_note = ""
+            visual_rows: Optional[List[Dict[str, Any]]] = None
+            if self._visual is not None:
+                visual_rows = self._visual.measure(
+                    frames, tolerance_mm=_VISUAL_CLASH_TOLERANCE_MM
+                )
+            if visual_rows is not None:
+                # The drawn arm's own visual primitives are the authority for
+                # self collision whenever a URDF is loaded: the capsule radii
+                # are unconfirmed placeholders, and at the operator's reported
+                # pose they stayed 50 mm apart on a visibly interpenetrating
+                # elbow.  ``visual_rows == []`` is a real "clear" verdict, not
+                # a fallback.
+                self_note = "自碰撞按 URDF 视觉图元判定（关节枢轴球内嵌套豁免）"
+                for row in visual_rows:
+                    first = int(row["link_index"])
+                    second = int(row["other_index"])
+                    self_pairs.append(
+                        pose_score.CollisionPair(
+                            link_index=first,
+                            target=f"自碰撞（连杆 {first + 1} 与连杆 {second + 1}）",
+                            distance_mm=-float(row["depth_mm"]),
+                            self_collision=True,
+                        )
+                    )
+                if self_pairs:
+                    self_min = min(pair.distance_mm for pair in self_pairs)
+            else:
+                self_pairs, self_min, self_note = self._self_collision(
+                    capsules, safety_margin_mm
+                )
+            if self_note and self_pairs:
                 notes.append(self_note)
             if overall.self_collision:
                 # The kernel called *something* a self hit.  Either we agree
@@ -472,7 +927,9 @@ class CollisionProbe:
                 # collision" defect this refinement exists to remove.
                 if not self_pairs:
                     notes.append(
-                        "内核自碰撞判定未采纳：命中对在关节处共享端点（零长度连杆）"
+                        "内核胶囊自碰撞判定未采纳：以 URDF 视觉图元判定为准"
+                        if visual_rows is not None
+                        else "内核自碰撞判定未采纳：命中对在关节处共享端点（零长度连杆）"
                     )
                     # ``mesh_index == -2`` means the hit was between two links,
                     # so nothing else can justify the flag: the arm is exactly as
@@ -481,8 +938,8 @@ class CollisionProbe:
                     if int(getattr(overall, "mesh_index", 0)) == -2:
                         collided = False
                         rejected_self = True
-                collided = collided or bool(self_pairs)
-            if self_min is not None:
+            collided = collided or bool(self_pairs)
+            if self_min is not None and (minimum is None or self_min < minimum):
                 minimum = self_min
             pairs.extend(self_pairs)
             # The single hit only carries the global minimum; one query per
@@ -946,9 +1403,12 @@ class ScoreEngine:
         *,
         fidelity: str = "mid",
         obstacle_names: Sequence[str] = (),
+        urdf: Any = None,
     ) -> bool:
         self.collision._names = [str(name) for name in obstacle_names]
-        return self.collision.configure(workpiece, obstacles, radii_mm, fidelity=fidelity)
+        return self.collision.configure(
+            workpiece, obstacles, radii_mm, fidelity=fidelity, urdf=urdf
+        )
 
     # -- per-dimension measures ----------------------------------------
     def measure_collision(

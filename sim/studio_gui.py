@@ -11345,6 +11345,7 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             _size_of(dataset.get("obstacles")),
             _size_of(dataset.get("link_radii_mm")),
             str(getattr(state, "fidelity", "mid")),
+            id(getattr(self, "_urdf", None)),
         )
 
     def _configure_score_scene(self, engine: Any) -> None:
@@ -11375,6 +11376,7 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                 radii,
                 fidelity=str(getattr(state, "fidelity", "mid")),
                 obstacle_names=names,
+                urdf=getattr(self, "_urdf", None),
             )
         except Exception as exc:  # pragma: no cover - kernel dependent
             self._score_last_error = f"碰撞几何装配失败：{type(exc).__name__}"
