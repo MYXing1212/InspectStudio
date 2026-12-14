@@ -52,6 +52,8 @@ __all__ = [
     "COLOR_UNSCANNABLE",
     "DEPTH_TRIANGLE_LIMIT",
     "MAX_SAMPLES",
+    "REASON_COLORS",
+    "REASON_CODES",
     "ProbeSet",
     "ScanOverlay",
     "ScanResult",
@@ -61,6 +63,7 @@ __all__ = [
     "rasterise_depth",
     "sensor_geometry",
     "vertex_colors",
+    "vertex_colors_by_reason",
 ]
 
 #: Amber for "measurable from here".  Calibrated against *rendered pixels*, not
@@ -87,6 +90,60 @@ COLOR_SCANNABLE: Tuple[float, float, float] = (1.00, 0.14, 0.00)
 #: Slate for "not measurable from here": also tone-mapped (renders ~(96,105,122)),
 #: dark enough that the amber patch is unmistakable against it.
 COLOR_UNSCANNABLE: Tuple[float, float, float] = (0.10, 0.11, 0.14)
+
+# ---------------------------------------------------------------------------
+# Reason-coded palette (score panel: "按原因着色")
+# ---------------------------------------------------------------------------
+#: Why a sample was rejected, as a small integer per vertex.  Six buckets is
+#: what an operator can tell apart on a shaded body; the eleven kernel codes map
+#: onto them 1:1 or many:1 (:data:`REASON_CODES`), so the palette can never
+#: grow a seventh colour without a deliberate edit here.
+#:
+#: ``0`` covered / ``1`` out of FOV / ``2`` out of depth / ``3`` too oblique /
+#: ``4`` occluded / ``5`` imaging quality / ``6`` unmapped kernel reason /
+#: ``255`` no probe (a strided mesh left this vertex unsampled).
+COVERED_CODE = 0
+FOV_CODE = 1
+DOF_CODE = 2
+INCIDENCE_CODE = 3
+OCCLUDED_CODE = 4
+QUALITY_CODE = 5
+OTHER_CODE = 6
+UNSAMPLED_CODE = 255
+
+#: Kernel reason string -> bucket code.  A code that is not listed here lands in
+#: ``OTHER_CODE`` and is still counted, so a new kernel reason shows up as
+#: "其它" instead of vanishing from the histogram.
+REASON_CODES: Dict[str, int] = {
+    "out_of_fov": FOV_CODE,
+    "behind_sensor": FOV_CODE,
+    "projector_outside_fov": FOV_CODE,
+    "out_of_dof": DOF_CODE,
+    "incidence": INCIDENCE_CODE,
+    "projector_incidence": INCIDENCE_CODE,
+    "occluded": OCCLUDED_CODE,
+    "low_modulation": QUALITY_CODE,
+    "low_contrast": QUALITY_CODE,
+    "specular_glare": QUALITY_CODE,
+    "saturated": QUALITY_CODE,
+}
+
+#: Bucket -> linear vertex colour.  Same constraint as the amber/slate pair
+#: above: Filament's tone map plus the studio lighting compress saturation, so
+#: each colour spends its budget on one dominant channel and the six are
+#: separated by *which* channel moves, not only how far.  Verified against
+#: rendered pixels (see the T54 notes): green/red/yellow/purple separate by
+#: 55 output levels or more on their dominant channel.
+REASON_COLORS: Dict[int, Tuple[float, float, float]] = {
+    COVERED_CODE: (0.00, 0.90, 0.10),      # green   -- measurable from here
+    FOV_CODE: (0.30, 0.32, 0.36),          # slate   -- outside the field of view
+    DOF_CODE: (0.55, 0.12, 0.95),          # purple  -- outside the depth of field
+    INCIDENCE_CODE: (0.95, 0.85, 0.05),    # yellow  -- too oblique
+    OCCLUDED_CODE: (1.00, 0.06, 0.04),     # red     -- blocked by geometry
+    QUALITY_CODE: (1.00, 0.45, 0.00),      # orange  -- imaging quality
+    OTHER_CODE: (0.16, 0.18, 0.22),        # near-black -- unmapped reason
+    UNSAMPLED_CODE: (0.10, 0.11, 0.14),    # old slate -- not sampled
+}
 
 #: Sample budget: 9000 points x 1.8 us ~= 16 ms per evaluation.
 MAX_SAMPLES = 9000
@@ -501,6 +558,10 @@ class ScanResult:
     reasons: Dict[str, int] = field(default_factory=dict)
     available: bool = True
     detail: str = ""
+    #: Same indexing as :attr:`coverage`; one :data:`REASON_CODES` bucket per
+    #: display vertex.  ``None`` when the sampling mode could not map a verdict
+    #: onto a vertex (the overlay then keeps the coverage blend).
+    reason_codes: Optional[np.ndarray] = None
 
     @property
     def percent(self) -> float:
@@ -564,6 +625,7 @@ def evaluate_coverage(
 
     mask = np.zeros(probes.size, dtype=bool)
     quality = np.zeros(probes.size, dtype=float)
+    codes = np.full(probes.size, UNSAMPLED_CODE, dtype=np.uint8)
     reasons: Dict[str, int] = {}
     for index in range(probes.size):
         verdict = sensor.is_measurable(
@@ -573,9 +635,11 @@ def evaluate_coverage(
         mask[index] = measurable
         if measurable:
             quality[index] = float(getattr(verdict, "quality", 0.0) or 0.0)
+            codes[index] = COVERED_CODE
         else:
             reason = str(getattr(verdict, "reason", "") or "rejected")
             reasons[reason] = reasons.get(reason, 0) + 1
+            codes[index] = np.uint8(REASON_CODES.get(reason, OTHER_CODE))
 
     geometry = sensor_geometry(getattr(sensor, "params", lambda: None)())
     blocked = np.zeros(probes.size, dtype=bool)
@@ -600,6 +664,10 @@ def evaluate_coverage(
         hidden = int(np.count_nonzero(mask & blocked))
         if hidden:
             reasons["occluded"] = reasons.get("occluded", 0) + hidden
+        # An occluded sample is *the* actionable case, so it owns the colour
+        # even when the kernel also rejected it for incidence -- occlusion is
+        # what the operator can fix by moving, the angle usually follows.
+        codes[mask & blocked] = np.uint8(OCCLUDED_CODE)
         mask &= ~blocked
 
     coverage, per_face = _coverage_maps(probes, mask, quality, tris, len(verts))
@@ -619,7 +687,31 @@ def evaluate_coverage(
         covered=covered,
         total=total,
         reasons=dict(sorted(reasons.items(), key=lambda item: -item[1])),
+        reason_codes=_reason_map(probes, codes, len(verts)),
     )
+
+
+def _reason_map(
+    probes: ProbeSet, codes: np.ndarray, vertex_count: int
+) -> Optional[np.ndarray]:
+    """Projects per-sample buckets onto the display mesh, or ``None``.
+
+    ``vertex`` and ``subdivided`` modes are 1:1 (the refined copy *is* what is
+    drawn), so the array can be handed back unchanged.  A strided mesh only
+    probed a subset; the rest keeps :data:`UNSAMPLED_CODE` and is drawn in the
+    old slate, because inventing a reason for a vertex nobody tested would be
+    exactly the "advertise an unmeasured region" failure the overlay's
+    docstring is about.
+    """
+    if probes.mode in ("vertex", "subdivided"):
+        return codes
+    if probes.mode != "strided" or vertex_count <= 0:
+        return None
+    out = np.full(vertex_count, UNSAMPLED_CODE, dtype=np.uint8)
+    indices = probes.probe_indices
+    if len(indices) == len(codes):
+        out[indices] = codes
+    return out
 
 
 def _coverage_maps(
@@ -701,6 +793,32 @@ def vertex_colors(coverage: np.ndarray) -> np.ndarray:
     base = np.asarray(COLOR_UNSCANNABLE, dtype=float)
     hot = np.asarray(COLOR_SCANNABLE, dtype=float)
     return (base[None, :] * (1.0 - values[:, None]) + hot[None, :] * values[:, None])
+
+
+def vertex_colors_by_reason(
+    coverage: np.ndarray, codes: Optional[np.ndarray]
+) -> Optional[np.ndarray]:
+    """One flat colour per :data:`REASON_CODES` bucket; ``None`` when unusable.
+
+    The blend :func:`vertex_colors` answers "how much can I measure"; this
+    answers "why not", which is the question the score panel's legend poses.
+    A length mismatch returns ``None`` rather than a shorter array -- the
+    caller keeps the previous colouring instead of raising inside Open3D.
+    """
+    if codes is None:
+        return None
+    values = np.asarray(coverage, dtype=float).reshape(-1)
+    buckets = np.asarray(codes, dtype=int).reshape(-1)
+    if len(values) != len(buckets) or len(values) == 0:
+        return None
+    colors = np.zeros((len(buckets), 3), dtype=float)
+    for code, colour in REASON_COLORS.items():
+        colors[buckets == int(code)] = colour
+    # A covered sample keeps the *green* even if quality was mediocre: the
+    # palette is about rejection reasons, and a half-quality covered point is
+    # still measurable from here.
+    colors[values > 0.0] = REASON_COLORS[COVERED_CODE]
+    return colors
 
 
 # ---------------------------------------------------------------------------
