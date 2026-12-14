@@ -49,6 +49,23 @@ __all__ = [
     "panel_split",
     "MIN_TASK_SCROLL_H",
     "DOCK_TAB_CHROME_H",
+    "SCORE_TONES",
+    "SCORE_BAR_THEMES",
+    "SCORE_TEXT_THEMES",
+    "SCORE_GLYPHS",
+    "SCORE_ROW_LABELS",
+    "SCORE_HUD_W",
+    "SCORE_HUD_BAR_W",
+    "SCORE_HUD_PAD",
+    "SCORE_HUD_COLLAPSED_H",
+    "SCORE_HUD_BODY_H",
+    "SCORE_HUD_EXPANDED_H",
+    "SCORE_HUD_ROW_H",
+    "SCORE_HUD_EV_H",
+    "SCORE_HUD_ALERT_ROWS",
+    "SCORE_STRIP_SLOTS",
+    "score_row_caption",
+    "score_tone",
     "region_of",
     "clamp_region",
 ]
@@ -108,7 +125,7 @@ FONT_MONO = ("Consolas", "Cascadia Mono", "DejaVu Sans Mono", "Courier New")
 #: desktop scaling, so 26 client px ~= 17 pt).  Ratios, not absolutes: the
 #: builder multiplies by ``INSPECT_STUDIO_FONT_SIZE / 26``.
 FONT_TIERS: Dict[str, float] = {
-    "display": 1.15,   # panel titles
+    "display": 1.6,    # the pose score -- one headline per screen
     "body": 1.0,       # labels, values
     "caption": 0.85,   # hints, evidence lines
     "mono": 0.95,      # numeric readouts
@@ -351,6 +368,132 @@ def joint_dock_height(
     return min(needed, cap)
 #: Tab strip + per-feed control row + HUD line inside the bottom dock.
 DOCK_TAB_CHROME_H = 104
+
+
+# ---------------------------------------------------------------------------
+# Pose-score HUD (the always-on overlay in the 3D corner)
+# ---------------------------------------------------------------------------
+#: Four semantic tones, one per verdict.  The HUD carries a glyph and a word as
+#: well (see :data:`STATUS_TONES`): "red" alone is not a message.
+SCORE_TONES: Dict[str, Tuple[int, int, int]] = {
+    "ok": PALETTE["ok"],
+    "warn": PALETTE["warn"],
+    "error": PALETTE["error"],
+    "idle": PALETTE["text_muted"],
+}
+
+#: Tone -> the per-item bar theme :meth:`_bind_state_themes` registers.  A
+#: progress bar's fill is ``PlotHistogram``, which the global theme leaves at
+#: DearPyGui's default orange; four rows of orange would read as four warnings.
+SCORE_BAR_THEMES: Dict[str, str] = {
+    "ok": "studio_theme_bar_ok",
+    "warn": "studio_theme_bar_warn",
+    "error": "studio_theme_bar_error",
+    "idle": "studio_theme_bar_idle",
+}
+
+#: Tone -> the per-item *text* theme for the headline, the grade word, the
+#: row glyphs and the blocking banner.  A number in grey next to a red bar is
+#: exactly the "colour is the only carrier" failure the design system forbids.
+SCORE_TEXT_THEMES: Dict[str, str] = {
+    "ok": "studio_theme_score_ok",
+    "warn": "studio_theme_score_warn",
+    "error": "studio_theme_score_error",
+    "idle": "studio_theme_score_idle",
+}
+
+#: Tone -> glyph.  Never colour alone: the mark changes with the verdict, and
+#: every one of these is covered by the UI font (see test_t38).
+SCORE_GLYPHS: Dict[str, str] = {
+    "ok": "●",
+    "warn": "▲",
+    "error": "×",
+    "idle": "◎",
+}
+
+#: Dimension -> short label for the always-visible rows.  Four CJK characters
+#: is the widest that still leaves room for a 92 px bar at 308 px.
+SCORE_ROW_LABELS: Dict[str, str] = {
+    "collision": "碰撞",
+    "tracker": "标志点",
+    "coverage": "覆盖",
+    "continuity": "连贯",
+}
+
+
+def score_row_caption(key: str) -> str:
+    """The row label padded to a common width, so the four bars line up.
+
+    ``标志点`` is one glyph wider than the others; without the pad its bar
+    starts one character to the right and the four bars read as four different
+    scales.  An ideographic space keeps the columns aligned in the same CJK
+    font as the labels (DPG text items have no width of their own).
+    """
+    label = SCORE_ROW_LABELS.get(key, key)
+    widest = max(len(value) for value in SCORE_ROW_LABELS.values())
+    return label + "\u3000" * max(0, widest - len(label))
+
+#: HUD geometry, client px at the default 26 px font.  308 px wide is the
+#: narrowest width where "正确匹配 18 / 20" plus a 92 px bar fits without the
+#: value clipping.  ``COLLAPSED`` is what the operator gets by default: the
+#: headline *and* the four dimensions, because a total without its parts is a
+#: number nobody can act on.  ``EXPANDED`` adds one evidence line per dimension
+#: plus three alert rows.
+#: HUD geometry, client px at the default 26 px font.  308 px wide is the
+#: narrowest width where "正确匹配 18 / 20" plus a 92 px bar fits without the
+#: value clipping.  ``COLLAPSED`` is what the operator gets by default: the
+#: headline *and* the four dimensions, because a total without its parts is a
+#: number nobody can act on.  ``EXPANDED`` adds one evidence line per dimension
+#: plus three alert rows.
+#:
+#: The numbers below are **measured**, not summed: the live card reports a
+#: 36 px head, 36 px rows on a 43 px pitch and 8 px padding (``_score_hud_metrics``
+#: exports the rects).  The first version guessed 46/20 and rows three and four
+#: fell outside the card -- text lays out by line height, so a budget built by
+#: adding the height passed to ``add_text`` is always short.
+SCORE_HUD_W = 308
+#: Row bar width.  Measured against the live card: dot + a three-glyph label +
+#: this bar + a three-digit value uses 288 px of the 308 px card, i.e. the row
+#: fills the card instead of leaving the right quarter empty.
+SCORE_HUD_BAR_W = 140
+SCORE_HUD_PAD = 8
+SCORE_HUD_HEAD_H = 36
+SCORE_HUD_ROW_H = 43        # pitch, i.e. 36 px row + 7 px item spacing
+SCORE_HUD_EV_H = 18
+SCORE_HUD_ALERT_H = 20
+SCORE_HUD_ALERT_ROWS = 3
+SCORE_HUD_COLLAPSED_H = (
+    SCORE_HUD_PAD + SCORE_HUD_HEAD_H + 4 * SCORE_HUD_ROW_H + SCORE_HUD_PAD
+)
+#: Measured body height (four evidence lines + three alert rows + the stamp).
+SCORE_HUD_BODY_H = 422
+SCORE_HUD_EXPANDED_H = SCORE_HUD_COLLAPSED_H + SCORE_HUD_BODY_H
+#: Slots pre-allocated in the timeline strip.  A fixed count keeps the picture
+#: from growing sideways while playback fills it (see ``score_heatmap``).
+SCORE_STRIP_SLOTS = 16
+
+
+def score_tone(score: Any, blocked: bool = False) -> str:
+    """Tone for a 0..100 sub-score (or ``None`` for "not measured").
+
+    The three cut-offs are the design system's, not the scorer's: 85 is where
+    the palette stops saying "good", 70 is where it stops saying "acceptable".
+    ``blocked`` wins over both -- a blocking dimension is red whatever its
+    arithmetic says.
+    """
+    if blocked:
+        return "error"
+    if score is None:
+        return "idle"
+    try:
+        value = float(score)
+    except (TypeError, ValueError):
+        return "idle"
+    if value >= 85.0:
+        return "ok"
+    if value >= 70.0:
+        return "warn"
+    return "error"
 
 
 def rail_commands() -> List[str]:

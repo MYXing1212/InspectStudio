@@ -13,6 +13,7 @@ the currently displayed scene.
 
 from __future__ import annotations
 
+import json
 import math
 import os
 import sys
@@ -33,6 +34,9 @@ from sim import (  # noqa: E402
     camera_sim,
     capture_workflow,
     file_drop,
+    pose_probe,
+    pose_score,
+    score_heatmap,
     studio_errors,
     studio_log,
     interactive,
@@ -70,6 +74,55 @@ _PREVIEW_W, _PREVIEW_H = 640, 400
 #: colour swap (no full scene rebuild per evaluation) 40 ms keeps a joint drag
 #: interactive while the highlight follows the pose almost instantly.
 _SCAN_MIN_INTERVAL_S = 0.04
+#: Pose-score cadence.  The requirement is ">= 10 Hz while the arm moves"; the
+#: probes cost ~0.5 ms together on the reference cell, so the interval -- not
+#: the arithmetic -- is what keeps the HUD from owning the frame budget.
+#:
+#: 80 ms, not 100 ms: the cadence lands on whole frames of the 60 Hz loop, and
+#: a 100 ms request is served on the *sixth* frame (101 ms -> 9.1 Hz measured,
+#: `report["loop"]["score_hz"]`).  80 ms is served on the fifth (84 ms ->
+#: 11.8 Hz), which is the only grid step that actually clears 10 Hz.
+_SCORE_MIN_INTERVAL_S = 0.08
+#: How close the current joint vector must be to a planned station before the
+#: continuity score describes the *plan* instead of the operator's last jogs
+#: (0.5 deg).  Comparing numerically rather than trusting the station index is
+#: what stops a jogged arm from being graded on somebody else's trajectory.
+_SCORE_SERIES_TOL_RAD = 0.0087
+#: The one metric row each dimension's evidence line quotes: label, value,
+#: threshold.  Chosen by meaning (not by index) so reordering the rows in
+#: ``pose_score`` cannot make the HUD quote "误匹配 0" as the headline.
+_SCORE_HEADLINE_METRIC: Dict[str, str] = {
+    "collision": "最小距离",
+    "tracker": "正确匹配",
+    "coverage": "有效覆盖率",
+    "continuity": "最大跳变",
+}
+#: Actions that change the *pose* the score describes.  Layer toggles are not
+#: here on purpose: hiding the cage does not move a single ball, and a score
+#: that changes when a checkbox does would be lying about the geometry.
+_SCORE_POSE_KINDS = frozenset(
+    {
+        "joint",
+        "joint_vector",
+        "joint_home",
+        "joint_limits",
+        "station",
+        "station_index",
+        "turntable",
+        "turntable_toggle",
+        "object_pose",
+        "object_pose_reset",
+        "ik",
+        "teach_recall",
+        "traj_recall",
+        "traj_add",
+        "traj_insert",
+        "traj_remove",
+        "traj_clear",
+        "fidelity",
+        "sensor",
+    }
+)
 #: Minimum spacing between two 3D canvas repaints during an interaction.
 #: A repaint re-renders the 1440x900 scene and uploads a 5.2 M-float texture;
 #: capping it at ~30 Hz leaves the rest of the frame budget to the camera
@@ -661,6 +714,38 @@ def _texture_data(rgb: np.ndarray) -> np.ndarray:
     return texture.reshape(-1)
 
 
+def _size_of(value: Any) -> int:
+    """``len`` that treats ``None`` and bare scalars as "absent".
+
+    The payload mixes lists with numpy arrays (a CAD import replaces the
+    frozen box), and ``x or []`` on an array raises "truth value is ambiguous",
+    which would take the whole score pass down instead of reporting one row.
+    """
+    if value is None:
+        return 0
+    try:
+        return int(len(value))
+    except TypeError:
+        return 1
+
+
+def _small_texture(rgb: np.ndarray) -> np.ndarray:
+    """Same float-RGBA contract as :func:`_texture_data`, for tiny images.
+    A 224x70 strip is 250 kB, so it is cheaper to allocate than to grow the
+    scratch table by a fifth resolution -- ``_texture_data`` clears its cache
+    when it fills up, and evicting the 20 MB canvas staging buffer to upload a
+    thumbnail would show up as a stutter on the very next paint.
+    """
+    array = np.asarray(rgb, dtype=np.uint8)
+    if array.ndim == 2:
+        array = np.repeat(array[:, :, None], 3, axis=2)
+    height, width = array.shape[:2]
+    texture = np.empty((height, width, 4), dtype=np.float32)
+    np.divide(array[:, :, :3].astype(np.float32), 255.0, out=texture[:, :, :3])
+    texture[:, :, 3] = 1.0
+    return texture.reshape(-1)
+
+
 def _grid_lineset(o3d: Any, half: float = 1600.0, step: float = 200.0) -> Any:
     """Builds a receding, low-contrast XY grid.
 
@@ -1185,6 +1270,28 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             self._kin_demo = True
         self.renderer = rendering.OffscreenRenderer(_SCENE_W, _SCENE_H)
         self.scene = self.renderer.scene
+        # --- pose score (the always-on HUD) ---------------------------------
+        # One engine per workspace owns the probes, the thresholds and the
+        # history ring; the panel below only ever renders the snapshot it
+        # returns.  Created before ``_build_ui`` because the layout pass sizes
+        # the card from ``_score_open`` on the very first frame.
+        self._score_engine = pose_probe.ScoreEngine(
+            forward_kinematics=self._score_forward_kinematics
+        )
+        self._score_snapshot: Optional[pose_score.PoseStateSnapshot] = None
+        self._score_last_tick = 0.0
+        self._score_final_dirty = True     # score once as soon as the UI exists
+        self._score_last_error = ""
+        self._score_geom_key: Optional[Tuple[Any, ...]] = None
+        self._score_masks: Dict[int, np.ndarray] = {}
+        self._score_alerts: List[Any] = []
+        self._score_open = os.environ.get(
+            "INSPECT_STUDIO_SCORE_OPEN", ""
+        ).strip().lower() in {"1", "true", "yes", "on"}
+        self._hud_extra_h = 0
+        #: Measured card height from the previous frame (0 = not measured yet).
+        self._score_hud_measured = 0
+        self._status_score = ""
         #: prop name -> (geometry, material) for everything currently in the
         #: scene; lets a preview render hide its own sensor housing for a frame.
         self._added_props: Dict[str, Tuple[Any, Any]] = {}
@@ -1518,6 +1625,52 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                                 dpg.add_theme_style(tr, 0)
             except Exception:  # pragma: no cover - depends on DPG build
                 continue
+        self._bind_score_themes()
+
+    def _bind_score_themes(self) -> None:
+        """Four bar fills and four text tones for the pose-score HUD.
+
+        These are separate from the ``specs`` loop above because a score widget
+        needs exactly *one* role repainted: a progress bar's fill is
+        ``PlotHistogram`` and a label's colour is ``Text``.  Reusing the button
+        ramp would have given four orange bars (DearPyGui's default fill) and
+        would have repainted the surrounding surface as well.
+        """
+        dpg = self.dpg
+        if getattr(dpg, "theme", None) is None:
+            return
+        for tone in ("ok", "warn", "error", "idle"):
+            colour = studio_ui.SCORE_TONES.get(tone, studio_ui.PALETTE["text_muted"])
+            for theme_tag, role in (
+                (studio_ui.SCORE_BAR_THEMES.get(tone, ""), "mvThemeCol_PlotHistogram"),
+                (studio_ui.SCORE_TEXT_THEMES.get(tone, ""), "mvThemeCol_Text"),
+            ):
+                if not theme_tag:
+                    continue
+                enum = getattr(dpg, role, None)
+                if enum is None:
+                    continue
+                try:
+                    component = (
+                        dpg.mvProgressBar
+                        if role == "mvThemeCol_PlotHistogram"
+                        else dpg.mvAll
+                    )
+                    with dpg.theme(tag=theme_tag) as theme:
+                        with dpg.theme_component(component):
+                            dpg.add_theme_color(enum, colour)
+                            if role == "mvThemeCol_PlotHistogram" and hasattr(
+                                dpg, "mvThemeCol_FrameBg"
+                            ):
+                                # The empty half of the bar is a *track*, not a
+                                # surface: reading it as a filled bar would make
+                                # every score look inverted.
+                                dpg.add_theme_color(
+                                    dpg.mvThemeCol_FrameBg,
+                                    studio_ui.PALETTE["bg_input"],
+                                )
+                except Exception:  # pragma: no cover - depends on DPG build
+                    continue
 
     def _build_ui(self) -> None:
         dpg = self.dpg
@@ -1551,6 +1704,14 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                         add_font(mono_path, mono_size, tag="studio_mono_font")
                     except Exception:  # pragma: no cover - depends on DPG build
                         pass
+                # Display tier: one item only -- the pose score.  A score the
+                # same size as its own evidence is not a headline, and the
+                # ratio (not a second pixel size) keeps it scaling with the UI.
+                display_size = max(20, int(round(font_size * studio_ui.FONT_TIERS["display"])))
+                try:
+                    add_font(font_path, display_size, tag="studio_cjk_font_display")
+                except Exception:  # pragma: no cover - depends on DPG build
+                    pass
             dpg.bind_font("studio_cjk_font")
         else:  # pragma: no cover - depends on host fonts
             print(
@@ -1587,6 +1748,18 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                 dpg.add_dynamic_texture(
                     _PREVIEW_W, _PREVIEW_H, default_value=preview, tag=f"tex_{name}"
                 )
+            # Timeline heat map strip (simulation tab).  One fixed size, seeded
+            # with the empty-slot surface so "no plan scored yet" reads as
+            # absence instead of a black bar, exactly like the canvas.
+            strip_w, strip_h = score_heatmap.strip_size(studio_ui.SCORE_STRIP_SLOTS)
+            dpg.add_dynamic_texture(
+                strip_w,
+                strip_h,
+                default_value=_small_texture(
+                    score_heatmap.strip_image(None, count=studio_ui.SCORE_STRIP_SLOTS)
+                ),
+                tag="score_strip_tex",
+            )
 
         # Seed the layout from the display so the very first frame is already
         # sized for this monitor; run_studio refines it from the real client
@@ -1790,6 +1963,13 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                             )
                             if dpg.configure_item is not None:
                                 dpg.configure_item(back, show=False)
+                    # Pose-score HUD: floats over the canvas' top-left corner,
+                    # opposite the navigation cube, and is the *first* widget in
+                    # the viewport that answers "is this pose any good".  Always
+                    # present: the headline and the four dimensions are visible
+                    # without a click; the evidence lines and the alert list are
+                    # one toggle away.
+                    self._build_score_hud(geo)
                 # Draggable separator: scene | controls.
                 dpg.add_child_window(
                     tag="panel_splitter",
@@ -2517,6 +2697,261 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             pass
 
     # ------------------------------------------------------------------
+    # Pose-score HUD
+    # ------------------------------------------------------------------
+    def _build_score_hud(self, geo: Any) -> None:
+        """The always-on "how good is this pose" card, top-left of the canvas.
+
+        Visibility comes in two tiers, and the *smaller* one is the default:
+
+        * headline (0-100, letter, one-word grade, blocking banner) plus the
+          four dimension rows -- visible with no interaction at all, because a
+          total whose parts are hidden cannot be acted on;
+        * evidence lines (the metric, its threshold and the dominant cause per
+          dimension) and the sorted alert list, behind the toggle.
+
+        Nothing here computes a score: every value is written by
+        :meth:`_apply_score_hud` from a :class:`pose_score.PoseStateSnapshot`,
+        so the panel cannot invent a number the probes did not measure.
+        """
+        dpg = self.dpg
+        width = studio_ui.SCORE_HUD_W
+        with dpg.child_window(
+            tag="score_hud",
+            width=width,
+            height=studio_ui.SCORE_HUD_COLLAPSED_H,
+            border=True,
+            # Not ``no_scrollbar``: the expanded tier is taller than a 1080p
+            # canvas, so it is capped at the picture height and the overflow
+            # scrolls.  DPG only paints the bar when the content really does
+            # not fit, so the collapsed card still looks like a plain card.
+            no_scrollbar=False,
+        ):
+            # Frosted, not opaque: the card is an overlay on a 3D picture, and
+            # an opaque box reads as a hole cut in the render.
+            self._apply_item_theme("score_hud", "studio_theme_glass")
+            with dpg.group(horizontal=True, tag="score_head"):
+                self._caption_font(dpg.add_text("位姿得分", tag="score_title"))
+                total = dpg.add_text("—", tag="score_total_text")
+                self._display_font(total)
+                dpg.add_spacer(width=4)
+                grade = dpg.add_text("待评估", tag="score_grade_text")
+                self._apply_item_theme(grade, studio_ui.SCORE_TEXT_THEMES["idle"])
+                dpg.add_spacer(width=6)
+                # Height and font must agree: a 20 px button under the 26 px
+                # body font draws a label whose top and bottom are clipped, and
+                # a fixed 48 px width clips two CJK glyphs sideways.
+                toggle = dpg.add_button(
+                    label="明细",
+                    tag="btn_score_toggle",
+                    height=24,
+                    callback=self._on_score_toggle,
+                )
+                self._caption_font(toggle)
+            # Blocking banner: a separate line because it must survive the
+            # collapsed tier -- "40 / D" without "碰撞阻断" is a mystery.
+            self._caption_font(
+                dpg.add_text("", tag="score_blocker", wrap=width - 26)
+            )
+            for index, key in enumerate(pose_score.DIMENSIONS):
+                label = studio_ui.score_row_caption(key)
+                with dpg.group(horizontal=True, tag=f"score_row_{key}"):
+                    dot = dpg.add_text(
+                        studio_ui.SCORE_GLYPHS["idle"], tag=f"score_dot_{key}"
+                    )
+                    self._apply_item_theme(dot, studio_ui.SCORE_TEXT_THEMES["idle"])
+                    self._caption_font(
+                        dpg.add_text(label, tag=f"score_name_{key}", wrap=56)
+                    )
+                    bar = dpg.add_progress_bar(
+                        tag=f"score_bar_{key}",
+                        default_value=0.0,
+                        width=studio_ui.SCORE_HUD_BAR_W,
+                        height=10,
+                    )
+                    self._apply_item_theme(bar, studio_ui.SCORE_BAR_THEMES["idle"])
+                    self._caption_font(
+                        dpg.add_text("—", tag=f"score_val_{key}")
+                    )
+                    self._add_tip(
+                        dot,
+                        "碰撞 / Tracker 匹配 / 覆盖 / 连贯 —— 悬停看阈值，"
+                        "点「明细」看指标、原因与建议",
+                    )
+            # Expanded tier.  ``score_body`` is the one group toggled, so the
+            # head and the four rows never move when it opens.
+            with dpg.group(tag="score_body", show=bool(getattr(self, "_score_open", False))):
+                for key in pose_score.DIMENSIONS:
+                    self._caption_font(
+                        dpg.add_text("", tag=f"score_ev_{key}", wrap=width - 26)
+                    )
+                for slot in range(studio_ui.SCORE_HUD_ALERT_ROWS):
+                    with dpg.group(
+                        horizontal=True,
+                        tag=f"score_alert_row_{slot}",
+                        show=False,
+                    ):
+                        self._caption_font(
+                            dpg.add_text("", tag=f"score_alert_glyph_{slot}", wrap=24)
+                        )
+                        self._caption_font(
+                            dpg.add_text(
+                                "",
+                                tag=f"score_alert_text_{slot}",
+                                # The 48 px 「定位」 button shares this row: the
+                                # wrap must leave it inside the card, or the
+                                # button hangs off the frosted edge.
+                                wrap=width - 120,
+                            )
+                        )
+                        locate = dpg.add_button(
+                            label="定位",
+                            tag=f"btn_score_alert_{slot}",
+                            height=24,
+                            callback=self._on_score_locate,
+                            user_data=slot,
+                        )
+                        self._caption_font(locate)
+                self._caption_font(dpg.add_text("", tag="score_stamp"))
+        self._hud_extra_h = 0
+
+    def _display_font(self, item: Any) -> None:
+        """Binds the headline tier (the score, and nothing else) to ``item``."""
+        binder = getattr(self.dpg, "bind_item_font", None)
+        exists = getattr(self.dpg, "does_item_exist", None)
+        if binder is None or item is None:  # pragma: no cover - old DPG build
+            return
+        if exists is not None and not exists("studio_cjk_font_display"):
+            return
+        try:
+            binder(item, "studio_cjk_font_display")
+        except Exception:  # pragma: no cover - depends on DPG build
+            pass
+
+    def _score_hud_height(self) -> int:
+        """Height the card needs for its current tier -- measured, not summed.
+
+        The constants are only the seed for the very first frame; afterwards
+        the widgets that were actually laid out decide, because a text lays out
+        by its line height and not by the height handed to ``add_text``.  On the
+        live card the seed was 136 px while the four rows ended at 216 px, which
+        is why rows three and four were cut off.
+        """
+        if getattr(self, "_score_open", False):
+            seed = studio_ui.SCORE_HUD_EXPANDED_H + int(
+                getattr(self, "_hud_extra_h", 0) or 0
+            )
+        else:
+            seed = studio_ui.SCORE_HUD_COLLAPSED_H
+        measured = self._measure_score_hud_content()
+        if measured > 0:
+            self._score_hud_measured = measured
+            return measured
+        return int(getattr(self, "_score_hud_measured", 0) or seed)
+
+    def _measure_score_hud_content(self) -> int:
+        """Bottom of the last laid-out item plus the bottom pad, in client px.
+
+        Returns 0 when nothing has been laid out yet (or in a bare test
+        workspace), so the caller keeps its seed instead of collapsing the card
+        to nothing.
+        """
+        dpg = self.dpg
+        get_pos = getattr(dpg, "get_item_pos", None)
+        get_size = getattr(dpg, "get_item_rect_size", None)
+        exists = getattr(dpg, "does_item_exist", None)
+        if get_pos is None or get_size is None:
+            return 0
+        last = (
+            "score_body"
+            if getattr(self, "_score_open", False)
+            else f"score_row_{pose_score.DIMENSIONS[-1]}"
+        )
+        if exists is not None:
+            try:
+                if not exists(last):
+                    return 0
+            except Exception:  # pragma: no cover - depends on DPG build
+                return 0
+        try:
+            point = list(get_pos(last))
+            size = list(get_size(last))
+        except Exception:  # pragma: no cover - depends on DPG build
+            return 0
+        if len(point) < 2 or len(size) < 2:
+            return 0
+        if float(size[1]) <= 0.0:
+            # Never laid out (or a hidden group): a zero-height rect would
+            # otherwise report the card as shorter than the rows above it.
+            return 0
+        top = float(point[1])
+        bottom = top + float(size[1])
+        if top <= 0.0:
+            # A body that is toggled off reports a zero rect: it must not
+            # shrink the card around the rows that are still visible.
+            return 0
+        return int(round(bottom + studio_ui.SCORE_HUD_PAD))
+
+    def _sync_score_hud(self, geo: Any) -> None:
+        """Pins the card to the canvas' top-left, one margin inside it.
+
+        The navigation cube owns the top-*right* corner (``cube_zones``), so the
+        HUD takes the opposite corner.  Anchoring to the *image* origin rather
+        than the panel origin is what keeps it off the hint row above the
+        canvas.  On a narrow canvas the card shrinks instead of running off the
+        picture.
+        """
+        configure = getattr(self.dpg, "configure_item", None)
+        exists = getattr(self.dpg, "does_item_exist", None)
+        if configure is None or (exists is not None and not exists("score_hud")):
+            return
+        get_pos = getattr(self.dpg, "get_item_pos", None)
+        get_size = getattr(self.dpg, "get_item_rect_size", None)
+        origin = (0, 43)
+        if get_pos is not None:
+            try:
+                point = list(get_pos("scene_image"))
+                origin = (int(point[0]), int(point[1]))
+            except Exception:  # pragma: no cover - depends on DPG build
+                pass
+        image_w, image_h = int(getattr(geo, "image_w", 800)), int(getattr(geo, "image_h", 400))
+        if get_size is not None:
+            try:
+                size = list(get_size("scene_image"))
+                if int(size[0]) > 0 and int(size[1]) > 0:
+                    image_w, image_h = int(size[0]), int(size[1])
+            except Exception:  # pragma: no cover - depends on DPG build
+                pass
+        margin = 14
+        width = min(studio_ui.SCORE_HUD_W, max(220, image_w - 2 * margin))
+        height = min(self._score_hud_height(), max(60, image_h - 2 * margin))
+        try:
+            configure(
+                "score_hud",
+                width=int(width),
+                height=int(height),
+                pos=[origin[0] + margin, origin[1] + margin],
+            )
+        except Exception:  # pragma: no cover - depends on DPG build
+            pass
+
+    def _on_score_toggle(self, *_args: Any) -> None:
+        """Flips the expanded tier.  A callback only sets state."""
+        self._score_open = not bool(getattr(self, "_score_open", False))
+        self._layout_dirty = True
+        if not self._score_open:
+            self._score_final_dirty = True
+
+    def _on_score_locate(self, _sender: Any = None, app_data: Any = None, user_data: Any = None) -> None:
+        """The alert row's 「定位」 button: queue the jump, never act here."""
+        slot = user_data if user_data is not None else app_data
+        try:
+            index = int(slot)
+        except (TypeError, ValueError):
+            return
+        self._queue_command(f"score_locate:{index}")
+
+    # ------------------------------------------------------------------
     # Layout
     # ------------------------------------------------------------------
     def _geometry(self) -> studio_layout.StudioGeometry:
@@ -2723,6 +3158,7 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         self._sync_status_row()
         self._sync_empty_state(geo)
         self._sync_transport(geo)
+        self._sync_score_hud(geo)
         self._sync_side_toggle(geo)
         self._geo = geo
 
@@ -3488,6 +3924,18 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                 if self.dpg.set_value is not None:
                     self.dpg.set_value("studio_tabs", _TAB_TAGS["取图"])
                 self.state.active_tab = "取图"
+            elif str(command).startswith("score_station:"):
+                try:
+                    value = int(str(command).split(":", 1)[1])
+                except (TypeError, ValueError):
+                    value = -1
+                if 0 <= value < self._station_count():
+                    self._apply({"kind": "station_index", "value": value})
+            elif str(command).startswith("score_locate:"):
+                try:
+                    self._locate_score_alert(int(str(command).split(":", 1)[1]))
+                except (TypeError, ValueError):
+                    pass
             elif str(command).startswith("rail:"):
                 self._run_rail_command(str(command).split(":", 1)[1])
 
@@ -8811,7 +9259,19 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                 )
             except Exception:  # pragma: no cover - immutable fallback mesh
                 pass
-        colors = scan_coverage.vertex_colors(result.coverage)
+        # Reason-coloured overlay: green = measured, yellow/grey = incidence or
+        # out of field, purple = out of depth of field, red = occluded, near
+        # black = unsampled.  The bucket map lives in ``scan_coverage`` so the
+        # legend, the HUD and this paint can never disagree.  A mesh whose
+        # verdicts have no per-vertex codes falls back to the plain blend.
+        codes = getattr(result, "reason_codes", None)
+        colors = (
+            scan_coverage.vertex_colors_by_reason(result.coverage, codes)
+            if codes is not None
+            else None
+        )
+        if colors is None:
+            colors = scan_coverage.vertex_colors(result.coverage)
         if len(colors) != key[0]:
             # Defence in depth: a mismatched colour array would raise inside
             # Open3D and take the whole viewport down.
@@ -10641,6 +11101,11 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         if kind == "marker_ids":
             for name in ("tracker_left", "tracker_right"):
                 self._paint_preview(name)
+        if kind in _SCORE_POSE_KINDS:
+            # A pose-bearing edit invalidates the plate.  The flag -- not the
+            # throttle -- is what guarantees the *last* state of a drag is
+            # scored: see :meth:`_pump_pose_score`.
+            self._score_final_dirty = True
         # One short Chinese line per interaction; the raw action id
         # ("layer:markers:off") belongs in the diagnostic tab, not in the hint.
         hint = {
@@ -10839,6 +11304,543 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             except Exception:  # pragma: no cover - defensive
                 pass
 
+    # ------------------------------------------------------------------
+    # Pose score: geometry binding, inputs, cadence, plate
+    # ------------------------------------------------------------------
+    def _score_forward_kinematics(self, q: Any) -> Any:
+        """FK for the *drawn* arm, or ``None`` when no URDF is loaded.
+
+        The singular-value metric is a property of the arm on screen.  With a
+        wireframe stand-in there is no chain to differentiate, and returning
+        ``None`` makes the metric honestly absent instead of inventing 1.0.
+        """
+        kin = getattr(self, "_robot_kin", None)
+        if kin is None:
+            return None
+        try:
+            return kin.forward_kinematics(q)
+        except Exception:  # pragma: no cover - kernel dependent
+            return None
+
+    def _score_geometry_key(self) -> Tuple[Any, ...]:
+        """Cheap fingerprint of everything the collision BVH is built from.
+
+        Converting a 200 k-vertex part to numpy on every scored tick would cost
+        more than all four probes together, so the build is only re-run when
+        this key changes: a different part, a different turntable angle, a
+        different capsule radius set, or a different fidelity tier.
+        """
+        state = getattr(self, "state", None)
+        dataset = (getattr(self, "payload", {}) or {}).get("scene_dataset") or {}
+        workpiece = dataset.get("workpiece") or {}
+        turning = bool(getattr(state, "turntable_enabled", False))
+        angle = (
+            round(float(getattr(state, "turntable_angle_deg", 0.0)), 1) if turning else 0.0
+        )
+        return (
+            id(getattr(self, "_imported_geometry", None)),
+            _size_of(workpiece.get("vertices")),
+            _size_of(workpiece.get("triangles")),
+            angle,
+            _size_of(dataset.get("obstacles")),
+            _size_of(dataset.get("link_radii_mm")),
+            str(getattr(state, "fidelity", "mid")),
+        )
+
+    def _configure_score_scene(self, engine: Any) -> None:
+        """Rebuilds the collision probe's BVH for the geometry now on screen."""
+        key = self._score_geometry_key()
+        if key == getattr(self, "_score_geom_key", None):
+            return
+        self._score_geom_key = key
+        state = getattr(self, "state", None)
+        dataset = (getattr(self, "payload", {}) or {}).get("scene_dataset") or {}
+        build = getattr(self, "_preview_workpiece", None)
+        workpiece: Dict[str, Any]
+        try:
+            workpiece = build() if build is not None else dict(dataset.get("workpiece") or {})
+        except Exception:  # a partially built workspace: fall back to the payload
+            workpiece = dict(dataset.get("workpiece") or {})
+        obstacles = [dict(item) for item in (dataset.get("obstacles") or [])]
+        radii = [
+            float(value)
+            for value in (dataset.get("link_radii_mm") or [])
+            if float(value) > 0.0
+        ]
+        names = [str(item.get("id") or f"障碍 {index + 1}") for index, item in enumerate(obstacles)]
+        try:
+            engine.configure_scene(
+                workpiece,
+                obstacles,
+                radii,
+                fidelity=str(getattr(state, "fidelity", "mid")),
+                obstacle_names=names,
+            )
+        except Exception as exc:  # pragma: no cover - kernel dependent
+            self._score_last_error = f"碰撞几何装配失败：{type(exc).__name__}"
+        self._score_masks.clear()
+
+    def _score_inputs(self, now: float) -> Optional[pose_probe.PoseInputs]:
+        """Assembles one :class:`pose_probe.PoseInputs` from the live workspace.
+
+        Everything comes from the widgets' own sources -- the drawn link frames,
+        the drawn sensor frame, the previews' camera rig and markers, the
+        coverage result the canvas is coloured by -- so the score can disagree
+        with the picture only if the picture is wrong.
+        """
+        state = getattr(self, "state", None)
+        engine = getattr(self, "_score_engine", None)
+        if state is None or engine is None:
+            return None
+        try:
+            frames = self._current_frames()
+        except Exception:  # pragma: no cover - partially built workspace
+            return None
+        if not frames:
+            # Nothing drawn, nothing to score.  A 0 here would read as "this
+            # pose is bad" instead of "there is no pose".
+            return None
+        q = [float(value) for value in (getattr(state, "joint_angles", None) or [])]
+        # The jog history is what the continuity score measures when the arm is
+        # not sitting on a planned station; pushing before observe() keeps the
+        # just-landed pose inside the window being scored.
+        engine.continuity.push(now, q)
+        self._configure_score_scene(engine)
+        context: Dict[str, Any] = {}
+        build = getattr(self, "_preview_context", None)
+        if build is not None:
+            try:
+                context = build()
+            except Exception:  # pragma: no cover - preview chain unavailable
+                context = {}
+        markers = dict(context.get("markers") or {})
+        cameras = list(context.get("cameras_2d") or [])
+        occluders: List[Tuple[Any, Any]] = []
+        workpiece = context.get("workpiece") or {}
+        if _size_of(workpiece.get("vertices")) and _size_of(workpiece.get("triangles")):
+            occluders.append((workpiece.get("vertices"), workpiece.get("triangles")))
+        index = int(getattr(state, "station_index", -1))
+        result = getattr(self, "_scan_result", None)
+        if result is not None and bool(getattr(result, "available", False)):
+            mask = getattr(result, "coverage", None)
+            if mask is not None and index >= 0:
+                # Remembered per station: cross-station redundancy is only
+                # knowable from the masks of stations already visited.
+                try:
+                    self._score_masks[index] = np.asarray(mask, dtype=bool)
+                except Exception:  # pragma: no cover - defensive
+                    pass
+        overlap = engine.overlap_for(self._score_masks, index) if index >= 0 else 0.0
+        series = None
+        series_index = -1
+        planned = engine.series_of(getattr(self, "payload", {}) or {})
+        if planned and 0 <= index < len(planned):
+            station_q = list(planned[index][0])
+            if len(station_q) == len(q) and q:
+                gap = max(abs(float(a) - float(b)) for a, b in zip(station_q, q))
+                if gap <= _SCORE_SERIES_TOL_RAD:
+                    series, series_index = planned, index
+        sensor = self._sensor_frame()
+        tool = float(np.linalg.norm(self._flange_to_sensor_matrix()[:3, 3]))
+        return pose_probe.PoseInputs(
+            joint_angles=q,
+            external_axis_deg=float(getattr(state, "turntable_angle_deg", 0.0))
+            if getattr(state, "turntable_enabled", False)
+            else 0.0,
+            link_frames=frames,
+            sensor_matrix=sensor,
+            markers=markers,
+            cameras=cameras,
+            coverage=result,
+            coverage_target=float(getattr(state, "target_coverage", 0.95) or 0.95),
+            overlap_ratio=overlap,
+            safety_margin_mm=float(getattr(state, "safety_margin_mm", 5.0) or 5.0),
+            sensor_offset_mm=tool,
+            limits=list(getattr(state, "joint_limits", ()) or ()),
+            station_index=index,
+            timestamp=now,
+            series=series,
+            series_index=series_index,
+        )
+
+    def _pump_pose_score(self, now: Optional[float] = None) -> bool:
+        """Scores the current pose at >= 10 Hz.  Returns True when it wrote.
+
+        The throttle is a *cadence*, not a lossy filter: ``_score_final_dirty``
+        is set by every pose-bearing action in :meth:`_apply`, so a gesture's
+        last state is always scored even if the throttle swallowed the ticks
+        that happened while the pointer was still down.  A score that stops one
+        frame before the arm does is worse than no score at all.
+        """
+        engine = getattr(self, "_score_engine", None)
+        if engine is None:
+            return False
+        stamp = time.perf_counter() if now is None else float(now)
+        forced = bool(getattr(self, "_score_final_dirty", False))
+        if not forced and (stamp - float(getattr(self, "_score_last_tick", 0.0) or 0.0)) < _SCORE_MIN_INTERVAL_S:
+            return False
+        inputs = self._score_inputs(stamp)
+        if inputs is None:
+            return False
+        try:
+            snapshot = engine.observe(inputs)
+        except Exception as exc:  # a score must never take the window down
+            key = f"{type(exc).__name__}: {exc}"
+            if key != getattr(self, "_score_last_error", ""):
+                self._score_last_error = key
+                print(f"[studio] pose score failed: {key}", file=sys.stderr)
+            return False
+        self._score_last_error = ""
+        self._score_last_tick = stamp
+        self._score_final_dirty = False
+        self._score_snapshot = snapshot
+        self._apply_score_hud(snapshot)
+        self._refresh_score_strip(snapshot)
+        self._note_score_result(snapshot)
+        return True
+
+    def _note_score_result(self, snapshot: pose_score.PoseStateSnapshot) -> None:
+        """Logs score *transitions*, not every tick.
+
+        Ten scored poses a second would push everything else out of the console
+        buffer; what an operator (or a bug report) needs is the moment the pose
+        stops being acceptable, which is exactly a change of grade or of the
+        blocking verdict.
+        """
+        bucket = (snapshot.letter, bool(snapshot.blocked))
+        if bucket == getattr(self, "_score_log_bucket", None):
+            return
+        self._score_log_bucket = bucket
+        worst = min(snapshot.sub_scores(), key=lambda sub: sub.score, default=None)
+        detail = f"最弱 {worst.label} {worst.score:.0f}" if worst is not None else "无可用分项"
+        self._log_event(
+            "WARN" if bucket[1] or snapshot.total < 70.0 else "INFO",
+            f"位姿得分 {snapshot.total:.0f} · {snapshot.letter} {snapshot.word}"
+            f"（{detail} · {len(snapshot.alerts)} 条告警）",
+            source="score",
+        )
+
+    @staticmethod
+    def _score_evidence(sub: Any) -> str:
+        """One line of evidence: metric, threshold, then the dominant cause.
+
+        Deliberately one row: the expanded card is 308 px wide, and the *full*
+        metric table (every collision pair, every rejected bucket, every jump)
+        lives one click away in the diagnostic tab, where it can be read.
+        """
+        if sub is None:
+            return ""
+        if not getattr(sub, "available", True):
+            return f"不可用：{getattr(sub, 'detail', '') or '本帧未评估'}"
+        label = _SCORE_HEADLINE_METRIC.get(str(getattr(sub, "key", "")), "")
+        row = None
+        for candidate in getattr(sub, "metrics", ()) or ():
+            if candidate.label == label:
+                row = candidate
+                break
+        if row is None and getattr(sub, "metrics", None):
+            row = sub.metrics[0]
+        parts: List[str] = []
+        if row is not None:
+            text = f"{row.label} {row.value}"
+            if row.threshold:
+                text += f"（{row.threshold}）"
+            parts.append(text)
+        for reason in getattr(sub, "reasons", ()) or ():
+            parts.append(str(reason))
+            break
+        detail = str(getattr(sub, "detail", "") or "")
+        if detail and len(parts) < 2:
+            parts.append(detail)
+        return " · ".join(parts)
+
+    def _apply_score_hud(self, snapshot: pose_score.PoseStateSnapshot) -> None:
+        """Writes one snapshot onto the card.  Pure rendering, no measuring."""
+        dpg = self.dpg
+        set_value = getattr(dpg, "set_value", None)
+        configure = getattr(dpg, "configure_item", None)
+        bind = getattr(dpg, "bind_item_theme", None)
+
+        def write(tag: str, value: Optional[str], **kwargs: Any) -> None:
+            if not self._has_item(tag):
+                return
+            try:
+                if value is not None and set_value is not None:
+                    set_value(tag, value)
+                if kwargs and configure is not None:
+                    configure(tag, **kwargs)
+            except Exception:  # pragma: no cover - depends on DPG build
+                pass
+
+        def tint(tag: str, tone: str) -> None:
+            if bind is None or not self._has_item(tag):
+                return
+            try:
+                bind(
+                    tag,
+                    studio_ui.SCORE_TEXT_THEMES.get(
+                        tone, studio_ui.SCORE_TEXT_THEMES["idle"]
+                    ),
+                )
+            except Exception:  # pragma: no cover - depends on DPG build
+                pass
+
+        tone = str(getattr(snapshot, "tone", "idle"))
+        write("score_total_text", f"{float(snapshot.total):.0f}")
+        tint("score_total_text", tone)
+        write("score_grade_text", f"{snapshot.letter} · {snapshot.word}")
+        tint("score_grade_text", tone)
+        blocked = [
+            sub.label for sub in snapshot.sub_scores() if bool(getattr(sub, "blocked", False))
+        ]
+        if blocked:
+            write(
+                "score_blocker",
+                "× 阻断：" + " / ".join(blocked) + f"　总分封顶 {snapshot.total:.0f}",
+                show=True,
+            )
+            tint("score_blocker", "error")
+        else:
+            write("score_blocker", "", show=False)
+        for key in pose_score.DIMENSIONS:
+            sub = snapshot.sub(key)
+            if sub is None:
+                row_tone, glyph, value, fill = "idle", studio_ui.SCORE_GLYPHS["idle"], "—", 0.0
+            elif not bool(getattr(sub, "available", True)):
+                row_tone, glyph, value, fill = "idle", studio_ui.SCORE_GLYPHS["idle"], "不可用", 0.0
+            else:
+                row_tone = studio_ui.score_tone(sub.score, bool(getattr(sub, "blocked", False)))
+                glyph = studio_ui.SCORE_GLYPHS.get(row_tone, studio_ui.SCORE_GLYPHS["idle"])
+                value = f"{float(sub.score):.0f}"
+                fill = max(0.0, min(1.0, float(sub.score) / 100.0))
+            write(f"score_dot_{key}", glyph)
+            tint(f"score_dot_{key}", row_tone)
+            if self._has_item(f"score_bar_{key}") and set_value is not None:
+                try:
+                    set_value(f"score_bar_{key}", float(fill))
+                except Exception:  # pragma: no cover - depends on DPG build
+                    pass
+            if bind is not None and self._has_item(f"score_bar_{key}"):
+                try:
+                    bind(
+                        f"score_bar_{key}",
+                        studio_ui.SCORE_BAR_THEMES.get(
+                            row_tone, studio_ui.SCORE_BAR_THEMES["idle"]
+                        ),
+                    )
+                except Exception:  # pragma: no cover - depends on DPG build
+                    pass
+            write(f"score_val_{key}", value)
+            tint(f"score_val_{key}", row_tone)
+            write(f"score_ev_{key}", self._score_evidence(sub))
+        self._apply_score_alerts(snapshot)
+        stamp = time.strftime("%H:%M:%S", time.localtime(float(snapshot.timestamp) or time.time()))
+        write(
+            "score_stamp",
+            f"第 {int(getattr(snapshot, 'sequence', 0))} 次评分 · {stamp} · "
+            f"站点 {int(getattr(snapshot, 'station_index', -1)) + 1 if int(getattr(snapshot, 'station_index', -1)) >= 0 else '—'}",
+        )
+        self._status_score = f"{snapshot.total:.0f} {snapshot.letter}"
+
+    def _apply_score_alerts(self, snapshot: pose_score.PoseStateSnapshot) -> None:
+        """Fills the three alert rows, worst first, and hides the leftovers.
+
+        The order comes from ``Alert.sort_key`` (severity, then code), so the
+        row the eye lands on first is the one that blocks the pose.
+        """
+        dpg = self.dpg
+        configure = getattr(self.dpg, "configure_item", None)
+        set_value = getattr(dpg, "set_value", None)
+        bind = getattr(dpg, "bind_item_theme", None)
+        self._score_alerts = list(snapshot.alerts or ())
+        rows = int(studio_ui.SCORE_HUD_ALERT_ROWS)
+        for slot in range(rows):
+            tag = f"score_alert_row_{slot}"
+            if not self._has_item(tag):
+                continue
+            alert = self._score_alerts[slot] if slot < len(self._score_alerts) else None
+            if alert is None:
+                if configure is not None:
+                    try:
+                        configure(tag, show=False)
+                    except Exception:  # pragma: no cover - depends on DPG build
+                        pass
+                continue
+            tone = {"error": "error", "warn": "warn"}.get(str(alert.severity), "idle")
+            text = f"{alert.title}"
+            if alert.detail:
+                text += f" —— {alert.detail}"
+            if set_value is not None:
+                try:
+                    set_value(f"score_alert_glyph_{slot}", alert.glyph)
+                    set_value(f"score_alert_text_{slot}", text)
+                except Exception:  # pragma: no cover - depends on DPG build
+                    pass
+            if bind is not None:
+                try:
+                    bind(
+                        f"score_alert_glyph_{slot}",
+                        studio_ui.SCORE_TEXT_THEMES.get(
+                            tone, studio_ui.SCORE_TEXT_THEMES["idle"]
+                        ),
+                    )
+                except Exception:  # pragma: no cover - depends on DPG build
+                    pass
+            if configure is not None:
+                try:
+                    configure(tag, show=True)
+                except Exception:  # pragma: no cover - depends on DPG build
+                    pass
+
+    def _locate_score_alert(self, index: int) -> bool:
+        """Jumps to what an alert is about: the joint, the cage, the plan.
+
+        The target comes from the *report* behind the alert (``last_reports``),
+        never from parsing the alert's own text: a label is for reading, an
+        index is for locating.
+        """
+        alerts = list(getattr(self, "_score_alerts", ()) or ())
+        if index < 0 or index >= len(alerts):
+            return False
+        alert = alerts[index]
+        locate = dict(getattr(alert, "locate", {}) or {})
+        kind = str(locate.get("kind", "tab"))
+        engine = getattr(self, "_score_engine", None)
+        reports = dict(getattr(engine, "last_reports", {}) or {})
+        if kind == "collision":
+            pairs = list(getattr(reports.get("collision"), "pairs", ()) or ())
+            if not pairs:
+                return self._open_score_tab()
+            nearest = min(pairs, key=lambda pair: pair.distance_mm)
+            frames = self._current_frames()
+            if 0 <= int(nearest.link_index) < len(frames):
+                origin = np.asarray(frames[int(nearest.link_index)], dtype=float)[:3, 3]
+                self._focus_world_point(
+                    origin,
+                    f"碰撞定位：关节 {int(nearest.link_index) + 1} ↔ {nearest.target}"
+                    f"（{float(nearest.distance_mm):.1f} mm）",
+                )
+                return True
+            return self._open_score_tab()
+        if kind == "marker":
+            frame = self._sensor_frame()
+            if frame is None:
+                return self._open_score_tab()
+            report = reports.get("tracker")
+            missing = list(getattr(report, "missing", ()) or ())
+            note = f"（{len(missing)} 个未配对：{', '.join(missing[:4])}）" if missing else ""
+            self._focus_world_point(
+                np.asarray(frame, dtype=float)[:3, 3], f"标志点定位：球笼中心{note}"
+            )
+            return True
+        if kind == "feature":
+            frame = self._sensor_frame()
+            if frame is None:
+                return self._open_score_tab()
+            self._focus_world_point(
+                np.asarray(frame, dtype=float)[:3, 3],
+                "覆盖定位：无效采样已在 3D 视口按原因着色（灰=未覆盖）",
+            )
+            return True
+        if kind == "segment":
+            report = reports.get("continuity")
+            target = int(getattr(report, "max_jump_index", -1))
+            if target >= 0:
+                # A jump index is a *segment* of the planned series only when
+                # the series is what was scored; otherwise it is a jog sample.
+                if getattr(report, "detail", "").startswith("站点序列") and target < self._station_count():
+                    self._apply({"kind": "station_index", "value": target})
+                    return True
+                self._status_hint = (
+                    f"跳变定位：第 {target + 1} 段 · 关节 "
+                    f"{int(getattr(report, 'max_jump_joint', -1)) + 1}"
+                )
+                return True
+        return self._open_score_tab()
+
+    def _focus_world_point(self, point: Any, hint: str) -> bool:
+        """Centres the orbit target on a world point and says what it is."""
+        try:
+            self._center = np.asarray(point, dtype=float).reshape(3).copy()
+        except Exception:  # pragma: no cover - defensive
+            return False
+        self._center_home = np.asarray(self._center, dtype=float).copy()
+        self._distance = max(
+            _MIN_FOCUS_DISTANCE_MM, min(_MAX_FOCUS_DISTANCE_MM, self._distance)
+        )
+        self._scene_dirty = True
+        self._status_hint = hint
+        return True
+
+    def _open_score_tab(self) -> bool:
+        """Fallback locate: the diagnostic tab, where the full table lives."""
+        set_value = getattr(self.dpg, "set_value", None)
+        if set_value is not None and self._has_item("studio_tabs"):
+            try:
+                set_value("studio_tabs", _TAB_TAGS["诊断"])
+                self.state.active_tab = "诊断"
+                return True
+            except Exception:  # pragma: no cover - depends on DPG build
+                return False
+        return False
+
+    def _refresh_score_strip(self, snapshot: Optional[pose_score.PoseStateSnapshot] = None) -> bool:
+        """Uploads the timeline heat map and its one-line readout."""
+        engine = getattr(self, "_score_engine", None)
+        if engine is None:
+            return False
+        history = getattr(engine, "history", None)
+        slots = int(studio_ui.SCORE_STRIP_SLOTS)
+        current = int(getattr(snapshot, "station_index", -1)) if snapshot is not None else -1
+        try:
+            image = score_heatmap.strip_image(
+                history,
+                count=slots,
+                current_key=current if current >= 0 else None,
+                baseline=list(getattr(history, "totals", ()) or ()),
+            )
+        except Exception:  # pragma: no cover - defensive
+            return False
+        set_value = getattr(self.dpg, "set_value", None)
+        if set_value is not None and self._has_item("score_strip_tex"):
+            try:
+                set_value("score_strip_tex", _small_texture(image))
+            except Exception:  # pragma: no cover - depends on DPG build
+                return False
+        if self._has_item("score_strip_readout") and set_value is not None:
+            keys = list(getattr(history, "keys", ()) or ())
+            totals = list(getattr(history, "totals", ()) or ())
+            worst = getattr(history, "worst_key", None)
+            if totals:
+                text = (
+                    f"已评分 {len(totals)} 格 · 最差 {min(totals):.0f}"
+                    + (f"（站点 {int(worst) + 1}）" if worst is not None and int(worst) >= 0 else "")
+                    + " · 点色块跳转"
+                )
+            else:
+                text = "尚无评分：播放或手动示教后逐站生成"
+            try:
+                set_value("score_strip_readout", text)
+            except Exception:  # pragma: no cover - depends on DPG build
+                pass
+        return True
+
+    def _on_score_strip_click(self, _sender: Any = None, app_data: Any = None) -> None:
+        """A click on a heat-map cell queues a jump to that station."""
+        engine = getattr(self, "_score_engine", None)
+        if engine is None:
+            return
+        try:
+            point = list(app_data)
+            x = float(point[0])
+        except (TypeError, ValueError):
+            return
+        slot = score_heatmap.cell_at(x, int(studio_ui.SCORE_STRIP_SLOTS))
+        keys = list(getattr(engine.history, "keys", ()) or ())
+        if slot is None or slot >= len(keys):
+            return
+        self._queue_command(f"score_station:{int(keys[slot])}")
+
     def pump(self) -> None:
         """Called once per frame by the manual render loop.
 
@@ -10933,6 +11935,12 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         pose_drag = self._pose_drag_active()
         if not pose_drag:
             self._update_scan_overlay()
+        # Score the pose the canvas is about to paint, on its own >= 10 Hz
+        # cadence.  Guarded like every other pump stage: tests drive a bare
+        # workspace that stubs only the steps they exercise.
+        pump_score = getattr(self, "_pump_pose_score", None)
+        if pump_score is not None:
+            pump_score()
         # Canvas quality tier. Entering it is cheap and quiet; leaving it owes
         # the operator one full-resolution frame, so the picture settles sharp
         # instead of staying soft after the mouse stops. A held button counts
@@ -11804,7 +12812,65 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                 if (result := getattr(self, "_capture_result", None)) is not None
                 else None
             ),
+            # The plate itself, as data: a headless run has no window, and
+            # "what did the HUD claim about this pose" is exactly the question
+            # a report has to answer.  ``None`` until the first scored tick.
+            "pose_score": self._score_report(),
         }
+
+    def _score_report(self) -> Optional[Dict[str, Any]]:
+        """The last snapshot plus the config that produced it, as plain data."""
+        snapshot = getattr(self, "_score_snapshot", None)
+        engine = getattr(self, "_score_engine", None)
+        if snapshot is None or engine is None:
+            return None
+        report = snapshot.to_dict()
+        report["config"] = engine.config.to_dict()
+        report["history"] = {
+            "keys": list(engine.history.keys),
+            "totals": [round(float(value), 2) for value in engine.history.totals],
+        }
+        report["alert_count"] = len(snapshot.alerts)
+        report["geometry_configured"] = bool(getattr(engine.collision, "built", False))
+        report["hud"] = self._score_hud_metrics()
+        return report
+
+    def _score_hud_metrics(self) -> Dict[str, Any]:
+        """Measured rects of the card: the only trustworthy vertical budget.
+
+        Summing the constants is exactly how the joint panel once lost a row
+        (text lays out by line height, not by the height passed to the widget),
+        so the card's own geometry is exported next to the numbers it shows and
+        an acceptance run can assert the four rows are *inside* the card.
+        """
+        dpg = self.dpg
+        get_pos = getattr(dpg, "get_item_pos", None)
+        get_size = getattr(dpg, "get_item_rect_size", None)
+        exists = getattr(dpg, "does_item_exist", None)
+        out: Dict[str, Any] = {
+            "open": bool(getattr(self, "_score_open", False)),
+            "configured_h": int(self._score_hud_height()),
+        }
+        if get_pos is None or get_size is None:
+            return out
+        tags = ["score_hud", "score_head", "score_blocker"]
+        tags += [f"score_row_{key}" for key in pose_score.DIMENSIONS]
+        tags += ["score_body"]
+        for tag in tags:
+            if exists is not None:
+                try:
+                    if not exists(tag):
+                        continue
+                except Exception:  # pragma: no cover - depends on DPG build
+                    continue
+            try:
+                out[tag] = {
+                    "pos": [int(value) for value in get_pos(tag)],
+                    "size": [int(value) for value in get_size(tag)],
+                }
+            except Exception:  # pragma: no cover - depends on DPG build
+                continue
+        return out
 
 
 def _prop_label(name: str) -> str:
@@ -11991,6 +13057,18 @@ def run_studio(
             snapshot_delay = 0.8
         snapshot_due = time.perf_counter() + snapshot_delay
         snapshot_pending = bool(snapshot)
+        # Headless evidence for the *panel*, not just the canvas: the HUD is a
+        # widget tree, so a PNG of the render cannot show what it claimed.  This
+        # writes the same report :meth:`_StudioWorkspace.snapshot` returns, so
+        # an acceptance run can assert on the numbers the operator saw.
+        score_json = os.environ.get("INSPECT_STUDIO_SCORE_JSON", "").strip()
+        score_pending = bool(score_json)
+        score_due = time.perf_counter() + snapshot_delay
+        # Frame counter for the acceptance report: the HUD can only refresh on a
+        # frame, so "10 Hz" is a property of the loop rate and has to be
+        # measured next to the snapshot instead of assumed.
+        loop_start = time.perf_counter()
+        loop_frames = 0
         # Drive the GUI with our own render loop instead of start_dearpygui().
         # Playback advances in workspace.pump() using a wall-clock interval, so
         # no set_frame_callback is ever queued. DPG 2.x flushes queued frame
@@ -12012,6 +13090,32 @@ def run_studio(
                     except Exception:  # pragma: no cover - recovery never raises
                         pass
             dpg.render_dearpygui_frame()
+            loop_frames += 1
+            if score_pending and time.perf_counter() >= score_due:
+                score_pending = False
+                try:
+                    report = workspace._score_report()
+                    if report is not None:
+                        elapsed = max(1e-6, time.perf_counter() - loop_start)
+                        report["loop"] = {
+                            "frames": int(loop_frames),
+                            "elapsed_s": round(elapsed, 2),
+                            "frame_hz": round(loop_frames / elapsed, 1),
+                            "score_hz": round(float(report.get("sequence") or 0) / elapsed, 1),
+                        }
+                    with open(score_json, "w", encoding="utf-8") as handle:
+                        json.dump(
+                            report if report is not None else {"status": "not_scored"},
+                            handle,
+                            ensure_ascii=False,
+                            indent=2,
+                        )
+                    print(f"[studio] score report written: {score_json}", file=sys.stderr)
+                except Exception as exc:  # pragma: no cover - path problems
+                    print(
+                        f"[studio] score report failed: {type(exc).__name__}: {exc}",
+                        file=sys.stderr,
+                    )
             if snapshot_pending and time.perf_counter() >= snapshot_due:
                 snapshot_pending = False
                 try:
