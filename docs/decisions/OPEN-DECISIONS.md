@@ -1777,3 +1777,35 @@ UI 与相机修复」）以自己的分支为准重写了 `studio_gui.py`（4600
   「传感器预览 ☑ Tracker · 左目 ☑ Tracker · 右目 ☑ Scanner · 相机 ☑ Scanner · 视场点云 4/4 路 全开 收起」，
   下方四列并排，每列题名/模式 combo / ← ⊕ × 三按钮与两行 HUD 完整，第 4 列不再被窗口右缘裁切；
   两路组合 `results/ui_window_2.png`（Tracker 左目 + Scanner 视场点云，头部 2/4 路、两列加宽、HUD 两行完整）。
+
+## 第十八轮（2026-12-16）：左侧对象树层级与工业级观感升级
+
+### 需求
+- 左侧对象树层次感差、不直观：组标题与子项样式相同，`整组可见` 与子项混排，长期只看到一两行。
+
+### 设计
+- **分组标题行**（`tree_group_row_<g>`）：`▼/▽` 折叠箭头（`tree_expand_<g>`，主题
+  `studio_theme_tree_chevron`，悬浮才显底）+ 无标签复选框 `tree_group_<g>` + 子系统色徽标 +
+  可选中标题 `tree_sel_<g>`（`机械臂 · 3`，根节点由此也能选中高亮）。
+- **子项行**（`tree_row_<node>`）：10 px 缩进 + 盒绘引导线 `├─` / `└─`（末项，`text_muted` 色）+
+  复选框 `tree_chk_<node>` + 按子系统着色徽标（`studio_ui.TREE_TONES`：臂=青绿、场景=蓝、
+  工件=琥珀、标志点/站点=黄、路径=绿、网格=灰）+ `tree_sel_<node>` 名称选中带（caption 字号，
+  弱于组标题 body 字号形成两层层级）。
+- **紧凑题名 `_tree_primary_label`**：中文主标题上树（`基座 / base_link`→`基座`、`机械臂 (Robot Arm)`→`机械臂`），
+  英文释义保留在 tooltip 与右侧属性检查器；`关节连杆 (6 轴)` 这类非译名的括号注记保留。
+- **紧凑头部**：标题行加统计 `6 组 · 14 项`（`tree_summary`）；「＋ 导入工件」「全部显示」并排
+  （caption 字号、带 tooltip）；工件读数改题注字号；原来头部占掉大半面板。
+- **树体独立滚动**：`tree_panel` 改 `no_scrollbar=True` 固定头部，内嵌 `tree_body` 子窗按
+  `_TREE_BODY_HEADER_H = 160` 显式计算高度（`_apply_geometry` 随窗口尺寸刷新）——
+  负高度填充会让树体越过面板且无滚动条，低层分组完全不可达；现滚动条可见、wheel 可滚。
+- 新增令牌（`studio_ui`）：`TREE_CHEVRON_OPEN/CLOSED`（msyh 无 U+25B6/U+25B8，闭合态用 `▽`）、
+  `TREE_BRANCH/TREE_BRANCH_LAST`、`TREE_INDENT`、`TREE_GLYPHS`、`TREE_TONES`，全部过字体覆盖守卫。
+
+### 验证
+- 测试：`tests/test_t17_studio_layout.py` 新增 4 例（组标题可选中且带计数、折叠/展开不丢状态、
+  引导线/色调/树体/箭头主题、`_tree_primary_label` 保留注记）；`tests/test_t39_ui_refinement.py`
+  扩展字形守卫覆盖 `TREE_GLYPHS`，新增 1 例（每个图层都有徽标与合法色调）。
+- 全量 **1796 passed / 8 skipped**（82.14 s，基线 1791 + 5）。
+- 真机截图：`results/ui_window_4.png`、`results/ui_tree_panel.png` —— 头部「场景对象 6 组 · 14 项」
+  与并排按钮，分组行（▼ ☑ ◆ 机械臂 · 3）与缩进子行（├─ ☑ ◆ 基座 / 关节连杆 (6 轴) / └─ 末端工具），
+  树体右侧滚动条可见，层级一眼可辨。

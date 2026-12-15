@@ -576,6 +576,64 @@ def test_tree_panel_group_rows_are_derived_from_the_catalogue():
             assert f"tree_chk_{node_id}" in ws.dpg.callbacks
 
 
+def test_tree_headline_keeps_information_and_drops_the_gloss():
+    head = studio_gui._tree_primary_label
+    assert head("基座 / base_link") == "基座"
+    assert head("机械臂 (Robot Arm)") == "机械臂"
+    assert head("可扫描区域 (Scan Coverage)") == "可扫描区域"
+    # "(6 轴)" is a note, not a translation: dropping it would lose meaning.
+    assert head("关节连杆 (6 轴)") == "关节连杆 (6 轴)"
+    assert head("Tracker 双目") == "Tracker 双目"
+
+
+def test_group_headers_are_selectable_and_count_their_members():
+    ws = _workspace()
+    ws._build_tree_panel()
+    for group_id, members in studio_state.TREE_GROUPS.items():
+        assert f"tree_sel_{group_id}" in ws.dpg.callbacks
+        assert f"tree_expand_{group_id}" in ws.dpg.callbacks
+        label = ws.dpg.kwargs[f"tree_sel_{group_id}"]["label"]
+        assert label.endswith(f" · {len(members)}"), label
+    # The header row carries the whole-group box; the member rows keep their
+    # own boxes already pinned by the catalogue test above.
+    for group_id in studio_state.TREE_GROUPS:
+        assert f"tree_group_{group_id}" in ws.dpg.callbacks
+
+
+def test_chevron_collapses_and_restores_a_group_without_losing_state():
+    ws = _workspace()
+    ws._build_tree_panel()
+    callback, user_data = ws.dpg.callbacks["tree_expand_root_sensors"]
+    assert user_data == "root_sensors"
+    _invoke(callback, user_data)  # collapse
+    assert ws.dpg.config["tree_children_root_sensors"]["show"] is False
+    assert (
+        ws.dpg.config["tree_expand_root_sensors"]["label"]
+        == studio_gui.studio_ui.TREE_CHEVRON_CLOSED
+    )
+    _invoke(callback, user_data)  # expand again
+    assert ws.dpg.config["tree_children_root_sensors"]["show"] is True
+    assert (
+        ws.dpg.config["tree_expand_root_sensors"]["label"]
+        == studio_gui.studio_ui.TREE_CHEVRON_OPEN
+    )
+
+
+def test_tree_rows_use_guided_elbows_and_subsystem_tones():
+    source = inspect.getsource(studio_gui._StudioWorkspace._build_tree_panel)
+    # Children hang off the group header through box-drawing elbows, and the
+    # body is a separate scroll region so the header never scrolls away.
+    assert "TREE_BRANCH_LAST" in source and "TREE_BRANCH" in source
+    assert "TREE_TONES" in source
+    assert 'tag="tree_body"' in source
+    assert "tree_group_row_" in source
+    # The chevron has its own flat theme, registered beside the other state
+    # themes and bound per button.
+    src = inspect.getsource(studio_gui._StudioWorkspace._bind_state_themes)
+    assert '"studio_theme_tree_chevron"' in src
+    assert '"studio_theme_tree_chevron"' in source
+
+
 def test_show_all_layers_recovers_after_hiding_everything():
     ws = _workspace()
     ws._build_tree_panel()

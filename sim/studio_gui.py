@@ -474,6 +474,12 @@ _MIN_PREVIEW_DOCK_H = 120
 #: Tallest the feed dock may grow on its own: room for the checkbox band, each
 #: panel's toolbar and its two-line HUD plus a readable 640x400-aspect picture.
 _MAX_PREVIEW_DOCK_H = 380
+#: Height of the scene-tree panel's pinned header (title row, import / reveal
+#: buttons, workpiece readout, separator), measured on the live theme.  The
+#: scrolling tree body gets whatever the panel height leaves above this; a
+#: negative fill height let the body grow past the panel and hid the lower
+#: groups with no scrollbar at all.
+_TREE_BODY_HEADER_H = 160
 #: Draggable separators. They live in the item-spacing gaps, so the pure layout
 #: function subtracts ``width + GAP`` for each visible separator.
 _SPLITTER_W = studio_layout.SPLITTER_W
@@ -1097,6 +1103,8 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         #: combination side by side; this is the anchor used by focus and the
         #: diagnostics readout, not an "only visible" selector.
         self._preview_tab: Optional[str] = None
+        #: Scene-tree groups the operator has collapsed (chevron toggles).
+        self._tree_collapsed_groups: set = set()
         self.texture_tags: Dict[str, str] = {}
         self.frames: Dict[str, camera_sim.ViewFrame] = {}
         self.detections: Dict[str, Any] = {}
@@ -1568,6 +1576,14 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                 dpg.mvButton,
                 (palette["bg_panel_alt"], palette["bg_hover"], palette["accent_soft"]),
                 palette["text"],
+            ),
+            (
+                # Tree disclosure chevron: blends with the panel until hovered
+                # so a group header reads as a heading, not a button.
+                "studio_theme_tree_chevron",
+                dpg.mvButton,
+                (palette["bg_panel"], palette["bg_hover"], palette["bg_active"]),
+                palette["text_dim"],
             ),
             (
                 _DISABLED_THEME,
@@ -3092,6 +3108,11 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         resize("scene_panel", geo.scene_w, geo.body_h)
         if geo.tree_visible:
             resize("tree_panel", geo.tree_w, geo.body_h)
+            resize(
+                "tree_body",
+                max(120, geo.tree_w - 2 * studio_layout.WINDOW_PAD),
+                max(80, geo.body_h - _TREE_BODY_HEADER_H),
+            )
         # A collapsed column must be *hidden*, not merely narrowed: a zero-width
         # child window still draws its border and steals a row of pixels from
         # the canvas.  ``show=False`` removes it from the layout entirely.
@@ -4232,92 +4253,195 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                     )
 
 
-    def _build_tree_panel(self, width: int = 340, height: int = 700) -> None:
-        """Left scene tree: real nested nodes, visibility per layer.
+    def _tree_summary(self) -> str:
+        """Header count for the scene tree: groups and leaf rows below them."""
+        groups = studio_state.TREE_GROUPS
+        leaves = sum(len(members) for members in groups.values())
+        return f"{len(groups)} 组 · {leaves} 项"
 
-        Groups and their members come from :data:`studio_state.SCENE_TREE` /
+    def _build_tree_panel(self, width: int = 340, height: int = 700) -> None:
+        """Left scene tree: collapsible subsystem groups with guided leaves.
+
+        Each group is a header row -- disclosure chevron, whole-group
+        visibility box, coloured subsystem badge, name and member count -- and
+        its layers hang off one indented column joined by box-drawing elbows
+        (``├─`` / ``└─``) in the hairline colour.  Group headers keep the body
+        font while leaves drop to the caption tier, so the hierarchy is legible
+        before any label is read.  The header stays pinned and the tree body
+        scrolls on its own, so a short panel still shows several rows.
+
+        Groups and members still come from :data:`studio_state.SCENE_TREE` /
         :data:`studio_state.TREE_GROUPS` instead of a second hand-written copy,
         so a new layer can never appear in one place and be missing in the
-        other.  The previous build drew group headers and their members as two
-        flat lists with a checkbox per line, which read as one long column; a
-        ``tree_node`` per group gives the hierarchy an expander and an indent,
-        and the object inspector moved to the right panel where the other
-        read-only properties live.
+        other.  The object inspector stays in the right panel.
         """
         dpg = self.dpg
+        palette = studio_ui.PALETTE
+        spacer = getattr(dpg, "add_spacer", None)
+        inner = max(120, int(width) - 2 * studio_layout.WINDOW_PAD)
         with dpg.child_window(
-            label="场景树", tag="tree_panel", width=width, height=height, border=True
+            label="场景树",
+            tag="tree_panel",
+            width=width,
+            height=height,
+            border=True,
+            no_scrollbar=True,
         ):
-            dpg.add_text("场景", tag="tree_panel_title")
-            dpg.add_button(
-                label="↑ 导入工件…", callback=self._on_import_part, width=width - 24
-            )
-            dpg.add_text("工件：未导入", tag="part_path_text", wrap=width - 24)
-            dpg.add_button(
-                label="全部显示", callback=self._on_show_all_layers, width=width - 24
-            )
+            with dpg.group(horizontal=True, tag="tree_header"):
+                dpg.add_text("场景对象", tag="tree_panel_title")
+                summary = dpg.add_text(
+                    self._tree_summary(),
+                    tag="tree_summary",
+                    color=palette["text_muted"],
+                )
+                self._caption_font(summary)
+            with dpg.group(horizontal=True, tag="tree_actions"):
+                import_btn = dpg.add_button(
+                    label="＋ 导入工件",
+                    tag="btn_tree_import",
+                    callback=self._on_import_part,
+                    width=126,
+                )
+                self._caption_font(import_btn)
+                self._add_tip(import_btn, "导入工件（STL / OBJ / PLY / STEP / IGES）")
+                show_all = dpg.add_button(
+                    label="全部显示",
+                    tag="btn_tree_show_all",
+                    callback=self._on_show_all_layers,
+                    width=104,
+                )
+                self._caption_font(show_all)
+                self._add_tip(show_all, "恢复显示全部场景图层")
+            part = dpg.add_text("工件：未导入", tag="part_path_text", wrap=inner)
+            self._caption_font(part)
             dpg.add_separator()
-            label_by_id = {item[0]: item[1] for item in studio_state.SCENE_TREE}
-            layer_by_id = {item[0]: item[2] for item in studio_state.SCENE_TREE}
-            for group_id, members in studio_state.TREE_GROUPS.items():
-                layers = studio_state.tree_group_layers(group_id)
-                node_maker = getattr(dpg, "tree_node", None) or getattr(dpg, "group")
-                group_glyph = studio_ui.TREE_ICONS.get(group_id, "□")
-                with node_maker(
-                    label=f"{group_glyph} {label_by_id.get(group_id, group_id)}",
-                    tag=f"tree_node_{group_id}",
-                    **({} if node_maker is getattr(dpg, "group") else {"default_open": True}),
-                ):
-                    dpg.add_checkbox(
-                        label="整组可见",
-                        tag=f"tree_group_{group_id}",
-                        default_value=all(
-                            self.state.layers.get(layer, True) for layer in layers
-                        ),
-                        callback=lambda _s, v, g: self._apply(
-                            {"kind": "tree_group", "name": g, "value": v}
-                        ),
-                        user_data=group_id,
-                    )
-                    for node_id in members:
-                        layer = layer_by_id.get(node_id, "")
-                        with dpg.group(horizontal=True):
-                            spacer = getattr(dpg, "add_spacer", None)
-                            if spacer is not None:
-                                spacer(width=6)
-                            # A faint vertical rule makes the parent/child
-                            # relationship visible without reading the indent.
-                            dpg.add_text(
-                                studio_ui.TREE_GUIDE,
-                                color=studio_ui.PALETTE["border"],
+            # The body is its own scroll region: the header (title, import,
+            # reveal-all) never scrolls away while the hierarchy is long.
+            with dpg.child_window(
+                tag="tree_body",
+                width=inner,
+                height=max(80, int(height) - _TREE_BODY_HEADER_H),
+                border=False,
+            ):
+                label_by_id = {item[0]: item[1] for item in studio_state.SCENE_TREE}
+                layer_by_id = {item[0]: item[2] for item in studio_state.SCENE_TREE}
+                for group_id, members in studio_state.TREE_GROUPS.items():
+                    layers = studio_state.tree_group_layers(group_id)
+                    group_label = label_by_id.get(group_id, group_id)
+                    group_glyph = studio_ui.TREE_ICONS.get(group_id, "□")
+                    group_tone = studio_ui.TREE_TONES.get(group_id, "text_dim")
+                    with dpg.group(tag=f"tree_branch_{group_id}"):
+                        # ---- group header row ---------------------------
+                        with dpg.group(
+                            horizontal=True, tag=f"tree_group_row_{group_id}"
+                        ):
+                            chevron = dpg.add_button(
+                                label=studio_ui.TREE_CHEVRON_OPEN,
+                                tag=f"tree_expand_{group_id}",
+                                width=30,
+                                callback=lambda _s, _v, g: self._toggle_tree_group(g),
+                                user_data=group_id,
                             )
-                            if spacer is not None:
-                                spacer(width=2)
-                            dpg.add_checkbox(
-                                tag=f"tree_chk_{node_id}",
-                                default_value=self.state.layers.get(layer, True),
-                                # DPG's run_callbacks passes (sender, app_data,
-                                # user_data) for a 3-parameter callback. A
-                                # default arg here would be overwritten by
-                                # user_data=None when the widget has none.
-                                callback=lambda _s, v, n: self._apply(
-                                    {"kind": "tree_visibility", "name": n, "value": v}
+                            self._apply_item_theme(
+                                chevron, "studio_theme_tree_chevron"
+                            )
+                            self._caption_font(chevron)
+                            self._add_tip(chevron, f"展开 / 收起「{group_label}」")
+                            box = dpg.add_checkbox(
+                                tag=f"tree_group_{group_id}",
+                                default_value=all(
+                                    self.state.layers.get(layer, True)
+                                    for layer in layers
                                 ),
-                                user_data=node_id,
+                                callback=lambda _s, v, g: self._apply(
+                                    {"kind": "tree_group", "name": g, "value": v}
+                                ),
+                                user_data=group_id,
                             )
-                            node_glyph = studio_ui.TREE_ICONS.get(layer, "□")
-                            dpg.add_selectable(
-                                label=f"{node_glyph} {label_by_id.get(node_id, node_id)}",
+                            self._add_tip(
+                                box, f"{group_label}：整组显示 / 隐藏（{len(members)} 项）"
+                            )
+                            badge = dpg.add_text(
+                                group_glyph, color=palette[group_tone]
+                            )
+                            self._add_tip(badge, group_label)
+                            group_headline = _tree_primary_label(group_label)
+                            group_sel = dpg.add_selectable(
+                                label=f"{group_headline} · {len(members)}",
                                 span_columns=True,
-                                tag=f"tree_sel_{node_id}",
+                                tag=f"tree_sel_{group_id}",
                                 callback=lambda _s, _v, n: self._on_tree_select(n),
-                                user_data=node_id,
+                                user_data=group_id,
                             )
-            dpg.add_separator()
-            dpg.add_text("选中：未选择", tag="tree_selected_text", wrap=width - 24)
-            dpg.add_text(
-                "STL / OBJ / PLY / STEP / IGES", wrap=width - 24
-            )
+                            self._add_tip(
+                                group_sel,
+                                f"{group_label}：{len(members)} 个子项，点击选中该组",
+                            )
+                        # ---- indented leaves ----------------------------
+                        with dpg.group(tag=f"tree_children_{group_id}"):
+                            last_index = len(members) - 1
+                            for index, node_id in enumerate(members):
+                                layer = layer_by_id.get(node_id, "")
+                                label = label_by_id.get(node_id, node_id)
+                                headline = _tree_primary_label(label)
+                                tone = studio_ui.TREE_TONES.get(layer, "text_dim")
+                                glyph = studio_ui.TREE_ICONS.get(layer, "□")
+                                elbow = (
+                                    studio_ui.TREE_BRANCH_LAST
+                                    if index == last_index
+                                    else studio_ui.TREE_BRANCH
+                                )
+                                with dpg.group(
+                                    horizontal=True, tag=f"tree_row_{node_id}"
+                                ):
+                                    if spacer is not None:
+                                        spacer(width=studio_ui.TREE_INDENT)
+                                    guide = dpg.add_text(
+                                        elbow, color=palette["text_muted"]
+                                    )
+                                    self._caption_font(guide)
+                                    if spacer is not None:
+                                        spacer(width=2)
+                                    box = dpg.add_checkbox(
+                                        tag=f"tree_chk_{node_id}",
+                                        default_value=self.state.layers.get(
+                                            layer, True
+                                        ),
+                                        # DPG's run_callbacks passes (sender,
+                                        # app_data, user_data) for a 3-parameter
+                                        # callback; user_data is the node id.
+                                        callback=lambda _s, v, n: self._apply(
+                                            {
+                                                "kind": "tree_visibility",
+                                                "name": n,
+                                                "value": v,
+                                            }
+                                        ),
+                                        user_data=node_id,
+                                    )
+                                    self._add_tip(box, f"{label}：显示 / 隐藏")
+                                    icon = dpg.add_text(glyph, color=palette[tone])
+                                    self._caption_font(icon)
+                                    row_sel = dpg.add_selectable(
+                                        label=headline,
+                                        span_columns=True,
+                                        tag=f"tree_sel_{node_id}",
+                                        callback=lambda _s, _v, n: self._on_tree_select(n),
+                                        user_data=node_id,
+                                    )
+                                    self._caption_font(row_sel)
+                                    self._add_tip(row_sel, f"{label} · 图层 {layer}")
+                dpg.add_separator()
+                selected = dpg.add_text(
+                    "选中：未选择", tag="tree_selected_text", wrap=inner
+                )
+                self._caption_font(selected)
+                hint = dpg.add_text(
+                    "STL / OBJ / PLY / STEP / IGES",
+                    color=palette["text_muted"],
+                    wrap=inner,
+                )
+                self._caption_font(hint)
 
         with dpg.file_dialog(
             directory_selector=False,
@@ -4333,6 +4457,46 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                     dpg.add_file_extension(
                         extension.upper(), color=(120, 200, 255, 255)
                     )
+
+    def _toggle_tree_group(self, group_id: Any) -> None:
+        """Collapses or expands one subsystem group in the scene tree."""
+        group_id = str(group_id)
+        collapsed = set(getattr(self, "_tree_collapsed_groups", ()) or ())
+        if group_id in collapsed:
+            collapsed.discard(group_id)
+        else:
+            collapsed.add(group_id)
+        self._tree_collapsed_groups = collapsed
+        self._apply_tree_group_open(group_id)
+
+    def _apply_tree_group_open(self, group_id: str) -> None:
+        """Mirrors the collapsed set onto the chevron label and child rows."""
+        group_id = str(group_id)
+        collapsed = group_id in (getattr(self, "_tree_collapsed_groups", ()) or ())
+        configure = getattr(self.dpg, "configure_item", None)
+        if configure is None:  # pragma: no cover - very old DPG / test double
+            return
+        updates = (
+            (
+                f"tree_children_{group_id}",
+                {"show": not collapsed},
+            ),
+            (
+                f"tree_expand_{group_id}",
+                {
+                    "label": (
+                        studio_ui.TREE_CHEVRON_CLOSED
+                        if collapsed
+                        else studio_ui.TREE_CHEVRON_OPEN
+                    )
+                },
+            ),
+        )
+        for tag, kwargs in updates:
+            try:
+                configure(tag, **kwargs)
+            except Exception:  # pragma: no cover - depends on DPG build
+                pass
 
     def _sync_tree_selection(self) -> None:
         """Highlights the whole tree row that owns the current selection.
@@ -13235,6 +13399,35 @@ def _layer_group(name: str) -> str:
     if name.startswith("path") or name.startswith("collision"):
         return "path"
     return interactive.layer_group(name)
+
+
+def _tree_primary_label(label: str) -> str:
+    """Short headline shown on a tree row; the full bilingual label is tooltip.
+
+    ``"基座 / base_link"`` -> ``"基座"``; ``"机械臂 (Robot Arm)"`` ->
+    ``"机械臂"``.  A parenthetical note that carries no English gloss (the
+    ``"(6 轴)"`` in ``"关节连杆 (6 轴)"``) is kept: it is information, not a
+    translation.  Four columns of scene objects at 300 px cannot show both
+    languages on every row, so the inspector and the tooltip keep the full
+    name and the row stays readable.
+    """
+    text = str(label).strip()
+    if " / " in text:
+        head = text.split(" / ", 1)[0].strip()
+        if head:
+            return head
+    if text.endswith((")", "）")):
+        cut = max(text.rfind("("), text.rfind("（"))
+        if cut > 0:
+            head = text[:cut].strip()
+            inner = text[cut + 1 : -1].strip()
+            has_cjk = any("\u4e00" <= ch <= "\u9fff" for ch in inner)
+            has_latin = any(
+                ("A" <= ch <= "Z") or ("a" <= ch <= "z") for ch in inner
+            )
+            if head and inner and has_latin and not has_cjk:
+                return head
+    return text
 
 
 def _complete_paint(workspace: Any, attempts: int = 8) -> np.ndarray:

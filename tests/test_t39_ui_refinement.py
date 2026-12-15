@@ -55,8 +55,26 @@ def test_tool_rail_uses_symbols_instead_of_vertical_cjk_words():
 def test_tree_badges_cover_every_scene_group():
     for group in studio_state.TREE_GROUPS:
         assert group in studio_ui.TREE_ICONS, f"{group} has no badge"
-    for glyph in list(studio_ui.TREE_ICONS.values()) + [studio_ui.TREE_GUIDE]:
-        assert _font_draws(glyph), f"U+{ord(glyph):04X} has no glyph"
+        assert group in studio_ui.TREE_TONES, f"{group} has no subsystem tone"
+    # Every glyph the tree prints must exist in the UI face: the chevrons and
+    # the box-drawing elbows join the badges through the same guard.
+    printed = (
+        list(studio_ui.TREE_ICONS.values())
+        + [studio_ui.TREE_GUIDE]
+        + list(studio_ui.TREE_GLYPHS)
+    )
+    for chunk in printed:
+        for glyph in chunk:
+            assert _font_draws(glyph), f"U+{ord(glyph):04X} has no glyph"
+
+
+def test_every_tree_layer_has_a_subsystem_tone():
+    for _node_id, _label, layer in studio_state.SCENE_TREE:
+        if not layer:
+            continue
+        assert layer in studio_ui.TREE_TONES, f"layer {layer} has no tone"
+        assert layer in studio_ui.TREE_ICONS, f"layer {layer} has no badge"
+        assert studio_ui.TREE_TONES[layer] in studio_ui.PALETTE
 
 
 def test_single_noun_for_the_imported_model():

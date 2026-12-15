@@ -31,6 +31,13 @@ __all__ = [
     "TOOL_RAIL",
     "TREE_ICONS",
     "TREE_GUIDE",
+    "TREE_CHEVRON_OPEN",
+    "TREE_CHEVRON_CLOSED",
+    "TREE_BRANCH",
+    "TREE_BRANCH_LAST",
+    "TREE_INDENT",
+    "TREE_GLYPHS",
+    "TREE_TONES",
     "BANNER_ECHO_MAX",
     "CUBE_SIZE",
     "CUBE_MARGIN",
@@ -170,6 +177,43 @@ TREE_ICONS: Dict[str, str] = {
 }
 #: Vertical guide printed before a child row; the font covers box drawing.
 TREE_GUIDE = "│"
+#: Disclosure chevrons for a collapsible group header.  msyh has the solid
+#: down triangle (open) and its hollow twin (closed); U+25B6 / U+25B8 are not
+#: in the face, so the closed state uses the hollow triangle instead of a
+#: glyph that would silently render as a missing-box.
+TREE_CHEVRON_OPEN = "▼"
+TREE_CHEVRON_CLOSED = "▽"
+#: Box-drawing elbows joining a child row to its group header.
+TREE_BRANCH = "├─"
+TREE_BRANCH_LAST = "└─"
+#: Horizontal indent of the child column relative to a group header.
+TREE_INDENT = 10
+#: Every non-icon glyph the tree prints, checked by the font-coverage guard.
+TREE_GLYPHS: Tuple[str, ...] = (
+    TREE_CHEVRON_OPEN,
+    TREE_CHEVRON_CLOSED,
+    TREE_BRANCH,
+    TREE_BRANCH_LAST,
+)
+#: Subsystem -> palette key for the coloured node badge.  One hue per
+#: subsystem group (arm = teal, scene = blue, path = green, ...) so a row is
+#: recognisable before the label is read; red is deliberately absent.
+TREE_TONES: Dict[str, str] = {
+    "root_arm": "accent", "arm": "accent",
+    "root_scene": "info",
+    "workpiece": "warn",
+    "scan_coverage": "info",
+    "markers": "select",
+    "heatmap": "warn",
+    "obstacles": "text_dim",
+    "root_external": "info", "turntable": "info",
+    "root_sensors": "info",
+    "tracker": "info",
+    "scanner": "accent",
+    "stations": "select",
+    "root_path": "ok", "path": "ok",
+    "root_ref": "text_muted", "grid": "text_muted",
+}
 #: Longest headline echoed from the plan banner into the status bar.  The
 #: banner itself is a paragraph; the status line is a *status*, not a second
 #: place to read the same paragraph.
