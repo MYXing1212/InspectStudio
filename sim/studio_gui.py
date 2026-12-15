@@ -1719,7 +1719,7 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                         12, int(round(font_size * studio_ui.FONT_TIERS["mono"]))
                     )
                     try:
-                        add_font(mono_path, mono_size, tag="studio_mono_font")
+                        dpg.add_font(mono_path, mono_size, tag="studio_mono_font")
                     except Exception:  # pragma: no cover - depends on DPG build
                         pass
                 # Display tier: one item only -- the pose score.  A score the
@@ -1727,7 +1727,7 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                 # ratio (not a second pixel size) keeps it scaling with the UI.
                 display_size = max(20, int(round(font_size * studio_ui.FONT_TIERS["display"])))
                 try:
-                    add_font(font_path, display_size, tag="studio_cjk_font_display")
+                    dpg.add_font(font_path, display_size, tag="studio_cjk_font_display")
                 except Exception:  # pragma: no cover - depends on DPG build
                     pass
             dpg.bind_font("studio_cjk_font")

@@ -119,7 +119,8 @@ def strip_image(
             continue
         total = float(history.totals[slot])
         subs = history.subs[slot] if slot < len(history.subs) else {}
-        blocked = bool(subs.get("collision", 100.0) <= 0.0)
+        collision = subs.get("collision")
+        blocked = collision is not None and float(collision) <= 0.0
         colour = np.asarray(_tone_colour(_score_tone(total, blocked=blocked)), dtype=np.uint8)
         image[1 : TOTAL_H - 1, x0 + 1 : x1 - 1] = colour
         for row, key in enumerate(SUB_ORDER):
@@ -158,7 +159,12 @@ def describe(history: Optional[pose_score.ScoreHistory]) -> List[Dict[str, Any]]
     rows: List[Dict[str, Any]] = []
     for index, key in enumerate(history.keys):
         subs = history.subs[index] if index < len(history.subs) else {}
-        worst = min(subs.items(), key=lambda item: item[1])[0] if subs else ""
+        measured = {
+            key: float(value)
+            for key, value in subs.items()
+            if value is not None
+        }
+        worst = min(measured.items(), key=lambda item: item[1])[0] if measured else ""
         rows.append(
             {
                 "key": int(key),

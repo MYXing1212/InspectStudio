@@ -121,7 +121,6 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "collision": {
         "ok_distance_mm": 25.0,
         "warn_distance_mm": 10.0,
-        "margin_scale": 1.0,
         "count_pair_limit": 8,
     },
     "tracker": {
@@ -259,8 +258,16 @@ class ScoreConfig:
             problems.append("tracker.min_matched 至少为 1")
         if self.coverage_target <= 0.0 or self.coverage_target > 1.0:
             problems.append("coverage.target_ratio 必须落在 (0, 1]")
+        if self.coverage_warn <= 0.0 or self.coverage_warn > 1.0:
+            problems.append("coverage.warn_ratio 必须落在 (0, 1]")
+        if self.coverage_max_overlap < 0.0 or self.coverage_max_overlap >= 1.0:
+            problems.append("coverage.max_overlap_ratio 必须落在 [0, 1)")
+        if self.coverage_overlap_penalty < 0.0:
+            problems.append("coverage.overlap_penalty 不能为负")
         if self.max_jump_deg <= self.soft_jump_deg:
             problems.append("continuity.max_jump_deg 必须大于 soft_jump_deg")
+        if self.limit_warn_fraction <= 0.0 or self.limit_warn_fraction > 1.0:
+            problems.append("continuity.limit_warn_fraction 必须落在 (0, 1]")
         inner = (
             self.jump_weight
             + self.speed_weight
@@ -398,7 +405,8 @@ class CollisionReport:
     safety_margin_mm: float = 0.0
     pairs: List[CollisionPair] = field(default_factory=list)
     detail: str = ""
-    #: True when the capsule set was built from the drawn arm's own frames.
+    #: Where the capsule link frames came from; ``"link_frames"`` when built
+    #: from the drawn arm's own frames.
     link_source: str = ""
 
     def nearest(self) -> Optional[CollisionPair]:
@@ -897,9 +905,12 @@ def score_coverage(report: Optional[CoverageReport], config: ScoreConfig) -> Sub
     # "补一个站位" is the right move for a hole in the field and the wrong one
     # for a shadowed feature, and the operator cannot tell which they have from
     # a percentage alone.
+    positive = {
+        key: int(value) for key, value in report.buckets.items() if int(value) > 0
+    }
     dominant = (
-        max(report.buckets.items(), key=lambda item: item[1])[0]
-        if report.buckets
+        max(positive.items(), key=lambda item: item[1])[0]
+        if positive
         else ""
     )
     advice = {
@@ -971,7 +982,7 @@ def score_continuity(
         + config.limit_weight * limit_term
     )
     sub.score = 100.0 * (1.0 - _clamp01(penalty))
-    sub.tone = _tone_for(sub.score, warn=65.0, ok=85.0)
+    sub.tone = _tone_for(sub.score)
 
     sub.metrics.append(MetricRow("采样段", f"{max(0, report.samples - 1)}", "相邻位姿对", "idle"))
     sub.metrics.append(
@@ -1212,16 +1223,23 @@ class ScoreHistory:
     capacity: int = 64
     keys: List[int] = field(default_factory=list)
     totals: List[float] = field(default_factory=list)
-    subs: List[Dict[str, float]] = field(default_factory=list)
+    #: ``None`` marks a dimension that was not measured for this cell, so the
+    #: heat map can paint it muted instead of misreading "no data" as zero.
+    subs: List[Dict[str, Optional[float]]] = field(default_factory=list)
 
     def clear(self) -> None:
         self.keys.clear()
         self.totals.clear()
         self.subs.clear()
 
-    def put(self, key: int, total: float, subs: Mapping[str, float]) -> None:
+    def put(
+        self, key: int, total: float, subs: Mapping[str, Optional[float]]
+    ) -> None:
         key = int(key)
-        entry_subs = {dim: float(subs.get(dim, 0.0)) for dim in DIMENSIONS}
+        entry_subs: Dict[str, Optional[float]] = {}
+        for dim in DIMENSIONS:
+            value = subs.get(dim)
+            entry_subs[dim] = None if value is None else float(value)
         if key in self.keys:
             index = self.keys.index(key)
             self.totals[index] = float(total)

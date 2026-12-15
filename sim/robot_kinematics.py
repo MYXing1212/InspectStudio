@@ -85,14 +85,25 @@ def rotation_error(current: np.ndarray, target: np.ndarray) -> np.ndarray:
     if sine < 1e-9:
         if cosine > 0.0:
             return np.zeros(3)
-        # Exactly π: recover the axis from the diagonal of R + I.
-        diagonal = np.diag(relative) + 1.0
+        # Exactly π: recover the axis from the diagonal of R + I.  For a π
+        # rotation about unit k, (R + I) / 2 == k k^T, so the diagonal holds
+        # k_i^2 and the largest one anchors the axis; the sign of k is fixed
+        # from the off-diagonal terms of R (which equal 2 k_i k_j - delta).
+        diagonal = np.maximum(np.diag(relative) + 1.0, 0.0)
         index = int(np.argmax(diagonal))
         vector = np.zeros(3)
-        vector[index] = math.sqrt(max(0.0, diagonal[index]))
-        if vector[0] < 0.0:
-            vector = -vector
-        return vector * math.pi
+        vector[index] = math.sqrt(max(0.0, diagonal[index] * 0.5))
+        pivot = vector[index]
+        if pivot > 1e-9:
+            for other in range(3):
+                if other == index:
+                    continue
+                # relative[i, j] = 2 k_i k_j for i != j on a π rotation.
+                vector[other] = (relative[index, other] + relative[other, index]) * 0.25 / pivot
+        norm = float(np.linalg.norm(vector))
+        if norm < 1e-9:
+            return np.zeros(3)
+        return vector * (math.pi / norm)
     angle = math.atan2(sine, cosine)
     return skew * (angle / sine)
 

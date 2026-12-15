@@ -1684,3 +1684,50 @@ UI 与相机修复」）以自己的分支为准重写了 `studio_gui.py`（4600
   新文件 `tests/test_t56_collision_highlight.py` 7 例（双连杆染红与绑定、清除清干净并请求重绘、
   警告距离不染红、臂-工件只染臂侧且跳过 tool0、随位姿增量移动、换 URDF 立即清、图层/标签映射）。
   评分相关 69 passed（t54 41 + t55 21 + t56 7）；全量 **1774 passed / 8 skipped**（基线 1766 + 8）。
+
+## 第十六轮（2026-12-15）：全库缺陷排查与修复
+
+### 修掉的缺陷（均配回归测试 `tests/test_t57_codebase_bugfix.py` 15 例）
+
+1. **`sim/studio_gui.py::_build_ui` 裸 `add_font`（NameError 被 `except Exception: pass` 吞掉）**：
+   `studio_mono_font` 与 `studio_cjk_font_display` 永远注册失败 → 总分不用 display 字号、
+   数值不用等宽字体。改为 `dpg.add_font(...)`；新增符号表扫描测试，任何 sim 模块出现未定义全局名即失败。
+2. **`sim/robot_kinematics.py::rotation_error` 的 π 分支**：相对旋转恰为 180° 时返回
+   `sqrt(diag+1)*π`（非单位轴，误差达 2.3 rad），改为 `(R+I)/2` 取最大对角轴并用非对角元定符号、
+   归一化后乘 π；`R @ exp(e) ≈ T` 往返误差 ~1e-15。
+3. **评分历史把「未测」画成 0 分红**：`ScoreHistory.put` 缺省维度填 `0.0`，`ScoreEngine.observe`
+   也把 `available=False` 的维度（score=0）写进历史 → `sim/score_heatmap.py` 把未测维度画成
+   error 红、`blocked` 判据（`collision<=0`）在 collision 不可用时误判阻断、`describe()` 对 None 报错。
+   现在缺失/不可用维度存 `None`，热力条画 muted 灰（与文档「no data 不得像 bad score」一致），
+   `blocked` 仅在显式数值 ≤0 时成立，`describe()` 只在有值维度里取最差。
+4. **`sim/pose_probe.py::_series_metrics` 加速度索引错位**：`speeds` 与 `times` 索引差一位且用
+   `times[i+1]-times[i-1]`（把相邻段中点间隔算成 2 倍）；改为按段记录 `(speed, midpoint)`，
+   加速度 = 相邻段速度差 / 中点时间差；无时间戳时诚实返回 0。示例：不等间隔序列旧值 4.167，
+   新值 8.333 °/s²。
+5. **`sim/preview_transform.py::apply_zoom_pan` 源/目标尺寸不等**：放大分支用目标尺寸算 crop 框去裁
+   源图、缩小分支按目标尺寸重采样源图 → 半尺寸预览缓冲时裁错区域/拉伸。改为先把源等比贴合到
+   画布尺寸再做缩放平移（identity 分支行为不变）。
+6. **`sim/viewpoint_sampling.py::look_at_poses` 光学轴反向**：`pose[:3,2] = forward` 使局部 -Z
+   指向远离中心（与 docstring 及 `sensor_views` 的 local -Z 约定相反，目标点 depth<0）。
+   改为 `z_axis = direction`、`right = cross(ref, z_axis)`、`true_up = cross(z_axis, right)`；
+   同步修正 `tests/test_t26` 断言并加 depth=+radius 校验。
+7. **`sim/pose_probe.py::CollisionProbe.measure` 的 `link_source` 判据**：原为
+   `"urdf" if sensor_offset_mm else "link_frames"`（与胶囊来源无关，带传感器偏置就误报 urdf）；
+   胶囊恒由传入连杆帧构建，统一报 `"link_frames"`。
+8. **评分配置卫生**：`DEFAULT_CONFIG["collision"]["margin_scale"]` 是死键（从未被读取）→ 删除；
+   `ScoreConfig.problems()` 补 `coverage.warn_ratio`、`max_overlap_ratio`、`overlap_penalty`、
+   `limit_warn_fraction` 的范围校验；`score_coverage` 的 `dominant` 只从正计数桶里挑；
+   `score_continuity` 的 tone 阈值 65 改为 `_tone_for` 默认 70，与 `studio_ui.score_tone` 一致。
+
+### 核实后判定「非缺陷」未改
+
+- `scan_coverage.py` 未知 reason 归 `"quality"`：内核 reason 已全量覆盖（`REASON_CODES`），
+  `CoverageReport.buckets` 文档即五桶，属防御性默认，不改。
+- `hand_eye._rotvec` 的 `sin_half < 1e-9` 分支是 θ≈0 的极限（θ=π 时 sin_half=1 走正常分支）。
+- `studio_gui._collision_highlight_links_from_report` 在 `collided=True` 但无负距离对时退到最近一对：
+  与 `collided` 语义一致（内核判撞必有负距离/阻断），保留。
+
+### 验证
+
+- 新文件 `tests/test_t57_codebase_bugfix.py` 15 例全过；受影响 6 个测试文件 117 passed；
+  全量 **1789 passed / 8 skipped**（45.06 s，基线 1774 + 15）。

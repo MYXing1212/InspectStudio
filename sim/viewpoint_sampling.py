@@ -128,18 +128,21 @@ def look_at_poses(
     poses = np.zeros((len(unit), 4, 4))
     poses[:, 3, 3] = 1.0
     for index, direction in enumerate(unit):
-        forward = -direction  # camera looks along local -Z towards the centre
-        reference = up_vector if abs(float(np.dot(forward, up_vector / up_norm))) < 0.99 else np.array([1.0, 0.0, 0.0])
-        right = np.cross(reference, forward)
+        # Optical axis is local -Z, so local +Z points away from the centre
+        # (back towards the camera side).  With z = +direction the projection
+        # depth of the target is positive, matching sim.sensor_views.
+        z_axis = direction
+        reference = up_vector if abs(float(np.dot(-z_axis, up_vector / up_norm))) < 0.99 else np.array([1.0, 0.0, 0.0])
+        right = np.cross(reference, z_axis)
         right_norm = float(np.linalg.norm(right))
         if right_norm < 1e-12:
             right = np.array([1.0, 0.0, 0.0])
             right_norm = 1.0
         right /= right_norm
-        true_up = np.cross(forward, right)
+        true_up = np.cross(z_axis, right)
         poses[index, :3, 0] = right
         poses[index, :3, 1] = true_up
-        poses[index, :3, 2] = forward
+        poses[index, :3, 2] = z_axis
         poses[index, :3, 3] = target + distance * direction
     return poses
 

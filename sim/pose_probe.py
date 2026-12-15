@@ -994,7 +994,7 @@ class CollisionProbe:
             safety_margin_mm=float(safety_margin_mm),
             pairs=list(dedup.values()),
             detail=" · ".join([text for text in [self.detail, *notes] if text]),
-            link_source="urdf" if sensor_offset_mm else "link_frames",
+            link_source="link_frames",
         )
 
     @staticmethod
@@ -1229,7 +1229,12 @@ def _series_metrics(
     max_joint = -1
     peak_speed = 0.0
     peak_accel = 0.0
-    speeds: List[float] = []
+    #: One entry per measured segment: ``(speed_deg_s, midpoint_time)``.  The
+    #: midpoint matters: a segment's speed belongs to the middle of its time
+    #: interval, so acceleration is a difference of adjacent segment speeds
+    #: over the distance between their midpoints -- not over the raw station
+    #: gap, which double-counts the span.
+    segments: List[Tuple[float, Optional[float]]] = []
     for index in range(1, len(poses)):
         previous = np.asarray(poses[index - 1], dtype=float)
         current = np.asarray(poses[index], dtype=float)
@@ -1244,6 +1249,7 @@ def _series_metrics(
         if jump > maximum:
             maximum, max_at, max_joint = jump, index - 1, joint
         speed = 0.0
+        midpoint: Optional[float] = None
         if times is not None:
             first = times[index - 1] if index - 1 < len(times) else None
             second = times[index] if index < len(times) else None
@@ -1251,7 +1257,8 @@ def _series_metrics(
                 span = float(second) - float(first)
                 if span > 1e-6:
                     speed = jump / span
-        speeds.append(speed)
+                    midpoint = 0.5 * (float(first) + float(second))
+        segments.append((speed, midpoint))
         if jump > hard_jump * 0.5 or speed > 0.0:
             jumps.append(
                 pose_score.JumpEvent(
@@ -1259,12 +1266,17 @@ def _series_metrics(
                 )
             )
         peak_speed = max(peak_speed, speed)
-    for index in range(1, len(speeds)):
-        span = 1.0
-        if times is not None and index + 1 < len(times) and index - 1 >= 0:
-            delta_t = float(times[index + 1] or 0.0) - float(times[index - 1] or 0.0)
-            span = delta_t if delta_t > 1e-6 else 1.0
-        peak_accel = max(peak_accel, abs(speeds[index] - speeds[index - 1]) / span)
+    for index in range(1, len(segments)):
+        previous_speed, previous_mid = segments[index - 1]
+        current_speed, current_mid = segments[index]
+        if previous_mid is None or current_mid is None:
+            continue
+        delta_t = current_mid - previous_mid
+        if delta_t <= 1e-6:
+            continue
+        peak_accel = max(
+            peak_accel, abs(current_speed - previous_speed) / delta_t
+        )
     jumps.sort(key=lambda event: -event.jump_deg)
     return jumps, maximum, max_at, max_joint, peak_speed, peak_accel
 
@@ -1629,7 +1641,10 @@ class ScoreEngine:
         self.history.put(
             key,
             snapshot.total,
-            {sub.key: sub.score for sub in snapshot.sub_scores()},
+            {
+                sub.key: (sub.score if sub.available else None)
+                for sub in snapshot.sub_scores()
+            },
         )
         self.last = snapshot
         return snapshot

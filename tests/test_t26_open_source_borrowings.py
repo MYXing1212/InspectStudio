@@ -270,7 +270,11 @@ def test_look_at_poses_point_at_the_target_with_valid_rotations():
         assert np.allclose(pose[3], [0, 0, 0, 1])
         assert np.linalg.det(pose[:3, :3]) == pytest.approx(1.0)
         assert np.allclose(pose[:3, :3].T @ pose[:3, :3], np.eye(3), atol=1e-9)
-        assert np.allclose(pose[:3, 2], (centre - pose[:3, 3]) / 450.0, atol=1e-9)
+        assert np.allclose(pose[:3, 2], (pose[:3, 3] - centre) / 450.0, atol=1e-9)
+        # Optical axis is local -Z: it must point from the camera at the target.
+        optical_axis = -pose[:3, 2]
+        to_target = centre - pose[:3, 3]
+        assert float(np.dot(optical_axis, to_target / np.linalg.norm(to_target))) == pytest.approx(1.0)
 
 
 def test_greedy_set_cover_is_minimal_and_reproducible():
