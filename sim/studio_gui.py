@@ -474,12 +474,12 @@ _MIN_PREVIEW_DOCK_H = 120
 #: Tallest the feed dock may grow on its own: room for the checkbox band, each
 #: panel's toolbar and its two-line HUD plus a readable 640x400-aspect picture.
 _MAX_PREVIEW_DOCK_H = 380
-#: Height of the scene-tree panel's pinned header (title row, import / reveal
-#: buttons, workpiece readout, separator), measured on the live theme.  The
-#: scrolling tree body gets whatever the panel height leaves above this; a
-#: negative fill height let the body grow past the panel and hid the lower
-#: groups with no scrollbar at all.
-_TREE_BODY_HEADER_H = 160
+#: Height of the scene-tree panel's pinned header (title row, filter row,
+#: import / reveal buttons, workpiece readout, separator), measured on the live
+#: theme.  The scrolling tree body gets whatever the panel height leaves above
+#: this; a negative fill height let the body grow past the panel and hid the
+#: lower groups with no scrollbar at all.
+_TREE_BODY_HEADER_H = 192
 #: Draggable separators. They live in the item-spacing gaps, so the pure layout
 #: function subtracts ``width + GAP`` for each visible separator.
 _SPLITTER_W = studio_layout.SPLITTER_W
@@ -1578,12 +1578,46 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                 palette["text"],
             ),
             (
-                # Tree disclosure chevron: blends with the panel until hovered
-                # so a group header reads as a heading, not a button.
+                # Tree disclosure chevron: transparent at rest so it sits on
+                # the group band's own tint, raised only under the cursor.
                 "studio_theme_tree_chevron",
                 dpg.mvButton,
-                (palette["bg_panel"], palette["bg_hover"], palette["bg_active"]),
+                ((*palette["bg_panel"], 0), palette["bg_hover"], palette["bg_active"]),
                 palette["text_dim"],
+            ),
+            (
+                # The industrial "eye" column: a caption-sized box with a 1 px
+                # frame, teal tick.  A body-font checkbox drew a 32 px square
+                # that dominated every row and flattened the hierarchy.
+                "studio_theme_tree_eye",
+                getattr(dpg, "mvCheckbox", dpg.mvAll),
+                (palette["bg_input"], palette["bg_hover"], palette["bg_active"]),
+                palette["text_dim"],
+            ),
+            (
+                # Hidden objects stay in the tree but recede: muted name and
+                # guide, neutral hover.  Selection still wins over dimming.
+                "studio_theme_tree_hidden",
+                dpg.mvAll,
+                (palette["bg_panel"], palette["bg_hover"], palette["bg_active"]),
+                palette["text_muted"],
+            ),
+            (
+                # One elbow in a fixed-width flat label: the guide column must
+                # land on the same x in every row, which natural text metrics
+                # cannot promise for box-drawing glyphs.
+                "studio_theme_tree_elbow",
+                dpg.mvButton,
+                (palette["bg_panel"], palette["bg_panel"], palette["bg_panel"]),
+                palette["text_muted"],
+            ),
+            (
+                # The scrolling tree body: tight row pitch and the shared left
+                # padding so band rows and leaf rows start on one edge.
+                "studio_theme_tree_body",
+                dpg.mvChildWindow,
+                (palette["bg_panel"], palette["bg_panel"], palette["bg_panel"]),
+                palette["text"],
             ),
             (
                 _DISABLED_THEME,
@@ -1644,9 +1678,56 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                                     studio_layout.WINDOW_PAD_X,
                                     studio_layout.WINDOW_PAD_Y,
                                 )
+                        elif tag == "studio_theme_tree_eye":
+                            for role, colour in (
+                                ("mvThemeCol_FrameBg", base),
+                                ("mvThemeCol_FrameBgHovered", hover),
+                                ("mvThemeCol_FrameBgActive", active),
+                                ("mvThemeCol_CheckMark", palette["accent"]),
+                            ):
+                                enum = getattr(dpg, role, None)
+                                if enum is not None:
+                                    dpg.add_theme_color(enum, colour)
+                            pad = getattr(dpg, "mvStyleVar_FramePadding", None)
+                            if pad is not None:
+                                dpg.add_theme_style(pad, 1, 1)
+                        elif tag in ("studio_theme_tree_hidden",):
+                            for role in ("mvThemeCol_Header", "mvThemeCol_HeaderHovered", "mvThemeCol_HeaderActive"):
+                                enum = getattr(dpg, role, None)
+                                if enum is not None:
+                                    dpg.add_theme_color(enum, base)
+                        elif tag == "studio_theme_tree_elbow":
+                            pad = getattr(dpg, "mvStyleVar_FramePadding", None)
+                            if pad is not None:
+                                dpg.add_theme_style(pad, 0, 0)
+                            align = getattr(dpg, "mvStyleVar_ButtonTextAlign", None)
+                            if align is not None:
+                                dpg.add_theme_style(align, 0.5, 0.5)
+                        elif tag == "studio_theme_tree_body":
+                            child_bg = getattr(dpg, "mvThemeCol_ChildBg", None)
+                            if child_bg is not None:
+                                dpg.add_theme_color(child_bg, base)
+                            padding = getattr(dpg, "mvStyleVar_WindowPadding", None)
+                            if padding is not None:
+                                dpg.add_theme_style(
+                                    padding,
+                                    studio_ui.TREE_BAND_PAD,
+                                    studio_ui.TREE_BAND_PAD,
+                                )
+                            spacing = getattr(dpg, "mvStyleVar_ItemSpacing", None)
+                            if spacing is not None:
+                                dpg.add_theme_style(
+                                    spacing,
+                                    studio_ui.TREE_COL_GAP,
+                                    studio_ui.TREE_ROW_GAP,
+                                )
                         rounding = getattr(dpg, "mvStyleVar_FrameRounding", None)
                         if rounding is not None:
                             dpg.add_theme_style(rounding, 4)
+                        if tag == "studio_theme_tree_elbow" and rounding is not None:
+                            dpg.add_theme_style(rounding, 0)
+                        if tag == "studio_theme_tree_eye" and rounding is not None:
+                            dpg.add_theme_style(rounding, 3)
                         if tag == "studio_theme_label":
                             align = getattr(dpg, "mvStyleVar_ButtonTextAlign", None)
                             if align is not None:
@@ -1664,6 +1745,41 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                                 dpg.add_theme_style(tr, 0)
             except Exception:  # pragma: no cover - depends on DPG build
                 continue
+        # One tinted band per subsystem group: the header row of a group is a
+        # block of its own hue, which is the strongest hierarchy cue the tree
+        # has -- stronger than font weight, and readable at a glance.
+        if getattr(dpg, "theme", None) is not None:
+            for group_id in studio_state.TREE_GROUPS:
+                tone = studio_ui.TREE_TONES.get(group_id, "text_dim")
+                try:
+                    with dpg.theme(tag=f"studio_theme_tree_band_{group_id}"):
+                        with dpg.theme_component(dpg.mvChildWindow):
+                            dpg.add_theme_color(
+                                dpg.mvThemeCol_ChildBg,
+                                studio_ui.tree_band_tint(tone),
+                            )
+                            border = getattr(dpg, "mvThemeCol_Border", None)
+                            if border is not None:
+                                dpg.add_theme_color(border, palette["bg_panel"])
+                            for role, value in (
+                                ("mvStyleVar_ChildBorderSize", 0),
+                                ("mvStyleVar_ChildRounding", 4),
+                            ):
+                                enum = getattr(dpg, role, None)
+                                if enum is not None:
+                                    dpg.add_theme_style(enum, value)
+                            padding = getattr(dpg, "mvStyleVar_WindowPadding", None)
+                            if padding is not None:
+                                dpg.add_theme_style(
+                                    padding, studio_ui.TREE_BAND_PAD, 2
+                                )
+                            spacing = getattr(dpg, "mvStyleVar_ItemSpacing", None)
+                            if spacing is not None:
+                                dpg.add_theme_style(
+                                    spacing, studio_ui.TREE_COL_GAP, 0
+                                )
+                except Exception:  # pragma: no cover - depends on DPG build
+                    continue
         self._bind_score_themes()
 
     def _bind_score_themes(self) -> None:
@@ -3108,11 +3224,21 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         resize("scene_panel", geo.scene_w, geo.body_h)
         if geo.tree_visible:
             resize("tree_panel", geo.tree_w, geo.body_h)
+            inner = max(120, geo.tree_w - 2 * studio_layout.WINDOW_PAD)
             resize(
                 "tree_body",
-                max(120, geo.tree_w - 2 * studio_layout.WINDOW_PAD),
+                inner,
                 max(80, geo.body_h - _TREE_BODY_HEADER_H),
             )
+            # One name width for band rows and leaf rows keeps every eye on
+            # the same right-hand column at any panel width.
+            name_w = studio_ui.tree_name_width(inner)
+            for node_id, _label, _layer in studio_state.SCENE_TREE:
+                resize(f"tree_sel_{node_id}", name_w)
+            for group_id in studio_state.TREE_GROUPS:
+                resize(f"tree_sel_{group_id}", name_w)
+                resize(f"tree_band_{group_id}", inner)
+            resize("tree_filter", max(80, inner - 116))
         # A collapsed column must be *hidden*, not merely narrowed: a zero-width
         # child window still draws its border and steals a row of pixels from
         # the canvas.  ``show=False`` removes it from the layout entirely.
@@ -4260,15 +4386,25 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         return f"{len(groups)} 组 · {leaves} 项"
 
     def _build_tree_panel(self, width: int = 340, height: int = 700) -> None:
-        """Left scene tree: collapsible subsystem groups with guided leaves.
+        """Left scene tree, built the way industrial simulation shells do it.
 
-        Each group is a header row -- disclosure chevron, whole-group
-        visibility box, coloured subsystem badge, name and member count -- and
-        its layers hang off one indented column joined by box-drawing elbows
-        (``├─`` / ``└─``) in the hairline colour.  Group headers keep the body
-        font while leaves drop to the caption tier, so the hierarchy is legible
-        before any label is read.  The header stays pinned and the tree body
-        scrolls on its own, so a short panel still shows several rows.
+        Three hierarchy cues stack before any label is read:
+
+        * each subsystem group owns a **tinted header band** (its own hue over
+          the raised panel surface) carrying the disclosure chevron, the
+          subsystem badge, a body-font name with its member count, and the
+          whole-group eye at the right edge;
+        * leaf rows drop to the caption tier on a tight pitch, indented so the
+          box-drawing guide column hangs exactly under the chevron, with the
+          subsystem badge repeating the group hue;
+        * visibility lives in one compact **eye column pinned to the right**,
+          the convention operators know from RoboDK / Process Simulate, instead
+          of a body-font checkbox squatting in the middle of every row.
+
+        A filter box narrows the tree live (matching groups auto-expand), and
+        expand / collapse-all reach every group in one click.  Hidden objects
+        stay listed but recede to the muted tier.  The header stays pinned and
+        the tree body scrolls on its own.
 
         Groups and members still come from :data:`studio_state.SCENE_TREE` /
         :data:`studio_state.TREE_GROUPS` instead of a second hand-written copy,
@@ -4279,6 +4415,7 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         palette = studio_ui.PALETTE
         spacer = getattr(dpg, "add_spacer", None)
         inner = max(120, int(width) - 2 * studio_layout.WINDOW_PAD)
+        name_w = studio_ui.tree_name_width(inner)
         with dpg.child_window(
             label="场景树",
             tag="tree_panel",
@@ -4295,6 +4432,38 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                     color=palette["text_muted"],
                 )
                 self._caption_font(summary)
+            with dpg.group(horizontal=True, tag="tree_filter_row"):
+                filter_box = dpg.add_input_text(
+                    tag="tree_filter",
+                    hint="筛选对象 / 图层…",
+                    width=max(80, inner - 116),
+                    callback=lambda _s, text, _u: self._apply_tree_filter(
+                        str(text or "")
+                    ),
+                    user_data="tree_filter",
+                )
+                self._caption_font(filter_box)
+                self._add_tip(
+                    filter_box, "按名称 / 图层 / 节点 id 筛选，命中分组自动展开"
+                )
+                expand_all = dpg.add_button(
+                    label="展开",
+                    tag="btn_tree_expand_all",
+                    width=52,
+                    callback=lambda _s, _v, u: self._set_all_tree_groups(True),
+                    user_data="expand_all",
+                )
+                self._caption_font(expand_all)
+                self._add_tip(expand_all, "展开全部子分组")
+                collapse_all = dpg.add_button(
+                    label="收起",
+                    tag="btn_tree_collapse_all",
+                    width=52,
+                    callback=lambda _s, _v, u: self._set_all_tree_groups(False),
+                    user_data="collapse_all",
+                )
+                self._caption_font(collapse_all)
+                self._add_tip(collapse_all, "收起全部子分组")
             with dpg.group(horizontal=True, tag="tree_actions"):
                 import_btn = dpg.add_button(
                     label="＋ 导入工件",
@@ -4315,14 +4484,15 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             part = dpg.add_text("工件：未导入", tag="part_path_text", wrap=inner)
             self._caption_font(part)
             dpg.add_separator()
-            # The body is its own scroll region: the header (title, import,
-            # reveal-all) never scrolls away while the hierarchy is long.
+            # The body is its own scroll region: the header (title, filter,
+            # import, reveal-all) never scrolls away while the hierarchy is long.
             with dpg.child_window(
                 tag="tree_body",
                 width=inner,
                 height=max(80, int(height) - _TREE_BODY_HEADER_H),
                 border=False,
             ):
+                self._apply_item_theme("tree_body", "studio_theme_tree_body")
                 label_by_id = {item[0]: item[1] for item in studio_state.SCENE_TREE}
                 layer_by_id = {item[0]: item[2] for item in studio_state.SCENE_TREE}
                 for group_id, members in studio_state.TREE_GROUPS.items():
@@ -4331,52 +4501,68 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                     group_glyph = studio_ui.TREE_ICONS.get(group_id, "□")
                     group_tone = studio_ui.TREE_TONES.get(group_id, "text_dim")
                     with dpg.group(tag=f"tree_branch_{group_id}"):
-                        # ---- group header row ---------------------------
-                        with dpg.group(
-                            horizontal=True, tag=f"tree_group_row_{group_id}"
+                        # ---- tinted group band --------------------------
+                        with dpg.child_window(
+                            tag=f"tree_band_{group_id}",
+                            width=inner,
+                            height=studio_ui.TREE_BAND_H,
+                            border=False,
+                            no_scrollbar=True,
                         ):
-                            chevron = dpg.add_button(
-                                label=studio_ui.TREE_CHEVRON_OPEN,
-                                tag=f"tree_expand_{group_id}",
-                                width=30,
-                                callback=lambda _s, _v, g: self._toggle_tree_group(g),
-                                user_data=group_id,
-                            )
                             self._apply_item_theme(
-                                chevron, "studio_theme_tree_chevron"
+                                f"tree_band_{group_id}",
+                                f"studio_theme_tree_band_{group_id}",
                             )
-                            self._caption_font(chevron)
-                            self._add_tip(chevron, f"展开 / 收起「{group_label}」")
-                            box = dpg.add_checkbox(
-                                tag=f"tree_group_{group_id}",
-                                default_value=all(
-                                    self.state.layers.get(layer, True)
-                                    for layer in layers
-                                ),
-                                callback=lambda _s, v, g: self._apply(
-                                    {"kind": "tree_group", "name": g, "value": v}
-                                ),
-                                user_data=group_id,
-                            )
-                            self._add_tip(
-                                box, f"{group_label}：整组显示 / 隐藏（{len(members)} 项）"
-                            )
-                            badge = dpg.add_text(
-                                group_glyph, color=palette[group_tone]
-                            )
-                            self._add_tip(badge, group_label)
-                            group_headline = _tree_primary_label(group_label)
-                            group_sel = dpg.add_selectable(
-                                label=f"{group_headline} · {len(members)}",
-                                span_columns=True,
-                                tag=f"tree_sel_{group_id}",
-                                callback=lambda _s, _v, n: self._on_tree_select(n),
-                                user_data=group_id,
-                            )
-                            self._add_tip(
-                                group_sel,
-                                f"{group_label}：{len(members)} 个子项，点击选中该组",
-                            )
+                            with dpg.group(
+                                horizontal=True, tag=f"tree_group_row_{group_id}"
+                            ):
+                                chevron = dpg.add_button(
+                                    label=studio_ui.TREE_CHEVRON_OPEN,
+                                    tag=f"tree_expand_{group_id}",
+                                    width=studio_ui.TREE_CHEVRON_W,
+                                    callback=lambda _s, _v, g: self._toggle_tree_group(g),
+                                    user_data=group_id,
+                                )
+                                self._apply_item_theme(
+                                    chevron, "studio_theme_tree_chevron"
+                                )
+                                self._caption_font(chevron)
+                                self._add_tip(chevron, f"展开 / 收起「{group_label}」")
+                                g_icon = dpg.add_text(
+                                    group_glyph,
+                                    color=palette[group_tone],
+                                    tag=f"tree_gicon_{group_id}",
+                                )
+                                self._caption_font(g_icon)
+                                self._add_tip(g_icon, group_label)
+                                group_headline = _tree_primary_label(group_label)
+                                group_sel = dpg.add_selectable(
+                                    label=f"{group_headline} · {len(members)}",
+                                    width=name_w,
+                                    tag=f"tree_sel_{group_id}",
+                                    callback=lambda _s, _v, n: self._on_tree_select(n),
+                                    user_data=group_id,
+                                )
+                                self._add_tip(
+                                    group_sel,
+                                    f"{group_label}：{len(members)} 个子项，点击选中该组",
+                                )
+                                box = dpg.add_checkbox(
+                                    tag=f"tree_group_{group_id}",
+                                    default_value=all(
+                                        self.state.layers.get(layer, True)
+                                        for layer in layers
+                                    ),
+                                    callback=lambda _s, v, g: self._apply(
+                                        {"kind": "tree_group", "name": g, "value": v}
+                                    ),
+                                    user_data=group_id,
+                                )
+                                self._caption_font(box)
+                                self._apply_item_theme(box, "studio_theme_tree_eye")
+                                self._add_tip(
+                                    box, f"{group_label}：整组显示 / 隐藏（{len(members)} 项）"
+                                )
                         # ---- indented leaves ----------------------------
                         with dpg.group(tag=f"tree_children_{group_id}"):
                             last_index = len(members) - 1
@@ -4396,12 +4582,30 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                                 ):
                                     if spacer is not None:
                                         spacer(width=studio_ui.TREE_INDENT)
-                                    guide = dpg.add_text(
-                                        elbow, color=palette["text_muted"]
+                                    guide = dpg.add_button(
+                                        label=elbow,
+                                        tag=f"tree_elbow_{node_id}",
+                                        width=studio_ui.TREE_ELBOW_W,
+                                    )
+                                    self._apply_item_theme(
+                                        guide, "studio_theme_tree_elbow"
                                     )
                                     self._caption_font(guide)
-                                    if spacer is not None:
-                                        spacer(width=2)
+                                    icon = dpg.add_text(
+                                        glyph,
+                                        color=palette[tone],
+                                        tag=f"tree_icon_{node_id}",
+                                    )
+                                    self._caption_font(icon)
+                                    row_sel = dpg.add_selectable(
+                                        label=headline,
+                                        width=name_w,
+                                        tag=f"tree_sel_{node_id}",
+                                        callback=lambda _s, _v, n: self._on_tree_select(n),
+                                        user_data=node_id,
+                                    )
+                                    self._caption_font(row_sel)
+                                    self._add_tip(row_sel, f"{label} · 图层 {layer}")
                                     box = dpg.add_checkbox(
                                         tag=f"tree_chk_{node_id}",
                                         default_value=self.state.layers.get(
@@ -4419,18 +4623,11 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                                         ),
                                         user_data=node_id,
                                     )
-                                    self._add_tip(box, f"{label}：显示 / 隐藏")
-                                    icon = dpg.add_text(glyph, color=palette[tone])
-                                    self._caption_font(icon)
-                                    row_sel = dpg.add_selectable(
-                                        label=headline,
-                                        span_columns=True,
-                                        tag=f"tree_sel_{node_id}",
-                                        callback=lambda _s, _v, n: self._on_tree_select(n),
-                                        user_data=node_id,
+                                    self._caption_font(box)
+                                    self._apply_item_theme(
+                                        box, "studio_theme_tree_eye"
                                     )
-                                    self._caption_font(row_sel)
-                                    self._add_tip(row_sel, f"{label} · 图层 {layer}")
+                                    self._add_tip(box, f"{label}：显示 / 隐藏")
                 dpg.add_separator()
                 selected = dpg.add_text(
                     "选中：未选择", tag="tree_selected_text", wrap=inner
@@ -4498,6 +4695,95 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             except Exception:  # pragma: no cover - depends on DPG build
                 pass
 
+    def _set_all_tree_groups(self, open_it: bool) -> None:
+        """Expand / collapse every subsystem group in one click."""
+        groups = set(studio_state.TREE_GROUPS)
+        self._tree_collapsed_groups = set() if open_it else groups
+        for group_id in studio_state.TREE_GROUPS:
+            self._apply_tree_group_open(group_id)
+        # A live filter owns the open state of matching groups; re-apply it so
+        # the two controls never disagree about what is on screen.
+        self._apply_tree_filter(getattr(self, "_tree_filter_text", "") or "")
+
+    def _apply_tree_filter(self, text: str) -> None:
+        """Narrows the tree to rows whose name / layer / id contains ``text``.
+
+        Matching groups auto-expand while the filter is live; clearing it
+        restores both the full row set and the operator's collapsed groups.
+        The header count switches to ``匹配 n / total`` so the filter never
+        silently hides half the scene.
+        """
+        text = str(text or "").strip().lower()
+        self._tree_filter_text = text
+        dpg = self.dpg
+        configure = getattr(dpg, "configure_item", None)
+        if configure is None:  # pragma: no cover - very old DPG / test double
+            return
+        label_by_id = {item[0]: item[1] for item in studio_state.SCENE_TREE}
+        layer_by_id = {item[0]: item[2] for item in studio_state.SCENE_TREE}
+        matched = 0
+        for group_id, members in studio_state.TREE_GROUPS.items():
+            hits = []
+            for node_id in members:
+                label = label_by_id.get(node_id, node_id)
+                haystack = " ".join(
+                    (
+                        node_id,
+                        label,
+                        _tree_primary_label(label),
+                        layer_by_id.get(node_id, ""),
+                    )
+                ).lower()
+                if not text or text in haystack:
+                    hits.append(node_id)
+            matched += len(hits)
+            try:
+                configure(f"tree_branch_{group_id}", show=bool(hits) or not text)
+                for node_id in members:
+                    configure(
+                        f"tree_row_{node_id}", show=not text or node_id in hits
+                    )
+                if text:
+                    configure(f"tree_children_{group_id}", show=bool(hits))
+                    configure(
+                        f"tree_expand_{group_id}",
+                        label=studio_ui.TREE_CHEVRON_OPEN,
+                    )
+            except Exception:  # pragma: no cover - depends on DPG build
+                pass
+            if not text:
+                self._apply_tree_group_open(group_id)
+        leaves = sum(len(members) for members in studio_state.TREE_GROUPS.values())
+        set_value = getattr(dpg, "set_value", None)
+        if set_value is not None:
+            try:
+                set_value(
+                    "tree_summary",
+                    f"匹配 {matched} / {leaves}" if text else self._tree_summary(),
+                )
+            except Exception:  # pragma: no cover - depends on DPG build
+                pass
+
+    def _tree_row_theme(self, node_id: str) -> str:
+        """Selection wins over dimming; a fully hidden group/leaf recedes."""
+        if str(getattr(self.state, "selected", "") or "") == str(node_id):
+            return "studio_theme_tree_selected"
+        if node_id in studio_state.TREE_GROUPS:
+            layers = studio_state.tree_group_layers(node_id)
+        else:
+            layer = next(
+                (
+                    item[2]
+                    for item in studio_state.SCENE_TREE
+                    if item[0] == node_id
+                ),
+                "",
+            )
+            layers = [layer] if layer else []
+        if layers and all(not self.state.layers.get(layer, True) for layer in layers):
+            return "studio_theme_tree_hidden"
+        return "studio_theme_section"
+
     def _sync_tree_selection(self) -> None:
         """Highlights the whole tree row that owns the current selection.
 
@@ -4520,10 +4806,7 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                 set_value(tag, active)
             except Exception:  # pragma: no cover - depends on DPG build
                 pass
-            self._apply_item_theme(
-                tag,
-                "studio_theme_tree_selected" if active else "studio_theme_section",
-            )
+            self._apply_item_theme(tag, self._tree_row_theme(node_id))
 
     def _on_tree_select(self, node_id: str) -> None:
         self._apply({"kind": "select", "name": node_id})
@@ -11294,6 +11577,49 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                 dpg.set_value(
                     tag, all(self.state.layers.get(layer, True) for layer in layers)
                 )
+        # Hidden objects recede to the muted tier (name + badge), the way an
+        # industrial tree greys out what the viewport is not drawing.  Cached
+        # by state signature so a steady scene does not rebind 20 items/frame.
+        signature = (
+            str(getattr(self.state, "selected", "") or ""),
+            tuple(sorted((k, bool(v)) for k, v in self.state.layers.items())),
+        )
+        if signature == getattr(self, "_tree_dim_sig", None):
+            return
+        self._tree_dim_sig = signature
+        palette = studio_ui.PALETTE
+        configure = getattr(dpg, "configure_item", None)
+        for node_id, _label, layer in studio_state.SCENE_TREE:
+            if not layer:
+                continue
+            hidden = not self.state.layers.get(layer, True)
+            self._apply_item_theme(f"tree_sel_{node_id}", self._tree_row_theme(node_id))
+            if configure is not None and (has_item is None or has_item(f"tree_icon_{node_id}")):
+                try:
+                    configure(
+                        f"tree_icon_{node_id}",
+                        color=palette["text_muted"]
+                        if hidden
+                        else palette[studio_ui.TREE_TONES.get(layer, "text_dim")],
+                    )
+                except Exception:  # pragma: no cover - depends on DPG build
+                    pass
+        for group_id in studio_state.TREE_GROUPS:
+            layers = studio_state.tree_group_layers(group_id)
+            hidden = bool(layers) and all(
+                not self.state.layers.get(layer, True) for layer in layers
+            )
+            self._apply_item_theme(f"tree_sel_{group_id}", self._tree_row_theme(group_id))
+            if configure is not None and (has_item is None or has_item(f"tree_gicon_{group_id}")):
+                try:
+                    configure(
+                        f"tree_gicon_{group_id}",
+                        color=palette["text_muted"]
+                        if hidden
+                        else palette[studio_ui.TREE_TONES.get(group_id, "text_dim")],
+                    )
+                except Exception:  # pragma: no cover - depends on DPG build
+                    pass
 
     def _apply(self, action: Mapping[str, Any]) -> None:
         studio_state.apply_action(self.state, action)

@@ -77,6 +77,22 @@ def test_every_tree_layer_has_a_subsystem_tone():
         assert studio_ui.TREE_TONES[layer] in studio_ui.PALETTE
 
 
+def test_tree_band_tints_are_subtle_and_subsystem_distinct():
+    base = studio_ui.PALETTE["bg_panel_alt"]
+    tints = {}
+    for group in studio_state.TREE_GROUPS:
+        tone = studio_ui.TREE_TONES[group]
+        tint = studio_ui.tree_band_tint(tone)
+        tints[group] = tint
+        for channel, b, t in zip(tint, base, studio_ui.PALETTE[tone]):
+            assert min(b, t) <= channel <= max(b, t)
+            assert abs(channel - b) <= 40, "band must stay a whisper, not a block"
+    assert len(set(tints.values())) >= 4, "six groups need distinguishable bands"
+    # The name width keeps one eye column; a narrow panel floors at readable.
+    assert studio_ui.tree_name_width(316) == 316 - 100
+    assert studio_ui.tree_name_width(120) == 80
+
+
 def test_single_noun_for_the_imported_model():
     for source in (GUI_SRC, VIEW_SRC):
         assert "导入零件" not in source

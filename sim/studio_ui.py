@@ -38,6 +38,15 @@ __all__ = [
     "TREE_INDENT",
     "TREE_GLYPHS",
     "TREE_TONES",
+    "TREE_CHEVRON_W",
+    "TREE_ELBOW_W",
+    "TREE_BAND_PAD",
+    "TREE_BAND_H",
+    "TREE_EYE_W",
+    "TREE_ROW_GAP",
+    "TREE_COL_GAP",
+    "tree_band_tint",
+    "tree_name_width",
     "BANNER_ECHO_MAX",
     "CUBE_SIZE",
     "CUBE_MARGIN",
@@ -186,8 +195,29 @@ TREE_CHEVRON_CLOSED = "▽"
 #: Box-drawing elbows joining a child row to its group header.
 TREE_BRANCH = "├─"
 TREE_BRANCH_LAST = "└─"
-#: Horizontal indent of the child column relative to a group header.
-TREE_INDENT = 10
+#: Horizontal indent of the child column relative to a group header.  The
+#: indent plus the elbow column equals the chevron column, so the guide line
+#: hangs exactly under the disclosure arrow of its group.
+TREE_INDENT = 6
+#: Disclosure chevron button width in a group band.
+TREE_CHEVRON_W = 28
+#: Fixed-width flat label carrying one elbow, so every guide glyph lands on
+#: the same x regardless of the face's box-drawing metrics.
+TREE_ELBOW_W = 22
+#: Horizontal padding inside a group band and inside the scrolling tree body.
+#: Both share it so band rows and leaf rows start on one left edge.
+TREE_BAND_PAD = 4
+#: Group band height: one body-font line plus breathing room.  Leaf rows are
+#: caption tier and pack tighter, which is what makes the band read as a head.
+TREE_BAND_H = 36
+#: Compact visibility box (caption font + 1 px frame padding), the industrial
+#: "eye" column pinned to the right edge of every row.
+TREE_EYE_W = 24
+#: Vertical item spacing inside the tree body: a 26 px caption row on a 28 px
+#: pitch, instead of the 40 px pitch a body-font checkbox used to force.
+TREE_ROW_GAP = 2
+#: Horizontal item spacing inside a band / leaf row.
+TREE_COL_GAP = 6
 #: Every non-icon glyph the tree prints, checked by the font-coverage guard.
 TREE_GLYPHS: Tuple[str, ...] = (
     TREE_CHEVRON_OPEN,
@@ -214,6 +244,29 @@ TREE_TONES: Dict[str, str] = {
     "root_path": "ok", "path": "ok",
     "root_ref": "text_muted", "grid": "text_muted",
 }
+
+
+def tree_band_tint(tone_key: str) -> Tuple[int, int, int]:
+    """Background of one subsystem's group band.
+
+    A whisper of the subsystem hue over the raised panel surface: enough that
+    six groups read as six blocks before any label is parsed, never enough to
+    fight the text or the coloured badge sitting on top of it.
+    """
+    base = PALETTE["bg_panel_alt"]
+    tone = PALETTE.get(tone_key, PALETTE["text_dim"])
+    return tuple(int(round(b * 0.84 + t * 0.16)) for b, t in zip(base, tone))
+
+
+def tree_name_width(inner: int) -> int:
+    """Width of the name selectable in a band row *and* a leaf row.
+
+    Both rows reserve the same columns -- left padding, chevron/elbow block,
+    icon, the eye box and the item gaps -- so one width keeps every eye on a
+    single right-hand column and every name ending where the eye begins.
+    """
+    left = TREE_BAND_PAD + TREE_CHEVRON_W + TREE_COL_GAP + 22 + TREE_COL_GAP
+    return max(80, int(inner) - left - TREE_COL_GAP - TREE_EYE_W - TREE_BAND_PAD)
 #: Longest headline echoed from the plan banner into the status bar.  The
 #: banner itself is a paragraph; the status line is a *status*, not a second
 #: place to read the same paragraph.

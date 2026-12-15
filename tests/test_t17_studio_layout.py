@@ -461,6 +461,9 @@ class _RichDpg:
 
     @contextmanager
     def child_window(self, **_k):
+        tag = _k.get("tag")
+        if tag:
+            self.kwargs[tag] = dict(_k)
         yield
 
     @contextmanager
@@ -495,30 +498,34 @@ class _RichDpg:
         if tag:
             self.callbacks[tag] = (kwargs.get("callback"), kwargs.get("user_data"))
             self.kwargs[tag] = dict(kwargs)
+        return tag
 
     def add_checkbox(self, *_a, **kwargs):
-        self._record(kwargs)
+        return self._record(kwargs)
 
     def add_selectable(self, *_a, **kwargs):
-        self._record(kwargs)
+        return self._record(kwargs)
 
     def add_combo(self, *_a, **kwargs):
-        self._record(kwargs)
+        return self._record(kwargs)
+
+    def add_input_text(self, *_a, **kwargs):
+        return self._record(kwargs)
 
     def add_input_float(self, *_a, **kwargs):
-        self._record(kwargs)
+        return self._record(kwargs)
 
     def add_input_int(self, *_a, **kwargs):
-        self._record(kwargs)
+        return self._record(kwargs)
 
     def add_spacer(self, *_a, **_k):
         pass
 
     def add_button(self, *_a, **kwargs):
-        self._record(kwargs)
+        return self._record(kwargs)
 
     def add_slider_float(self, *_a, **kwargs):
-        self._record(kwargs)
+        return self._record(kwargs)
 
 
 def _workspace() -> studio_gui._StudioWorkspace:
@@ -632,6 +639,114 @@ def test_tree_rows_use_guided_elbows_and_subsystem_tones():
     src = inspect.getsource(studio_gui._StudioWorkspace._bind_state_themes)
     assert '"studio_theme_tree_chevron"' in src
     assert '"studio_theme_tree_chevron"' in source
+    # Industrial hierarchy: tinted group bands, a compact right-hand eye
+    # column and a live filter, not body-font boxes in the middle of rows.
+    assert "tree_band_" in source and 'tag="tree_filter"' in source
+    assert '"studio_theme_tree_eye"' in source and '"studio_theme_tree_eye"' in src
+    assert "studio_theme_tree_band_" in src
+
+
+def test_tree_bands_and_leaf_rows_share_one_name_width_and_eye_column():
+    ws = _workspace()
+    ws._build_tree_panel()
+    inner = 340 - 2 * studio_gui.studio_layout.WINDOW_PAD
+    name_w = studio_gui.studio_ui.tree_name_width(inner)
+    for group_id in studio_state.TREE_GROUPS:
+        band = ws.dpg.kwargs[f"tree_band_{group_id}"]
+        assert band["width"] == inner
+        assert band["height"] == studio_gui.studio_ui.TREE_BAND_H
+        assert ws.dpg.kwargs[f"tree_sel_{group_id}"]["width"] == name_w
+        assert (
+            ws.dpg.themes[f"tree_band_{group_id}"]
+            == f"studio_theme_tree_band_{group_id}"
+        )
+        assert ws.dpg.themes[f"tree_group_{group_id}"] == "studio_theme_tree_eye"
+    for node_id, _label, layer in studio_state.SCENE_TREE:
+        if not layer:
+            continue
+        assert ws.dpg.kwargs[f"tree_sel_{node_id}"]["width"] == name_w
+        assert ws.dpg.themes[f"tree_chk_{node_id}"] == "studio_theme_tree_eye"
+        assert ws.dpg.kwargs[f"tree_elbow_{node_id}"]["width"] == (
+            studio_gui.studio_ui.TREE_ELBOW_W
+        )
+    assert ws.dpg.themes["tree_body"] == "studio_theme_tree_body"
+    # The guide column hangs exactly under the disclosure chevron column.
+    ui = studio_gui.studio_ui
+    assert ui.TREE_INDENT + ui.TREE_ELBOW_W == ui.TREE_CHEVRON_W
+
+
+def test_tree_filter_hides_non_matches_and_auto_expands_the_hits():
+    ws = _workspace()
+    ws._build_tree_panel()
+    collapse, group = ws.dpg.callbacks["tree_expand_root_sensors"]
+    _invoke(collapse, group)  # operator had this group closed
+    callback, user_data = ws.dpg.callbacks["tree_filter"]
+    _invoke(callback, user_data, "tracker")
+    config = ws.dpg.config
+    assert config["tree_branch_root_arm"]["show"] is False
+    assert config["tree_row_arm_base"]["show"] is False
+    assert config["tree_row_sensor_tracker"]["show"] is True
+    assert config["tree_row_sensor_scanner"]["show"] is False
+    # A hit re-opens its group even though the operator had collapsed it.
+    assert config["tree_children_root_sensors"]["show"] is True
+    assert config["tree_expand_root_sensors"]["label"] == (
+        studio_gui.studio_ui.TREE_CHEVRON_OPEN
+    )
+    assert ws.dpg.values["tree_summary"].startswith("匹配 ")
+
+
+def test_tree_filter_clear_restores_rows_and_the_collapsed_groups():
+    ws = _workspace()
+    ws._build_tree_panel()
+    collapse, group = ws.dpg.callbacks["tree_expand_root_sensors"]
+    _invoke(collapse, group)
+    callback, user_data = ws.dpg.callbacks["tree_filter"]
+    _invoke(callback, user_data, "tracker")
+    _invoke(callback, user_data, "")
+    config = ws.dpg.config
+    assert config["tree_branch_root_arm"]["show"] is True
+    assert config["tree_row_arm_base"]["show"] is True
+    assert config["tree_children_root_sensors"]["show"] is False
+    assert config["tree_expand_root_sensors"]["label"] == (
+        studio_gui.studio_ui.TREE_CHEVRON_CLOSED
+    )
+    assert ws.dpg.values["tree_summary"] == ws._tree_summary()
+
+
+def test_expand_and_collapse_all_reach_every_group():
+    ws = _workspace()
+    ws._build_tree_panel()
+    callback, user_data = ws.dpg.callbacks["btn_tree_collapse_all"]
+    _invoke(callback, user_data)
+    for group_id in studio_state.TREE_GROUPS:
+        assert ws.dpg.config[f"tree_children_{group_id}"]["show"] is False
+        assert ws.dpg.config[f"tree_expand_{group_id}"]["label"] == (
+            studio_gui.studio_ui.TREE_CHEVRON_CLOSED
+        )
+    callback, user_data = ws.dpg.callbacks["btn_tree_expand_all"]
+    _invoke(callback, user_data)
+    for group_id in studio_state.TREE_GROUPS:
+        assert ws.dpg.config[f"tree_children_{group_id}"]["show"] is True
+        assert ws.dpg.config[f"tree_expand_{group_id}"]["label"] == (
+            studio_gui.studio_ui.TREE_CHEVRON_OPEN
+        )
+
+
+def test_hidden_layers_dim_their_row_and_badge_but_selection_wins():
+    ws = _workspace()
+    ws._build_tree_panel()
+    ws.state.layers["arm"] = False
+    ws._sync_tree_checks()
+    palette = studio_gui.studio_ui.PALETTE
+    assert ws.dpg.themes["tree_sel_arm_base"] == "studio_theme_tree_hidden"
+    assert ws.dpg.themes["tree_sel_root_arm"] == "studio_theme_tree_hidden"
+    assert ws.dpg.config["tree_icon_arm_base"]["color"] == palette["text_muted"]
+    assert ws.dpg.config["tree_gicon_root_arm"]["color"] == palette["text_muted"]
+    # A visible sibling keeps its subsystem colour.
+    assert ws.dpg.config["tree_icon_sensor_tracker"]["color"] == palette["info"]
+    ws.state.selected = "arm_base"
+    ws._sync_tree_checks()
+    assert ws.dpg.themes["tree_sel_arm_base"] == "studio_theme_tree_selected"
 
 
 def test_show_all_layers_recovers_after_hiding_everything():

@@ -1809,3 +1809,39 @@ UI 与相机修复」）以自己的分支为准重写了 `studio_gui.py`（4600
 - 真机截图：`results/ui_window_4.png`、`results/ui_tree_panel.png` —— 头部「场景对象 6 组 · 14 项」
   与并排按钮，分组行（▼ ☑ ◆ 机械臂 · 3）与缩进子行（├─ ☑ ◆ 基座 / 关节连杆 (6 轴) / └─ 末端工具），
   树体右侧滚动条可见，层级一眼可辨。
+
+## 第十九轮（2026-12-16）：对象树工业级层级重做（色带分组 / 右置眼列 / 筛选 / 全展开）
+
+### 需求
+- 第十八轮后用户仍反馈「左侧对象树层次感还是很差，不够直观清晰」。复盘真机截图发现根因不在
+  引导线而在**行权重**：可见性复选框用 body 字号（26 px）画成 ~32 px 大方块横在每行中部，
+  组标题与子项同底色同权重，行距被大复选框撑到 ~40 px，一屏只容一两行，层级被压平。
+
+### 设计（对照 RoboDK / Process Simulate 的对象树惯例）
+- **子系统色带分组头**：每组一条独立着色的横带（`tree_band_<g>` 子窗，主题
+  `studio_theme_tree_band_<g>`，`studio_ui.tree_band_tint(tone)` = 0.84·panel_alt + 0.16·子系统色），
+  带内 body 字号名称 + 成员数、`▼/▽` 折叠箭头（ resting 全透明、悬浮才显底）、子系统徽标、
+  右端整组眼开关。色带是比字重更强的分组线索，六组六色一眼可分。
+- **右置紧凑眼列**：可见性改为 caption 字号 + 1 px 框的小方框（主题 `studio_theme_tree_eye`，
+  CheckMark=accent），统一钉在每行右缘（工业软件惯例），不再 squat 在行中部。
+  名称选中带宽度由 `studio_ui.tree_name_width(inner)` 统一计算，组带与子行共用同一宽度，
+  保证所有眼开关落在同一右列、所有名称在同一 x 结束。
+- **子行降阶收紧**：caption 字号、`TREE_ROW_GAP=2` 的 28 px 行距（原 ~40 px）；缩进
+  `TREE_INDENT=6` + 固定宽引导标签 `TREE_ELBOW_W=22`（`studio_theme_tree_elbow`，居中）使引导列
+  恰好悬在折叠箭头列正下方（`TREE_INDENT + TREE_ELBOW_W == TREE_CHEVRON_W`）。
+- **隐藏对象退隐**：`_tree_row_theme` 选中优先、整组/单行全隐藏时换 `studio_theme_tree_hidden`
+  （muted 文字 + 中性 hover），徽标同步改 muted 色；`_sync_tree_checks` 按状态签名缓存避免每帧重绑。
+- ** live 筛选 + 全展开/收起**：头部新增 `tree_filter` 输入（按名称/图层/节点 id 子串匹配，
+  命中分组自动展开、计数改 `匹配 n / total`），`btn_tree_expand_all` / `btn_tree_collapse_all`
+  一键触达全部分组；清空筛选恢复行集合与操作者原有折叠状态。
+- 头部高度常量 `_TREE_BODY_HEADER_H` 160→192（多一行筛选行）；`_apply_geometry` 同步刷新
+  色带宽、名称宽、筛选框宽，任意面板宽度下眼列不错位。
+
+### 验证
+- 测试：t17 新增 5 例（色带/眼列/名称宽一致、筛选隐藏非命中并自动展开、清空恢复折叠、
+  全展开/收起触达每组、隐藏退隐但选中优先）+ 扩展结构断言；t39 新增 1 例（色带微染且子系统可分、
+  名称宽纯函数）；t15 期望回调表加入筛选/全展开/收起。
+- 全量 **1802 passed / 8 skipped**（41.21 s，基线 1796 + 6）。
+- 真机截图：`results/ui_window_4.png`、`results/ui_tree_panel.png` —— 青绿色带「机械臂 · 3」
+  带右端眼开关，缩进子行（├─ ◆ 基座 / 关节连杆 (6 轴) / └─ 末端工具）caption 收紧、眼列右对齐，
+  下一组蓝色带露边，层级一眼可辨。
