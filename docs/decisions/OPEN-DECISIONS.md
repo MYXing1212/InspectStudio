@@ -1731,3 +1731,49 @@ UI 与相机修复」）以自己的分支为准重写了 `studio_gui.py`（4600
 
 - 新文件 `tests/test_t57_codebase_bugfix.py` 15 例全过；受影响 6 个测试文件 117 passed；
   全量 **1789 passed / 8 skipped**（45.06 s，基线 1774 + 15）。
+
+## 第十七轮（2026-12-15）：底部预览停靠条改为可勾选多路并排（界面升级）
+
+### 需求
+- 四类预览（Tracker 左目 / Tracker 右目 / Scanner 相机 / Scanner 视场点云）由标签页（一次只显示一路）
+  改为可勾选（checkable）形式，任意组合 1–4 路同时打开；整体观感更贴近工业级仿真软件。
+
+### 设计
+- **停靠条头部 `preview_dock_bar`**：标题「传感器预览」+ 四个 `dpg.checkbox`（tag `view_toggle_<name>`，
+  回调 `_on_dock_view_toggle` 走 `view` action）+ 摘要 `preview_dock_summary`（`N/4 路` / `未开启`）
+  + 「全开 / 收起」两枚 52 px 按钮（`views:all` / `views:none`）。
+- **并排面板**：`preview_row` 横向组内每路一个 `view_panel_<name>` 子窗（`show=False` 起步，由
+  `_arrange_previews` 控制）；面板内保留原 `bar_<name>`（标题 + 模式 combo + 复位/聚焦/关闭三按钮）、
+  `img_<name>`、`hud_<name>`。任选 1–4 路都以等宽列并排显示，取消勾选即隐藏该列。
+- **纯布局函数 `studio_layout.multiview_dock_geometry(available_w, count, *, max_h=380,
+  header_h=44, panel_chrome_h=130, gap=GAP) -> (panel_w, image_w, image_h, dock_h)`**：
+  列宽均分可用宽度；高度预算与单路时代一致（`PREVIEW_ASPECT` 画面 + 头部 + 面板 chrome），
+  因此开 1 路或 4 路都不会加高停靠条、不会挤压 3D 画布；列窄于高度预算时画面按比例缩小并居中。
+- **`_arrange_previews` 重写**：可用宽度扣除窗口与停靠子窗的双内边距
+  （`client_w - 2*WINDOW_PAD - 2*WINDOW_PAD_X`，修复 4 路时第 4 列右缘被裁）；预算上限
+  `_MAX_PREVIEW_DOCK_H = 380`；同步 `view_toggle_<name>` / `chk_<name>` / `menu_view_<name>` 与摘要；
+  每路 `_preview_origins`（回退原点按列中心计算）；`_preview_at` 对每个可见面板命中，全部测不到时回退
+  `_preview_window_at`。
+- **状态同步**：`_pump_window_state` 改读 `view_panel_<name>` 的 `show`（原 `tab_view_*`），关闭时同步
+  置 False 三处入口；`_apply(kind="view")` 同步 `view_toggle_<name>`。
+- **工业级观感**：停靠条表面主题 `studio_theme_dock`（`ChildBg / Border / WindowPadding` 规格，
+  替代旧 `studio_theme_dock_tabs` 的 Tab 色）；面板工具栏用紧凑题名 `_PREVIEW_SHORT_TITLES`
+  （左目 / 右目 / 相机 / 视场点云，完整名保留在头部 checkbox 与题名 tooltip 上，避免 4 列时把“×”
+  挤出面板）、caption 字体、模式 combo 宽 84、三个按钮宽 30、HUD `wrap` 封顶 360（宽列也稳定两行）；
+  `DOCK_HEADER_H = 44`、`DOCK_PANEL_CHROME_H = 130`（合计 `DOCK_TAB_CHROME_H = 174`），保证两行 HUD 完整；
+  默认字体/配色沿用设计令牌。
+- **清理**：删除不再使用的 `studio_layout.tabbed_dock_geometry` 与 `studio_gui._initial_preview_dock_height`；
+  `docked_preview_geometry` 保留（仍有调用与测试）。
+
+### 验证
+- 测试更新：`test_t15_preview_zoom_pan.py`（录制 dpg 支持 `add_checkbox`）、`test_t17_studio_layout.py`
+  （`view_toggle_*`/`view_panel_*` 同步、多面板命中）、`test_t28_preview_dock.py`
+  （`test_multiview_geometry_splits_the_row_and_keeps_one_height_budget`、
+  `test_arrange_materialises_every_checked_feed_in_one_row`、
+  `test_any_checkbox_subset_is_shown_and_unchecked_panels_stay_hidden`、关闭一路保留其余）、
+  `test_t39_ui_refinement.py`（dock 表面主题）。
+- 全量 **1791 passed / 8 skipped**（44.16 s，基线 1789 + 2）。
+- 真机截图（PrintWindow，`--views` 全开）：`results/ui_window_4.png` —— 头部
+  「传感器预览 ☑ Tracker · 左目 ☑ Tracker · 右目 ☑ Scanner · 相机 ☑ Scanner · 视场点云 4/4 路 全开 收起」，
+  下方四列并排，每列题名/模式 combo / ← ⊕ × 三按钮与两行 HUD 完整，第 4 列不再被窗口右缘裁切；
+  两路组合 `results/ui_window_2.png`（Tracker 左目 + Scanner 视场点云，头部 2/4 路、两列加宽、HUD 两行完整）。

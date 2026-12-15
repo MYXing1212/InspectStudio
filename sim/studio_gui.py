@@ -451,6 +451,17 @@ _PREVIEW_TITLES: Dict[str, str] = {
     "scanner_camera": "Scanner · 相机",
     "scanner_pointcloud": "Scanner · 视场点云",
 }
+#: Compact captions for a panel's own toolbar.  Four feeds side by side leave
+#: ~330 px per column: the full "Scanner · 视场点云" label plus the mode combo
+#: and three verbs overflowed that and pushed the close button off the panel.
+#: The dock header checkboxes keep the full names, and the caption carries the
+#: full name as a tooltip, so nothing is lost.
+_PREVIEW_SHORT_TITLES: Dict[str, str] = {
+    "tracker_left": "左目",
+    "tracker_right": "右目",
+    "scanner_camera": "相机",
+    "scanner_pointcloud": "视场点云",
+}
 #: Fallback 3D interaction area. A live workspace derives the real rectangle
 #: from its computed geometry instead of a constant tuned for one monitor.
 _SCENE_REGION = (0.0, 0.0, 850.0, 730.0)
@@ -460,6 +471,9 @@ _MIN_SCENE_BODY_H = 240
 #: A dock shorter than this cannot show a readable thumbnail; hide the strip
 #: instead of painting a squashed sliver (the view tab can reopen a feed).
 _MIN_PREVIEW_DOCK_H = 120
+#: Tallest the feed dock may grow on its own: room for the checkbox band, each
+#: panel's toolbar and its two-line HUD plus a readable 640x400-aspect picture.
+_MAX_PREVIEW_DOCK_H = 380
 #: Draggable separators. They live in the item-spacing gaps, so the pure layout
 #: function subtracts ``width + GAP`` for each visible separator.
 _SPLITTER_W = studio_layout.SPLITTER_W
@@ -530,27 +544,6 @@ _DEFAULT_PREVIEW_GROUP: Tuple[str, ...] = ("tracker_left", "tracker_right")
 #: How many structured failures the drawer keeps. Older ones are still in the
 #: console log; the drawer is for "what just went wrong", not an archive.
 _ERROR_RECORDS_MAX = 20
-
-
-def _initial_preview_dock_height(geo: Any) -> int:
-    """Construction-time dock height, capped so the 3D body stays usable.
-
-    The first frame is built before the real client size is known; using the
-    uncapped four-feed height there made a 576 px tall window start with a
-    1 px canvas until the first pump re-flowed it.
-    """
-    _, _, dock_h = studio_layout.docked_preview_geometry(
-        max(600, int(getattr(geo, "window_w", 1600)) - 2 * studio_layout.WINDOW_PAD),
-        len(studio_layout.PREVIEW_ORDER),
-    )
-    available_h = max(1, int(getattr(geo, "window_h", 1000)))
-    reserve = (
-        studio_layout.STATUS_HEIGHT
-        + studio_layout.MENU_ALLOWANCE
-        + _MIN_SCENE_BODY_H
-    )
-    dock_h = min(dock_h, max(0, available_h - reserve))
-    return dock_h if dock_h >= _MIN_PREVIEW_DOCK_H else 0
 
 
 def _preview_window_at(x: float, y: float) -> Optional[str]:
@@ -1096,12 +1089,13 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         self._splitter_drag: Optional[Dict[str, Any]] = None
         self._splitter_hot: Optional[str] = None
         self.view_windows: Dict[str, bool] = {}
-        #: Which feed tabs are currently materialised in the dock.  Kept apart
-        #: from ``view_windows`` (the intent) so a re-flow never re-shows a tab
-        #: the operator collapsed.
+        #: Which feed panels are currently materialised in the dock.  Kept
+        #: apart from ``view_windows`` (the intent) so a re-flow never re-shows
+        #: a panel the operator unchecked.
         self.view_tabs_shown: Dict[str, bool] = {}
-        #: Feed whose tab is selected.  The dock shows exactly one picture, and
-        #: the wheel/drag hit test needs to know which rectangle that is.
+        #: Primary (most recently opened) feed.  The dock can show any
+        #: combination side by side; this is the anchor used by focus and the
+        #: diagnostics readout, not an "only visible" selector.
         self._preview_tab: Optional[str] = None
         self.texture_tags: Dict[str, str] = {}
         self.frames: Dict[str, camera_sim.ViewFrame] = {}
@@ -1198,7 +1192,9 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         # back to the source-texture size.
         self._preview_dock_h = 0
         self._preview_cell_w = 0
+        self._preview_image_w = 0
         self._preview_image_h = 0
+        self._preview_panel_w = 0
         self._layout_dirty = False   # a resize landed; re-flow on the next pump
         self._last_layout_tick = 0.0
         #: Narrow layouts collapse the scene tree / control panel. ``"auto"``
@@ -1321,8 +1317,9 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                 )
                 self.view_windows[name] = True
                 self._preview_tab = name
-                self.dpg.configure_item(f"tab_view_{name}", show=True)
+                self.dpg.configure_item(f"view_panel_{name}", show=True)
                 self.dpg.set_value(f"chk_{name}", True)
+                self.dpg.set_value(f"view_toggle_{name}", True)
                 # The menu checkbox is a second entry point to the same state.
                 # Leaving it unchecked made the first click look like a no-op
                 # (it only re-enabled what `--views` had already enabled).
@@ -1503,9 +1500,12 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                 palette["text_dim"],
             ),
             (
-                "studio_theme_dock_tabs",
-                dpg.mvAll,
-                (palette["bg_app"], palette["bg_hover"], palette["bg_panel_alt"]),
+                # The bottom feed dock: a slightly recessed surface so it reads
+                # as a separate instrument rack under the 3D viewport, with the
+                # feed toggle band inside it.
+                "studio_theme_dock",
+                getattr(dpg, "mvChildWindow", dpg.mvAll),
+                (palette["bg_panel"], palette["bg_hover"], palette["bg_panel_alt"]),
                 palette["text_dim"],
             ),
             (
@@ -1613,16 +1613,21 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                             padding = getattr(dpg, "mvStyleVar_WindowPadding", None)
                             if padding is not None:
                                 dpg.add_theme_style(padding, 0, 0)
-                        elif tag == "studio_theme_dock_tabs":
+                        elif tag == "studio_theme_dock":
                             for role, colour in (
-                                ("mvThemeCol_Tab", base),
-                                ("mvThemeCol_TabHovered", hover),
-                                ("mvThemeCol_TabSelected", active),
-                                ("mvThemeCol_TabSelectedOverline", palette["accent"]),
+                                ("mvThemeCol_ChildBg", palette["bg_panel"]),
+                                ("mvThemeCol_Border", palette["border"]),
                             ):
                                 enum = getattr(dpg, role, None)
                                 if enum is not None:
                                     dpg.add_theme_color(enum, colour)
+                            padding = getattr(dpg, "mvStyleVar_WindowPadding", None)
+                            if padding is not None:
+                                dpg.add_theme_style(
+                                    padding,
+                                    studio_layout.WINDOW_PAD_X,
+                                    studio_layout.WINDOW_PAD_Y,
+                                )
                         rounding = getattr(dpg, "mvStyleVar_FrameRounding", None)
                         if rounding is not None:
                             dpg.add_theme_style(rounding, 4)
@@ -2039,11 +2044,9 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                 show=False,
             )
             self._apply_item_theme("dock_splitter", "studio_theme_splitter")
-            # ---- bottom: one tabbed feed dock, collapsed by default --------
-            # Four side-by-side thumbnails were unreadable (each ~300 px) and
-            # reserved a full strip even when one feed was in use. One tab per
-            # feed gives the active one the whole width, and "no feed open"
-            # collapses the dock completely.
+            # ---- bottom: checkable multi-view feed dock, collapsed by default
+            # Any 1-4 feeds can be checked in the dock header and are shown
+            # side by side; "no feed checked" collapses the dock completely.
             with dpg.child_window(
                 tag="preview_dock",
                 height=0,
@@ -2051,11 +2054,11 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                 no_scrollbar=True,
                 show=False,
             ):
-                with dpg.tab_bar(tag="preview_tabs"):
-                    self._apply_item_theme(
-                        "preview_tabs", "studio_theme_dock_tabs"
-                    )
-                    self._build_preview_windows()
+                self._apply_item_theme("preview_dock", "studio_theme_dock")
+                # No tab bar: the four feeds are checkable in the dock header
+                # so any combination can be on screen at once (see
+                # _build_preview_windows / _arrange_previews).
+                self._build_preview_windows()
             # ---- bottom chrome: one fixed status bar -----------------------
             self._build_status_bar(geo)
 
@@ -3876,19 +3879,20 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             # raises KeyError. The authoritative "should this feed be open"
             # flag is the widget's ``show`` configuration, so prefer that and
             # only fall back to the old visibility query.
-            # Docked feed tabs: the tab's ``show`` is the authoritative "is this
-            # feed open" flag. A hidden tab has no ``visible`` state key before
-            # its first layout, and ``is_item_visible`` raises KeyError there.
+            # Docked feed panels: the panel's ``show`` is the authoritative
+            # "is this feed open" flag. A hidden panel has no ``visible`` state
+            # key before its first layout, and ``is_item_visible`` raises
+            # KeyError there.
             shown = None
             getter = getattr(self.dpg, "get_item_configuration", None)
             if getter is not None:
                 try:
-                    shown = bool(getter(f"tab_view_{name}").get("show"))
+                    shown = bool(getter(f"view_panel_{name}").get("show"))
                 except Exception:  # pragma: no cover - fake/legacy DPG
                     shown = None
             if shown is None:
                 try:
-                    shown = bool(is_visible(f"tab_view_{name}"))
+                    shown = bool(is_visible(f"view_panel_{name}"))
                 except Exception:  # pragma: no cover - not laid out yet
                     continue
             if shown:
@@ -3896,7 +3900,7 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             self.view_windows[name] = False
             self.state.views[name] = False
             self._layout_dirty = True
-            for tag in (f"chk_{name}", f"menu_view_{name}"):
+            for tag in (f"chk_{name}", f"menu_view_{name}", f"view_toggle_{name}"):
                 if self._has_item(tag):
                     self.dpg.set_value(tag, False)
 
@@ -4464,7 +4468,7 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                 )
             with self._section("传感器预览", "sect_feeds", open_it=True):
                 dpg.add_text(
-                    "停靠条每个页签一路画面 · 滚轮缩放 · 双击聚焦到主画布",
+                    "顶部停靠条可勾选任意组合（1–4 路并排）· 滚轮缩放 · 双击聚焦到主画布",
                     wrap=self._wrap(),
                 )
                 # One click per task group: four equal-weight feeds made the main
@@ -6039,83 +6043,124 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             dpg.add_text("预置位：—", tag="diag_views")
 
     def _build_preview_windows(self) -> None:
-        """One tab per feed inside the bottom dock.
+        """Builds the bottom feed dock: a checkable header plus four panels.
 
-        Four side-by-side child windows gave each feed ~300 px: too small to
-        judge a pose by, and every one of them repeated the same
-        colour/reset/focus/collapse strip.  A tab per feed means the active
-        feed gets the full dock width, the collapsed ones cost nothing, and the
-        controls live once, in that feed's own toolbar row.
+        The dock used to be a tab bar (one feed on screen at a time).  An
+        operator comparing a Tracker pair against the scanner camera needs two
+        pictures in the same glance, so the header now carries one checkbox per
+        feed (``view_toggle_<name>``) and every checked feed is laid out side
+        by side in one horizontal row by :meth:`_arrange_previews`.  Closing a
+        feed is still one click (its panel close button or the checkbox), and
+        with no feed checked the dock collapses and the 3D canvas takes the
+        height back.
         """
         dpg = self.dpg
         width, height = self._preview_size()
         inner_w = max(200, width - 2 * studio_layout.WINDOW_PAD)
-        image_w = min(inner_w, _PREVIEW_W)
-        image_h = int(round(image_w * _PREVIEW_H / float(_PREVIEW_W)))
-        for name in studio_state.VIEW_NAMES:
-            tab_maker = getattr(dpg, "tab", None)
-            if tab_maker is None:  # pragma: no cover - test double / old build
-                ctx = dpg.group()
-            else:
-                ctx = tab_maker(
-                    label=_PREVIEW_TITLES[name], tag=f"tab_view_{name}", show=False
+        # ---- header band: title + four checkable feeds + live count ------
+        with dpg.group(horizontal=True, tag="preview_dock_bar"):
+            dpg.add_text("传感器预览", tag="preview_dock_title")
+            for name in studio_state.VIEW_NAMES:
+                box = dpg.add_checkbox(
+                    label=_PREVIEW_TITLES[name],
+                    tag=f"view_toggle_{name}",
+                    default_value=bool(self.state.views.get(name, False)),
+                    callback=self._on_dock_view_toggle,
+                    user_data=name,
                 )
-            with ctx:
-                with dpg.group(tag=f"win_{name}"):
-                    # Per-feed toolbar: one row, icon-sized buttons, tooltips.
-                    with dpg.group(horizontal=True):
-                        dpg.add_combo(
-                            items=[
-                                _display_label(_VIEW_MODE_LABELS, mode)
-                                for mode in camera_sim.VIEW_MODES
-                            ],
-                            default_value=_display_label(
-                                _VIEW_MODE_LABELS, self.state.view_modes[name]
-                            ),
-                            width=104,
-                            tag=f"mode_{name}",
-                            callback=lambda _s, v, view: self._on_view_mode(view, v),
-                            user_data=name,
-                        )
-                        for label, tag_prefix, tip, action in (
-                            ("←", "reset", "重置缩放与平移",
-                             lambda _s, _v, view=name: self._reset_preview(view)),
-                            ("⊕", "focus", "聚焦到主画布（双击画面同效）",
-                             lambda _s, _v, view=name: self._queue_command(
-                                 f"focus_preview:{view}")),
-                            ("×", "close", "收起这一路预览",
-                             lambda _s, _v, view=name: self._apply(
-                                 {"kind": "view", "name": view, "value": False})),
-                        ):
-                            item = dpg.add_button(
-                                label=label,
-                                tag=f"{tag_prefix}_{name}",
-                                callback=action,
+                self._add_tip(box, f"勾选后在底部停靠条并排显示「{_PREVIEW_TITLES[name]}」")
+            summary = dpg.add_text("0/4 路", tag="preview_dock_summary")
+            self._caption_font(summary)
+            for label, tag, group, tip in (
+                ("全开", "btn_dock_all", "all", "勾选全部四路预览（并排显示）"),
+                ("收起", "btn_dock_none", "none", "取消全部勾选，停靠条收起并把高度还给画布"),
+            ):
+                item = dpg.add_button(
+                    label=label,
+                    tag=tag,
+                    width=52,
+                    callback=lambda _s, _v, target: self._queue_command(f"views:{target}"),
+                    user_data=group,
+                )
+                self._add_tip(item, tip)
+        # ---- feed panels: one child window per feed, shown on demand -----
+        with dpg.group(horizontal=True, tag="preview_row"):
+            for name in studio_state.VIEW_NAMES:
+                panel_maker = getattr(dpg, "child_window", None)
+                if panel_maker is not None:
+                    ctx = panel_maker(
+                        tag=f"view_panel_{name}",
+                        width=0,
+                        height=0,
+                        border=True,
+                        no_scrollbar=True,
+                        show=False,
+                    )
+                else:  # pragma: no cover - test double / old build
+                    ctx = dpg.group(tag=f"view_panel_{name}", show=False)
+                with ctx:
+                    with dpg.group(tag=f"win_{name}"):
+                        # Per-feed toolbar: title, display mode, view verbs.
+                        with dpg.group(horizontal=True, tag=f"bar_{name}"):
+                            title = dpg.add_text(
+                                _PREVIEW_SHORT_TITLES[name], tag=f"title_{name}"
+                            )
+                            self._caption_font(title)
+                            self._add_tip(
+                                title, f"{_PREVIEW_TITLES[name]} 预览"
+                            )
+                            dpg.add_combo(
+                                items=[
+                                    _display_label(_VIEW_MODE_LABELS, mode)
+                                    for mode in camera_sim.VIEW_MODES
+                                ],
+                                default_value=_display_label(
+                                    _VIEW_MODE_LABELS, self.state.view_modes[name]
+                                ),
+                                width=84,
+                                tag=f"mode_{name}",
+                                callback=lambda _s, v, view: self._on_view_mode(view, v),
                                 user_data=name,
-                                width=44,
                             )
-                            self._add_tip(item, tip)
-                    # A single feed is narrower than the full-width dock, so a
-                    # left-aligned picture left a huge dead band on the right.
-                    # A leading spacer centres the picture; ``_arrange_previews``
-                    # keeps it equal to ``(dock_w - image_w) / 2`` on every
-                    # resize.  Fakes without ``add_spacer`` simply skip it.
-                    spacer = getattr(dpg, "add_spacer", None)
-                    with dpg.group(horizontal=True, tag=f"imgrow_{name}"):
-                        if spacer is not None:
-                            spacer(tag=f"imgpad_{name}", width=0)
-                        with dpg.group(tag=f"imgcol_{name}"):
-                            dpg.add_image(
-                                f"tex_{name}", tag=f"img_{name}",
-                                width=image_w, height=image_h,
-                            )
-                            dpg.add_text(
-                                "模式：彩色", tag=f"hud_{name}", wrap=inner_w
-                            )
-            self.view_windows[name] = False
-            if getattr(self, "view_tabs_shown", None) is None:
-                self.view_tabs_shown = {}
-            self.view_tabs_shown[name] = False
+                            for label, tag_prefix, tip, action in (
+                                ("←", "reset", "重置缩放与平移",
+                                 lambda _s, _v, view=name: self._reset_preview(view)),
+                                ("⊕", "focus", "聚焦到主画布（双击画面同效）",
+                                 lambda _s, _v, view=name: self._queue_command(
+                                     f"focus_preview:{view}")),
+                                ("×", "close", "收起这一路预览",
+                                 lambda _s, _v, view=name: self._apply(
+                                     {"kind": "view", "name": view, "value": False})),
+                            ):
+                                item = dpg.add_button(
+                                    label=label,
+                                    tag=f"{tag_prefix}_{name}",
+                                    callback=action,
+                                    user_data=name,
+                                    width=30,
+                                )
+                                self._add_tip(item, tip)
+                        spacer = getattr(dpg, "add_spacer", None)
+                        with dpg.group(horizontal=True, tag=f"imgrow_{name}"):
+                            if spacer is not None:
+                                spacer(tag=f"imgpad_{name}", width=0)
+                            with dpg.group(tag=f"imgcol_{name}"):
+                                dpg.add_image(
+                                    f"tex_{name}", tag=f"img_{name}",
+                                    width=min(inner_w, _PREVIEW_W), height=_PREVIEW_H,
+                                )
+                                hud = dpg.add_text(
+                                    "模式：彩色", tag=f"hud_{name}", wrap=inner_w
+                                )
+                                self._caption_font(hud)
+                self.view_windows[name] = False
+                if getattr(self, "view_tabs_shown", None) is None:
+                    self.view_tabs_shown = {}
+                self.view_tabs_shown[name] = False
+
+    def _on_dock_view_toggle(self, _sender: Any, value: Any, name: Any) -> None:
+        """Dock header checkbox: show or hide one feed (any combination)."""
+        self._apply({"kind": "view", "name": str(name), "value": bool(value)})
 
     # ------------------------------------------------------------------
     # Console
@@ -6665,67 +6710,74 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             dpg.add_button(label="关闭", callback=self._show_help, width=120)
 
     def _arrange_previews(self) -> None:
-        """Sizes the tabbed feed dock inside ``studio_main``.
+        """Lays out the checkable feed combination inside the bottom dock.
 
-        The dock used to hold four equal thumbnails in one row.  It now holds a
-        tab bar: the open feeds are materialised as tabs, exactly one picture is
-        on screen, and the dock height follows that single picture instead of
-        the four-feed strip.  With no feed open the whole dock collapses and the
-        3D canvas takes the height back.
+        Every checked feed gets an equal column in one horizontal row
+        (:func:`studio_layout.multiview_dock_geometry`), so 1-4 pictures keep
+        the native 640x400 aspect and the dock keeps one fixed height budget
+        instead of growing with the number of feeds.  With no feed checked the
+        whole dock collapses and the 3D canvas takes the height back.
 
-        We still publish ``_preview_origins`` for the active feed so the wheel
-        and drag hit tests keep working without a DPG query on the callback
-        thread; :meth:`_preview_at` prefers the live widget rect when DPG can
-        report it.
+        ``_preview_origins`` still publishes a fallback origin for every open
+        feed so the wheel/drag hit test works without a DPG query on the
+        callback thread; :meth:`_preview_at` prefers the live widget rects.
         """
         client_w, client_h = self._viewport_client()
         band = self._menu_bar_height()
         views = getattr(self, "view_windows", {}) or {}
         names = [name for name in studio_layout.PREVIEW_ORDER if views.get(name)]
 
-        available_w = max(320, client_w - 2 * studio_layout.WINDOW_PAD)
+        # Horizontal budget: the workspace window and the dock child window
+        # each inset their content by WINDOW_PAD, and the former by
+        # WINDOW_PAD_X more; leaving that out clipped the fourth panel's right
+        # edge when all four feeds were checked.
+        available_w = max(
+            320,
+            client_w
+            - 2 * studio_layout.WINDOW_PAD
+            - 2 * studio_layout.WINDOW_PAD_X,
+        )
         available_h = max(1, client_h - band)
         # The dock must never eat the 3D canvas: reserve a usable body first,
         # then hand the remainder to the dock.  Below a readable minimum the
         # strip is hidden rather than squashed into an unusable sliver.
         reserve = self._vertical_budget() + _MIN_SCENE_BODY_H
         max_dock_h = max(0, available_h - reserve)
+        header_h = studio_ui.DOCK_HEADER_H
+        panel_chrome = studio_ui.DOCK_PANEL_CHROME_H
+        panel_w = image_w = image_h = dock_h = 0
         if names:
-            image_w, image_h, dock_h = studio_layout.tabbed_dock_geometry(
-                available_w,
-                max_h=min(320, max_dock_h),
-                chrome_h=studio_ui.DOCK_TAB_CHROME_H,
-            )
+            budget = min(_MAX_PREVIEW_DOCK_H, max_dock_h)
             override = getattr(self, "_dock_height_override", None)
             if override is not None and max_dock_h >= _MIN_PREVIEW_DOCK_H:
-                # A dragged separator is a *desired* height: clamp it to what
-                # this client can spare, then keep the native preview aspect.
-                dock_h = studio_layout.clamp_dock_height(
+                # A dragged separator is a *desired* total dock height: clamp
+                # it to what this client can spare, then fit the columns into
+                # the resulting picture budget.
+                budget = studio_layout.clamp_dock_height(
                     override, max_dock_h, _MIN_PREVIEW_DOCK_H
                 )
-                image_h = max(60, dock_h - studio_ui.DOCK_TAB_CHROME_H)
-                image_w = min(
-                    max(160, available_w - 2 * studio_layout.WINDOW_PAD),
-                    int(round(image_h * studio_layout.PREVIEW_ASPECT)),
-                )
+            panel_w, image_w, image_h, dock_h = studio_layout.multiview_dock_geometry(
+                available_w,
+                len(names),
+                max_h=budget,
+                header_h=header_h,
+                panel_chrome_h=panel_chrome,
+            )
             if dock_h < _MIN_PREVIEW_DOCK_H:
-                dock_h = image_h = 0
-        else:
-            # No feed is open: collapse the strip and hand the height back to
-            # the 3D canvas (audit UI-005).
-            image_w = image_h = dock_h = 0
+                panel_w = image_w = image_h = dock_h = 0
 
-        # The selected tab must always be one of the open feeds; opening a feed
-        # selects it, closing the selected one falls through to the next.
+        # The primary feed is the most recently opened one while it is still
+        # open: focus/diagnostics read it, and it falls back to the first open
+        # feed so a closed favourite never leaves the dock without an anchor.
         current = getattr(self, "_preview_tab", None)
-        active = current if current in names else None
-        if active is None and names:
-            active = names[0]
+        active = current if current in names else (names[0] if names else None)
         self._preview_tab = active
 
         self._preview_dock_h = dock_h
         self._preview_cell_w = image_w
+        self._preview_image_w = image_w
         self._preview_image_h = image_h
+        self._preview_panel_w = panel_w
         tabs_shown = getattr(self, "view_tabs_shown", None)
         if tabs_shown is None:  # bare test doubles skip __init__
             tabs_shown = self.view_tabs_shown = {}
@@ -6734,6 +6786,8 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         )
 
         configure = getattr(self.dpg, "configure_item", None)
+        set_value = getattr(self.dpg, "set_value", None)
+        exists = getattr(self.dpg, "does_item_exist", None)
         if configure is not None:
             try:
                 configure("preview_dock", height=dock_h, show=bool(dock_h))
@@ -6742,46 +6796,82 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                     configure("preview_dock", height=dock_h)
                 except Exception:
                     pass
+        if set_value is not None:
+            for name in studio_state.VIEW_NAMES:
+                shown = name in names
+                for tag in (
+                    f"view_toggle_{name}",
+                    f"chk_{name}",
+                    f"menu_view_{name}",
+                ):
+                    if exists is not None and not exists(tag):
+                        continue
+                    try:
+                        set_value(tag, bool(shown))
+                    except Exception:  # pragma: no cover - depends on DPG build
+                        pass
+            if exists is None or exists("preview_dock_summary"):
+                try:
+                    set_value(
+                        "preview_dock_summary",
+                        f"{len(names)}/4 路" if names else "未开启",
+                    )
+                except Exception:  # pragma: no cover
+                    pass
+        if configure is not None:
+            panel_h = max(60, image_h + panel_chrome)
             for name in studio_state.VIEW_NAMES:
                 shown = name in names
                 if tabs_shown.get(name) != shown:
                     tabs_shown[name] = shown
                     try:
-                        configure(f"tab_view_{name}", show=bool(shown))
+                        configure(f"view_panel_{name}", show=bool(shown))
                     except Exception:  # pragma: no cover - depends on DPG build
                         pass
                 if not shown:
                     continue
                 try:
+                    configure(
+                        f"view_panel_{name}",
+                        width=max(120, panel_w),
+                        height=panel_h,
+                    )
                     configure(f"img_{name}", width=image_w, height=image_h)
-                    configure(f"hud_{name}", wrap=image_w)
-                    # Centre the picture in the full-width dock instead of
+                    # Cap the wrap: the HUD is one long caption, and on a
+                    # wide (1-2 feed) column an uncapped wrap packed it past
+                    # the panel's two-line height budget.
+                    configure(
+                        f"hud_{name}",
+                        wrap=min(360, max(120, panel_w - 24)),
+                    )
+                    # Centre the picture inside its own column instead of
                     # leaving all the slack on its right.
                     configure(
                         f"imgpad_{name}",
-                        width=max(0, (available_w - image_w) // 2),
+                        width=max(0, (panel_w - image_w) // 2),
                     )
                 except Exception:  # pragma: no cover - depends on DPG build
                     pass
-            if active is not None:
-                set_value = getattr(self.dpg, "set_value", None)
-                if set_value is not None:
-                    try:
-                        set_value("preview_tabs", f"tab_view_{active}")
-                    except Exception:  # pragma: no cover - depends on DPG build
-                        pass
 
-        # Fallback rect for the active feed: dock top + tab strip + toolbar
-        # row.  Only used when DPG cannot report the live widget rect.
+        # Fallback rect for every open feed: dock top + header band + that
+        # feed's own toolbar row.  Only used when DPG cannot report the live
+        # widget rect.
         geo = getattr(self, "_geo", None)
         body_h = int(geo.body_h) if geo is not None else 0
         dock_top = band + studio_layout.WINDOW_PAD + body_h + 10
         origins: Dict[str, Tuple[float, float]] = {}
-        if active is not None:
-            origins[active] = (
-                float(studio_layout.WINDOW_PAD),
-                float(dock_top + studio_ui.DOCK_TAB_CHROME_H - 60),
-            )
+        if dock_h and names:
+            toolbar_h = 34
+            for index, name in enumerate(names):
+                panel_left = (
+                    studio_layout.WINDOW_PAD
+                    + index * (panel_w + studio_layout.GAP)
+                )
+                centre = panel_left + max(0.0, (panel_w - image_w) / 2.0)
+                origins[name] = (
+                    float(centre),
+                    float(dock_top + header_h + toolbar_h),
+                )
         self._preview_origins = origins
 
     # ------------------------------------------------------------------
@@ -7576,23 +7666,30 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         except Exception:  # pragma: no cover - viewport not created yet
             return None
 
-    def _active_preview(self) -> Optional[str]:
-        """The feed whose picture the dock is currently showing."""
-        name = getattr(self, "_preview_tab", None)
+    def _visible_previews(self) -> List[str]:
+        """Every feed currently shown in the dock, in reading order."""
         views = getattr(self, "view_windows", {}) or {}
+        return [name for name in studio_layout.PREVIEW_ORDER if views.get(name)]
+
+    def _active_preview(self) -> Optional[str]:
+        """The primary feed (most recently opened while still shown)."""
+        views = getattr(self, "view_windows", {}) or {}
+        name = getattr(self, "_preview_tab", None)
         if name and views.get(name):
             return str(name)
-        return None
+        names = self._visible_previews()
+        return names[0] if names else None
 
     def _preview_image_rect(
         self, name: str
     ) -> Optional[Tuple[float, float, float, float]]:
         """Viewport rectangle of one feed picture.
 
-        The dock is a tab bar now, so the picture's origin is whatever DPG laid
-        out -- a computed strip position would be wrong the moment the tab bar
-        scrolls or the window is resized.  The stored fallback only exists for
-        a widget DPG cannot report yet (first frame / bare test double).
+        Every feed panel is laid out by DPG next to its siblings, so the
+        picture's origin is whatever DPG reports -- a computed strip position
+        would be wrong the moment a column resizes.  The stored fallback only
+        exists for a widget DPG cannot report yet (first frame / bare test
+        double).
         """
         get_min = getattr(self.dpg, "get_item_rect_min", None)
         get_size = getattr(self.dpg, "get_item_rect_size", None)
@@ -7617,10 +7714,11 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         )
 
     def _preview_at(self, x: float, y: float) -> Optional[str]:
-        """Preview image under a viewport point, or ``None``.
+        """Open preview image under a viewport point, or ``None``.
 
-        Only the selected tab is on screen, so only its rectangle can swallow a
-        drag or a wheel event.  A closed feed can never intercept input.
+        Any checked feed can be on screen at once, so every visible panel's
+        picture rectangle is tested (in reading order); an unchecked feed can
+        never intercept input.
         """
         # A collapsed dock has no picture on screen. The module-level static
         # strip map describes the old floating-window layout and must not
@@ -7628,17 +7726,22 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         # no _preview_dock_h at all and keep their test-double fallback.
         if getattr(self, "_preview_dock_h", None) == 0:
             return None
-        name = self._active_preview()
-        if name is None:
-            # No live tab selection (bare workspace / first frame): fall back to
-            # the static strip map so input routing still works.
+        names = self._visible_previews()
+        if not names:
+            # No live panel selection (bare workspace / first frame): fall
+            # back to the static strip map so input routing still works.
             return _preview_window_at(x, y)
-        rect = self._preview_image_rect(name)
-        if rect is None:
+        measured = 0
+        for name in names:
+            rect = self._preview_image_rect(name)
+            if rect is None:
+                continue
+            measured += 1
+            left, top, width, height = rect
+            if left <= x <= left + width and top <= y <= top + height:
+                return name
+        if measured == 0:
             return _preview_window_at(x, y)
-        left, top, width, height = rect
-        if left <= x <= left + width and top <= y <= top + height:
-            return name
         return None
 
     def _scene_widget_rect(self) -> Optional[Tuple[float, float, float, float]]:
@@ -10290,10 +10393,11 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         self._refresh_labels()
 
     def _apply_preview_group(self, group: str) -> None:
-        """Shows one task-relevant group of feeds, or all/none of them.
+        """Checks one task-relevant group of feeds, or all/none of them.
 
         Driven from pump(), not from the button callback: this writes four
-        checkboxes, four child-window visibilities and the plan of the dock.
+        checkboxes and four panel visibilities through the same view action
+        the dock header's checkboxes use.
         """
         groups = {
             "tracker": ("tracker_left", "tracker_right"),
@@ -11103,12 +11207,12 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             name = str(action.get("name", ""))
             enabled = bool(self.state.views.get(name))
             self.view_windows[name] = enabled
-            # Tab visibility is applied by _arrange_previews, which also picks
-            # the next selected tab when the active feed is closed.  Opening a
-            # feed makes it the one on screen: that is what the click meant.
+            # Panel visibility is applied by _arrange_previews, which keeps
+            # every checked feed on screen and moves the primary anchor on
+            # when it is closed.  Opening a feed makes it the primary one.
             if enabled:
                 self._preview_tab = name
-            for tag in (f"chk_{name}", f"menu_view_{name}"):
+            for tag in (f"chk_{name}", f"menu_view_{name}", f"view_toggle_{name}"):
                 exists = getattr(self.dpg, "does_item_exist", None)
                 if exists is None or exists(tag):
                     self.dpg.set_value(tag, enabled)

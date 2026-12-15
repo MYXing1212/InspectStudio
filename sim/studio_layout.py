@@ -61,7 +61,7 @@ __all__ = [
     "DOCK_MAX_PREVIEW_W",
     "DOCK_CHROME_H",
     "PREVIEW_ASPECT",
-    "tabbed_dock_geometry",
+    "multiview_dock_geometry",
     "TOOL_RAIL_W",
     "TOP_CHROME_H",
     "STATUS_BAR_H",
@@ -637,28 +637,35 @@ def docked_preview_width(
     return min(DOCK_MAX_PREVIEW_W, even)
 
 
-def tabbed_dock_geometry(
+def multiview_dock_geometry(
     available_w: int,
-    max_h: int = 320,
-    chrome_h: int = 104,
-) -> Tuple[int, int, int]:
-    """``(image_w, image_h, dock_h)`` for the one-feed-at-a-time dock.
+    count: int,
+    *,
+    max_h: int = 380,
+    header_h: int = 44,
+    panel_chrome_h: int = 130,
+    gap: int = GAP,
+) -> Tuple[int, int, int, int]:
+    """``(panel_w, image_w, image_h, dock_h)`` for ``count`` feeds side by side.
 
-    The dock used to show four thumbnails side by side, each ~300 px wide: too
-    small to judge a pose by, and it reserved the full height of the strip even
-    when only one feed was open.  The tabbed dock shows one feed at the widest
-    size that still fits the native 640x400 aspect inside ``max_h``, so the
-    picture is readable and the strip stays a reference rather than a second
-    viewport.
+    The dock keeps the one-feed-at-a-time height budget (:data:`PREVIEW_ASPECT`
+    picture + chrome) while every selected feed gets an equal column, so a
+    checkable combination of one to four feeds never makes the strip taller and
+    never squeezes the 3D canvas.  Each column keeps the native 640x400 aspect;
+    when the column is narrower than the height budget allows, the picture
+    simply shrinks (and is centred by the caller).
     """
+    count = int(count)
+    if count <= 0:
+        return 0, 0, 0, 0
     available_w = max(120, int(available_w))
-    budget_h = max(60, int(max_h) - int(chrome_h))
-    image_w = max(160, available_w - 2 * WINDOW_PAD)
-    image_h = int(round(image_w / PREVIEW_ASPECT))
-    if image_h > budget_h:
-        image_h = budget_h
-        image_w = int(round(image_h * PREVIEW_ASPECT))
-    return image_w, max(60, image_h), image_h + int(chrome_h)
+    panel_w = max(120, (available_w - int(gap) * (count - 1)) // count)
+    budget_h = max(60, int(max_h) - int(header_h) - int(panel_chrome_h))
+    inner_w = max(80, panel_w - 2 * WINDOW_PAD)
+    image_w = max(80, min(inner_w, int(round(budget_h * PREVIEW_ASPECT))))
+    image_h = max(60, int(round(image_w / PREVIEW_ASPECT)))
+    dock_h = image_h + int(header_h) + int(panel_chrome_h)
+    return panel_w, image_w, image_h, dock_h
 
 
 def docked_preview_geometry(

@@ -187,10 +187,9 @@ def test_camera_placeholder_is_not_a_flat_black_frame():
     assert tuple(int(v) for v in frame[0, 0]) == studio_gui._SCENE_BG_RGB
 
 
-def test_dock_tabs_have_an_active_overline():
-    assert '"studio_theme_dock_tabs"' in GUI_SRC
-    assert '"mvThemeCol_TabSelectedOverline"' in GUI_SRC
-    assert '"preview_tabs", "studio_theme_dock_tabs"' in GUI_SRC
+def test_dock_surface_has_its_own_instrument_rack_theme():
+    assert '"studio_theme_dock"' in GUI_SRC
+    assert '"preview_dock", "studio_theme_dock"' in GUI_SRC
 
 
 def test_canvas_selection_highlights_the_matching_tree_row():

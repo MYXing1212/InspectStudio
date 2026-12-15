@@ -49,6 +49,8 @@ __all__ = [
     "panel_split",
     "MIN_TASK_SCROLL_H",
     "DOCK_TAB_CHROME_H",
+    "DOCK_HEADER_H",
+    "DOCK_PANEL_CHROME_H",
     "SCORE_TONES",
     "SCORE_BAR_THEMES",
     "SCORE_TEXT_THEMES",
@@ -366,8 +368,12 @@ def joint_dock_height(
     floor = JOINT_DOCK_HEADER_H + JOINT_DOCK_ROW_H + JOINT_DOCK_PAD_H
     cap = max(floor, int(float(available_h) * JOINT_DOCK_MAX_SHARE))
     return min(needed, cap)
-#: Tab strip + per-feed control row + HUD line inside the bottom dock.
-DOCK_TAB_CHROME_H = 104
+#: Bottom dock chrome: the shared header band (feed checkboxes) plus one
+#: feed's own control row and HUD line.  Kept as the sum so the old single
+#: height budget still describes the multi-view dock.
+DOCK_HEADER_H = 44
+DOCK_PANEL_CHROME_H = 130
+DOCK_TAB_CHROME_H = DOCK_HEADER_H + DOCK_PANEL_CHROME_H
 
 
 # ---------------------------------------------------------------------------

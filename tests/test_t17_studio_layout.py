@@ -612,42 +612,41 @@ def test_view_toggle_syncs_checkbox_and_menu_entry():
     ws = _workspace()
     ws._apply({"kind": "view", "name": "tracker_left", "value": True})
     assert ws.view_windows["tracker_left"] is True
-    # Opening a feed selects its tab; the tab bar is what makes it visible.
+    # Opening a feed makes it the primary panel and keeps its control in sync.
     assert ws._preview_tab == "tracker_left"
     assert ws.dpg.values["chk_tracker_left"] is True
+    assert ws.dpg.values["view_toggle_tracker_left"] is True
     assert ws.dpg.values["menu_view_tracker_left"] is True
 
     ws._apply({"kind": "view", "name": "tracker_left", "value": False})
     ws._arrange_previews()
-    assert ws.dpg.config["tab_view_tracker_left"]["show"] is False
+    assert ws.dpg.config["view_panel_tracker_left"]["show"] is False
     assert ws.dpg.values["chk_tracker_left"] is False
+    assert ws.dpg.values["view_toggle_tracker_left"] is False
 
 
-def test_preview_routing_follows_the_docked_strip():
+def test_preview_routing_follows_every_checked_panel():
     ws = _workspace()
     ws._plan = studio_layout.plan_viewport((1920, 1080), 0)
     ws._geo = studio_layout.compute_geometry(1800, 1000)
     ws.view_windows["tracker_left"] = True
     ws.view_windows["scanner_camera"] = True
     ws._arrange_previews()
-    # Exactly one tab is on screen; the hit test follows that picture only.
-    active = ws._preview_tab
-    assert active == "tracker_left"
-    origin = ws._preview_origins[active]
-    cell_w = ws._preview_cell_w
+    # Both checked feeds are on screen side by side; each picture owns its
+    # own hit rectangle.
+    assert ws._preview_tab == "tracker_left"
+    assert set(ws._preview_origins) == {"tracker_left", "scanner_camera"}
+    left = ws._preview_origins["tracker_left"]
+    second = ws._preview_origins["scanner_camera"]
     image_h = ws._preview_image_h
-    assert ws._preview_at(origin[0] + 5, origin[1] + 5) == "tracker_left"
-    assert ws._preview_at(origin[0] + cell_w + 3, origin[1] + 5) is None
-    assert ws._preview_at(origin[0] + 5, origin[1] + image_h + 3) is None
-    # Selecting the other tab moves the hit test with it.
-    ws._preview_tab = "scanner_camera"
-    ws._arrange_previews()
-    assert ws._preview_at(origin[0] + 5, origin[1] + 5) == "scanner_camera"
+    assert ws._preview_at(left[0] + 5, left[1] + 5) == "tracker_left"
+    assert ws._preview_at(second[0] + 5, second[1] + 5) == "scanner_camera"
+    assert ws._preview_at(left[0] + 5, left[1] + image_h + 3) is None
     # A closed preview must never swallow a drag.
     ws.view_windows["tracker_left"] = False
     ws.view_windows["scanner_camera"] = False
     ws._arrange_previews()
-    assert ws._preview_at(origin[0] + 5, origin[1] + 5) is None
+    assert ws._preview_at(left[0] + 5, left[1] + 5) is None
 
 
 def test_layout_now_resizes_the_columns_to_the_live_client_area():

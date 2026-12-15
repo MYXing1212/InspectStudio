@@ -152,8 +152,19 @@ def test_docked_strip_never_overlaps_the_3d_scene():
 # ---------------------------------------------------------------------------
 # Workspace wiring
 # ---------------------------------------------------------------------------
-def test_arrange_materialises_one_tab_per_open_feed():
-    """Tabs replaced the four-thumbnail row: one picture, full dock width."""
+def test_multiview_geometry_splits_the_row_and_keeps_one_height_budget():
+    one = studio_layout.multiview_dock_geometry(1600, 1)
+    four = studio_layout.multiview_dock_geometry(1600, 4)
+    assert one[0] == 1600
+    assert four[0] < one[0] and four[0] >= studio_layout.DOCK_MIN_PREVIEW_W
+    # The dock stays one readable height whether 1 or 4 feeds are checked.
+    assert one[3] == four[3]
+    assert four[1] / four[2] == pytest.approx(studio_layout.PREVIEW_ASPECT, abs=0.05)
+    assert studio_layout.multiview_dock_geometry(1600, 0) == (0, 0, 0, 0)
+
+
+def test_arrange_materialises_every_checked_feed_in_one_row():
+    """The checkable header can show any 1-4 combination side by side."""
     ws = _workspace()
     for name in studio_state.VIEW_NAMES:
         ws.view_windows[name] = True
@@ -164,18 +175,33 @@ def test_arrange_materialises_one_tab_per_open_feed():
     assert ws.dpg.positions == {}
     assert ws._arrangement.mode == "dock"
     assert ws.dpg.config["preview_dock"]["height"] == ws._preview_dock_h
+    assert set(ws._preview_origins) == set(studio_state.VIEW_NAMES)
     for name in studio_state.VIEW_NAMES:
-        assert ws.dpg.shown[f"tab_view_{name}"] is True
+        assert ws.dpg.shown[f"view_panel_{name}"] is True
         assert ws.dpg.config[f"img_{name}"]["width"] == ws._preview_cell_w
         assert ws.dpg.config[f"img_{name}"]["height"] == ws._preview_image_h
-    # Exactly one feed is on screen, and the hit test follows it.
-    active = ws._preview_tab
-    assert active in studio_state.VIEW_NAMES
-    origin = ws._preview_origins[active]
-    assert ws._preview_at(origin[0] + 4, origin[1] + 4) == active
+        origin = ws._preview_origins[name]
+        assert ws._preview_at(origin[0] + 4, origin[1] + 4) == name
+    # Columns never overlap: each panel starts after its left neighbour.
+    lefts = [ws._preview_origins[name][0] for name in studio_state.VIEW_NAMES]
+    assert lefts == sorted(lefts) and len(set(lefts)) == len(lefts)
 
 
-def test_closing_the_active_feed_keeps_the_dock_height():
+def test_any_checkbox_subset_is_shown_and_unchecked_panels_stay_hidden():
+    ws = _workspace()
+    ws.view_windows["tracker_right"] = True
+    ws.view_windows["scanner_camera"] = True
+    ws._geo = studio_layout.compute_geometry(1800, 1000)
+    ws._arrange_previews()
+    for name in studio_state.VIEW_NAMES:
+        assert ws.dpg.shown[f"view_panel_{name}"] is (name in ("tracker_right", "scanner_camera"))
+    assert ws.dpg.values["view_toggle_tracker_right"] is True
+    assert ws.dpg.values["view_toggle_scanner_camera"] is True
+    assert ws.dpg.values["view_toggle_tracker_left"] is False
+    assert ws.dpg.values["preview_dock_summary"] == "2/4 路"
+
+
+def test_closing_one_feed_keeps_the_dock_height_and_keeps_the_others():
     ws = _workspace()
     for name in studio_state.VIEW_NAMES:
         ws.view_windows[name] = True
@@ -185,12 +211,16 @@ def test_closing_the_active_feed_keeps_the_dock_height():
     ws._preview_tab = "scanner_pointcloud"
     ws.view_windows["scanner_pointcloud"] = False
     ws._arrange_previews()
-    # One picture is shown either way, so the dock (and the 3D canvas) keeps its
-    # height; only which tab is materialised changes.
+    # The remaining three feeds still fill the same dock height; only the
+    # unchecked panel disappears and the primary anchor moves on.
     assert ws._preview_dock_h == dock_h
     assert ws._preview_image_h == image_h
-    assert ws.dpg.shown["tab_view_scanner_pointcloud"] is False
+    assert ws.dpg.shown["view_panel_scanner_pointcloud"] is False
     assert ws._preview_tab != "scanner_pointcloud"
+    for name in ("tracker_left", "tracker_right", "scanner_camera"):
+        assert ws.dpg.shown[f"view_panel_{name}"] is True
+        origin = ws._preview_origins[name]
+        assert ws._preview_at(origin[0] + 4, origin[1] + 4) == name
 
 
 def test_window_state_uses_show_flag_when_child_has_no_visible_state():
@@ -198,7 +228,7 @@ def test_window_state_uses_show_flag_when_child_has_no_visible_state():
     ws._preview_tab = "tracker_left"
     ws.view_windows["tracker_left"] = True
     ws.state.views["tracker_left"] = True
-    ws.dpg.shown["tab_view_tracker_left"] = False
+    ws.dpg.shown["view_panel_tracker_left"] = False
     # is_item_visible raises KeyError in the double; reconciliation must not
     # crash and must still honour the explicit show flag.
     ws._pump_window_state()
@@ -207,6 +237,6 @@ def test_window_state_uses_show_flag_when_child_has_no_visible_state():
     assert ws._layout_dirty is True
 
     ws.view_windows["scanner_camera"] = True
-    ws.dpg.shown["tab_view_scanner_camera"] = True
+    ws.dpg.shown["view_panel_scanner_camera"] = True
     ws._pump_window_state()
     assert ws.view_windows["scanner_camera"] is True
