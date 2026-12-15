@@ -904,12 +904,17 @@ class CollisionProbe:
                 for row in visual_rows:
                     first = int(row["link_index"])
                     second = int(row["other_index"])
+                    primitives = tuple(int(value) for value in row.get("primitives", ()))
                     self_pairs.append(
                         pose_score.CollisionPair(
                             link_index=first,
                             target=f"自碰撞（连杆 {first + 1} 与连杆 {second + 1}）",
                             distance_mm=-float(row["depth_mm"]),
                             self_collision=True,
+                            other_link_index=second,
+                            primitives=(primitives[0], primitives[1])
+                            if len(primitives) >= 2
+                            else (),
                         )
                     )
                 if self_pairs:
@@ -1080,6 +1085,7 @@ class CollisionProbe:
                             target=f"自碰撞（连杆 {first_link} 与连杆 {second_link}）",
                             distance_mm=float(distance),
                             self_collision=True,
+                            other_link_index=int(getattr(second, "link_index", j)),
                         )
                     )
         note = ""

@@ -374,6 +374,14 @@ class CollisionPair:
     target: str
     distance_mm: float
     self_collision: bool = False
+    #: For a self hit, the index of the *other* link involved.  The GUI needs
+    #: both bodies to paint the whole colliding region red, and parsing the
+    #: human-readable ``target`` text back into indices would be a second
+    #: source of truth.
+    other_link_index: Optional[int] = None
+    #: Deepest overlapping visual-primitive indices ``(first, second)`` on the
+    #: two links when the URDF visual model produced this pair, else ``()``.
+    primitives: Tuple[int, int] = ()
 
     @property
     def tone(self) -> str:

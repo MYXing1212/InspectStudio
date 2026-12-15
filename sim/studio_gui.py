@@ -88,6 +88,19 @@ _SCORE_MIN_INTERVAL_S = 0.08
 #: (0.5 deg).  Comparing numerically rather than trusting the station index is
 #: what stops a jogged arm from being graded on somebody else's trajectory.
 _SCORE_SERIES_TOL_RAD = 0.0087
+#: Prefix for the red collision-highlight shell objects added on top of the
+#: arm.  Kept distinct from ``urdf:*`` so adding/removing a highlight never
+#: looks like the arm geometry itself changing.
+_COLLISION_HL_PREFIX = "__collision_hl__:"
+#: Visual treatment of a colliding link, modelled on collision checkers like
+#: MoveIt/RViz and RoboDK: the colliding bodies turn saturated red while they
+#: are in penetration and return to their authored colours the moment the
+#: clearance is restored.  The shell is inflated 2 mm along normals so it
+#: wins the depth test cleanly instead of z-fighting the original surface;
+#: no transparency trick is needed (and Filament's defaultLit cannot be
+#: relied on for alpha blending here).
+_COLLISION_HL_GROW_MM = 2.0
+_COLLISION_HL_RGB = (1.0, 0.16, 0.12)
 #: The one metric row each dimension's evidence line quotes: label, value,
 #: threshold.  Chosen by meaning (not by index) so reordering the rows in
 #: ``pose_score`` cannot make the HUD quote "误匹配 0" as the headline.
@@ -1285,6 +1298,11 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         self._score_geom_key: Optional[Tuple[Any, ...]] = None
         self._score_masks: Dict[int, np.ndarray] = {}
         self._score_alerts: List[Any] = []
+        #: Link indices currently painted as colliding, and the scene names of
+        #: the red shells drawn for them.  Both are derived from the collision
+        #: report on every score tick, so clearing the collision clears both.
+        self._collision_highlight_links: frozenset = frozenset()
+        self._collision_highlight_names: List[str] = []
         self._score_open = os.environ.get(
             "INSPECT_STUDIO_SCORE_OPEN", ""
         ).strip().lower() in {"1", "true", "yes", "on"}
@@ -8925,6 +8943,11 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                 file=sys.stderr,
             )
         self._scene_signature_cache = signature
+        # Re-apply the red collision shells if the scene was just rebuilt
+        # (URDF reload, layer toggle, ...): establish the transform table
+        # first, because the shell geometry is built at the reference pose and
+        # then moved by the same per-link delta as the arm.
+        self._apply_collision_highlight()
 
     def _pose_frame_source(self) -> str:
         """Which frame provider :meth:`_current_frames` is using right now.
@@ -11636,6 +11659,8 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             tint(f"score_val_{key}", row_tone)
             write(f"score_ev_{key}", self._score_evidence(sub))
         self._apply_score_alerts(snapshot)
+        reports = getattr(getattr(self, "_score_engine", None), "last_reports", None) or {}
+        self._sync_collision_highlight(reports.get("collision"))
         stamp = time.strftime("%H:%M:%S", time.localtime(float(snapshot.timestamp) or time.time()))
         write(
             "score_stamp",
@@ -11643,6 +11668,186 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             f"站点 {int(getattr(snapshot, 'station_index', -1)) + 1 if int(getattr(snapshot, 'station_index', -1)) >= 0 else '—'}",
         )
         self._status_score = f"{snapshot.total:.0f} {snapshot.letter}"
+
+    # -- collision highlight ---------------------------------------------
+    @staticmethod
+    def _collision_highlight_links_from_report(report: Any) -> frozenset:
+        """Link indices that must be painted red for this collision report.
+
+        Only an actual collision (``collided`` / negative clearance) highlights
+        the arm -- a pose merely eating into the clearance margin keeps the
+        authored colours so red always means "penetrating", matching the HUD's
+        blocking tier.  For a self-collision both bodies are collected; for an
+        arm-vs-workpiece pair the arm link is the one that turns red.
+        """
+        if report is None or not bool(getattr(report, "available", False)):
+            return frozenset()
+        if not bool(getattr(report, "collided", False)):
+            return frozenset()
+        pairs = list(getattr(report, "pairs", ()) or ())
+        if not pairs:
+            return frozenset()
+        severe = [
+            pair for pair in pairs if float(getattr(pair, "distance_mm", 0.0)) <= 0.0
+        ]
+        if not severe:
+            severe = [
+                min(pairs, key=lambda item: float(getattr(item, "distance_mm", 0.0)))
+            ]
+        links = set()
+        for pair in severe:
+            try:
+                first = int(getattr(pair, "link_index", -1))
+            except (TypeError, ValueError):
+                first = -1
+            if first >= 0:
+                links.add(first)
+            other = getattr(pair, "other_link_index", None)
+            if other is not None:
+                try:
+                    second = int(other)
+                except (TypeError, ValueError):
+                    second = -1
+                if second >= 0:
+                    links.add(second)
+        return frozenset(links)
+
+    def _clear_collision_highlight(self) -> None:
+        """Removes every red shell from the scene and the transform table."""
+        names = list(getattr(self, "_collision_highlight_names", []) or [])
+        scene = getattr(self, "scene", None)
+        if names and scene is not None and hasattr(scene, "remove_geometry"):
+            for name in names:
+                try:
+                    if hasattr(scene, "has_geometry") and not scene.has_geometry(name):
+                        continue
+                    scene.remove_geometry(name)
+                except Exception:  # pragma: no cover - depends on Open3D build
+                    pass
+        props = getattr(self, "_added_props", None)
+        boxes = getattr(self, "_prop_boxes", None)
+        for name in names:
+            if props is not None:
+                props.pop(name, None)
+            if boxes is not None:
+                boxes.pop(name, None)
+        if names:
+            bindings = getattr(self, "_pose_bindings", None)
+            if bindings:
+                dead = set(names)
+                self._pose_bindings = [
+                    entry for entry in bindings if entry[0] not in dead
+                ]
+        self._collision_highlight_names = []
+
+    def _apply_collision_highlight(self) -> bool:
+        """Rebuilds the red shells for :attr:`_collision_highlight_links`.
+
+        Geometry is built at the scene's reference frames (the same table the
+        arm itself was uploaded with) and then bound into ``_pose_bindings`` so
+        the existing per-link delta moves the highlight rigidly with its link.
+        Nothing here is rebuilt on a normal frame: only a collision appearing,
+        clearing, or a full scene rebuild runs this.
+        """
+        self._clear_collision_highlight()
+        links = {
+            int(index)
+            for index in (getattr(self, "_collision_highlight_links", frozenset()) or ())
+        }
+        urdf = getattr(self, "_urdf", None)
+        if not links or urdf is None:
+            return False
+        state = getattr(self, "state", None)
+        layers = getattr(state, "layers", None) or {}
+        if not bool(layers.get("arm", True)):
+            return False
+        scene = getattr(self, "scene", None)
+        o3d = getattr(self, "o3d", None)
+        if scene is None or o3d is None or not hasattr(scene, "add_geometry"):
+            return False
+        reference = getattr(self, "_pose_ref_frames", None)
+        if not reference:
+            # The scene has not been populated yet; ``_populate_scene`` calls
+            # this again once its transform table exists.
+            return False
+        links = {index for index in links if 0 <= index < len(urdf.links)}
+        if not links:
+            return False
+        try:
+            shells = urdf_visual.build_link_highlight_meshes(
+                o3d,
+                urdf,
+                reference,
+                sorted(links),
+                grow_mm=_COLLISION_HL_GROW_MM,
+                color_rgb=_COLLISION_HL_RGB,
+            )
+        except Exception:  # pragma: no cover - malformed URDF visuals
+            return False
+        tip_tag = f"urdf:{urdf.links[-1].name}:" if urdf.links else ""
+        added: List[str] = []
+        for name, geometry, owner in shells:
+            # Mirrors _populate_scene: the tip link's gripper is replaced by
+            # the mounted scanner, so there is no gripper metal to paint.
+            if tip_tag and name.startswith(tip_tag):
+                continue
+            highlight_name = f"{_COLLISION_HL_PREFIX}{name}"
+            try:
+                self._add_material(highlight_name, geometry, "defaultLit")
+            except Exception:  # pragma: no cover - scene add failure
+                continue
+            # The shell is a visual overlay, not an extra object: keep it out
+            # of the picker/inspector bounds so selection still refers to the
+            # arm link underneath.
+            boxes = getattr(self, "_prop_boxes", None)
+            if boxes is not None:
+                boxes.pop(highlight_name, None)
+            bindings = getattr(self, "_pose_bindings", None)
+            if bindings is None:
+                bindings = self._pose_bindings = []
+            bindings.append((highlight_name, int(owner)))
+            added.append(highlight_name)
+        self._collision_highlight_names = added
+        if added:
+            self._update_pose_transforms()
+        return bool(added)
+
+    def _sync_collision_highlight(self, report: Any) -> bool:
+        """Matches the red shells to one collision report; True if changed."""
+        desired = self._collision_highlight_links_from_report(report)
+        if desired == getattr(self, "_collision_highlight_links", frozenset()):
+            return False
+        self._collision_highlight_links = desired
+        self._apply_collision_highlight()
+        # A score tick can land while the canvas is idle; the next paint must
+        # show (or clear) the red shells.
+        try:
+            self._scene_dirty = True
+        except Exception:  # pragma: no cover - bare test double
+            pass
+        return True
+
+    def _collision_highlight_state(self) -> Dict[str, Any]:
+        """Plain-data snapshot of the highlight for the exported score report."""
+        links = sorted(
+            int(index)
+            for index in (getattr(self, "_collision_highlight_links", frozenset()) or ())
+        )
+        urdf = getattr(self, "_urdf", None)
+        names: List[str] = []
+        if urdf is not None:
+            for index in links:
+                if 0 <= index < len(urdf.links):
+                    names.append(
+                        str(getattr(urdf.links[index], "name", f"link_{index}"))
+                    )
+        return {
+            "active": bool(links),
+            "link_indices": links,
+            "link_names": names,
+            "meshes": len(getattr(self, "_collision_highlight_names", ()) or ()),
+            "color_rgb": list(_COLLISION_HL_RGB),
+        }
 
     def _apply_score_alerts(self, snapshot: pose_score.PoseStateSnapshot) -> None:
         """Fills the three alert rows, worst first, and hides the leftovers.
@@ -12495,6 +12700,10 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             self._refresh_labels()
             return
         self._urdf = robot
+        # A new arm invalidates any collision highlight from the old one until
+        # the next score tick says otherwise; indices would point at another
+        # link otherwise.
+        self._sync_collision_highlight(None)
         try:
             self._robot_kin = robot_kinematics.RobotKinematics(robot)
             urdf_limits = [
@@ -12835,6 +13044,7 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         report["alert_count"] = len(snapshot.alerts)
         report["geometry_configured"] = bool(getattr(engine.collision, "built", False))
         report["hud"] = self._score_hud_metrics()
+        report["collision_highlight"] = self._collision_highlight_state()
         return report
 
     def _score_hud_metrics(self) -> Dict[str, Any]:
@@ -12877,6 +13087,8 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
 
 def _prop_label(name: str) -> str:
     """Human label for a picked prop, used in the status hint and inspector."""
+    if name.startswith(_COLLISION_HL_PREFIX):
+        name = name[len(_COLLISION_HL_PREFIX) :]
     if name.startswith("urdf:"):
         parts = str(name).split(":")
         return f"机械臂 {parts[1]}" if len(parts) > 1 else str(name)
@@ -12912,6 +13124,8 @@ def _layer_group(name: str) -> str:
     that exist solely in the ribbon (``urdf:*`` links, collision paths) are
     handled here.
     """
+    if name.startswith(_COLLISION_HL_PREFIX):
+        name = name[len(_COLLISION_HL_PREFIX) :]
     if name.startswith("urdf:") or name.startswith("arm_"):
         return "arm"
     if name.startswith("path") or name.startswith("collision"):

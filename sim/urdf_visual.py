@@ -23,9 +23,14 @@ __all__ = [
     "UrdfJoint",
     "parse_urdf_visual",
     "build_link_meshes",
+    "build_link_highlight_meshes",
     "clear_mesh_cache",
     "demo_urdf_text",
 ]
+
+#: Collision highlight red: saturated enough to read against the dark canvas
+#: and distinct from the orange selection tint the scene already uses.
+_COLLISION_HIGHLIGHT_RGB: Tuple[float, float, float] = (1.0, 0.16, 0.12)
 
 _MM_PER_M = 1000.0
 
@@ -313,6 +318,66 @@ def build_link_meshes(
             geometry.transform(frame @ _visual_origin_matrix(visual))
             meshes.append((f"urdf:{link.name}:{part}", geometry, colour))
     return meshes
+
+
+def build_link_highlight_meshes(
+    o3d: Any,
+    robot: UrdfRobotVisual,
+    link_frames: Sequence[Sequence[Sequence[float]]],
+    link_indices: Sequence[int],
+    *,
+    grow_mm: float = 2.0,
+    color_rgb: Sequence[float] = _COLLISION_HIGHLIGHT_RGB,
+) -> List[Tuple[str, Any, int]]:
+    """Builds red highlight shells for the given link indices.
+
+    The shell is the link's *own* visual geometry inflated by ``grow_mm`` along
+    its vertex normals and painted collision red.  Drawing it over the arm
+    makes the colliding links read as red from any camera angle, including the
+    near-black housings a material tint cannot brighten.  It is an overlay,
+    not a replacement: removing the named geometry restores the original
+    appearance exactly, which is what clears the warning when the collision
+    resolves.
+
+    Returns ``(mesh_name, geometry, link_index)`` in the same ``urdf:*`` naming
+    scheme as :func:`build_link_meshes` so callers can bind each shell to its
+    link frame.
+    """
+    wanted = {int(index) for index in link_indices}
+    if not wanted:
+        return []
+    owners = {
+        f"urdf:{link.name}:{part}": index
+        for index, link in enumerate(robot.links)
+        for part in range(len(link.visuals))
+    }
+    growth = float(grow_mm)
+    if not math.isfinite(growth) or growth <= 0.0:
+        growth = 0.0
+    colour = [float(max(0.0, min(1.0, value))) for value in color_rgb]
+    highlight: List[Tuple[str, Any, int]] = []
+    for name, geometry, _colour in build_link_meshes(o3d, robot, link_frames):
+        owner = owners.get(name)
+        if owner is None or owner not in wanted:
+            continue
+        try:
+            vertices = np.asarray(geometry.vertices, dtype=float)
+            normals = np.asarray(geometry.vertex_normals, dtype=float)
+            if normals.shape != vertices.shape:
+                geometry.compute_vertex_normals()
+                normals = np.asarray(geometry.vertex_normals, dtype=float)
+            if normals.shape == vertices.shape and growth > 0.0:
+                geometry.vertices = o3d.utility.Vector3dVector(
+                    vertices + normals * growth
+                )
+                # Normals stay outward; the offset is small and uniform, so
+                # lighting on the shell matches the surface underneath.
+                geometry.vertex_normals = o3d.utility.Vector3dVector(normals)
+            geometry.paint_uniform_color(colour)
+        except Exception:  # pragma: no cover - defensive against exotic meshes
+            continue
+        highlight.append((name, geometry, owner))
+    return highlight
 
 
 #: Joint-indexed demo limits (radians), matching the tighter planning envelope

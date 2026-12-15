@@ -860,7 +860,43 @@ def test_collision_probe_prefers_visual_model_over_phantom_capsules():
     self_pairs = [pair for pair in report.pairs if pair.self_collision]
     assert self_pairs, "视觉自碰撞必须作为自碰撞对列出"
     assert any("连杆 3" in pair.target and "连杆 4" in pair.target for pair in self_pairs)
+    elbow = next(pair for pair in self_pairs if "连杆 3" in pair.target)
+    # The highlight needs both bodies as indices, not just a formatted label.
+    assert elbow.link_index == 2
+    assert elbow.other_link_index == 3
+    assert elbow.primitives == (2, 1)
     assert self_pairs[0].distance_mm < 0.0
     assert report.min_distance_mm is not None and report.min_distance_mm <= 0.0
     sub = pose_score.score_collision(report, config)
     assert sub.score == 0.0 and sub.blocked is True and sub.tone == "error"
+
+
+def test_highlight_shells_cover_both_elbow_links_in_collision_red():
+    import open3d as o3d
+    from sim import urdf_visual
+
+    _model, kin, robot = _demo_visual_model()
+    frames = kin.link_frames(np.radians([0.0, 61.0, 70.1, 53.6, 0.0, 0.0]))
+    shells = urdf_visual.build_link_highlight_meshes(o3d, robot, frames, [2, 3])
+    assert shells, "肘部碰撞必须生成红色高亮壳体"
+    owners = {owner for _name, _geom, owner in shells}
+    assert owners == {2, 3}
+    assert all(name.startswith("urdf:link_2:") or name.startswith("urdf:link_3:") for name, _g, _o in shells)
+    # Painted collision red, and inflated outside the original surface so it
+    # wins the depth test instead of z-fighting.
+    original = {
+        name: geom.get_axis_aligned_bounding_box()
+        for name, geom, _colour in urdf_visual.build_link_meshes(o3d, robot, frames)
+    }
+    for name, geometry, _owner in shells:
+        colour = np.asarray(geometry.vertex_colors)
+        assert colour.shape[1] == 3 and len(colour) > 0
+        assert np.allclose(colour, [1.0, 0.16, 0.12], atol=1e-6)
+        box = geometry.get_axis_aligned_bounding_box()
+        base = original[name]
+        assert np.all(box.get_min_bound() < base.get_min_bound() + 0.5)
+        assert np.all(box.get_max_bound() > base.get_max_bound() - 0.5)
+        assert np.linalg.norm(box.max_bound - box.min_bound) > np.linalg.norm(
+            base.max_bound - base.min_bound
+        )
+    assert urdf_visual.build_link_highlight_meshes(o3d, robot, frames, []) == []

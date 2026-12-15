@@ -1641,3 +1641,46 @@ UI 与相机修复」）以自己的分支为准重写了 `studio_gui.py`（4600
 - `tests/test_t54_pose_score.py` 新增 5 例（截图位姿必报、关节嵌套不误报、大臂压基座、
   帧不匹配返回 None、探针优先视觉模型且阻断评分）→ t54 40 passed、t54+t55 61 passed；
   全量 **1766 passed / 8 skipped**（基线 1761 + 新增 5）。
+
+## 第十五轮（2026-12-15）：碰撞部件红色高光增强，解除后自动取消
+
+### 需求与设计
+
+- 操作者要求：碰撞的部分在画布上用**红色高光**增强显示，碰撞解除后自动取消。
+- 参考 MoveIt/RViz、RoboDk 等碰撞检查器的做法：发生实际穿透的连杆整体变红；本项目选择
+  **覆盖壳体**而不是改材质 `base_color`——演示臂有用 `(0.03, ...)` 深色碳壳，乘法染色提不亮，
+  而 Open3D `MaterialRecord` 也没有可用的自发光/透明开关。
+- 触发只看实际穿透（`collided=True` 且存在 `distance_mm ≤ 0` 的碰撞对）；仅进入安全裕度
+  警告区间（正距离）不染红，保证「红 = 穿透/阻断」。
+- 自碰撞必须同时染红两根连杆：`CollisionPair` 新增 `other_link_index`（以及 `primitives`），
+  `CollisionProbe.measure` 的视觉自碰撞与胶囊自碰撞分支一并写入，UI 不解析中文标签取索引。
+
+### 实现
+
+- `sim/urdf_visual.py::build_link_highlight_meshes`：复用 `build_link_meshes` 的同一套图元与连杆帧，
+  取指定连杆的视觉图元，沿顶点法向膨胀 2 mm、涂 `(1.0, 0.16, 0.12)`，返回 `(urdf:name, geom, link_index)`。
+- `sim/studio_gui.py`：
+  - `_collision_highlight_links_from_report` 从碰撞报告收集连杆索引（无负距离对时退到最近一对）。
+  - `_sync_collision_highlight` 挂在 `_apply_score_hud`（12 Hz 评分节拍）：目标集合变化才动场景；
+    `_apply_collision_highlight` 以 `__collision_hl__:urdf:<link>:<part>` 加覆盖层，绑定进
+    `_pose_bindings` 跟随连杆位姿增量（不每帧重建），并从 `_prop_boxes` 剔除（拾取/检查器不变）；
+    跳过末端 `tool0` 夹爪（已被 Scanner 替代）。`_layer_group` / `_prop_label` 剥离前缀。
+  - `_clear_collision_highlight` 删除场景几何、`_added_props`、`_prop_boxes` 与绑定；目标集合变空、
+    换 URDF（`_load_urdf` 调 `_sync_collision_highlight(None)`）立即清理，并置 `_scene_dirty=True` 重绘。
+  - `_populate_scene` 末尾重建高亮，场景重建（URDF/图层变化）不丢红壳；`report["collision_highlight"]`
+    导出状态供验收。
+
+### 验证（实测）
+
+- 截图位姿 `q = [0, 61.0, 70.1, 53.6, 0, 0]°`（`INSPECT_STUDIO_Q`）：
+  `collision_highlight = {active: true, link_indices: [2, 3], link_names: [link_2, link_3], meshes: 11}`，
+  碰撞 0 / blocked；截图 `results/pose_score_hl.png` 中上臂与前臂整体呈红色高光，
+  报告 `results/pose_score_hl_report.json`。
+- 零位 `[0]*6`：`collision_highlight.active=false, meshes=0`，碰撞 100、总分 70.0 与修复前一致；
+  截图 `results/pose_score_hl_q0.png` 中连杆为原色（黄/钢/深灰），报告 `results/pose_score_hl_q0_report.json`。
+- 性能：截图位姿静置 12 s 实测 loop **58.5 Hz** / score **11.8 Hz**（高亮前基线 58.0 / 11.8），
+  红色壳体跟随位姿，不触发逐帧几何重建。
+- 测试：`tests/test_t54_pose_score.py` 新增 1 例（高亮壳体覆盖双连杆、红色、向外膨胀）；
+  新文件 `tests/test_t56_collision_highlight.py` 7 例（双连杆染红与绑定、清除清干净并请求重绘、
+  警告距离不染红、臂-工件只染臂侧且跳过 tool0、随位姿增量移动、换 URDF 立即清、图层/标签映射）。
+  评分相关 69 passed（t54 41 + t55 21 + t56 7）；全量 **1774 passed / 8 skipped**（基线 1766 + 8）。
