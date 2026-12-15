@@ -297,6 +297,38 @@ def overlay_detections(
     return result
 
 
+#: Ramp resolution for the depth colormap LUT (uint8 channels: 16 k entries is
+#: far finer than the 8-bit output, so quantisation shifts a channel by at
+#: most one code and only for values sitting on an integer boundary).
+_COLORMAP_LUT_SIZE = 16384
+_COLORMAP_LUT_CACHE: Dict[Tuple[float, float], np.ndarray] = {}
+
+
+def _colormap_lut(lo: float, hi: float) -> np.ndarray:
+    """Cached ``(16384, 3)`` uint8 lookup table for one depth window."""
+    key = (float(lo), float(hi))
+    cached = _COLORMAP_LUT_CACHE.get(key)
+    if cached is not None:
+        return cached
+    positions = np.asarray([stop[0] for stop in _DEPTH_STOPS], dtype=np.float32)
+    colours = np.asarray([stop[1] for stop in _DEPTH_STOPS], dtype=np.float32)
+    grid = np.linspace(0.0, 1.0, _COLORMAP_LUT_SIZE, dtype=np.float32)
+    segment = np.clip(
+        np.searchsorted(positions[:-1], grid, side="right") - 1, 0, len(positions) - 2
+    ).astype(np.intp)
+    span = np.maximum(positions[segment + 1] - positions[segment], np.float32(1e-9))
+    ratio = np.clip((grid - positions[segment]) / span, np.float32(0.0), np.float32(1.0))
+    blended = (
+        colours[segment] * (np.float32(1.0) - ratio)[:, None]
+        + colours[segment + 1] * ratio[:, None]
+    )
+    lut = np.clip(blended, 0.0, 255.0).astype(np.uint8)
+    if len(_COLORMAP_LUT_CACHE) >= 8:
+        _COLORMAP_LUT_CACHE.clear()
+    _COLORMAP_LUT_CACHE[key] = lut
+    return lut
+
+
 def depth_colormap(
     depth_mm: Optional[np.ndarray],
     near_mm: Optional[float] = None,
@@ -316,17 +348,20 @@ def depth_colormap(
     hi = float(np.percentile(depth[finite], 98)) if far_mm is None else float(far_mm)
     if hi - lo < 1e-6:
         hi = lo + 1.0
-    t = np.clip((depth - lo) / (hi - lo), 0.0, 1.0)
-    for index in range(len(_DEPTH_STOPS) - 1):
-        start, c0 = _DEPTH_STOPS[index]
-        end, c1 = _DEPTH_STOPS[index + 1]
-        segment = (t >= start) & (t <= end)
-        ratio = np.clip((t[segment] - start) / max(1e-9, end - start), 0.0, 1.0)[:, None]
-        colour = np.array(c0, dtype=np.float32)[None, :] * (1.0 - ratio) + np.array(
-            c1, dtype=np.float32
-        )[None, :] * ratio
-        result[segment] = np.clip(colour, 0, 255).astype(np.uint8)
-    result[~finite] = (8, 12, 20)
+    # One gather from a cached 16 k uint8 ramp replaces the five full-image
+    # stop masks of the original implementation (21 ms/frame on 640x400).  The
+    # ramp is resolution-independent, so the LUT is rebuilt only when the
+    # depth window changes.  Source values below ``lo`` / above ``hi`` clamp to
+    # the first/last knot just like the scalar ramp did.
+    values = depth[finite]
+    t = np.clip(
+        (values - np.float32(lo)) / np.float32(hi - lo), np.float32(0.0), np.float32(1.0)
+    ).astype(np.float32, copy=False)
+    lut = _colormap_lut(lo, hi)
+    indices = np.rint(t * np.float32(_COLORMAP_LUT_SIZE - 1)).astype(np.int32)
+    picked = np.empty((len(indices), 3), dtype=np.uint8)
+    np.take(lut, indices, axis=0, out=picked)
+    result[finite] = picked
     return result
 
 
@@ -394,6 +429,241 @@ def depth_image_from_points(
     return result
 
 
+#: Single-entry cache for the compiled raycast scene and the camera ray grid.
+#: The three open previews (Tracker L/R + Scanner) rasterise the same
+#: workpiece from three poses, so the BVH is built once per preview refresh
+#: rather than three times.
+_RAYCAST_SCENE: Dict[str, Any] = {"key": None, "scene": None}
+_RAY_GRID_CACHE: Dict[Tuple[float, int, int], np.ndarray] = {}
+
+
+def _geometry_array(workpiece: Mapping[str, Any], key: str, dtype: Any) -> np.ndarray:
+    """Reads a geometry field that may be a list, an ndarray, or absent."""
+    value = workpiece.get(key)
+    if value is None:
+        return np.zeros((0, 3), dtype=dtype)
+    return np.asarray(value, dtype=dtype).reshape(-1, 3)
+
+
+def _import_raycast() -> Optional[Any]:
+    try:
+        import open3d as o3d  # type: ignore
+    except Exception:  # pragma: no cover - Open3D is a declared dependency
+        return None
+    geometry = getattr(getattr(o3d, "t", None), "geometry", None)
+    if geometry is None or not hasattr(geometry, "RaycastingScene"):
+        return None
+    return o3d
+
+
+def _pixel_directions(fov_deg: float, width: int, height: int) -> np.ndarray:
+    """Camera-space ray directions through every pixel centre (cached).
+
+    Local -Z is forward, so a direction of ``(x, y, -1)`` reaches pixel
+    ``(u, v)`` when ``x = (u + 0.5 - cx) / fx`` and ``y = (cy - v - 0.5) / fy``.
+    The ``z = -1`` makes the ray parameter ``t`` equal the optical-axis depth
+    ``-z`` -- the same number the CPU rasteriser interpolates.
+    """
+    key = (round(float(fov_deg), 9), int(width), int(height))
+    cached = _RAY_GRID_CACHE.get(key)
+    if cached is None:
+        fx, fy, cx, cy = camera_intrinsics(fov_deg, width, height)
+        xs = (np.arange(width, dtype=np.float32) + np.float32(0.5) - np.float32(cx)) / np.float32(fx)
+        ys = (np.float32(cy) - np.arange(height, dtype=np.float32) - np.float32(0.5)) / np.float32(fy)
+        grid = np.empty((height, width, 3), dtype=np.float32)
+        grid[:, :, 0] = xs[None, :]
+        grid[:, :, 1] = ys[:, None]
+        grid[:, :, 2] = np.float32(-1.0)
+        cached = np.ascontiguousarray(grid.reshape(-1, 3))
+        if len(_RAY_GRID_CACHE) >= 8:
+            _RAY_GRID_CACHE.clear()
+        _RAY_GRID_CACHE[key] = cached
+    return cached
+
+
+def _raycast_scene(o3d: Any, vertices: np.ndarray, triangles: np.ndarray) -> Any:
+    verts = np.ascontiguousarray(vertices, dtype=np.float32)
+    tris = np.ascontiguousarray(triangles, dtype=np.uint32)
+    key = (
+        verts.shape,
+        tris.shape,
+        hash(verts.tobytes()),
+        hash(tris.tobytes()),
+    )
+    if _RAYCAST_SCENE["key"] == key and _RAYCAST_SCENE["scene"] is not None:
+        return _RAYCAST_SCENE["scene"]
+    mesh = o3d.t.geometry.TriangleMesh(
+        o3d.core.Tensor(verts), o3d.core.Tensor(tris)
+    )
+    scene = o3d.t.geometry.RaycastingScene()
+    scene.add_triangles(mesh)
+    _RAYCAST_SCENE["key"] = key
+    _RAYCAST_SCENE["scene"] = scene
+    return scene
+
+
+def _raycast_depth_triangles(
+    vertices: np.ndarray,
+    triangles: np.ndarray,
+    pose: Mapping[str, Any],
+    fov_deg: float,
+    width: int,
+    height: int,
+) -> Optional[np.ndarray]:
+    """Depth buffer through Open3D's compiled (Embree) raycasting scene.
+
+    The old CPU rasteriser was a Python loop over triangles with an
+    ``np.meshgrid`` per triangle: ~118 ms for the 2748-triangle reference
+    part, paid three times per preview refresh (Tracker L/R + Scanner).  The
+    raycast moves the per-pixel work into Open3D's multi-threaded C++ kernel
+    and the whole 640x400 buffer costs a few milliseconds.  Returns ``None``
+    when the raycasting API is unavailable or raises, so the caller can fall
+    back to the deterministic NumPy rasteriser.
+    """
+    o3d = _import_raycast()
+    if o3d is None:
+        return None
+    try:
+        tris = triangles
+        if len(tris) and (int(tris.min()) < 0 or int(tris.max()) >= len(vertices)):
+            in_range = ((tris >= 0) & (tris < len(vertices))).all(axis=1)
+            tris = tris[in_range]
+        if len(tris) == 0:
+            return None
+        corners = vertices[tris]
+        edge1 = corners[:, 1] - corners[:, 0]
+        edge2 = corners[:, 2] - corners[:, 0]
+        area2 = np.linalg.norm(np.cross(edge1, edge2), axis=1)
+        tris = tris[area2 > 1e-12]
+        if len(tris) == 0:
+            return None
+        rotation = sensor_views.quaternion_to_matrix(
+            pose.get("quaternion_wxyz", [1.0, 0.0, 0.0, 0.0])
+        )
+        origin = np.asarray(
+            pose.get("position_mm", [0.0, 0.0, 0.0]), dtype=float
+        ).reshape(3)
+        # The NumPy rasteriser drops any triangle with a vertex behind the
+        # near plane; mirror that here so both paths agree near the camera.
+        camera_z = (vertices - origin) @ rotation[:, 2]
+        in_front = (-camera_z[tris]) > 1.0
+        tris = tris[in_front.all(axis=1)]
+        if len(tris) == 0:
+            return None
+        scene = _raycast_scene(o3d, vertices, tris)
+        grid = _pixel_directions(fov_deg, width, height)
+        rot32 = np.asarray(rotation, dtype=np.float32)
+        rays = np.empty((grid.shape[0], 6), dtype=np.float32)
+        rays[:, :3] = origin.astype(np.float32)
+        rays[:, 3:] = grid @ rot32.T
+        answer = scene.cast_rays(o3d.core.Tensor(rays))
+        hit = np.asarray(answer["t_hit"].numpy(), dtype=np.float32).reshape(
+            height, width
+        )
+        depth = np.zeros((height, width), dtype=np.float32)
+        valid = np.isfinite(hit) & (hit > 1.0)
+        depth[valid] = hit[valid]
+        return depth
+    except Exception:  # pragma: no cover - depends on the Open3D build
+        return None
+
+
+def _rasterise_depth_numpy(
+    vertices: np.ndarray,
+    triangles: np.ndarray,
+    pose: Mapping[str, Any],
+    fov_deg: float,
+    width: int,
+    height: int,
+) -> np.ndarray:
+    """Reference CPU triangle rasteriser (fallback when raycasting fails)."""
+    nearest = np.full((height, width), np.inf, dtype=np.float32)
+    u, v, depth = project_with_distortion(vertices, pose, fov_deg, width, height)
+    for tri in triangles:
+        ids = [int(value) for value in tri]
+        if any(value < 0 or value >= len(vertices) for value in ids):
+            continue
+        if any(depth[value] <= 1.0 for value in ids):
+            continue
+        p0, p1, p2 = [(u[value], v[value]) for value in ids]
+        x0 = max(0, int(math.floor(min(p0[0], p1[0], p2[0]))))
+        x1 = min(width - 1, int(math.ceil(max(p0[0], p1[0], p2[0]))))
+        y0 = max(0, int(math.floor(min(p0[1], p1[1], p2[1]))))
+        y1 = min(height - 1, int(math.ceil(max(p0[1], p1[1], p2[1]))))
+        if x1 < x0 or y1 < y0 or (x1 - x0 + 1) * (y1 - y0 + 1) > 4000000:
+            continue
+        xs, ys = np.meshgrid(
+            np.arange(x0, x1 + 1, dtype=np.float32) + 0.5,
+            np.arange(y0, y1 + 1, dtype=np.float32) + 0.5,
+        )
+
+        def edge(a: Tuple[float, float], b: Tuple[float, float]) -> np.ndarray:
+            return (b[0] - a[0]) * (ys - a[1]) - (b[1] - a[1]) * (xs - a[0])
+
+        e0, e1, e2 = edge(p0, p1), edge(p1, p2), edge(p2, p0)
+        area = float((p1[0] - p0[0]) * (p2[1] - p0[1]) - (p1[1] - p0[1]) * (p2[0] - p0[0]))
+        if abs(area) < 1e-9:
+            continue
+        sign = 1.0 if area > 0 else -1.0
+        inside = (sign * e0 >= 0) & (sign * e1 >= 0) & (sign * e2 >= 0)
+        if not np.any(inside):
+            continue
+        w0 = sign * e1 / abs(area)
+        w1 = sign * e2 / abs(area)
+        w2 = sign * e0 / abs(area)
+        # Perspective-correct depth: interpolate the *inverse* depth and
+        # take the reciprocal, the same way the GPU does.  Linear depth in
+        # screen space over-estimates the middle of a large triangle and
+        # made the CPU depth buffer disagree with the rendered pixels.
+        inv_depth = 1.0 / np.maximum(depth[ids], 1e-6)
+        interpolated = 1.0 / np.maximum(
+            w0 * inv_depth[0] + w1 * inv_depth[1] + w2 * inv_depth[2], 1e-9
+        )
+        block = nearest[y0 : y1 + 1, x0 : x1 + 1]
+        np.minimum(block, np.where(inside, interpolated, np.inf), out=block)
+    result = np.zeros((height, width), dtype=np.float32)
+    valid = np.isfinite(nearest)
+    result[valid] = nearest[valid]
+    return result
+
+
+def _splat_markers(
+    nearest: np.ndarray,
+    markers: Mapping[str, Any],
+    pose: Mapping[str, Any],
+    fov_deg: float,
+    width: int,
+    height: int,
+) -> None:
+    """Composites the marker spheres into a ``nearest`` depth buffer in place."""
+    positions = list(markers.get("positions") or [])
+    if not positions:
+        return
+    u, v, depth = project_with_distortion(positions, pose, fov_deg, width, height)
+    _fx, fy, _cx, _cy = camera_intrinsics(fov_deg, width, height)
+    diameter = float(markers.get("diameter_mm") or 8.0)
+    for index in range(len(positions)):
+        if depth[index] <= 1.0:
+            continue
+        x, y = float(u[index]), float(v[index])
+        radius = max(2.0, 0.5 * fy * diameter / depth[index])
+        x0, x1 = max(0, int(x - radius)), min(width - 1, int(x + radius))
+        y0, y1 = max(0, int(y - radius)), min(height - 1, int(y + radius))
+        if x1 < x0 or y1 < y0:
+            continue
+        xs, ys = np.meshgrid(
+            np.arange(x0, x1 + 1, dtype=np.float32) + 0.5,
+            np.arange(y0, y1 + 1, dtype=np.float32) + 0.5,
+        )
+        inside = (xs - x) ** 2 + (ys - y) ** 2 <= radius * radius
+        block = nearest[y0 : y1 + 1, x0 : x1 + 1]
+        np.minimum(
+            block,
+            np.where(inside, np.float32(depth[index]), np.inf),
+            out=block,
+        )
+
+
 def depth_from_geometry(
     workpiece: Mapping[str, Any],
     markers: Mapping[str, Any],
@@ -405,81 +675,30 @@ def depth_from_geometry(
     """Rasterises workpiece triangles and marker spheres into a depth buffer.
 
     Open3D's offscreen depth buffer is unreliable on some Vulkan drivers, so
-    the preview modes use this deterministic CPU depth instead.  It is the
-    same geometry the planner evaluates, projected with the same camera pose.
+    the preview modes use this CPU depth instead.  Triangles go through the
+    compiled Embree raycast (a few ms); the deterministic NumPy rasteriser is
+    the fallback.  It is the same geometry the planner evaluates, projected
+    with the same camera pose.
     """
-    nearest = np.full((height, width), np.inf, dtype=np.float32)
-    vertices = np.asarray(workpiece.get("vertices") or [], dtype=float).reshape(-1, 3)
-    triangles = np.asarray(workpiece.get("triangles") or [], dtype=int).reshape(-1, 3)
+    vertices = _geometry_array(workpiece, "vertices", float)
+    triangles = _geometry_array(workpiece, "triangles", int)
+    depth: Optional[np.ndarray] = None
     if len(vertices) and len(triangles):
-        u, v, depth = project_with_distortion(vertices, pose, fov_deg, width, height)
-        for tri in triangles:
-            ids = [int(value) for value in tri]
-            if any(value < 0 or value >= len(vertices) for value in ids):
-                continue
-            if any(depth[value] <= 1.0 for value in ids):
-                continue
-            p0, p1, p2 = [(u[value], v[value]) for value in ids]
-            x0 = max(0, int(math.floor(min(p0[0], p1[0], p2[0]))))
-            x1 = min(width - 1, int(math.ceil(max(p0[0], p1[0], p2[0]))))
-            y0 = max(0, int(math.floor(min(p0[1], p1[1], p2[1]))))
-            y1 = min(height - 1, int(math.ceil(max(p0[1], p1[1], p2[1]))))
-            if x1 < x0 or y1 < y0 or (x1 - x0 + 1) * (y1 - y0 + 1) > 4000000:
-                continue
-            xs, ys = np.meshgrid(
-                np.arange(x0, x1 + 1, dtype=np.float32) + 0.5,
-                np.arange(y0, y1 + 1, dtype=np.float32) + 0.5,
+        depth = _raycast_depth_triangles(
+            vertices, triangles, pose, fov_deg, width, height
+        )
+        if depth is None:
+            depth = _rasterise_depth_numpy(
+                vertices, triangles, pose, fov_deg, width, height
             )
-
-            def edge(a: Tuple[float, float], b: Tuple[float, float]) -> np.ndarray:
-                return (b[0] - a[0]) * (ys - a[1]) - (b[1] - a[1]) * (xs - a[0])
-
-            e0, e1, e2 = edge(p0, p1), edge(p1, p2), edge(p2, p0)
-            area = float((p1[0] - p0[0]) * (p2[1] - p0[1]) - (p1[1] - p0[1]) * (p2[0] - p0[0]))
-            if abs(area) < 1e-9:
-                continue
-            sign = 1.0 if area > 0 else -1.0
-            inside = (sign * e0 >= 0) & (sign * e1 >= 0) & (sign * e2 >= 0)
-            if not np.any(inside):
-                continue
-            w0 = sign * e1 / abs(area)
-            w1 = sign * e2 / abs(area)
-            w2 = sign * e0 / abs(area)
-            # Perspective-correct depth: interpolate the *inverse* depth and
-            # take the reciprocal, the same way the GPU does.  Linear depth in
-            # screen space over-estimates the middle of a large triangle and
-            # made the CPU depth buffer disagree with the rendered pixels.
-            inv_depth = 1.0 / np.maximum(depth[ids], 1e-6)
-            interpolated = 1.0 / np.maximum(
-                w0 * inv_depth[0] + w1 * inv_depth[1] + w2 * inv_depth[2], 1e-9
-            )
-            block = nearest[y0 : y1 + 1, x0 : x1 + 1]
-            np.minimum(block, np.where(inside, interpolated, np.inf), out=block)
-    positions = list(markers.get("positions") or [])
-    if positions:
-        u, v, depth = project_with_distortion(positions, pose, fov_deg, width, height)
-        _fx, fy, _cx, _cy = camera_intrinsics(fov_deg, width, height)
-        diameter = float(markers.get("diameter_mm") or 8.0)
-        for index in range(len(positions)):
-            if depth[index] <= 1.0:
-                continue
-            x, y = float(u[index]), float(v[index])
-            radius = max(2.0, 0.5 * fy * diameter / depth[index])
-            x0, x1 = max(0, int(x - radius)), min(width - 1, int(x + radius))
-            y0, y1 = max(0, int(y - radius)), min(height - 1, int(y + radius))
-            if x1 < x0 or y1 < y0:
-                continue
-            xs, ys = np.meshgrid(
-                np.arange(x0, x1 + 1, dtype=np.float32) + 0.5,
-                np.arange(y0, y1 + 1, dtype=np.float32) + 0.5,
-            )
-            inside = (xs - x) ** 2 + (ys - y) ** 2 <= radius * radius
-            block = nearest[y0 : y1 + 1, x0 : x1 + 1]
-            np.minimum(
-                block,
-                np.where(inside, np.float32(depth[index]), np.inf),
-                out=block,
-            )
+    if depth is None:
+        depth = np.zeros((height, width), dtype=np.float32)
+    if not list(markers.get("positions") or []):
+        return depth
+    nearest = np.full((height, width), np.inf, dtype=np.float32)
+    seen = depth > 0.0
+    nearest[seen] = depth[seen]
+    _splat_markers(nearest, markers, pose, fov_deg, width, height)
     result = np.zeros((height, width), dtype=np.float32)
     valid = np.isfinite(nearest)
     result[valid] = nearest[valid]

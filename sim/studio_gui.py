@@ -8024,10 +8024,10 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         """Applies the turntable + workpiece pose to raw world-space vertices."""
         transform = self._workpiece_transform()
         if np.allclose(transform, np.eye(4), atol=1e-12):
-            return [list(np.asarray(row, dtype=float).reshape(3)) for row in vertices]
+            return np.asarray(vertices, dtype=float).reshape(-1, 3).tolist()
         points = np.asarray(vertices, dtype=float).reshape(-1, 3)
         rotated = points @ transform[:3, :3].T + transform[:3, 3]
-        return [list(row) for row in rotated]
+        return rotated.tolist()
 
     def _on_reset_view(self) -> None:
         # A pan moves the orbit target, not just the angles; F8 must bring the
@@ -10596,7 +10596,7 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         rgb = rendered
         from PIL import Image
 
-        resample = getattr(getattr(Image, "Resampling", Image), "LANCZOS")
+        resample = getattr(getattr(Image, "Resampling", Image), "BOX", 4)
         rgb = np.asarray(
             Image.fromarray(rgb).resize((_PREVIEW_W, _PREVIEW_H), resample)
         ).astype(np.uint8)

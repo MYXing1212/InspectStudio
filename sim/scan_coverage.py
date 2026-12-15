@@ -31,12 +31,15 @@ Costs (measured on the reference cell, RTX 4070 Ti SUPER host)
 :data:`MAX_SAMPLES`; a 4.7 k-vertex part is ~10 ms for the kernel pass plus the
 back-face cull, which the GUI throttles so a joint drag stays interactive.
 
-The *exact* occlusion pass is a different story: a 240x160 depth buffer over
-2748 triangles rasterises in ~103 ms (the hot spot is one ``np.meshgrid`` per
-triangle).  That is far too slow to run per frame, so it is a second tier that
-only runs once the pose has settled -- see ``_SCAN_SETTLE_S`` in the GUI.  Above
-:data:`DEPTH_TRIANGLE_LIMIT` triangles it is skipped entirely and the result is
-labelled as an approximation.
+The *exact* occlusion pass used to be a different story: a 240x160 depth
+buffer over 2748 triangles rasterised in ~103 ms (the hot spot was one
+``np.meshgrid`` per triangle), far too slow to run per frame.  It now casts
+one ray per pixel through Open3D's multi-threaded Embree scene (~3 ms on the
+same part), with the original NumPy edge-function rasteriser kept as the
+fallback for missing raycasting or near-plane geometry; it is still a second
+tier that only runs once the pose has settled -- see ``_SCAN_SETTLE_S`` in
+the GUI.  Above :data:`DEPTH_TRIANGLE_LIMIT` triangles it is skipped entirely
+and the result is labelled as an approximation.
 """
 
 from __future__ import annotations
@@ -438,6 +441,130 @@ def project(
     return u, v, depth
 
 
+#: Single-entry cache for the raycast scene of the current workpiece layers.
+_RAYCAST_SCENE: Dict[str, Any] = {"key": None, "scene": None}
+_RAY_GRID_CACHE: Dict[Tuple[float, float, float, float, int, int], np.ndarray] = {}
+
+
+def _import_raycast() -> Optional[Any]:
+    """Returns the ``open3d`` module when its Embree raycasting is usable."""
+    try:
+        import open3d as o3d
+    except Exception:  # pragma: no cover - open3d is a declared dependency
+        return None
+    geometry = getattr(getattr(o3d, "t", None), "geometry", None)
+    if geometry is None or not hasattr(geometry, "RaycastingScene"):
+        return None
+    return o3d
+
+
+def _sensor_ray_directions(
+    fx: float, fy: float, cx: float, cy: float, width: int, height: int
+) -> np.ndarray:
+    """Cached ``(height*width, 3)`` sensor-convention ray directions (+Z forward)."""
+    key = (round(float(fx), 6), round(float(fy), 6), round(float(cx), 6), round(float(cy), 6), int(width), int(height))
+    cached = _RAY_GRID_CACHE.get(key)
+    if cached is not None:
+        return cached
+    us = (np.arange(width, dtype=np.float32) + 0.5 - np.float32(cx)) / np.float32(fx)
+    vs = (np.float32(cy) - np.arange(height, dtype=np.float32) - 0.5) / np.float32(fy)
+    grid = np.empty((height * width, 3), dtype=np.float32)
+    grid[:, 0] = np.broadcast_to(us[None, :], (height, width)).reshape(-1)
+    grid[:, 1] = np.broadcast_to(vs[:, None], (height, width)).reshape(-1)
+    grid[:, 2] = 1.0
+    if len(_RAY_GRID_CACHE) >= 8:
+        _RAY_GRID_CACHE.clear()
+    _RAY_GRID_CACHE[key] = grid
+    return grid
+
+
+def _raycast_scene(o3d: Any, geometry_list: Sequence[Tuple[Any, Any]]) -> Dict[str, Any]:
+    """Builds (once) a combined Embree scene for all mesh layers."""
+    arrays: List[Tuple[np.ndarray, np.ndarray]] = []
+    keys: List[Tuple[Any, ...]] = []
+    for vertices, triangles in geometry_list:
+        verts = _as_vertices(vertices)
+        tris = _as_triangles(triangles)
+        if len(verts) == 0 or len(tris) == 0:
+            continue
+        arrays.append((verts, tris))
+        keys.append((verts.shape, tris.shape, hash(verts.tobytes()), hash(tris.tobytes())))
+    if not arrays:
+        return {"scene": None, "arrays": arrays}
+    key = tuple(keys)
+    if _RAYCAST_SCENE["key"] == key:
+        return {"scene": _RAYCAST_SCENE["scene"], "arrays": arrays}
+    verts_all = np.concatenate([item[0] for item in arrays], axis=0)
+    tris_all: List[np.ndarray] = []
+    offset = 0
+    for verts, tris in arrays:
+        tris_all.append(tris + offset)
+        offset += len(verts)
+    combined = np.concatenate(tris_all, axis=0)
+    in_range = ((combined >= 0) & (combined < len(verts_all))).all(axis=1)
+    combined = combined[in_range]
+    scene = None
+    if len(combined):
+        mesh = o3d.t.geometry.TriangleMesh(
+            o3d.core.Tensor(np.ascontiguousarray(verts_all, dtype=np.float32)),
+            o3d.core.Tensor(np.ascontiguousarray(combined, dtype=np.int32)),
+        )
+        scene = o3d.t.geometry.RaycastingScene()
+        scene.add_triangles(mesh)
+    _RAYCAST_SCENE["key"] = key
+    _RAYCAST_SCENE["scene"] = scene
+    return {"scene": scene, "arrays": arrays}
+
+
+def _raycast_depth(
+    geometry_list: Sequence[Tuple[Any, Any]],
+    matrix: np.ndarray,
+    fx: float,
+    fy: float,
+    cx: float,
+    cy: float,
+    width: int,
+    height: int,
+) -> Optional[np.ndarray]:
+    """Exact sensor-convention depth buffer via Open3D's Embree raycasting.
+
+    Rays start at the sensor origin and run along ``(x, y, 1)`` in sensor
+    space; the hit parameter is then exactly the local ``z`` (depth), so the
+    buffer agrees with :func:`project`.  Returns ``None`` when raycasting is
+    unavailable or any vertex sits on/behind the near plane -- the legacy
+    edge-function rasteriser then handles that (rare) pose exactly.
+    """
+    o3d = _import_raycast()
+    if o3d is None:
+        return None
+    built = _raycast_scene(o3d, geometry_list)
+    if not built["arrays"]:
+        return np.zeros((height, width), dtype=np.float32)
+    scene = built["scene"]
+    if scene is None:
+        return np.zeros((height, width), dtype=np.float32)
+    rotation = matrix[:3, :3]
+    origin = matrix[:3, 3]
+    for verts, _tris in built["arrays"]:
+        local_z = ((verts - origin) @ rotation)[:, 2]
+        if float(np.min(local_z)) <= 1.0:
+            return None
+    grid = _sensor_ray_directions(fx, fy, cx, cy, width, height)
+    directions = (grid.astype(np.float64) @ rotation.T).astype(np.float32)
+    rays = np.empty((len(grid), 6), dtype=np.float32)
+    rays[:, :3] = origin.astype(np.float32)
+    rays[:, 3:] = directions
+    try:
+        answer = scene.cast_rays(o3d.core.Tensor(rays))
+        t_hit = answer["t_hit"].numpy().reshape(height, width)
+    except Exception:  # pragma: no cover - defensive: fall back to NumPy
+        return None
+    hit = np.isfinite(t_hit) & (t_hit > 1.0)
+    buffer = np.zeros((height, width), dtype=np.float32)
+    buffer[hit] = t_hit[hit]
+    return buffer
+
+
 def rasterise_depth(
     geometry_list: Sequence[Tuple[Any, Any]],
     pose: np.ndarray,
@@ -451,10 +578,19 @@ def rasterise_depth(
     the sensor convention, so the buffer and :func:`project` agree pixel for
     pixel.  Everything is clipped to the image: a triangle straddling the
     camera plane is skipped rather than producing garbage.
+
+    The fast path casts one ray per pixel through Open3D's Embree scene
+    (multi-threaded C++, ~3 ms instead of ~100 ms for the 2748-triangle
+    reference part); the NumPy edge-function rasteriser stays as the exact
+    fallback whenever raycasting is unavailable or geometry touches the near
+    plane.
     """
-    nearest = np.full((height, width), np.inf, dtype=np.float32)
-    fx, fy, cx, cy = sensor.intrinsics(width, height)
     matrix = np.asarray(pose, dtype=float).reshape(4, 4)
+    fx, fy, cx, cy = sensor.intrinsics(width, height)
+    raycast = _raycast_depth(geometry_list, matrix, fx, fy, cx, cy, width, height)
+    if raycast is not None:
+        return raycast
+    nearest = np.full((height, width), np.inf, dtype=np.float32)
     rotation = matrix[:3, :3]
     origin = matrix[:3, 3]
     for vertices, triangles in geometry_list:
@@ -627,10 +763,11 @@ def evaluate_coverage(
     quality = np.zeros(probes.size, dtype=float)
     codes = np.full(probes.size, UNSAMPLED_CODE, dtype=np.uint8)
     reasons: Dict[str, int] = {}
+    is_measurable = sensor.is_measurable
+    probe_points = probes.points
+    probe_normals = probes.normals
     for index in range(probes.size):
-        verdict = sensor.is_measurable(
-            probes.points[index], probes.normals[index], pose, profile
-        )
+        verdict = is_measurable(probe_points[index], probe_normals[index], pose, profile)
         measurable = bool(getattr(verdict, "measurable", False))
         mask[index] = measurable
         if measurable:

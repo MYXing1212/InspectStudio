@@ -1845,3 +1845,55 @@ UI 与相机修复」）以自己的分支为准重写了 `studio_gui.py`（4600
 - 真机截图：`results/ui_window_4.png`、`results/ui_tree_panel.png` —— 青绿色带「机械臂 · 3」
   带右端眼开关，缩进子行（├─ ◆ 基座 / 关节连杆 (6 轴) / └─ 末端工具）caption 收紧、眼列右对齐，
   下一组蓝色带露边，层级一眼可辨。
+
+## 第二十轮（2026-12-16）：执行效率全面审查（GPU 现状核实 + 预览/遮挡算法加速）
+
+### 需求
+- 全面审查并改进软件执行效率，使用 GPU 加速，提高渲染、算法等性能。
+
+### 现状核实（实测，不猜测）
+- **3D 渲染已是 GPU**：Open3D 0.20.0 `rendering.OffscreenRenderer` 使用 Filament + **Vulkan**，
+  日志确认物理设备 **NVIDIA GeForce RTX 4070 Ti SUPER**（驱动 610.88，feature level 3）；主视图
+  与 Tracker/Scanner 预览的 RGB 渲染都走这块 GPU，无需额外改动。
+- **Open3D 0.20.0 无 CUDA**：`o3d.core.cuda.device_count() == 0`；GPU 深度读回在该驱动上不可用
+  （`render_to_depth_image(False)` 全 1.0，`True` 为负数/NaN 垃圾值），所以预览深度缓冲不能靠
+  Filament 回读，仍由几何解析计算；解析路径改用 Open3D 内置多线程 **Embree 光线投射**
+  （`o3d.t.geometry.RaycastingScene`，编译 C++，非 GPU 但比 Python/NumPy 快 1~2 个数量级）。
+- **原生 CUDA 内核保持 fail-closed**：`inspect_core` 安装构建为 `cuda=OFF`（`CudaBackend.available()==False`、
+  `stage_cuda_available()==False`），`--backend cuda` 按设计返回 `BACKEND_MISMATCH`；现有 t05/t13/
+  stage_kernels 测试正是锁定该行为，且 CUDA 原语核未接入任何业务路径，因此不重编 `USE_CUDA=ON`，
+  文档如实注明加速范围为「渲染 GPU + 深度/遮挡 CPU 多线程光线投射 + NumPy 向量化」。
+- **规划主链路已足够快**：CLI 全流程 wall 1.13 s（cProfile 0.79 s 中 open3d import 0.42 s、
+  `write_image` 0.28 s；规划器 `fk_capsule` 0.5 ms、碰撞 2.7 ms），无需改动。
+
+### 实现（每项都用参考实现做了逐像素/逐位对拍）
+| 热点 | 改前 | 改后 | 一致性 |
+| --- | --- | --- | --- |
+| `camera_sim.depth_from_geometry` 640×400 / 2748 三角 | 111.8–118 ms | 7.3 ms（30 marker 8.1 ms） | 有效像素 34551 完全相同，最大深度差 0.00043 mm |
+| `scan_coverage.rasterise_depth` 240×160 / 2748 三角 | 100.2 ms | 1.6 ms | 有效像素 31680 完全相同，最大深度差 0.0085 mm |
+| `sensor_views.scanner_pointcloud` 2748 三角 | 20.7–21.3 ms | 0.22 ms | 点/颜色逐位相同（批量化 RNG 保持 C-order 流） |
+| `sensor_views.render_pointcloud_image` 3000 点 | 387–391 ms | 6.0 ms | 图像逐像素相同（含短颜色表回退灰） |
+| `camera_sim.depth_colormap` 640×400 | 21.4–21.9 ms | 5.8 ms | 16 384 项 uint8 LUT，单通道误差 ≤1 码，无效像素完全相同 |
+| 预览下采样 1440×900→640×400 | 10.7 ms（LANCZOS） | 4.3 ms（BOX） | 仅预览缩放；`_texture_data`/`lens_effects` 已测得融合反而更慢，保持原样 |
+| `_rotate_surface_points` 4702 顶点 | 3.73 ms | 0.23 ms | 仍返回 `list[list[float]]` |
+
+- `depth_from_geometry` / `rasterise_depth` 保留原 NumPy 边函数光栅器作为**精确回退**：
+  缺少 raycasting、或几何触及近裁剪面（传感器局部 z ≤ 1 mm）时自动走旧实现；场景按几何哈希缓存，
+  单次构建 ~1.7 ms，后续仅光线求交。
+- `scanner_pointcloud` 同时修复 ndarray 顶点/三角直接传入会因 `or []` 抛
+  「truth value ambiguous」的问题。
+- 面板/视口缓存更新不动：`_texture_data` 仍用暂存缓冲 + `copyto` + 原地乘，`lens_effects` 仍用
+  原地 float32 运算（两者此前已优化，本轮实测融合方案无收益）。
+- 扫描覆盖快速层 `evaluate_coverage` 内核逐点判定循环仍是主要成本（~13 ms/帧，GUI 已按 40 ms 节流），
+  refined 层现在只比 fast 多 ~2 ms（原 ~100 ms 遮挡栅格化）。
+
+### 验证
+- 新增 `tests/test_t40_perf_acceleration.py`（8 例）：LUT 色图对照逐 stop 参考（≤1 码 + 端点/无效像素）、
+  raycast 深度 vs NumPy 光栅器 + 强制回退、点云采样逐位对照旧 RNG 逐三角循环（含越界三角跳过 + ndarray 输入）、
+  点云预览逐像素对照旧循环 + 短颜色表回退、`rasterise_depth` raycast/回退对照、近裁剪面回退、
+  `_rotate_surface_points` 类型与数值、预览下采样 FILTER 源码约束。
+- 定向回归 t07/t08/t11/t19/t25/t29/t37/t39 + t40：**143 passed**。
+- 全量 **1810 passed / 8 skipped**（42.62 s，基线 1802 + 8）。
+- 真机截图：`results/ui_window_4.png` —— Studio 正常启动，Tracker 左右目预览、状态栏与 4 路预览坞渲染正常。
+- 基准脚本（gitignored）：`results/_perf_check_round20.py`、`results/_perf_check_depth.py`、
+  `results/_perf_micro.py`、`results/_perf_depth_gpu_probe.py`、`results/_perf_cli_timing.py`。
