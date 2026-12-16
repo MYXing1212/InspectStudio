@@ -93,17 +93,17 @@ python -m pip install "open3d==0.20.0" "Pillow==11.3.0"
 python -m pip install -e ".[dev]"
 ```
 
-CUDA 分支（默认 OFF，CPU-only 交付完整正确）：
+CUDA 分支默认开启（`USE_CUDA=ON`）；没有检测到 nvcc 时自动回退到 CPU 后端并给出警告。CPU-only 交付仍可用 `-DUSE_CUDA=OFF` 强制：
 
 ```bash
-SKBUILD_CMAKE_DEFINE='USE_CUDA=ON' \
+# 配置时如需指定工具链/架构（默认自动发现 CUDA_PATH / PATH 中的 nvcc，架构 89）
+SKBUILD_CMAKE_DEFINE='USE_CUDA=ON;CMAKE_CUDA_ARCHITECTURES=89' \
 CMAKE_GENERATOR='Visual Studio 17 2022' \
-CMAKE_CUDA_COMPILER='C:/Program Files/NVIDIA GPU Computing Toolkit/CUDA/v12.8/bin/nvcc.exe' \
 python -m pip install -e . --no-build-isolation
-# 其他 GPU 追加 -DCMAKE_CUDA_ARCHITECTURES=75（默认 89）
+# 纯 CPU 构建：-DUSE_CUDA=OFF
 ```
 
-CUDA 版 `.pyd` 动态链接 `cudart64_12.dll`，加载前需 `os.add_dll_directory(r"...\CUDA\v12.8\bin")`。
+若环境变量 `CMAKE_CUDA_COMPILER` 指向未安装的旧版本，CMake 会忽略该失效路径并重新探测；增量重编直接用 `bash scripts/build_core.sh`（优先 `.venv` 解释器、按 CMake 缓存匹配 VS 工具链、同步 `.pyd`）。CUDA 版 `.pyd` 动态链接 `cudart64_12.dll`，但不会把运行时 DLL 打进 wheel（许可证约束）；`import inspect_studio` 会自动把 `CUDA_PATH` / 默认安装目录下的 `bin` 通过 `os.add_dll_directory` 加入搜索路径，随后 `import inspect_core` 即可加载。
 
 ## 快速开始
 

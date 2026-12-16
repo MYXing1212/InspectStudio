@@ -43,6 +43,7 @@ from pathlib import Path
 
 import pytest
 
+import inspect_studio  # noqa: F401  (registers CUDA runtime DLL directories)
 import inspect_core as core
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -150,6 +151,7 @@ _PROBE = r"""
 import json
 import sys
 
+import inspect_studio  # noqa: F401  (registers CUDA runtime DLL directories)
 import inspect_core as core
 
 workspace, mode = sys.argv[1], sys.argv[2]
@@ -743,6 +745,7 @@ def test_a_row_carries_a_value_exactly_when_it_describes_a_scalar():
 _TRACKER_PROBE = r"""
 import sys
 
+import inspect_studio  # noqa: F401  (registers CUDA runtime DLL directories)
 import inspect_core as core
 
 workspace = sys.argv[1]
@@ -793,6 +796,7 @@ import sys
 
 import numpy as np
 
+import inspect_studio  # noqa: F401  (registers CUDA runtime DLL directories)
 import inspect_core as core
 
 workspace = sys.argv[1]

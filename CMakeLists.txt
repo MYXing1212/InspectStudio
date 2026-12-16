@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.20)
 
 project(inspect_core
         VERSION 0.1.0
-        DESCRIPTION "InspectStudio C++ kernel pybind11 extension (deterministic CPU backend)"
+        DESCRIPTION "InspectStudio C++ kernel pybind11 extension (CPU backend + optional CUDA)"
         LANGUAGES CXX)
 
 # --- Language standard -------------------------------------------------------
@@ -11,9 +11,11 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
 # --- Options -----------------------------------------------------------------
-# USE_CUDA gates the optional acceleration branch. The required quality gate is
-# CPU-only; CUDA remains an optional build-time path and is not full parity proof.
-option(USE_CUDA "Enable the optional CUDA acceleration backend" OFF)
+# USE_CUDA gates the CUDA acceleration branch. It defaults to ON so a normal
+# build uses the GPU when a CUDA toolkit is present; machines without nvcc fall
+# back to the deterministic CPU backend with a warning (and can force it with
+# -DUSE_CUDA=OFF). The CPU-only build remains the required quality gate.
+option(USE_CUDA "Enable the CUDA acceleration backend when a toolkit is present" ON)
 message(STATUS "[inspect_core] USE_CUDA=${USE_CUDA}")
 
 # Must be set before pybind11_add_module() creates the target, otherwise the
@@ -107,6 +109,24 @@ endif()
 
 # --- CUDA switch -------------------------------------------------------------
 if(USE_CUDA)
+    # A machine-wide CMAKE_CUDA_COMPILER env/cache entry may point at a toolkit
+    # that is no longer installed (e.g. v12.5 while only v12.8 exists). Drop
+    # stale paths so compiler detection can find the real nvcc; prefer the
+    # active CUDA_PATH below when detection alone would miss it.
+    if(DEFINED ENV{CMAKE_CUDA_COMPILER} AND NOT EXISTS "$ENV{CMAKE_CUDA_COMPILER}")
+        message(STATUS "[inspect_core] ignoring stale CMAKE_CUDA_COMPILER env: $ENV{CMAKE_CUDA_COMPILER}")
+        unset(ENV{CMAKE_CUDA_COMPILER})
+    endif()
+    if(CMAKE_CUDA_COMPILER AND NOT EXISTS "${CMAKE_CUDA_COMPILER}")
+        message(STATUS "[inspect_core] ignoring stale CMAKE_CUDA_COMPILER cache: ${CMAKE_CUDA_COMPILER}")
+        unset(CMAKE_CUDA_COMPILER CACHE)
+    endif()
+    if(NOT CMAKE_CUDA_COMPILER AND DEFINED ENV{CUDA_PATH})
+        if(EXISTS "$ENV{CUDA_PATH}/bin/nvcc.exe")
+            set(CMAKE_CUDA_COMPILER "$ENV{CUDA_PATH}/bin/nvcc.exe" CACHE FILEPATH
+                    "CUDA compiler (from CUDA_PATH)")
+        endif()
+    endif()
     include(CheckLanguage)
     check_language(CUDA)
     if(CMAKE_CUDA_COMPILER)
@@ -115,7 +135,9 @@ if(USE_CUDA)
         target_sources(inspect_core PRIVATE
                 cpp/cuda/KernelBridge.cu)
         # Dynamic cudart only: static would bundle proprietary binaries into
-        # the wheel, which the licence ledger forbids.
+        # the wheel, which the licence ledger forbids. The runtime DLL is
+        # resolved from the toolkit bin directory at import time (see
+        # inspect_studio.__init__); it is never copied into the wheel.
         target_link_libraries(inspect_core PRIVATE CUDA::cudart)
         target_compile_definitions(inspect_core PRIVATE
                 INSPECT_USE_CUDA=1

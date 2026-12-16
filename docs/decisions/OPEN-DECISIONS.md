@@ -1897,3 +1897,32 @@ UI 与相机修复」）以自己的分支为准重写了 `studio_gui.py`（4600
 - 真机截图：`results/ui_window_4.png` —— Studio 正常启动，Tracker 左右目预览、状态栏与 4 路预览坞渲染正常。
 - 基准脚本（gitignored）：`results/_perf_check_round20.py`、`results/_perf_check_depth.py`、
   `results/_perf_micro.py`、`results/_perf_depth_gpu_probe.py`、`results/_perf_cli_timing.py`。
+
+## 第二十一轮（2026-12-16）：启用 CUDA 构建并修复构建链问题
+
+### 需求
+- 构建请将 CUDA 启用，并修复构建遇到的问题。
+
+### 构建链问题与修复（实测）
+| 问题 | 根因 | 修复 |
+| --- | --- | --- |
+| CMake 检测 CUDA 失败 | 机器级环境变量 `CMAKE_CUDA_COMPILER` 指向未安装的 CUDA v12.5 `nvcc.exe`（实际仅装 v12.8） | `CMakeLists.txt` 配置前丢弃不存在的 env/cache 编译路径，再按 `CUDA_PATH/bin/nvcc.exe` 兜底；`scripts/build_core.sh` 同步清理失效 env |
+| 既有 `build/skbuild` 无法复用 | 缓存由 VS 18 2026 + workbuddy Python 3.13.12 生成，与当前 MSVC 14.44 / VS2022 环境不一致 | 旧树改名 `build/skbuild_cpu_backup`，用 `.venv/Scripts/python.exe -m cmake -G "Visual Studio 17 2022" -A x64 -DUSE_CUDA=ON` 重建规范树；脚本按缓存 `CMAKE_GENERATOR_INSTANCE` 推导 `vcvars64.bat` |
+| 构建脚本选错解释器 | 直接调用 PATH 中的 `python`（C:\Python314），与 `.venv` 不一致 | `build_core.sh` 优先 `<repo>/.venv/Scripts/python.exe`（可用 `INSPECT_STUDIO_PYTHON` 覆盖）执行 cmake 与 site-packages 同步 |
+| `import inspect_core` 报 DLL load failed | CUDA 版 `.pyd` 动态依赖 `cudart64_12.dll`；Python 3.8+ 不再从 `PATH` 解析扩展依赖，且许可证台账禁止把 cudart 打进 wheel | `inspect_studio/__init__.py` 启动时将 `CUDA_PATH`、`CUDA_PATH_V*` 及默认 CUDA 根目录下的 `bin` 通过 `os.add_dll_directory` 注册（句柄保活、幂等）；`tests/conftest.py` 与内联子进程探针先 `import inspect_studio` |
+| 工作台运行中覆盖 `.pyd` 失败（Device or resource busy） | Windows 允许重命名已映射的 DLL 但不允许覆盖写 | `build_core.sh` 同步失败时把旧 `.pyd` 改名移开再写入新文件，新进程立即使用新构建 |
+
+### 启用方式
+- `CMakeLists.txt`：`option(USE_CUDA ... ON)` 默认开启；无 nvcc 时打印 WARNING 并以 `INSPECT_USE_CUDA=0` 编译 CPU 回退（`-DUSE_CUDA=OFF` 可显式强制）。CUDA 路径保持动态 `CUDA::cudart` + `INSPECT_USE_CUDA=1` + `INSPECT_SEMANTIC_CUDA=0`（语义 StageKind 内核继续 fail-closed）。
+- 重建结果：`.venv/Lib/site-packages/inspect_core.cp313-win_amd64.pyd` 报告
+  `inspect_core 0.1.0 | cxxstd=17 | cuda=ON | stage=T04-2c`，`CudaBackend.available()==True`、
+  `kernel_registered()==True`、`stage_cuda_available()==False`。
+- 旧 CPU-only 树保留在 gitignored 的 `build/skbuild_cpu_backup/`。
+
+### 测试适配与新增
+- `tests/test_t05_cli.py`：`--backend cuda` 在两种构建下都因语义 stage 缺失返回 `BACKEND_MISMATCH`，断言改为按实际构建检查 `cuda=ON/OFF` 与 `semantic_stage_available is False`。
+- `tests/test_t05_config_resolution.py`：3 个内联子进程探针在 `import inspect_core` 前 `import inspect_studio` 注册 DLL 目录。
+- 新增 `tests/test_t58_cuda_build_enablement.py`（5 例）：CMake 默认 ON + CPU 回退 + 动态 cudart、失效 `CMAKE_CUDA_COMPILER` 清理、构建脚本 venv/cache-vcvars 约束、`CUDA_PATH` 候选与幂等注册、CUDA 构建原语内核可用而语义 stage 仍 fail-closed。
+- `tests/test_t13_cuda_parity.py` 在真实 RTX 4070 Ti SUPER 上 9/9 通过（此前 6 例 skip：三 kernel parity、阈值等值、空数组、+inf 阈值、10 万点、verify 3/3）。
+- 全量 **1821 passed / 2 skipped**（82.55 s，基线 1810 + 6 CUDA 实跑 + 5 新增）；剩余 2 skip 为语义 CUDA stage 占位与既有环境性跳过。
+- 额外验证：带失效 `CMAKE_CUDA_COMPILER=v12.5` 环境重复 configure 成功且日志出现 `ignoring stale CMAKE_CUDA_COMPILER env`；工作台占用旧 `.pyd` 时 `build_core.sh` 走改名路径同步成功。

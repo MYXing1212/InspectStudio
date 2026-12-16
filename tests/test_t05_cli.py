@@ -24,6 +24,8 @@ from pathlib import Path
 
 import pytest
 
+import inspect_core as core
+
 ROOT = Path(__file__).resolve().parents[1]
 
 #: Artefacts that must be byte-identical for identical inputs.
@@ -500,14 +502,24 @@ def test_verify_cuda_exits_zero_on_a_cpu_only_build(closed_loop):
     assert "skipped gracefully" in result.stderr.lower() or ran
 
 
-def test_cuda_backend_without_a_cuda_build_is_a_backend_mismatch():
+def test_cuda_backend_without_semantic_stage_kernels_is_a_backend_mismatch():
+    """Explicit --backend cuda is refused in both CPU-only and primitive CUDA builds.
+
+    The bridge only ships primitive elementwise kernels; no semantic scanner
+    stage exists yet, so the request must never be labelled CUDA while running
+    CPU math. The build_info string reflects whichever binary is installed.
+    """
     result = run_cli("run", "--backend", "cuda")
     assert result.returncode == EXIT_BACKEND, result.stderr
     payload = parse(result)
 
     assert payload["code"] == "BACKEND_MISMATCH"
     assert payload["details"]["requested"] == "cuda"
-    assert "cuda=OFF" in payload["details"]["build_info"]
+    assert payload["details"]["semantic_stage_available"] is False
+    details = payload["details"]
+    assert details["build_info"].startswith("inspect_core ")
+    expected_flag = "cuda=ON" if core.CudaBackend.available() else "cuda=OFF"
+    assert expected_flag in details["build_info"]
 
 
 # ---------------------------------------------------------------------------
