@@ -2107,3 +2107,17 @@ UI 与相机修复」）以自己的分支为准重写了 `studio_gui.py`（4600
 - `tests/test_t62_industrial_planning_iterations.py` 新增 2 例（disjoint 拒绝/边缘 10 mm 通过/空数据不误报；真实 CLI 子进程 exit2 错误信封与包围盒消息）；定向 t62+t41+t12 **41 passed**。
 - 全量 pytest：**1906 passed, 2 skipped**（57.90 s）。
 - 报告文档追加迭代五章节与总结行；结果文件保存在 `E:/tmp/it5`（不入版本库）。
+
+## 第三十一轮（2026-12-16）：工业零件规划测试迭代六（shock_tower_front）
+
+### 实测
+- `tests/data/shock_tower_front.stp`（69.42×58×37 mm，6,784 面/3,098 点，STEP `.stp` 别名）；`--part-offset 162.5,-130,6` 后世界包围盒 x285.29…354.71、y-159…-101、z36…73。
+- 16 点向上表面规格阈值 0.6 → exit3 COVERAGE_SHORTFALL、覆盖率 0.375（6/16）、10 未覆盖点（p0001/2/3/4/5/7/8/11/14/15），plan `plan-9f0041ad48d8`；派生阈值 0.3：low/mid/high、RL+transitions、trapezoidal/scurve assume 均 exit0/valid/28 站/coverage 0.375（6/16），travel≈1134.75；plan_version low `plan-ecaeebac972e`/mid `plan-f1defd0f75cb`/high `plan-e4ab89ef3ca9`。时间律 20.5131 s / 31.0621 s。确定性 7 产物字节一致；scene.png 1280×800/648,659 B/均值 224.30/4,068 色。replay+video：reproduced=true、28 站/240 帧、0.375、digest `sha256:26adb2ea…`、GIF 200 帧 480×300 1,936,846 B 抽帧非空。raw+placed spec → exit2 CONFIG_INVALID field=target_spec；缺 spec → exit2 CONFIG_INVALID field=cell.scene.workpiece_mesh_path。
+- 能力边界：窄高件固定 28 工位仅 6/16 可达，warnings 含 `policy_stopped_early`、`coverage_certificate_stations_appended: count=21`、`collision_proof_partial`。
+
+### 发现与整改
+1. **F6-1 覆盖不足 stderr 缺乏可操作诊断（诊断/可用性）**：`cli.py` 新增 `_coverage_shortfall_detail`，输出 `coverage shortfall: achieved x < target y; uncovered m/n: p…`（短标签、最多 12 个、超出 `(+N more)`）；不可行分支 `COVERAGE_SHORTFALL` 时 `_log` 该行，JSON 信封不变。
+
+### 回归与验证
+- `tests/test_t62_industrial_planning_iterations.py` 新增 2 例（短标签截断/空列表；真实 shock_tower_front CLI exit3 与 stderr 精确 10/16 标签）；t62 **21 passed**。
+- 全量 pytest：**1908 passed, 2 skipped**（61.25 s）；结果文件保存在 `E:/tmp/it6`（不入版本库）。

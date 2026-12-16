@@ -704,3 +704,95 @@ def test_cli_refuses_placed_target_spec_with_unplaced_mesh(tmp_path: Path) -> No
     assert "x[-1326.4, -1198.4]" in document["message"]
     assert "--part-offset" in document["message"]
     assert document["details"]["violation_count"] == 2
+
+
+# ---------------------------------------------------------------------------
+# Iteration 6 -- shock_tower_front: actionable coverage shortfall diagnostics
+# ---------------------------------------------------------------------------
+
+
+def test_coverage_shortfall_detail_lists_short_labels_and_truncates() -> None:
+    ids = [f"pcd:PCD_REGION:abc:p{i:04d}" for i in range(15)]
+    text = cli._coverage_shortfall_detail(0.375, 0.6, ids, 16)
+    assert text.startswith(
+        "coverage shortfall: achieved 0.3750 < target 0.6000; uncovered 15/16: p0000"
+    )
+    assert "p0011" in text
+    assert "p0012" not in text
+    assert "(+3 more)" in text
+    assert cli._coverage_shortfall_detail(0.5, 1.0, [], 4).endswith("uncovered 0/4")
+
+
+def test_cli_coverage_shortfall_logs_achieved_target_and_uncovered_points(
+    tmp_path: Path,
+) -> None:
+    points = [
+        [313.3793, -133.3333, 73.02], [353.7093, -123.84, 41.2221],
+        [287.1307, -123.8913, 41.2221], [344.0383, -155.4599, 71.4524],
+        [344.0383, -104.5401, 71.4524], [328.3708, -142.5005, 45.622],
+        [297.7814, -104.2667, 63.1711], [295.7579, -155.8665, 62.6801],
+        [327.99, -116.992, 48.2941], [289.6419, -133.3333, 73.02],
+        [350.9569, -133.3333, 73.02], [297.9573, -142.6579, 45.1666],
+        [313.3793, -152.6667, 73.02], [313.3793, -107.3333, 73.02],
+        [344.0319, -140.3259, 52.5551], [328.3757, -155.0229, 64.6111],
+    ]
+    spec = tmp_path / "shock_spec.json"
+    spec.write_text(
+        json.dumps(
+            {
+                "schema_version": "1.0",
+                "seed": 42,
+                "targets": [
+                    {
+                        "id": "shock_tower_top",
+                        "source_kind": "point_cloud_region",
+                        "kind": "PCD_REGION",
+                        "points_mm": points,
+                        "normals": [
+                            [0.0, 0.0, 1.0], [0.0, 0.0, 1.0],
+                            [0.0, 0.0, 1.0], [0.4638, -0.069, 0.8833],
+                            [0.4638, 0.069, 0.8833], [-0.1245, 0.3546, 0.9267],
+                            [-0.3679, 0.3076, 0.8775], [-0.1679, -0.3882, 0.9062],
+                            [-0.1287, 0.4713, 0.8725], [0.0, 0.0, 1.0],
+                            [0.0, 0.0, 1.0], [-0.3458, -0.3014, 0.8886],
+                            [0.0, 0.0, 1.0], [-0.0, 0.0, 1.0],
+                            [0.2697, -0.0627, 0.9609], [-0.1735, -0.1205, 0.9774],
+                        ],
+                        "sensor_hint": [0, 0, 1],
+                        "tolerance": {
+                            "position_tol_mm": 0.5,
+                            "angular_tol_rad": 0.35,
+                            "coverage_threshold": 0.6,
+                        },
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    env = dict(os.environ)
+    paths = [str(ROOT), str(ROOT / "python")]
+    if env.get("PYTHONPATH"):
+        paths.append(env["PYTHONPATH"])
+    env["PYTHONPATH"] = os.pathsep.join(paths)
+    completed = subprocess.run(
+        [
+            sys.executable, "-m", "inspect_studio.cli", "run",
+            "--part", str(DATA / "shock_tower_front.stp"),
+            "--part-offset", "162.5,-130,6",
+            "--target-spec", str(spec),
+            "--target-coverage", "0.6",
+            "--fidelity", "mid", "--headless",
+            "--out", str(tmp_path / "out"),
+        ],
+        cwd=str(ROOT), env=env, capture_output=True, text=True,
+        encoding="utf-8", timeout=180,
+    )
+    assert completed.returncode == 3, completed.stderr
+    document = json.loads(completed.stdout)
+    assert document["code"] == "COVERAGE_SHORTFALL"
+    assert document["details"]["global_coverage"] == pytest.approx(0.375)
+    assert (
+        "coverage shortfall: achieved 0.3750 < target 0.6000; uncovered 10/16: "
+        "p0001, p0002, p0003, p0004, p0005, p0007, p0008, p0011, p0014, p0015"
+    ) in completed.stderr

@@ -1126,6 +1126,34 @@ def _infeasibility(
     )
 
 
+def _coverage_shortfall_detail(
+    coverage_value: float,
+    target_coverage: float,
+    uncovered_point_ids: Sequence[str],
+    total_points: int,
+    *,
+    limit: int = 12,
+) -> str:
+    """Formats the human-readable stderr diagnostic for a coverage shortfall.
+
+    The JSON error payload already carries the achieved/target coverage and the
+    full uncovered point ids, but stderr only printed the generic error message.
+    Listing the short point labels (everything after the last ``:`` of each id)
+    lets a terminal operator tune the target spec or coverage threshold without
+    opening the artefact directory.
+    """
+    labels = [str(item).rsplit(":", 1)[-1] or str(item) for item in uncovered_point_ids]
+    listed = ", ".join(labels[:limit])
+    if len(labels) > limit:
+        listed += f" (+{len(labels) - limit} more)"
+    text = (
+        f"coverage shortfall: achieved {float(coverage_value):.4f} < "
+        f"target {float(target_coverage):.4f}; uncovered "
+        f"{len(uncovered_point_ids)}/{int(total_points)}"
+    )
+    return text + (f": {listed}" if listed else "")
+
+
 def _marker_visibility(
     checker: Any,
     scenario: Scenario,
@@ -2697,6 +2725,15 @@ def _command_run(args: argparse.Namespace) -> int:
     if placement_hint is not None:
         details["placement_hint"] = placement_hint
     _log(f"{code}: {message}")
+    if code == "COVERAGE_SHORTFALL":
+        _log(
+            _coverage_shortfall_detail(
+                coverage_value,
+                float(args.target_coverage),
+                list(coverage.uncovered_point_ids),
+                len(coverage.per_point_covered),
+            )
+        )
     if placement_hint is not None:
         _log(
             f"placement hint [{placement_hint['code']}]: "
