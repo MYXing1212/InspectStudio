@@ -620,3 +620,87 @@ def test_frame_problem_classifies_blank_torn_and_complete_frames() -> None:
     torn[:6, :, :] = 0
     assert visualizer._frame_problem(torn).startswith("torn")
     assert visualizer._frame_problem(np.full((4, 4, 3), 220, dtype=np.uint8)) == ""
+
+
+# ---------------------------------------------------------------------------
+# Iteration 5 -- battery_case_tab5: placed target spec vs raw CAD mesh
+# ---------------------------------------------------------------------------
+
+
+def test_scenario_validation_refuses_targets_disjoint_from_placed_mesh() -> None:
+    from inspect_studio import scenario
+    from inspect_studio.config import ConfigError
+
+    raw_mesh = {"vertices": [[-1326.4, 0.0, 332.86], [-1198.4, 80.0, 353.86]]}
+    placed_targets = [{"positions": [[323.8, -136.1, 57.0]]}]
+    with pytest.raises(ConfigError) as info:
+        scenario._validate_targets_overlap_workpiece(raw_mesh, placed_targets)
+    assert info.value.field == "target_spec"
+    assert "--part-offset" in info.value.message
+    assert "x[-1326.4, -1198.4]" in info.value.message
+    assert "target bounds" in info.value.violations[0]["message"]
+    assert len(info.value.violations) == 2
+
+    placed_mesh = {"vertices": [[256.0, -210.0, 36.0], [384.0, -50.0, 57.0]]}
+    # Point inside the placed bounds, or within the 10 mm surface margin, passes.
+    scenario._validate_targets_overlap_workpiece(
+        placed_mesh, [{"positions": [[300.0, -120.0, 50.0], [250.0, -120.0, 50.0]]}]
+    )
+    # A point well outside the margin must be refused.
+    with pytest.raises(ConfigError):
+        scenario._validate_targets_overlap_workpiece(
+            placed_mesh, [{"positions": [[320.0 + 500.0, -130.0, 50.0]]}]
+        )
+    # Empty target datasets / datasets without positions are left to the
+    # normal target-spec validation path.
+    scenario._validate_targets_overlap_workpiece(placed_mesh, [{"positions": []}])
+    scenario._validate_targets_overlap_workpiece(placed_mesh, [{"id": "no-positions"}])
+    scenario._validate_targets_overlap_workpiece({"vertices": []}, placed_targets)
+
+
+def test_cli_refuses_placed_target_spec_with_unplaced_mesh(tmp_path: Path) -> None:
+    spec_path = tmp_path / "placed_spec.json"
+    spec_path.write_text(
+        json.dumps(
+            {
+                "schema_version": "1.0",
+                "seed": 42,
+                "targets": [
+                    {
+                        "id": "placed_top",
+                        "source_kind": "point_cloud_region",
+                        "kind": "PCD_REGION",
+                        "points_mm": [[323.8, -136.1, 57.0]],
+                        "normals": [[0.0, 0.0, 1.0]],
+                        "tolerance": {
+                            "position_tol_mm": 0.5,
+                            "angular_tol_rad": 0.35,
+                            "coverage_threshold": 0.6,
+                        },
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    code, document = _run_cli(
+        "run",
+        "--part",
+        str(DATA / "battery_case_tab5.step"),
+        "--target-spec",
+        str(spec_path),
+        "--target-coverage",
+        "0.6",
+        "--fidelity",
+        "mid",
+        "--headless",
+        "--out",
+        str(tmp_path / "out"),
+    )
+    assert code == 2
+    assert document["status"] == "error"
+    assert document["code"] == "CONFIG_INVALID"
+    assert document["details"]["field"] == "target_spec"
+    assert "x[-1326.4, -1198.4]" in document["message"]
+    assert "--part-offset" in document["message"]
+    assert document["details"]["violation_count"] == 2

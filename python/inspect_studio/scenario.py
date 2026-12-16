@@ -1237,6 +1237,108 @@ def _python_source(field_name: str, source: str) -> Tuple[str, Dict[str, Any]]:
     return field_name, {"source": source, "origin": _PYTHON_ORIGIN}
 
 
+#: Distance outside the placed mesh AABB that still counts as "near the part".
+_TARGET_WORKPIECE_MARGIN_MM = 10.0
+
+
+def _bounds_from_points(points: Sequence[Sequence[float]]) -> Dict[str, List[float]]:
+    axes = list(zip(*points))
+    return {
+        "min": [min(float(value) for value in axis) for axis in axes[:3]],
+        "max": [max(float(value) for value in axis) for axis in axes[:3]],
+    }
+
+
+def _format_bounds(bounds: Mapping[str, Sequence[float]]) -> str:
+    return (
+        f"x[{bounds['min'][0]:.1f}, {bounds['max'][0]:.1f}] "
+        f"y[{bounds['min'][1]:.1f}, {bounds['max'][1]:.1f}] "
+        f"z[{bounds['min'][2]:.1f}, {bounds['max'][2]:.1f}]"
+    )
+
+
+def _validate_targets_overlap_workpiece(
+    workpiece_dataset: Mapping[str, Any],
+    target_datasets: Sequence[Mapping[str, Any]],
+) -> None:
+    """Refuses a target spec that describes a different placement than the mesh.
+
+    Passing the placed part's spec together with the *raw* CAD mesh used to plan
+    silently: the targets sat near the workcell, the mesh sat at its CAD origin
+    hundreds of millimetres away, and the coverage figure described points in
+    mid-air.  Mirror the missing-spec refusal: when a mesh is configured and
+    none of the target positions fall inside its world AABB (expanded by a
+    small tolerance so surface samples nudged along the normal still count),
+    raise ``ConfigError`` naming both bounds and the placement flag that fixes
+    it.
+    """
+    vertices = (
+        workpiece_dataset.get("vertices")
+        if isinstance(workpiece_dataset, Mapping)
+        else None
+    )
+    if not isinstance(vertices, (list, tuple)) or not vertices:
+        return
+    try:
+        mesh_bounds = _bounds_from_points(
+            [[float(row[0]), float(row[1]), float(row[2])] for row in vertices]
+        )
+    except (TypeError, ValueError, IndexError):
+        return
+    positions: List[List[float]] = []
+    for entry in target_datasets or ():
+        if not isinstance(entry, Mapping):
+            continue
+        entry_positions = entry.get("positions")
+        if not isinstance(entry_positions, (list, tuple)):
+            continue
+        for point in entry_positions:
+            try:
+                positions.append([float(point[0]), float(point[1]), float(point[2])])
+            except (TypeError, ValueError, IndexError):
+                continue
+    if not positions:
+        return
+    margin = _TARGET_WORKPIECE_MARGIN_MM
+    minimum = mesh_bounds["min"]
+    maximum = mesh_bounds["max"]
+    if any(
+        all(
+            minimum[axis] - margin <= point[axis] <= maximum[axis] + margin
+            for axis in range(3)
+        )
+        for point in positions
+    ):
+        return
+    target_bounds = _bounds_from_points(positions)
+    mesh_text = _format_bounds(mesh_bounds)
+    target_text = _format_bounds(target_bounds)
+    message = (
+        f"none of the {len(positions)} detection targets lie within "
+        f"{margin:g} mm of the placed workpiece mesh bounds ({mesh_text}; "
+        f"targets {target_text}). The mesh and target spec describe different "
+        "placements: check --part-offset / cell.scene.workpiece_translation_mm "
+        "or pass a target spec sampled on the placed mesh."
+    )
+    raise ConfigError(
+        message,
+        field="target_spec",
+        violations=[
+            {
+                "field": "target_spec",
+                "message": (
+                    f"target bounds {target_text} do not overlap placed mesh "
+                    f"bounds {mesh_text} (margin {margin:g} mm)"
+                ),
+            },
+            {
+                "field": "cell.scene.workpiece_translation_mm",
+                "message": "check --part-offset matches the placement used to sample the target spec",
+            },
+        ],
+    )
+
+
 def build_scenario(
     config: LoadedConfig,
     sensor_type: Optional[str] = None,
@@ -1309,6 +1411,8 @@ def build_scenario(
     scene.axes = _external_axes(config, meta=object_axis_meta)
 
     targets, target_datasets = build_targets(config, target_spec_path)
+    if config.workpiece_mesh_path():
+        _validate_targets_overlap_workpiece(workpiece_dataset, target_datasets)
 
     dataset: Dict[str, Any] = {
         "workpiece": workpiece_dataset,

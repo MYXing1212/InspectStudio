@@ -2092,3 +2092,18 @@ UI 与相机修复」）以自己的分支为准重写了 `studio_gui.py`（4600
 - `tests/test_t62_industrial_planning_iterations.py` 更新/新增 6 例（hint 平移净空/远置、stderr hint 子进程、假 renderer 黑→撕裂→正常重试、恒黑降级 PLY、frame 分类）；`test_t62...` **17 passed**；定向 t62+t63+t10+t05 **73 passed**。
 - 全量 pytest：**1904 passed, 2 skipped**（57.50 s）。
 - 报告文档追加迭代四章节与总结行；结果文件保存在 `E:/tmp/it4`（不入版本库）。
+
+## 第三十轮（2026-12-16）：工业零件规划测试迭代五（battery_case_tab5）
+
+### 实测
+- `tests/data/battery_case_tab5.step`（128×80×21 mm，8,962 面/4,474 点，STEP AP214）；原始 CAD 坐标 x -1326.4…-1198.4、y 0…80、z 332.86…353.86；`--part-offset 1582.4,-170,-296.86` 后世界包围盒 x256…384、y-210…-50、z36…57。
+- 16 点向上表面规格（阈值 0.6）：low/mid/high、`--target-coverage 0.8`、RL+transitions、trapezoidal/scurve assume 均 exit0/valid/28 站/coverage 0.875（14/16），`total_travel≈1134.75`；plan_version low `plan-d80f66f321a8`/mid `plan-abf13dc3e5c8`/high `plan-5d50ca6ec8de`；`--target-coverage 0.9` → exit3 COVERAGE_SHORTFALL（0.875，未覆盖 p0005/p0012）。时间律 21.9965 s / 32.5715 s。确定性 7 产物字节一致；scene.png 1280×800/650,115 B/均值 224.24/4,455 色。replay+video：reproduced=true、28 站/240 帧、0.875、GIF 200 帧 480×300 1,941,040 B 抽帧非空。缺 spec → exit2 CONFIG_INVALID（field=cell.scene.workpiece_mesh_path）。
+
+### 发现与整改
+1. **F5-1 目标规格与摆放网格不重叠仍静默 valid（功能/校验诊断）**：`scenario.py` 新增 `_validate_targets_overlap_workpiece`，`build_scenario` 在配置工件网格时调用；网格顶点 AABB 外扩 10 mm 内无任何目标点则抛 `ConfigError(CONFIG_INVALID, field="target_spec")`，消息与 violations 列出两套包围盒并提示核对 `--part-offset`/`cell.scene.workpiece_translation_mm`。空/缺 positions、空网格、未配置网格保持原行为。
+- 整改前基线：`battery_case_tab5.step` + placed spec 无 offset → exit0/valid/0.875；整改后 → exit2 CONFIG_INVALID、field=target_spec、violation_count=2。
+
+### 回归与验证
+- `tests/test_t62_industrial_planning_iterations.py` 新增 2 例（disjoint 拒绝/边缘 10 mm 通过/空数据不误报；真实 CLI 子进程 exit2 错误信封与包围盒消息）；定向 t62+t41+t12 **41 passed**。
+- 全量 pytest：**1906 passed, 2 skipped**（57.90 s）。
+- 报告文档追加迭代五章节与总结行；结果文件保存在 `E:/tmp/it5`（不入版本库）。
