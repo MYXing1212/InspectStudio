@@ -2073,3 +2073,22 @@ UI 与相机修复」）以自己的分支为准重写了 `studio_gui.py`（4600
 - 自检 `--tier quick` 通过；`--tier standard` 通过（内置探针 + t61/t62）；定向 t61+t62+t63 **41 passed**。
 - 全量 pytest：**1899 passed, 2 skipped**（54.83 s）。
 - 已有工业零件三轮整改提交：迭代一 `67aa1a4`、迭代二 `5572f56`、迭代三 `6415042`。远端推送因本机到 github.com:443 连接失败暂未完成，恢复网络后重试 `git push`。
+
+## 第二十九轮（2026-12-16）：工业零件规划测试迭代四（battery_tray）
+
+### 实测
+- `tests/data/battery_tray.stl/.step/.igs`（640×490×97 mm）；旧锚点 `320,-130,36` 世界包围盒 x0…640/y-375…115 覆盖机器人基座（70+5=75 mm 净空），27 段全部碰撞；按整改后 hint 建议 `395,-320,36`（x75…715/y-565…-75/z36…133）无碰撞。
+- `395,-320,36` + 向上表面 16 点目标：`spec_30`（阈值 0.3）STL low/mid/high 均 exit0/valid/28 站/覆盖率 0.3125（5/16），plan_version `plan-5ddbfa7d2c00`/`plan-c6649af301ef`/`plan-0a0790fbc5ea`；STL 4420 面/6448 点，STEP/IGS 均 6916 面（3424/5828 点），plan_version `plan-acb9fc972446`/`plan-57ea6657570c`；RL+transitions 与规则策略同 plan_version；`spec_60` 目标 0.6 → exit3 `COVERAGE_SHORTFALL`、覆盖率 0.3125、11 未覆盖点；`spec_60` + target-coverage 0.3 → 规划 valid 但报告 `simulation_failed` 且闸门 `coverage_shortfall`，stderr note 提示两者来源。
+- 时间律：`trapezoidal` 不带 `--time-law-assume` 为 `skipped`（skip_reason 列出 6 关节缺速度/加速度/加加速度上限）；带 assume 时 trapezoidal `ok` 21.9965 s、scurve `ok` 32.5715 s，28 航点时间单调。
+- 确定性：两次 mid 运行 report/trajectory/coverage/uncovered_points/summary/plan_bundle/scene.png 字节一致（仅 timing.json 不同）；自动导出 bundle `plan_b1178b685b5bb32f`；replay+video exit0/reproduced=true/28 站 240 帧/translation 395,-320,36/GIF 200 帧 480×300 2,067,133 B，抽帧均值 27.16/28.24/29.22 非空。
+- 负向：raw CAD exit3 COLLISION 27 段 + hint WORKPIECE_AT_ORIGIN 建议 395,-320,36；旧锚点 exit3 + hint WORKPIECE_OVERLAPS_ROBOT_BASE；非法 offset `395,-320` exit2 CONFIG_INVALID。
+
+### 发现与整改
+1. **F4-1 Filament 首帧全黑仍声称 rendered（渲染/可视化）**：`sim/visualizer.py` 原样写入首次 `render_to_image()`，探针确认首帧唯一颜色 1/均值 0、重试同 renderer 第 2 次即正常（均值 204.97、颜色 1419）。新增 `_frame_problem`（全黑均值<1.5 / 未点亮像素>1% 判 torn）与 `OFFSCREEN_RENDER_ATTEMPTS=3`，`render()` 在同一 renderer 上最多重试 3 次，仍损坏则回退 PLY 返回 degraded 且不写 scene.png；不重建 renderer 避免 Filament 析构崩溃。整改后 scene.png 668,491 B、均值 219.62、4,574 色，三档与两次运行字节一致。
+2. **F4-2 平移后大型工件覆盖机器人基座无摆放建议**：`_workpiece_placement_hint` 原来只处理 translation=0 且固定示例 320,-130,36。现按世界包围盒与 `link_radii_mm[0]+safety_margin_mm` 净空判断：平移非零且 AABB 到基座轴距离 < 75 mm → `WORKPIECE_OVERLAPS_ROBOT_BASE`；按锚点 (320,-130)/底高 36 计算建议偏移，仍侵入净空则沿 X/Y 推到净空象限（托盘得 `395,-320,36`），输出 `suggested_translation_mm`/`base_clearance_mm`/动态 `option`；未平移 CAD 也按包围盒给净空建议；已净空或远置件返回 None。
+3. **F4-3 不可行 hint 仅存在于 JSON、stderr 无提示**：不可行分支补 `_log(f"{code}: {message}")` 与 `_log(f"placement hint [{code}]: ...")`。
+
+### 回归与验证
+- `tests/test_t62_industrial_planning_iterations.py` 更新/新增 6 例（hint 平移净空/远置、stderr hint 子进程、假 renderer 黑→撕裂→正常重试、恒黑降级 PLY、frame 分类）；`test_t62...` **17 passed**；定向 t62+t63+t10+t05 **73 passed**。
+- 全量 pytest：**1904 passed, 2 skipped**（57.50 s）。
+- 报告文档追加迭代四章节与总结行；结果文件保存在 `E:/tmp/it4`（不入版本库）。

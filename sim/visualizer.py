@@ -604,6 +604,42 @@ def _build_layers(
     return layers, counts
 
 
+# Filament's first offscreen read-back can be an all-black (or partially torn)
+# buffer even though the scene is complete; the Studio already retries the same
+# renderer in that case.  Reuse the same thresholds here and keep the attempt
+# count small so a genuinely broken driver still degrades in bounded time.
+OFFSCREEN_RENDER_ATTEMPTS = 3
+OFFSCREEN_BLANK_MEAN_THRESHOLD = 1.5
+OFFSCREEN_MAX_UNLIT_FRACTION = 0.01
+
+
+def _frame_problem(image: Any) -> str:
+    """Classifies a damaged offscreen read-back (empty string means usable).
+
+    Mirrors ``sim.studio_gui``'s ``_blank_frame`` / ``_frame_problem`` checks:
+    an all-black frame has a near-zero RGB mean, and a partially torn frame has
+    more than 1% of pixels with all channels below 3.  A valid render uses the
+    white background so its mean is far above the threshold.
+    """
+    import numpy as np
+
+    try:
+        array = np.asarray(image)
+    except Exception:
+        return "unreadable"
+    if array.ndim < 3 or array.size == 0:
+        return "blank"
+    rgb = array[:, :, :3]
+    if rgb.size == 0:
+        return "blank"
+    if float(np.mean(rgb)) < OFFSCREEN_BLANK_MEAN_THRESHOLD:
+        return "blank"
+    unlit = float(np.mean(np.max(rgb, axis=2) < 3))
+    if unlit > OFFSCREEN_MAX_UNLIT_FRACTION:
+        return f"torn ({unlit:.0%} unlit)"
+    return ""
+
+
 def _pose_position(waypoint: Mapping[str, Any]) -> List[float]:
     """Extracts the translation of a serialised waypoint pose."""
     pose = waypoint.get("sensor_pose") or {}
@@ -715,7 +751,18 @@ def render(
             ]
             up = [0.0, 0.0, 1.0]
             renderer.setup_camera(fov, center, eye, up)
-            image = renderer.render_to_image()
+            image = None
+            problem = "blank"
+            for _attempt in range(OFFSCREEN_RENDER_ATTEMPTS):
+                image = renderer.render_to_image()
+                problem = _frame_problem(image)
+                if not problem:
+                    break
+            if problem:
+                raise RuntimeError(
+                    "offscreen read-back stayed "
+                    f"{problem} after {OFFSCREEN_RENDER_ATTEMPTS} attempts"
+                )
             written = o3d.io.write_image(png_path, image, 9)
             if not written:
                 raise RuntimeError(f"o3d.io.write_image returned False for {png_path}")

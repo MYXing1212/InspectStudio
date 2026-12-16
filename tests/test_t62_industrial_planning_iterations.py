@@ -20,6 +20,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+import numpy as np
 
 from inspect_studio import cli, plan_bundle
 
@@ -112,9 +113,21 @@ def test_untranslated_cad_collision_reports_actionable_placement_hint() -> None:
     }
     assert "--part-offset" in hint["option"]
     assert "--part-offset" in hint["message"]
+    assert hint["suggested_translation_mm"] == [320.0, -130.0, 36.0]
+    assert hint["base_clearance_mm"] == 75.0
 
     placed = _config_for_part("--part-offset", "320,-130,36")
-    assert cli._workpiece_placement_hint(placed, scenario, [0, 1, 2]) is None
+    placed_scenario = SimpleNamespace(
+        dataset={
+            "workpiece": {
+                "vertices": [
+                    [-92 + 320, -92 - 130, 0 + 36],
+                    [92 + 320, 92 - 130, 100 + 36],
+                ]
+            }
+        }
+    )
+    assert cli._workpiece_placement_hint(placed, placed_scenario, [0, 1, 2]) is None
     assert cli._workpiece_placement_hint(config, scenario, []) is None
 
 
@@ -364,3 +377,246 @@ def test_studio_part_import_reports_applied_placement(tmp_path: Path) -> None:
     assert ws._part_translation == (0.0, 0.0, 0.0)
     assert "平移" not in ws.dpg.values["part_path_text"]
     assert ws._status_hint == f"已导入 {part.name}"
+
+
+# ---------------------------------------------------------------------------
+# Iteration 4 -- battery_tray: blank offscreen PNG and base-overlap placement
+# ---------------------------------------------------------------------------
+
+
+def test_placement_hint_handles_base_overlapping_translated_and_large_parts() -> None:
+    offset = [320.0, -130.0, 36.0]
+    placed = _config_for_part("--part-offset", ",".join(str(v) for v in offset))
+    raw = _config_for_part()
+    # Raw battery_tray bounds (640 x 490 x 97) translated to the legacy anchor:
+    # world x 0..640, y -375..115 covers the robot base at the origin.
+    tray_raw = [[-320, -245, 0], [320, 245, 97]]
+    tray_world = [
+        [tray_raw[0][0] + offset[0], tray_raw[0][1] + offset[1], tray_raw[0][2] + offset[2]],
+        [tray_raw[1][0] + offset[0], tray_raw[1][1] + offset[1], tray_raw[1][2] + offset[2]],
+    ]
+    world_scenario = SimpleNamespace(dataset={"workpiece": {"vertices": tray_world}})
+    hint = cli._workpiece_placement_hint(placed, world_scenario, [0, 1, 2])
+    assert hint is not None
+    assert hint["code"] == "WORKPIECE_OVERLAPS_ROBOT_BASE"
+    assert hint["translation_mm"] == offset
+    assert hint["suggested_translation_mm"] == [395.0, -320.0, 36.0]
+    assert hint["base_clearance_mm"] == 75.0
+    assert hint["option"] == "--part-offset 395,-320,36"
+    assert "395,-320,36" in hint["message"]
+    assert hint["bounds_mm"] == {
+        "min": [0.0, -375.0, 36.0],
+        "max": [640.0, 115.0, 133.0],
+    }
+
+    # The same clearance rule applies to the raw CAD origin suggestion.
+    raw_scenario = SimpleNamespace(dataset={"workpiece": {"vertices": tray_raw}})
+    origin_hint = cli._workpiece_placement_hint(raw, raw_scenario, [0, 1])
+    assert origin_hint is not None
+    assert origin_hint["code"] == "WORKPIECE_AT_ORIGIN"
+    assert origin_hint["suggested_translation_mm"] == [395.0, -320.0, 36.0]
+
+    # A part placed far from the base is not blamed on base overlap.
+    far = _config_for_part("--part-offset", "1582.4,-170,-296.86")
+    far_scenario = SimpleNamespace(
+        dataset={"workpiece": {"vertices": [[256, -210, 36], [384, -50, 57]]}}
+    )
+    assert cli._workpiece_placement_hint(far, far_scenario, [0]) is None
+
+
+def test_infeasible_run_logs_placement_hint_to_stderr(tmp_path: Path) -> None:
+    env = dict(os.environ)
+    paths = [str(ROOT), str(ROOT / "python")]
+    if env.get("PYTHONPATH"):
+        paths.append(env["PYTHONPATH"])
+    env["PYTHONPATH"] = os.pathsep.join(paths)
+    env["INSPECT_STUDIO_EXPORT_DIR"] = str(tmp_path / "exports")
+    spec_path = tmp_path / "raw_spec.json"
+    spec_path.write_text(
+        json.dumps(
+            {
+                "schema_version": "1.0",
+                "seed": 42,
+                "targets": [
+                    {
+                        "id": "raw_top",
+                        "source_kind": "point_cloud_region",
+                        "kind": "PCD_REGION",
+                        "points_mm": [[0.0, 0.0, 100.02]],
+                        "normals": [[0.0, 0.0, 1.0]],
+                        "sensor_hint": [0.0, 0.0, 1.0],
+                        "tolerance": {
+                            "position_tol_mm": 0.5,
+                            "angular_tol_rad": 0.35,
+                            "coverage_threshold": 1.0,
+                        },
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    completed = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "inspect_studio.cli",
+            "run",
+            "--part",
+            str(DATA / "flange_housing.stl"),
+            "--target-spec",
+            str(spec_path),
+            "--target-coverage",
+            "1.0",
+            "--fidelity",
+            "low",
+            "--headless",
+            "--out",
+            str(tmp_path / "raw_out"),
+        ],
+        cwd=str(ROOT),
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=120,
+    )
+    assert completed.returncode == 3
+    document = json.loads(completed.stdout)
+    hint = document["details"]["placement_hint"]
+    assert hint["code"] == "WORKPIECE_AT_ORIGIN"
+    assert f"placement hint [{hint['code']}]" in completed.stderr
+    assert hint["option"] in completed.stderr
+    assert "--part-offset 320,-130,36" in completed.stderr
+
+
+def _visualizer_fake_renderer(monkeypatch, frames):
+    visualizer = pytest.importorskip("sim.visualizer")
+    open3d = pytest.importorskip("open3d")
+
+    class _Bounds:
+        def get_center(self):
+            return [0.0, 0.0, 0.0]
+
+        def get_extent(self):
+            return [100.0, 100.0, 100.0]
+
+    class _Scene:
+        bounding_box = _Bounds()
+
+        def __init__(self):
+            self.cleared = 0
+
+        def set_background(self, *_args):
+            pass
+
+        def add_geometry(self, *_args):
+            pass
+
+        def clear_geometry(self):
+            self.cleared += 1
+
+    class _Renderer:
+        def __init__(self):
+            self.scene = _Scene()
+            self.calls = 0
+            self.camera = None
+
+        def setup_camera(self, fov, center, eye, up):
+            self.camera = (fov, center, eye, up)
+
+        def render_to_image(self):
+            self.calls += 1
+            frame = frames.pop(0) if len(frames) > 1 else frames[0]
+            return open3d.geometry.Image(frame)
+
+    renderer = _Renderer()
+    constructed = []
+
+    def _factory(width, height):
+        constructed.append((width, height))
+        return renderer
+
+    monkeypatch.setattr(
+        open3d.visualization.rendering, "OffscreenRenderer", _factory
+    )
+    return visualizer, renderer, constructed
+
+
+def test_offscreen_render_retries_blank_and_torn_frames_on_same_renderer(
+    tmp_path: Path, monkeypatch
+) -> None:
+    good = np.full((16, 16, 3), 220, dtype=np.uint8)
+    black = np.zeros((16, 16, 3), dtype=np.uint8)
+    torn = np.full((16, 16, 3), 220, dtype=np.uint8)
+    torn[:4, :, :] = 0  # 25% unlit pixels -> torn buffer, not a real frame
+    visualizer, renderer, constructed = _visualizer_fake_renderer(
+        monkeypatch, [black.copy(), torn, good]
+    )
+    screenshot = tmp_path / "scene.png"
+    result = visualizer.render(
+        screenshot,
+        scene_dataset={
+            "workpiece": {
+                "id": "unit_box",
+                "vertices": [[0.0, 0.0, 0.0], [100.0, 0.0, 0.0], [0.0, 100.0, 0.0]],
+                "triangles": [[0, 1, 2]],
+            },
+            "obstacles": [],
+            "markers": {"positions": [], "ids": [], "diameter_mm": 8.0},
+            "cameras": [],
+        },
+        coverage_payload={},
+        trajectory_payload={"waypoints": [], "segments": []},
+        width=32,
+        height=24,
+        geometry_dir=tmp_path,
+    )
+    assert result.status == "rendered", result.reason
+    assert renderer.calls == 3
+    assert len(constructed) == 1, "retries must reuse the same renderer"
+    assert constructed[0] == (32, 24)
+    assert screenshot.is_file()
+    assert result.layers.get("workpiece_triangles") == 1
+
+
+def test_offscreen_render_degrades_when_frames_stay_blank(
+    tmp_path: Path, monkeypatch
+) -> None:
+    black = np.zeros((16, 16, 3), dtype=np.uint8)
+    visualizer, renderer, constructed = _visualizer_fake_renderer(monkeypatch, [black])
+    screenshot = tmp_path / "scene.png"
+    result = visualizer.render(
+        screenshot,
+        scene_dataset={
+            "workpiece": {
+                "id": "unit_box",
+                "vertices": [[0.0, 0.0, 0.0], [100.0, 0.0, 0.0], [0.0, 100.0, 0.0]],
+                "triangles": [[0, 1, 2]],
+            },
+            "obstacles": [],
+            "markers": {"positions": [], "ids": [], "diameter_mm": 8.0},
+            "cameras": [],
+        },
+        coverage_payload={},
+        trajectory_payload={"waypoints": [], "segments": []},
+        geometry_dir=tmp_path,
+    )
+    assert result.status == "degraded"
+    assert "stayed blank" in result.reason
+    assert f"after {visualizer.OFFSCREEN_RENDER_ATTEMPTS} attempts" in result.reason
+    assert renderer.calls == visualizer.OFFSCREEN_RENDER_ATTEMPTS
+    assert len(constructed) == 1
+    assert not screenshot.exists(), "a blank PNG must never be claimed as rendered"
+    assert result.geometry_paths
+    assert (tmp_path / "workpiece.ply").is_file()
+
+
+def test_frame_problem_classifies_blank_torn_and_complete_frames() -> None:
+    visualizer = pytest.importorskip("sim.visualizer")
+    assert visualizer._frame_problem(np.zeros((4, 4, 3), dtype=np.uint8)) == "blank"
+    assert visualizer._frame_problem(np.array([])) == "blank"
+    torn = np.full((20, 20, 3), 220, dtype=np.uint8)
+    torn[:6, :, :] = 0
+    assert visualizer._frame_problem(torn).startswith("torn")
+    assert visualizer._frame_problem(np.full((4, 4, 3), 220, dtype=np.uint8)) == ""

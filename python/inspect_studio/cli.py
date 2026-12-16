@@ -950,27 +950,58 @@ def _evaluator_for(scenario: Scenario, backend: str = "cpu") -> Any:
     return evaluator
 
 
+def _placement_offset_text(values: Sequence[float]) -> str:
+    """Formats a translation triple the way ``--part-offset`` expects."""
+    parts = []
+    for value in values:
+        number = round(float(value), 4)
+        if abs(number) < 1e-9:
+            number = 0.0
+        parts.append(f"{number:.4f}".rstrip("0").rstrip("."))
+    return ",".join(parts)
+
+
+def _bounds_distance_to_origin_xy(bounds: Mapping[str, Sequence[float]]) -> float:
+    """Shortest horizontal distance from the robot base axis to an AABB."""
+    xmin, ymin = float(bounds["min"][0]), float(bounds["min"][1])
+    xmax, ymax = float(bounds["max"][0]), float(bounds["max"][1])
+    dx = 0.0 if xmin <= 0.0 <= xmax else min(abs(xmin), abs(xmax))
+    dy = 0.0 if ymin <= 0.0 <= ymax else min(abs(ymin), abs(ymax))
+    return math.hypot(dx, dy)
+
+
 def _workpiece_placement_hint(
     config: LoadedConfig,
     scenario: Any,
     blocked_segment_indices: Sequence[Any],
 ) -> Optional[Dict[str, Any]]:
-    """Explains the common untranslated-CAD collision in actionable terms.
+    """Explains workpiece-placement collisions in actionable terms.
 
-    Industrial fixtures under ``tests/data`` are modelled around their own
-    origin, while the workcell sits in positive X/Y.  Planning such a mesh with
-    no ``--part-offset`` blocks every segment, but the bare COLLISION_DETECTED
-    verdict never told the operator that moving the part is the fix.
+    Two cases share one fix (``--part-offset``):
+
+    * ``WORKPIECE_AT_ORIGIN`` – industrial fixtures under ``tests/data`` are
+      modelled around their own origin, while the workcell sits in positive
+      X/Y; planning the raw mesh blocks every segment.
+    * ``WORKPIECE_OVERLAPS_ROBOT_BASE`` – a translated placement can still
+      collide when a large part's bounds cover the robot base cylinder (for
+      example a 640 mm tray centred at the legacy ``320,-130,36`` anchor).
+      The hint then computes a bounds-aware offset that clears the configured
+      base radius plus safety margin instead of repeating the same anchor.
+
+    Returns ``None`` when there is no mesh, no blocked segment, or the placed
+    part is already clear of the robot base.
     """
     try:
         mesh_path = config.workpiece_mesh_path()
-        translation = config.workpiece_translation_mm()
-    except ConfigError:
+        translation = [float(value) for value in config.workpiece_translation_mm()]
+        radii = config.link_radii_mm()
+        safety_margin = config.safety_margin_mm()
+    except (ConfigError, TypeError, ValueError):
         return None
-    if not mesh_path or any(abs(float(value)) > 1e-12 for value in translation):
+    if not mesh_path or len(translation) < 3 or not blocked_segment_indices:
         return None
-    if not blocked_segment_indices:
-        return None
+    translated = any(abs(value) > 1e-12 for value in translation)
+
     bounds: Dict[str, List[float]] = {}
     dataset = getattr(scenario, "dataset", None) or {}
     workpiece = dataset.get("workpiece") if isinstance(dataset, Mapping) else None
@@ -984,18 +1015,69 @@ def _workpiece_placement_hint(
             }
         except (TypeError, ValueError):
             bounds = {}
-    return {
-        "code": "WORKPIECE_AT_ORIGIN",
-        "message": (
+
+    clearance = max(0.0, (radii[0] if radii else 0.0) + safety_margin)
+    if translated:
+        if not bounds:
+            return None
+        if _bounds_distance_to_origin_xy(bounds) >= clearance - 1e-9:
+            return None
+
+    anchor_xy = (320.0, -130.0)
+    anchor_z = 36.0
+    if bounds:
+        size_x = bounds["max"][0] - bounds["min"][0]
+        size_y = bounds["max"][1] - bounds["min"][1]
+        # World placement that centres the part at the workcell anchor with
+        # its bottom at the historical 36 mm plate offset.
+        placed_min_x = anchor_xy[0] - size_x * 0.5
+        placed_max_x = anchor_xy[0] + size_x * 0.5
+        placed_min_y = anchor_xy[1] - size_y * 0.5
+        placed_max_y = anchor_xy[1] + size_y * 0.5
+        anchor_bounds = {
+            "min": [placed_min_x, placed_min_y],
+            "max": [placed_max_x, placed_max_y],
+        }
+        if clearance > 0.0 and _bounds_distance_to_origin_xy(anchor_bounds) < clearance:
+            shift_x = max(0.0, clearance - placed_min_x)
+            shift_y = min(0.0, -clearance - placed_max_y)
+            anchor_xy = (anchor_xy[0] + shift_x, anchor_xy[1] + shift_y)
+        delta = [
+            anchor_xy[0] - (bounds["min"][0] + bounds["max"][0]) * 0.5,
+            anchor_xy[1] - (bounds["min"][1] + bounds["max"][1]) * 0.5,
+            anchor_z - bounds["min"][2],
+        ]
+        suggested = [round(translation[i] + delta[i], 4) for i in range(3)]
+    else:
+        suggested = [320.0, -130.0, 36.0]
+
+    option = f"--part-offset {_placement_offset_text(suggested)}"
+    if translated:
+        code = "WORKPIECE_OVERLAPS_ROBOT_BASE"
+        message = (
+            "the placed workpiece bounds overlap the robot base keep-out zone "
+            f"(clearance {_placement_offset_text([clearance])} mm from the base "
+            "axis), blocking collision segments. Pass --part-offset X,Y,Z to "
+            "shift it clear of the base while keeping it near the detection "
+            f"window (suggested placement: {option})."
+        )
+    else:
+        code = "WORKPIECE_AT_ORIGIN"
+        message = (
             "the workpiece mesh is used at its CAD origin (translation "
             "[0, 0, 0]); CAD fixtures modelled around their own origin can "
             "overlap the robot base or miss the detection targets and block "
             "the whole trajectory. Pass --part-offset X,Y,Z to place it on "
-            "the workcell plate (for example --part-offset 320,-130,36)."
-        ),
-        "translation_mm": [0.0, 0.0, 0.0],
+            f"the workcell plate (suggested placement: {option})."
+        )
+    return {
+        "code": code,
+        "message": message,
+        "translation_mm": [round(value, 4) for value in translation],
+        "suggested_translation_mm": [round(float(value), 4) for value in suggested],
         "bounds_mm": bounds,
-        "option": "--part-offset 320,-130,36",
+        "base_clearance_mm": round(clearance, 4),
+        "option": option,
     }
 
 
@@ -2614,6 +2696,12 @@ def _command_run(args: argparse.Namespace) -> int:
     )
     if placement_hint is not None:
         details["placement_hint"] = placement_hint
+    _log(f"{code}: {message}")
+    if placement_hint is not None:
+        _log(
+            f"placement hint [{placement_hint['code']}]: "
+            f"{placement_hint['message']}"
+        )
     return _emit_error(code, message, details)
 
 
