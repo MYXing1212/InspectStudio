@@ -1059,6 +1059,10 @@ def _workpiece_mesh(
         # honest repair is to recompute for every vertex, not to pad with zeros.
         normals = _face_normals(vertices, triangles)
 
+    translation = config.workpiece_translation_mm()
+    if any(abs(value) > 1e-12 for value in translation):
+        dx, dy, dz = translation
+        vertices = [[v[0] + dx, v[1] + dy, v[2] + dz] for v in vertices]
     mesh = core.Mesh()
     mesh.id = loaded.id or "workpiece"
     mesh.vertices = vertices
@@ -1070,6 +1074,8 @@ def _workpiece_mesh(
         "triangles": triangles,
         "source_path": path,
     }
+    if any(abs(value) > 1e-12 for value in translation):
+        dataset["translation_mm"] = list(translation)
     return mesh, dataset
 
 
@@ -1231,6 +1237,191 @@ def _python_source(field_name: str, source: str) -> Tuple[str, Dict[str, Any]]:
     return field_name, {"source": source, "origin": _PYTHON_ORIGIN}
 
 
+#: Distance outside the placed mesh AABB that still counts as "near the part".
+_TARGET_WORKPIECE_MARGIN_MM = 10.0
+
+#: Reference workbench placement anchor used to suggest ``--part-offset``
+#: values: centred at x=320, y=-130 with the part bottom at z=36 mm.
+_WORKBENCH_ANCHOR_XY = (320.0, -130.0)
+_WORKBENCH_ANCHOR_Z_MM = 36.0
+
+
+def _xy_distance_to_origin(bounds: Mapping[str, Sequence[float]]) -> float:
+    xmin, ymin = float(bounds["min"][0]), float(bounds["min"][1])
+    xmax, ymax = float(bounds["max"][0]), float(bounds["max"][1])
+    dx = 0.0 if xmin <= 0.0 <= xmax else min(abs(xmin), abs(xmax))
+    dy = 0.0 if ymin <= 0.0 <= ymax else min(abs(ymin), abs(ymax))
+    return math.hypot(dx, dy)
+
+
+def format_part_offset_option(values: Sequence[float]) -> str:
+    """Formats a translation triple as the CLI ``--part-offset X,Y,Z`` option."""
+    parts = []
+    for value in values:
+        number = round(float(value), 4)
+        if abs(number) < 1e-9:
+            number = 0.0
+        parts.append(f"{number:.4f}".rstrip("0").rstrip("."))
+    return "--part-offset " + ",".join(parts)
+
+
+def suggested_workpiece_translation(
+    bounds: Mapping[str, Sequence[float]],
+    *,
+    clearance: float = 0.0,
+    translation: Sequence[float] = (0.0, 0.0, 0.0),
+) -> List[float]:
+    """Suggests a ``--part-offset`` that places a world-space AABB on the bench.
+
+    The part is centred on the reference anchor ``(320, -130)`` with its bottom
+    at ``z = 36``.  If the anchor placement would intrude into the robot base
+    keep-out cylinder (``clearance`` mm from the base axis at x=y=0), the anchor
+    is pushed into the clear quadrant so the suggestion does not simply trade a
+    placement mismatch for a base collision.
+
+    Args:
+        bounds: World-space AABB of the mesh (``min`` / ``max`` triples).
+        clearance: Robot base radius plus safety margin in mm (0 disables).
+        translation: Translation already applied to the mesh; the returned
+            offset is expressed as a replacement ``--part-offset``.
+
+    Returns:
+        A rounded ``[x, y, z]`` translation triple.
+    """
+    minimum = [float(value) for value in bounds["min"][:3]]
+    maximum = [float(value) for value in bounds["max"][:3]]
+    anchor_x, anchor_y = _WORKBENCH_ANCHOR_XY
+    size_x = maximum[0] - minimum[0]
+    size_y = maximum[1] - minimum[1]
+    anchor_bounds = {
+        "min": [anchor_x - size_x * 0.5, anchor_y - size_y * 0.5],
+        "max": [anchor_x + size_x * 0.5, anchor_y + size_y * 0.5],
+    }
+    if clearance > 0.0 and _xy_distance_to_origin(anchor_bounds) < clearance:
+        shift_x = max(0.0, clearance - anchor_bounds["min"][0])
+        shift_y = min(0.0, -clearance - anchor_bounds["max"][1])
+        anchor_x += shift_x
+        anchor_y += shift_y
+    delta = [
+        anchor_x - (minimum[0] + maximum[0]) * 0.5,
+        anchor_y - (minimum[1] + maximum[1]) * 0.5,
+        _WORKBENCH_ANCHOR_Z_MM - minimum[2],
+    ]
+    current = [float(value) for value in list(translation)[:3]]
+    if len(current) < 3:
+        current += [0.0] * (3 - len(current))
+    return [round(current[i] + delta[i], 4) for i in range(3)]
+
+
+def _bounds_from_points(points: Sequence[Sequence[float]]) -> Dict[str, List[float]]:
+    axes = list(zip(*points))
+    return {
+        "min": [min(float(value) for value in axis) for axis in axes[:3]],
+        "max": [max(float(value) for value in axis) for axis in axes[:3]],
+    }
+
+
+def _format_bounds(bounds: Mapping[str, Sequence[float]]) -> str:
+    return (
+        f"x[{bounds['min'][0]:.1f}, {bounds['max'][0]:.1f}] "
+        f"y[{bounds['min'][1]:.1f}, {bounds['max'][1]:.1f}] "
+        f"z[{bounds['min'][2]:.1f}, {bounds['max'][2]:.1f}]"
+    )
+
+
+def _validate_targets_overlap_workpiece(
+    workpiece_dataset: Mapping[str, Any],
+    target_datasets: Sequence[Mapping[str, Any]],
+    *,
+    clearance: float = 0.0,
+    translation: Sequence[float] = (0.0, 0.0, 0.0),
+) -> None:
+    """Refuses a target spec that describes a different placement than the mesh.
+
+    Passing the placed part's spec together with the *raw* CAD mesh used to plan
+    silently: the targets sat near the workcell, the mesh sat at its CAD origin
+    hundreds of millimetres away, and the coverage figure described points in
+    mid-air.  Mirror the missing-spec refusal: when a mesh is configured and
+    none of the target positions fall inside its world AABB (expanded by a
+    small tolerance so surface samples nudged along the normal still count),
+    raise ``ConfigError`` naming both bounds and the placement flag that fixes
+    it.
+    """
+    vertices = (
+        workpiece_dataset.get("vertices")
+        if isinstance(workpiece_dataset, Mapping)
+        else None
+    )
+    if not isinstance(vertices, (list, tuple)) or not vertices:
+        return
+    try:
+        mesh_bounds = _bounds_from_points(
+            [[float(row[0]), float(row[1]), float(row[2])] for row in vertices]
+        )
+    except (TypeError, ValueError, IndexError):
+        return
+    positions: List[List[float]] = []
+    for entry in target_datasets or ():
+        if not isinstance(entry, Mapping):
+            continue
+        entry_positions = entry.get("positions")
+        if not isinstance(entry_positions, (list, tuple)):
+            continue
+        for point in entry_positions:
+            try:
+                positions.append([float(point[0]), float(point[1]), float(point[2])])
+            except (TypeError, ValueError, IndexError):
+                continue
+    if not positions:
+        return
+    margin = _TARGET_WORKPIECE_MARGIN_MM
+    minimum = mesh_bounds["min"]
+    maximum = mesh_bounds["max"]
+    if any(
+        all(
+            minimum[axis] - margin <= point[axis] <= maximum[axis] + margin
+            for axis in range(3)
+        )
+        for point in positions
+    ):
+        return
+    target_bounds = _bounds_from_points(positions)
+    mesh_text = _format_bounds(mesh_bounds)
+    target_text = _format_bounds(target_bounds)
+    suggested = suggested_workpiece_translation(
+        mesh_bounds, clearance=clearance, translation=translation
+    )
+    suggestion_text = format_part_offset_option(suggested)
+    message = (
+        f"none of the {len(positions)} detection targets lie within "
+        f"{margin:g} mm of the placed workpiece mesh bounds ({mesh_text}; "
+        f"targets {target_text}). The mesh and target spec describe different "
+        "placements: check --part-offset / cell.scene.workpiece_translation_mm "
+        "or pass a target spec sampled on the placed mesh "
+        f"(suggested workbench placement: {suggestion_text})."
+    )
+    raise ConfigError(
+        message,
+        field="target_spec",
+        violations=[
+            {
+                "field": "target_spec",
+                "message": (
+                    f"target bounds {target_text} do not overlap placed mesh "
+                    f"bounds {mesh_text} (margin {margin:g} mm)"
+                ),
+            },
+            {
+                "field": "cell.scene.workpiece_translation_mm",
+                "message": (
+                    "check --part-offset matches the placement used to sample "
+                    f"the target spec (suggested: {suggestion_text})"
+                ),
+            },
+        ],
+    )
+
+
 def build_scenario(
     config: LoadedConfig,
     sensor_type: Optional[str] = None,
@@ -1303,6 +1494,15 @@ def build_scenario(
     scene.axes = _external_axes(config, meta=object_axis_meta)
 
     targets, target_datasets = build_targets(config, target_spec_path)
+    if config.workpiece_mesh_path():
+        radii = config.link_radii_mm()
+        clearance = max(0.0, (radii[0] if radii else 0.0) + config.safety_margin_mm())
+        _validate_targets_overlap_workpiece(
+            workpiece_dataset,
+            target_datasets,
+            clearance=clearance,
+            translation=config.workpiece_translation_mm(),
+        )
 
     dataset: Dict[str, Any] = {
         "workpiece": workpiece_dataset,

@@ -46,6 +46,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import sys
 import time
@@ -83,7 +84,9 @@ from .scenario import (
     _joint_limits,
     build_fidelity_profile,
     build_scenario,
+    format_part_offset_option,
     probe_kernel_params,
+    suggested_workpiece_translation,
 )
 
 __all__ = [
@@ -428,7 +431,11 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         default=1.0,
         metavar="X",
-        help="global coverage acceptance threshold in (0, 1] (default: 1.0)",
+        help=(
+            "planner coverage target in (0, 1] (default: 1.0). The "
+            "simulation/export gate still checks the detection target's "
+            "tolerance.coverage_threshold from --target-spec"
+        ),
     )
     run.add_argument(
         "--target-spec",
@@ -525,6 +532,31 @@ def build_parser() -> argparse.ArgumentParser:
         "stand-in box)",
     )
     run.add_argument(
+        "--part-offset",
+        dest="part_offset",
+        default=None,
+        metavar="X,Y,Z",
+        help="rigid millimetre translation applied to the workpiece mesh "
+        "(sets cell.scene.workpiece_translation_mm); CAD fixtures modelled "
+        "around their own origin usually need e.g. 320,-130,0 to sit on the "
+        "workcell plate",
+    )
+    run.add_argument(
+        "--plan-video",
+        dest="plan_video",
+        default=None,
+        metavar="PATH",
+        help="render the planning result timeline to an animated GIF (or MP4 "
+        "when ffmpeg is installed) at PATH",
+    )
+    run.add_argument(
+        "--video-fps",
+        dest="video_fps",
+        type=float,
+        default=8.0,
+        help="frame rate for --plan-video (default: 8)",
+    )
+    run.add_argument(
         "--views",
         nargs="*",
         default=[],
@@ -552,6 +584,49 @@ def build_parser() -> argparse.ArgumentParser:
         "documents without planning.",
     )
     _add_config_arguments(validate)
+
+    replay = subparsers.add_parser(
+        "replay",
+        help="load an exported plan bundle, verify it and replay its video",
+        description="Re-imports plan_bundle.json, verifies the digest and "
+        "internal consistency (station counts, timeline frames, report vs "
+        "payload trajectory) and optionally re-renders or plays its animation.",
+    )
+    replay.add_argument(
+        "--input",
+        required=True,
+        metavar="PATH",
+        help="plan_bundle.json (or the directory containing it)",
+    )
+    replay.add_argument(
+        "--out",
+        default=None,
+        metavar="DIR",
+        help="write reconstructed trajectory/coverage/timeline/replay summary into DIR",
+    )
+    replay.add_argument(
+        "--video",
+        default=None,
+        metavar="PATH",
+        help="render the re-imported plan timeline to an animated GIF at PATH",
+    )
+    replay.add_argument(
+        "--play",
+        action="store_true",
+        help="play the video (requires --video or an existing plan_preview.gif "
+        "next to the bundle)",
+    )
+    replay.add_argument("--fps", type=float, default=8.0, help="video frame rate (default: 8)")
+    replay.add_argument("--width", type=int, default=960, help="video width in pixels")
+    replay.add_argument("--height", type=int, default=600, help="video height in pixels")
+    replay.add_argument(
+        "--part-offset",
+        dest="part_offset",
+        default=None,
+        metavar="X,Y,Z",
+        help="override the workpiece absolute translation on replay "
+        "(replaces the translation stored in the bundle; diagnostic aid)",
+    )
 
     subparsers.add_parser(
         "schema",
@@ -686,6 +761,74 @@ _PART_FORMATS: Dict[str, str] = {
 }
 
 
+def _parse_part_offset(raw: Any) -> List[float]:
+    """Parses ``X,Y,Z`` (millimetres) into a validated 3-vector."""
+    if isinstance(raw, (list, tuple)) and len(raw) == 3:
+        values = [float(item) for item in raw]
+    else:
+        parts = [chunk.strip() for chunk in str(raw or "").split(",")]
+        if len(parts) != 3:
+            raise CliError(
+                "CONFIG_INVALID",
+                f"--part-offset expects X,Y,Z in millimetres, got {raw!r}",
+                {"field": "--part-offset", "value": str(raw)},
+            )
+        try:
+            values = [float(chunk) for chunk in parts]
+        except ValueError as exc:
+            raise CliError(
+                "CONFIG_INVALID",
+                f"--part-offset expects three numbers, got {raw!r}",
+                {"field": "--part-offset", "value": str(raw)},
+            ) from exc
+    if not all(math.isfinite(value) for value in values):
+        raise CliError(
+            "CONFIG_INVALID",
+            f"--part-offset must be finite, got {raw!r}",
+            {"field": "--part-offset", "value": str(raw)},
+        )
+    return values
+
+
+def _override_workpiece_translation(
+    payload: Dict[str, Any], offset: Sequence[float]
+) -> List[float]:
+    """Sets a bundle workpiece's absolute translation without double-shifting.
+
+    A bundle carries geometry that was already translated when it was planned.
+    Adding a new ``--part-offset`` blindly stacked the offsets (replaying a
+    part exported at 320,-130,36 with the same flag moved it to 640,-260,72).
+    Replay therefore treats the option as an *override*: subtract the recorded
+    previous translation and apply the requested one, making repeated calls
+    idempotent.
+    """
+    target = [float(value) for value in offset]
+    dataset = payload.get("scene_dataset")
+    if not isinstance(dataset, dict):
+        return target
+    workpiece = dataset.get("workpiece")
+    if not isinstance(workpiece, dict):
+        return target
+    previous_raw = workpiece.get("translation_mm")
+    previous = [0.0, 0.0, 0.0]
+    if isinstance(previous_raw, (list, tuple)) and len(previous_raw) == 3:
+        try:
+            previous = [float(value) for value in previous_raw]
+        except (TypeError, ValueError):
+            previous = [0.0, 0.0, 0.0]
+    delta = [target[index] - previous[index] for index in range(3)]
+    vertices = workpiece.get("vertices")
+    if isinstance(vertices, list) and any(abs(value) > 1e-12 for value in delta):
+        dx, dy, dz = delta
+        workpiece["vertices"] = [
+            [coord[0] + dx, coord[1] + dy, coord[2] + dz]
+            for coord in vertices
+            if isinstance(coord, (list, tuple)) and len(coord) >= 3
+        ]
+    workpiece["translation_mm"] = list(target)
+    return list(target)
+
+
 def _apply_part_as_workpiece(args: argparse.Namespace) -> None:
     """Routes ``--part`` into the planner when the run is not a Studio session.
 
@@ -707,6 +850,16 @@ def _apply_part_as_workpiece(args: argparse.Namespace) -> None:
         CliError: ``FILE_MISSING`` when the path does not exist,
             ``CONFIG_INVALID`` when the extension is not a supported mesh.
     """
+    offset_raw = getattr(args, "part_offset", None)
+    if offset_raw not in (None, ""):
+        offset = _parse_part_offset(offset_raw)
+        overrides = list(args.overrides or ())
+        overrides.append(
+            f"cell.scene.workpiece_translation_mm={json.dumps(offset)}"
+        )
+        args.overrides = overrides
+        args.plan_part_offset = offset
+        _log(f"--part-offset applied to workpiece mesh: {offset}")
     raw = str(getattr(args, "part", None) or "").strip()
     if not raw:
         return
@@ -799,6 +952,116 @@ def _evaluator_for(scenario: Scenario, backend: str = "cpu") -> Any:
     return evaluator
 
 
+def _placement_offset_text(values: Sequence[float]) -> str:
+    """Formats a translation triple the way ``--part-offset`` expects."""
+    parts = []
+    for value in values:
+        number = round(float(value), 4)
+        if abs(number) < 1e-9:
+            number = 0.0
+        parts.append(f"{number:.4f}".rstrip("0").rstrip("."))
+    return ",".join(parts)
+
+
+def _bounds_distance_to_origin_xy(bounds: Mapping[str, Sequence[float]]) -> float:
+    """Shortest horizontal distance from the robot base axis to an AABB."""
+    xmin, ymin = float(bounds["min"][0]), float(bounds["min"][1])
+    xmax, ymax = float(bounds["max"][0]), float(bounds["max"][1])
+    dx = 0.0 if xmin <= 0.0 <= xmax else min(abs(xmin), abs(xmax))
+    dy = 0.0 if ymin <= 0.0 <= ymax else min(abs(ymin), abs(ymax))
+    return math.hypot(dx, dy)
+
+
+def _workpiece_placement_hint(
+    config: LoadedConfig,
+    scenario: Any,
+    blocked_segment_indices: Sequence[Any],
+) -> Optional[Dict[str, Any]]:
+    """Explains workpiece-placement collisions in actionable terms.
+
+    Two cases share one fix (``--part-offset``):
+
+    * ``WORKPIECE_AT_ORIGIN`` – industrial fixtures under ``tests/data`` are
+      modelled around their own origin, while the workcell sits in positive
+      X/Y; planning the raw mesh blocks every segment.
+    * ``WORKPIECE_OVERLAPS_ROBOT_BASE`` – a translated placement can still
+      collide when a large part's bounds cover the robot base cylinder (for
+      example a 640 mm tray centred at the legacy ``320,-130,36`` anchor).
+      The hint then computes a bounds-aware offset that clears the configured
+      base radius plus safety margin instead of repeating the same anchor.
+
+    Returns ``None`` when there is no mesh, no blocked segment, or the placed
+    part is already clear of the robot base.
+    """
+    try:
+        mesh_path = config.workpiece_mesh_path()
+        translation = [float(value) for value in config.workpiece_translation_mm()]
+        radii = config.link_radii_mm()
+        safety_margin = config.safety_margin_mm()
+    except (ConfigError, TypeError, ValueError):
+        return None
+    if not mesh_path or len(translation) < 3 or not blocked_segment_indices:
+        return None
+    translated = any(abs(value) > 1e-12 for value in translation)
+
+    bounds: Dict[str, List[float]] = {}
+    dataset = getattr(scenario, "dataset", None) or {}
+    workpiece = dataset.get("workpiece") if isinstance(dataset, Mapping) else None
+    vertices = workpiece.get("vertices") if isinstance(workpiece, Mapping) else None
+    if isinstance(vertices, list) and vertices:
+        axes = list(zip(*vertices))
+        try:
+            bounds = {
+                "min": [round(min(float(v) for v in axis), 4) for axis in axes[:3]],
+                "max": [round(max(float(v) for v in axis), 4) for axis in axes[:3]],
+            }
+        except (TypeError, ValueError):
+            bounds = {}
+
+    clearance = max(0.0, (radii[0] if radii else 0.0) + safety_margin)
+    if translated:
+        if not bounds:
+            return None
+        if _bounds_distance_to_origin_xy(bounds) >= clearance - 1e-9:
+            return None
+
+    if bounds:
+        suggested = suggested_workpiece_translation(
+            bounds, clearance=clearance, translation=translation
+        )
+    else:
+        suggested = [320.0, -130.0, 36.0]
+
+    option = format_part_offset_option(suggested)
+    if translated:
+        code = "WORKPIECE_OVERLAPS_ROBOT_BASE"
+        message = (
+            "the placed workpiece bounds overlap the robot base keep-out zone "
+            f"(clearance {_placement_offset_text([clearance])} mm from the base "
+            "axis), blocking collision segments. Pass --part-offset X,Y,Z to "
+            "shift it clear of the base while keeping it near the detection "
+            f"window (suggested placement: {option})."
+        )
+    else:
+        code = "WORKPIECE_AT_ORIGIN"
+        message = (
+            "the workpiece mesh is used at its CAD origin (translation "
+            "[0, 0, 0]); CAD fixtures modelled around their own origin can "
+            "overlap the robot base or miss the detection targets and block "
+            "the whole trajectory. Pass --part-offset X,Y,Z to place it on "
+            f"the workcell plate (suggested placement: {option})."
+        )
+    return {
+        "code": code,
+        "message": message,
+        "translation_mm": [round(value, 4) for value in translation],
+        "suggested_translation_mm": [round(float(value), 4) for value in suggested],
+        "bounds_mm": bounds,
+        "base_clearance_mm": round(clearance, 4),
+        "option": option,
+    }
+
+
 def _infeasibility(
     trajectory: Any,
     visible_count: int,
@@ -842,6 +1105,34 @@ def _infeasibility(
         "INFEASIBLE",
         "the planner produced an invalid trajectory",
     )
+
+
+def _coverage_shortfall_detail(
+    coverage_value: float,
+    target_coverage: float,
+    uncovered_point_ids: Sequence[str],
+    total_points: int,
+    *,
+    limit: int = 12,
+) -> str:
+    """Formats the human-readable stderr diagnostic for a coverage shortfall.
+
+    The JSON error payload already carries the achieved/target coverage and the
+    full uncovered point ids, but stderr only printed the generic error message.
+    Listing the short point labels (everything after the last ``:`` of each id)
+    lets a terminal operator tune the target spec or coverage threshold without
+    opening the artefact directory.
+    """
+    labels = [str(item).rsplit(":", 1)[-1] or str(item) for item in uncovered_point_ids]
+    listed = ", ".join(labels[:limit])
+    if len(labels) > limit:
+        listed += f" (+{len(labels) - limit} more)"
+    text = (
+        f"coverage shortfall: achieved {float(coverage_value):.4f} < "
+        f"target {float(target_coverage):.4f}; uncovered "
+        f"{len(uncovered_point_ids)}/{int(total_points)}"
+    )
+    return text + (f": {listed}" if listed else "")
 
 
 def _marker_visibility(
@@ -1035,6 +1326,7 @@ def _render_visualization(
             urdf_path=str(getattr(args, "urdf", None) or ""),
             initial_views=tuple(getattr(args, "views", []) or []),
             part_path=str(getattr(args, "part", None) or ""),
+            part_offset=getattr(args, "plan_part_offset", None),
         )
         if result.get("status") != "degraded":
             return result
@@ -1107,6 +1399,9 @@ def _command_validate(args: argparse.Namespace) -> int:
     """``validate``: load + structurally validate, then print the provenance."""
     config = _load(args)
     sensor_type, sensor_source = config.resolve_active_sensor(None)
+    # Optional accessors are validated lazily; ``validate`` is the command whose
+    # whole job is to surface malformed configuration, so call them here.
+    translation = config.workpiece_translation_mm()
     payload = {
         "status": "ok",
         "schema_version": "0.1",
@@ -1116,6 +1411,10 @@ def _command_validate(args: argparse.Namespace) -> int:
             "mode": config.collision_mode(),
             "link_radii_count": len(config.link_radii_mm()),
             "safety_margin_mm": config.safety_margin_mm(),
+        },
+        "workpiece": {
+            "mesh_path": config.workpiece_mesh_path(),
+            "translation_mm": translation,
         },
     }
     _emit(payload)
@@ -1723,6 +2022,22 @@ def _flange_to_sensor_payload(config: LoadedConfig) -> Dict[str, Any]:
     }
 
 
+def _auto_export_quietly(
+    payload: Mapping[str, Any],
+    report: Optional[Mapping[str, Any]] = None,
+) -> Optional[Path]:
+    """Writes the auto-export bundle; never lets an IO problem fail planning."""
+    try:
+        from .plan_bundle import auto_export_plan
+
+        path = auto_export_plan(payload, report=report)
+        _log(f"plan bundle exported: {path}")
+        return path
+    except Exception as exc:  # pragma: no cover - disk/permission dependent
+        _log(f"plan bundle export skipped: {type(exc).__name__}: {exc}")
+        return None
+
+
 def _replan_payload(args: argparse.Namespace, level: str) -> Optional[Dict[str, Any]]:
     """Replans at ``level`` and returns a viewer payload, or ``None`` on failure.
 
@@ -1776,7 +2091,7 @@ def _replan_payload(args: argparse.Namespace, level: str) -> Optional[Dict[str, 
     gate_preview = _plan_gate_section(
         outcome, planned.get("input_fingerprint"), simulation_preview
     )["export_gate"]
-    return _studio_payload(
+    payload = _studio_payload(
         args,
         config,
         scenario,
@@ -1792,6 +2107,10 @@ def _replan_payload(args: argparse.Namespace, level: str) -> Optional[Dict[str, 
         simulation_preview,
         gate_preview,
     )
+    # Every planning execution leaves a portable export behind, including the
+    # F5 replans triggered from the Studio ribbon.
+    _auto_export_quietly(payload)
+    return payload
 
 
 def _load_studio() -> Any:
@@ -1843,19 +2162,35 @@ def _studio_payload(
         # candidate station would ever use.
         "joint_limits": [list(pair) for pair in _joint_limits(config)],
     }
-    try:
-        fingerprint_text = (
-            str(input_fingerprint.digest())
-            if input_fingerprint is not None and callable(getattr(input_fingerprint, "digest", None))
-            else ""
-        )
-        simulation_timeline = simulation_pipeline.build_timeline_payload(
-            trajectory, motion_timing, input_fingerprint=fingerprint_text,
-            context=simulation_context,
-        )
-    except Exception as exc:
-        simulation_timeline = None
-        _log(f"simulation timeline unavailable: {type(exc).__name__}: {exc}")
+    simulation_timeline: Optional[Dict[str, Any]] = None
+    existing_timeline = (
+        simulation.get("timeline") if isinstance(simulation, Mapping) else None
+    )
+    if isinstance(existing_timeline, Mapping) and existing_timeline:
+        # The validated simulation timeline already carries the real
+        # plan_version and digest.  Rebuilding it here without a plan_version
+        # produced a second, diverging timeline whose digest/version disagreed
+        # with the report and left exported bundles with an empty plan_version.
+        simulation_timeline = dict(existing_timeline)
+    else:
+        try:
+            fingerprint_text = (
+                str(input_fingerprint.digest())
+                if input_fingerprint is not None and callable(getattr(input_fingerprint, "digest", None))
+                else ""
+            )
+            plan_version = ""
+            if input_fingerprint is not None:
+                from .fingerprint import plan_version_for
+
+                plan_version = plan_version_for(input_fingerprint)
+            simulation_timeline = simulation_pipeline.build_timeline_payload(
+                trajectory, motion_timing, input_fingerprint=fingerprint_text,
+                plan_version=plan_version, context=simulation_context,
+            )
+        except Exception as exc:
+            simulation_timeline = None
+            _log(f"simulation timeline unavailable: {type(exc).__name__}: {exc}")
     coverage_payload = json.loads(coverage.to_json())
     native_payload = dict(native_measurability or {})
     native_heatmap = native_payload.get("heatmap")
@@ -2089,6 +2424,7 @@ def _run_studio_workbench(args: argparse.Namespace, config: LoadedConfig) -> int
         urdf_path=str(getattr(args, "urdf", None) or ""),
         initial_views=tuple(getattr(args, "views", []) or []),
         part_path=str(getattr(args, "part", None) or ""),
+        part_offset=getattr(args, "plan_part_offset", None),
     )
     return 0 if result.get("status") != "degraded" else 2
 
@@ -2197,6 +2533,32 @@ def _command_run(args: argparse.Namespace) -> int:
         "plan_state": "NO_PLAN" if infeasible else "PLAN_READY",
     }
 
+    # Self-contained payload: used for the automatic export, the optional
+    # video and the --out bundle.  Built before the visualization call so an
+    # interactive Studio session still has its initial plan exported before
+    # the GUI blocks the CLI thread.
+    export_payload = _studio_payload(
+        args,
+        config,
+        scenario,
+        trajectory,
+        coverage,
+        marker_visibility,
+        config.fidelity_level,
+        motion_timing,
+        planned.get("input_fingerprint"),
+        planned.get("simulation_context"),
+        planned.get("scanner_contract"),
+        planned.get("native_measurability"),
+        simulation_preview,
+        gate_preview,
+        plan_diagnostic,
+    )
+    exported_before_gui = False
+    if getattr(args, "studio", False) and not args.headless:
+        _auto_export_quietly(export_payload)
+        exported_before_gui = True
+
     visualization = _render_visualization(
         args, scenario, trajectory, coverage, marker_visibility, png_path,
         fidelity_level=config.fidelity_level, config=config,
@@ -2219,6 +2581,46 @@ def _command_run(args: argparse.Namespace) -> int:
         transitions = collect_transitions(planned.get("policies", []))
         if transitions is not None:
             extra_files["transitions.json"] = dumps(transitions).encode("utf-8")
+
+    # Every planning execution auto-exports a portable, digest-sealed bundle.
+    if not exported_before_gui:
+        _auto_export_quietly(export_payload, report=report)
+    target_tolerance = _coverage_threshold(scenario)
+    if abs(float(args.target_coverage) - target_tolerance) > 1e-9:
+        _log(
+            f"note: --target-coverage {float(args.target_coverage):g} steers the planner; "
+            f"the simulation/export gate uses target-spec coverage_threshold "
+            f"{target_tolerance:g}"
+        )
+
+    video_summary: Optional[Dict[str, Any]] = None
+    video_path = getattr(args, "plan_video", None)
+    if video_path:
+        try:
+            from .plan_video import PlanVideoError, render_plan_video
+
+            video_summary = render_plan_video(
+                export_payload,
+                video_path,
+                fps=float(getattr(args, "video_fps", 8.0) or 8.0),
+            )
+            _log(
+                "plan video written: "
+                f"{video_summary['path']} ({video_summary['frame_count']} frames, "
+                f"{video_summary['width']}x{video_summary['height']})"
+            )
+        except Exception as exc:
+            _log(f"plan video skipped: {type(exc).__name__}: {exc}")
+
+    if out_dir is not None:
+        try:
+            from .plan_bundle import build_plan_bundle, dumps as bundle_dumps
+
+            extra_files["plan_bundle.json"] = bundle_dumps(
+                build_plan_bundle(export_payload, report)
+            ).encode("utf-8")
+        except Exception as exc:  # pragma: no cover - serialisation guard
+            _log(f"plan bundle sidecar skipped: {type(exc).__name__}: {exc}")
 
     written: Dict[str, Path] = {}
     if out_dir is not None:
@@ -2260,10 +2662,7 @@ def _command_run(args: argparse.Namespace) -> int:
                     "gate_code": gate.get("code"),
                     "warnings": [str(item) for item in gate.get("warnings", [])],
                     "plan_version": report.get("plan_version"),
-                    "artifacts": {
-                        name: f"{out_dir.name}/{path.name}"
-                        for name, path in sorted(written.items())
-                    } if written else {},
+                    "artifacts": _artifact_refs(out_dir, written) if written else {},
                 },
             )
         _emit(report)
@@ -2300,10 +2699,165 @@ def _command_run(args: argparse.Namespace) -> int:
         "visualization_status": str(visualization.get("status") or ""),
     }
     if written:
-        details["artifacts"] = {
-            name: f"{out_dir.name}/{path.name}" for name, path in sorted(written.items())
-        }
+        details["artifacts"] = _artifact_refs(out_dir, written)
+    placement_hint = _workpiece_placement_hint(
+        config, scenario, report["collision"]["blocked_segment_indices"]
+    )
+    if placement_hint is not None:
+        details["placement_hint"] = placement_hint
+    _log(f"{code}: {message}")
+    if code == "COVERAGE_SHORTFALL":
+        _log(
+            _coverage_shortfall_detail(
+                coverage_value,
+                float(args.target_coverage),
+                list(coverage.uncovered_point_ids),
+                len(coverage.per_point_covered),
+            )
+        )
+    if placement_hint is not None:
+        _log(
+            f"placement hint [{placement_hint['code']}]: "
+            f"{placement_hint['message']}"
+        )
     return _emit_error(code, message, details)
+
+
+def _command_replay(args: argparse.Namespace) -> int:
+    """``replay``: re-imports an exported plan bundle and reproduces it."""
+    from .plan_bundle import (
+        PlanBundleError,
+        dumps as bundle_dumps,
+        load_plan_bundle,
+        reproduce_plan_bundle,
+    )
+    from .plan_video import PlanVideoError, play_plan_video, render_plan_video
+
+    source = Path(str(args.input))
+    try:
+        bundle = load_plan_bundle(source)
+        payload, summary = reproduce_plan_bundle(bundle)
+    except PlanBundleError as exc:
+        raise CliError(
+            "CONFIG_INVALID",
+            exc.message,
+            {"code": exc.code, "field": exc.field, "path": str(source)},
+        ) from exc
+
+    offset_raw = getattr(args, "part_offset", None)
+    translation_override: Optional[List[float]] = None
+    if offset_raw not in (None, ""):
+        translation_override = _override_workpiece_translation(
+            payload, _parse_part_offset(offset_raw)
+        )
+
+    out_dir = Path(args.out) if args.out else None
+    written: Dict[str, str] = {}
+    if out_dir is not None:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        trajectory = payload.get("trajectory_payload") or {}
+        coverage = payload.get("coverage_payload") or {}
+        timeline = payload.get("simulation_timeline") or {}
+        replay_summary = {"summary": summary, "reproduced": True}
+        if translation_override is not None:
+            replay_summary["workpiece_translation_mm"] = list(translation_override)
+        files = {
+            "replay_summary.json": bundle_dumps(replay_summary).encode("utf-8"),
+            "trajectory.json": bundle_dumps(trajectory).encode("utf-8"),
+            "coverage.json": bundle_dumps(coverage).encode("utf-8"),
+            "timeline.json": bundle_dumps(timeline).encode("utf-8"),
+        }
+        if isinstance(bundle.get("report"), Mapping):
+            files["report.json"] = bundle_dumps(bundle["report"]).encode("utf-8")
+        lines = [
+            "# InspectStudio 规划结果回放",
+            "",
+            f"- 结果摘要：`{summary['digest']}`",
+            f"- 轨迹摘要：`{summary['trajectory_digest']}`",
+            f"- 时间轴摘要：`{summary['timeline_digest'] or '（无）'}`",
+            f"- 测量站数：{summary['station_count']}",
+            f"- 时间轴帧数：{summary['frame_count']}",
+            f"- 全局覆盖率：{summary['coverage'] if summary['coverage'] is not None else '—'}",
+            f"- 轨迹有效：{'是' if summary['valid'] else '否'}",
+            "",
+        ]
+        if translation_override is not None:
+            lines.append(
+                "- 工件平移覆盖："
+                + ", ".join(f"{value:g}" for value in translation_override)
+                + " mm（仅用于回放/视频显示，不重新规划）"
+            )
+        files["summary.md"] = "\n".join(lines).encode("utf-8")
+        for name, content in files.items():
+            target = out_dir / name
+            target.write_bytes(content)
+            written[name] = str(target)
+
+    video_info: Optional[Dict[str, Any]] = None
+    video_path = getattr(args, "video", None)
+    should_play = bool(getattr(args, "play", False))
+    if should_play and not video_path:
+        bundle_dir = source if source.is_dir() else source.parent
+        video_path = str(bundle_dir / "plan_preview.gif")
+    if video_path:
+        try:
+            video_info = render_plan_video(
+                payload,
+                video_path,
+                width=int(getattr(args, "width", 960) or 960),
+                height=int(getattr(args, "height", 600) or 600),
+                fps=float(getattr(args, "fps", 8.0) or 8.0),
+            )
+        except PlanVideoError as exc:
+            raise CliError(
+                "CONFIG_INVALID",
+                str(exc),
+                {"stage": "replay.video", "path": str(video_path)},
+            ) from exc
+    played = bool(play_plan_video(video_info["path"])) if should_play and video_info else False
+
+    _emit(
+        {
+            "reproduced": True,
+            "summary": summary,
+            "input": str(source),
+            "artifacts": written,
+            "video": video_info,
+            "played": played,
+            "workpiece_translation_mm": (
+                list(translation_override)
+                if translation_override is not None
+                else _payload_workpiece_translation(payload)
+            ),
+        }
+    )
+    return EXIT_OK
+
+
+def _payload_workpiece_translation(payload: Mapping[str, Any]) -> List[float]:
+    dataset = payload.get("scene_dataset")
+    workpiece = dataset.get("workpiece") if isinstance(dataset, Mapping) else None
+    raw = workpiece.get("translation_mm") if isinstance(workpiece, Mapping) else None
+    if isinstance(raw, (list, tuple)) and len(raw) == 3:
+        try:
+            return [float(value) for value in raw]
+        except (TypeError, ValueError):
+            pass
+    return [0.0, 0.0, 0.0]
+
+
+def _artifact_refs(out_dir: Path, written: Mapping[str, Any]) -> Dict[str, str]:
+    """Keeps the caller's ``--out`` path in error envelopes.
+
+    Error details used to report only ``<out_dir.name>/<file>``, dropping any
+    parent directories, so an artefact written to a nested or absolute ``--out``
+    could not be located from the JSON error alone.
+    """
+    refs: Dict[str, str] = {}
+    for name, path in sorted(written.items()):
+        filename = Path(str(path)).name
+        refs[str(name)] = str(out_dir / filename)
+    return refs
 
 
 def _sensor_for(scenario: Scenario) -> Any:
@@ -2490,6 +3044,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     try:
         if args.command == "run":
             return _command_run(args)
+        if args.command == "replay":
+            return _command_replay(args)
         if args.command == "validate":
             return _command_validate(args)
         if args.command == "schema":

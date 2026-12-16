@@ -336,30 +336,43 @@ def scanner_pointcloud(
     rectangular ``fov_width_deg`` / ``fov_height_deg`` pair when given, or the
     square-pixel cone of ``fov_deg`` otherwise.
     """
-    vertices = np.asarray(workpiece.get("vertices") or [], dtype=float).reshape(-1, 3)
-    triangles = np.asarray(workpiece.get("triangles") or [], dtype=int).reshape(-1, 3)
+    vertex_value = workpiece.get("vertices")
+    triangle_value = workpiece.get("triangles")
+    vertices = (
+        np.zeros((0, 3), dtype=float)
+        if vertex_value is None
+        else np.asarray(vertex_value, dtype=float).reshape(-1, 3)
+    )
+    triangles = (
+        np.zeros((0, 3), dtype=int)
+        if triangle_value is None
+        else np.asarray(triangle_value, dtype=int).reshape(-1, 3)
+    )
     if vertices.size == 0 or triangles.size == 0:
         return np.zeros((0, 3)), np.zeros((0, 3))
     rng = np.random.default_rng(int(seed))
+    # One draw per triangle, exactly like the per-triangle loop this replaced
+    # (it cost 21 ms for the 2748-triangle reference part: every iteration hit
+    # NumPy with three 1-sample arrays).  The generator's C-order stream is
+    # unchanged, so the same seed yields the same points, bit for bit.
     per_triangle = max(1, int(max_points) // max(1, len(triangles)))
-    samples: List[np.ndarray] = []
-    for triangle in triangles:
-        ids = [int(value) for value in triangle]
-        if any(value < 0 or value >= len(vertices) for value in ids):
-            continue
-        a, b, c = [vertices[value] for value in ids]
-        r1 = rng.random(per_triangle)
-        r2 = rng.random(per_triangle)
-        sqrt_r1 = np.sqrt(r1)
-        point = (
-            (1.0 - sqrt_r1)[:, None] * a[None, :]
-            + (sqrt_r1 * (1.0 - r2))[:, None] * b[None, :]
-            + (sqrt_r1 * r2)[:, None] * c[None, :]
-        )
-        samples.append(point)
-    if not samples:
+    if int(triangles.min()) < 0 or int(triangles.max()) >= len(vertices):
+        in_range = ((triangles >= 0) & (triangles < len(vertices))).all(axis=1)
+        triangles = triangles[in_range]
+    if len(triangles) == 0:
         return np.zeros((0, 3)), np.zeros((0, 3))
-    points = np.concatenate(samples, axis=0)
+    draws = rng.random((len(triangles), 2, per_triangle))
+    r1 = draws[:, 0, :]
+    r2 = draws[:, 1, :]
+    sqrt_r1 = np.sqrt(r1)
+    a = vertices[triangles[:, 0]]
+    b = vertices[triangles[:, 1]]
+    c = vertices[triangles[:, 2]]
+    points = (
+        (1.0 - sqrt_r1)[:, :, None] * a[:, None, :]
+        + (sqrt_r1 * (1.0 - r2))[:, :, None] * b[:, None, :]
+        + (sqrt_r1 * r2)[:, :, None] * c[:, None, :]
+    ).reshape(-1, 3)
     origin = np.asarray(pose.get("position_mm", [0.0, 0.0, 0.0]), dtype=float)
     rotation = quaternion_to_matrix(pose.get("quaternion_wxyz", [1.0, 0.0, 0.0, 0.0]))
     camera = (points - origin) @ rotation
@@ -420,21 +433,44 @@ def render_pointcloud_image(
     )
     indices = np.flatnonzero(inside)
     order = indices[np.argsort(depth[indices])[::-1]]
-    for index in order:
-        colour = colours[index] if index < len(colours) else np.array([0.8, 0.8, 0.8])
-        pixel = (
-            int(round(u[index])),
-            int(round(v[index])),
-        )
-        radius = 1 if depth[index] > 500.0 else 2
-        for dx in range(-radius, radius + 1):
-            for dy in range(-radius, radius + 1):
-                x, y = pixel[0] + dx, pixel[1] + dy
-                if 0 <= x < width and 0 <= y < height:
-                    image[y, x] = (
-                        int(255 * float(np.clip(colour[0], 0.0, 1.0))),
-                        int(255 * float(np.clip(colour[1], 0.0, 1.0))),
-                        int(255 * float(np.clip(colour[2], 0.0, 1.0))),
-                    )
+    # Vectorised painter's splat: every point stamps a square block, later
+    # (nearer) points overwrite earlier ones.  The legacy per-point Python
+    # loop cost ~40 ms for 4000 points; this keeps the identical paint order
+    # (far block 3x3 first, then near block 5x5) and only writes the final
+    # winning pixel per destination, so the image is byte-identical.
+    palette = np.full((len(points), 3), 204, dtype=np.uint8)
+    count = min(len(colours), len(points))
+    if count > 0:
+        rgb = np.clip(np.asarray(colours[:count], dtype=float), 0.0, 1.0)
+        palette[:count] = (255.0 * rgb).astype(np.uint8)
+    flat = image.reshape(-1, 3)
+    pixel_x = np.rint(u).astype(np.int64)
+    pixel_y = np.rint(v).astype(np.int64)
+
+    def _splat(group: np.ndarray, radius: int) -> None:
+        if group.size == 0:
+            return
+        offsets = np.arange(-radius, radius + 1, dtype=np.int64)
+        ox, oy = np.meshgrid(offsets, offsets, indexing="xy")
+        ox = ox.reshape(-1)
+        oy = oy.reshape(-1)
+        cx = pixel_x[group][:, None] + ox[None, :]
+        cy = pixel_y[group][:, None] + oy[None, :]
+        valid = (cx >= 0) & (cx < width) & (cy >= 0) & (cy < height)
+        if not valid.any():
+            return
+        rows, cols = np.nonzero(valid)
+        dest = cy[rows, cols] * width + cx[rows, cols]
+        colour = palette[group[rows]]
+        # Rows are generated in paint order, so the last duplicate wins.
+        reversed_dest = dest[::-1]
+        _, first_reversed = np.unique(reversed_dest, return_index=True)
+        winners = dest.size - 1 - first_reversed
+        flat[dest[winners]] = colour[winners]
+
+    far = order[depth[order] > 500.0]
+    near = order[depth[order] <= 500.0]
+    _splat(far, 1)
+    _splat(near, 2)
     _draw_text(image, f"SCANNER POINTS  {len(indices)}", 10, 10, (220, 232, 248))
     return image

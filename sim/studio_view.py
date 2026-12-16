@@ -22,7 +22,7 @@ import time
 from typing import Any, Dict, Mapping, Optional, Sequence, Tuple
 
 from inspect_studio.replanning import DirtyDomain
-from sim import studio_ui
+from sim import score_heatmap, studio_ui
 
 __all__ = ["DIRTY_KIND_DOMAINS", "StudioViewMixin"]
 
@@ -221,6 +221,50 @@ class StudioViewMixin:
             )
             dpg.add_text("", tag="sim_readout")
             dpg.add_text("", tag="sim_gate_reasons", wrap=self._wrap())
+            # Per-station score heat map.  One column per station, four sub-rows
+            # plus the total band; a click jumps to that station.  The picture is
+            # built by ``score_heatmap`` and only uploaded here, so the strip and
+            # the HUD quote the same numbers.
+            caption = getattr(self, "_caption_font", None) or (lambda _item: None)
+            caption(dpg.add_text("位姿得分热力图（点色块跳转）"))
+            strip_w, strip_h = score_heatmap.strip_size(studio_ui.SCORE_STRIP_SLOTS)
+            # ``add_image_button`` exists from DPG 2.3; on an older build the
+            # strip still renders as a plain image (the jump is then only
+            # available from the alert rows).  A widget double that has neither
+            # simply gets no strip, instead of aborting the whole tab.
+            button_maker = getattr(dpg, "add_image_button", None)
+            image_maker = getattr(dpg, "add_image", None)
+            if button_maker is not None:
+                button_maker(
+                    "score_strip_tex",
+                    tag="score_strip_image",
+                    width=strip_w,
+                    height=strip_h,
+                    callback=self._on_score_strip_click,
+                )
+            elif image_maker is not None:  # pragma: no cover - depends on DPG build
+                image_maker(
+                    "score_strip_tex",
+                    tag="score_strip_image",
+                    width=strip_w,
+                    height=strip_h,
+                )
+            caption(dpg.add_text("", tag="score_strip_readout", wrap=self._wrap()))
+            # Legend: colour alone is not a message, so each tone carries its
+            # glyph too -- the same four marks the HUD rows use.
+            with dpg.group(horizontal=True):
+                for tone, word in (
+                    ("ok", "合格"),
+                    ("warn", "警告"),
+                    ("error", "不合格"),
+                    ("idle", "未评分"),
+                ):
+                    caption(
+                        dpg.add_text(
+                            f"{studio_ui.SCORE_GLYPHS[tone]} {word}",
+                            tag=f"score_legend_{tone}",
+                        )
+                    )
 
     # -- callbacks (queue only) -------------------------------------------
     def _vm_queue(self, *actions: Tuple[str, Dict[str, Any]]) -> None:
@@ -304,7 +348,12 @@ class StudioViewMixin:
             self._refresh_labels()
             return
         self._vm_queue(("export_attempt", {}))
-        self._status_hint = "导出已放行（由 CLI/报告流程写出产物）"
+        exporter = getattr(self, "_export_plan_bundle_now", None)
+        exported = exporter() if callable(exporter) else None
+        if exported:
+            self._status_hint = f"规划结果已导出：{exported}"
+        else:
+            self._status_hint = "导出已放行（由 CLI/报告流程写出产物）"
         self._refresh_labels()
 
     # -- pump --------------------------------------------------------------

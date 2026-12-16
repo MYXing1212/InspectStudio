@@ -461,6 +461,9 @@ class _RichDpg:
 
     @contextmanager
     def child_window(self, **_k):
+        tag = _k.get("tag")
+        if tag:
+            self.kwargs[tag] = dict(_k)
         yield
 
     @contextmanager
@@ -495,30 +498,34 @@ class _RichDpg:
         if tag:
             self.callbacks[tag] = (kwargs.get("callback"), kwargs.get("user_data"))
             self.kwargs[tag] = dict(kwargs)
+        return tag
 
     def add_checkbox(self, *_a, **kwargs):
-        self._record(kwargs)
+        return self._record(kwargs)
 
     def add_selectable(self, *_a, **kwargs):
-        self._record(kwargs)
+        return self._record(kwargs)
 
     def add_combo(self, *_a, **kwargs):
-        self._record(kwargs)
+        return self._record(kwargs)
+
+    def add_input_text(self, *_a, **kwargs):
+        return self._record(kwargs)
 
     def add_input_float(self, *_a, **kwargs):
-        self._record(kwargs)
+        return self._record(kwargs)
 
     def add_input_int(self, *_a, **kwargs):
-        self._record(kwargs)
+        return self._record(kwargs)
 
     def add_spacer(self, *_a, **_k):
         pass
 
     def add_button(self, *_a, **kwargs):
-        self._record(kwargs)
+        return self._record(kwargs)
 
     def add_slider_float(self, *_a, **kwargs):
-        self._record(kwargs)
+        return self._record(kwargs)
 
 
 def _workspace() -> studio_gui._StudioWorkspace:
@@ -576,6 +583,172 @@ def test_tree_panel_group_rows_are_derived_from_the_catalogue():
             assert f"tree_chk_{node_id}" in ws.dpg.callbacks
 
 
+def test_tree_headline_keeps_information_and_drops_the_gloss():
+    head = studio_gui._tree_primary_label
+    assert head("基座 / base_link") == "基座"
+    assert head("机械臂 (Robot Arm)") == "机械臂"
+    assert head("可扫描区域 (Scan Coverage)") == "可扫描区域"
+    # "(6 轴)" is a note, not a translation: dropping it would lose meaning.
+    assert head("关节连杆 (6 轴)") == "关节连杆 (6 轴)"
+    assert head("Tracker 双目") == "Tracker 双目"
+
+
+def test_group_headers_are_selectable_and_count_their_members():
+    ws = _workspace()
+    ws._build_tree_panel()
+    for group_id, members in studio_state.TREE_GROUPS.items():
+        assert f"tree_sel_{group_id}" in ws.dpg.callbacks
+        assert f"tree_expand_{group_id}" in ws.dpg.callbacks
+        label = ws.dpg.kwargs[f"tree_sel_{group_id}"]["label"]
+        assert label.endswith(f" · {len(members)}"), label
+    # The header row carries the whole-group box; the member rows keep their
+    # own boxes already pinned by the catalogue test above.
+    for group_id in studio_state.TREE_GROUPS:
+        assert f"tree_group_{group_id}" in ws.dpg.callbacks
+
+
+def test_chevron_collapses_and_restores_a_group_without_losing_state():
+    ws = _workspace()
+    ws._build_tree_panel()
+    callback, user_data = ws.dpg.callbacks["tree_expand_root_sensors"]
+    assert user_data == "root_sensors"
+    _invoke(callback, user_data)  # collapse
+    assert ws.dpg.config["tree_children_root_sensors"]["show"] is False
+    assert (
+        ws.dpg.config["tree_expand_root_sensors"]["label"]
+        == studio_gui.studio_ui.TREE_CHEVRON_CLOSED
+    )
+    _invoke(callback, user_data)  # expand again
+    assert ws.dpg.config["tree_children_root_sensors"]["show"] is True
+    assert (
+        ws.dpg.config["tree_expand_root_sensors"]["label"]
+        == studio_gui.studio_ui.TREE_CHEVRON_OPEN
+    )
+
+
+def test_tree_rows_use_guided_elbows_and_subsystem_tones():
+    source = inspect.getsource(studio_gui._StudioWorkspace._build_tree_panel)
+    # Children hang off the group header through box-drawing elbows, and the
+    # body is a separate scroll region so the header never scrolls away.
+    assert "TREE_BRANCH_LAST" in source and "TREE_BRANCH" in source
+    assert "TREE_TONES" in source
+    assert 'tag="tree_body"' in source
+    assert "tree_group_row_" in source
+    # The chevron has its own flat theme, registered beside the other state
+    # themes and bound per button.
+    src = inspect.getsource(studio_gui._StudioWorkspace._bind_state_themes)
+    assert '"studio_theme_tree_chevron"' in src
+    assert '"studio_theme_tree_chevron"' in source
+    # Industrial hierarchy: tinted group bands, a compact right-hand eye
+    # column and a live filter, not body-font boxes in the middle of rows.
+    assert "tree_band_" in source and 'tag="tree_filter"' in source
+    assert '"studio_theme_tree_eye"' in source and '"studio_theme_tree_eye"' in src
+    assert "studio_theme_tree_band_" in src
+
+
+def test_tree_bands_and_leaf_rows_share_one_name_width_and_eye_column():
+    ws = _workspace()
+    ws._build_tree_panel()
+    inner = 340 - 2 * studio_gui.studio_layout.WINDOW_PAD
+    name_w = studio_gui.studio_ui.tree_name_width(inner)
+    for group_id in studio_state.TREE_GROUPS:
+        band = ws.dpg.kwargs[f"tree_band_{group_id}"]
+        assert band["width"] == inner
+        assert band["height"] == studio_gui.studio_ui.TREE_BAND_H
+        assert ws.dpg.kwargs[f"tree_sel_{group_id}"]["width"] == name_w
+        assert (
+            ws.dpg.themes[f"tree_band_{group_id}"]
+            == f"studio_theme_tree_band_{group_id}"
+        )
+        assert ws.dpg.themes[f"tree_group_{group_id}"] == "studio_theme_tree_eye"
+    for node_id, _label, layer in studio_state.SCENE_TREE:
+        if not layer:
+            continue
+        assert ws.dpg.kwargs[f"tree_sel_{node_id}"]["width"] == name_w
+        assert ws.dpg.themes[f"tree_chk_{node_id}"] == "studio_theme_tree_eye"
+        assert ws.dpg.kwargs[f"tree_elbow_{node_id}"]["width"] == (
+            studio_gui.studio_ui.TREE_ELBOW_W
+        )
+    assert ws.dpg.themes["tree_body"] == "studio_theme_tree_body"
+    # The guide column hangs exactly under the disclosure chevron column.
+    ui = studio_gui.studio_ui
+    assert ui.TREE_INDENT + ui.TREE_ELBOW_W == ui.TREE_CHEVRON_W
+
+
+def test_tree_filter_hides_non_matches_and_auto_expands_the_hits():
+    ws = _workspace()
+    ws._build_tree_panel()
+    collapse, group = ws.dpg.callbacks["tree_expand_root_sensors"]
+    _invoke(collapse, group)  # operator had this group closed
+    callback, user_data = ws.dpg.callbacks["tree_filter"]
+    _invoke(callback, user_data, "tracker")
+    config = ws.dpg.config
+    assert config["tree_branch_root_arm"]["show"] is False
+    assert config["tree_row_arm_base"]["show"] is False
+    assert config["tree_row_sensor_tracker"]["show"] is True
+    assert config["tree_row_sensor_scanner"]["show"] is False
+    # A hit re-opens its group even though the operator had collapsed it.
+    assert config["tree_children_root_sensors"]["show"] is True
+    assert config["tree_expand_root_sensors"]["label"] == (
+        studio_gui.studio_ui.TREE_CHEVRON_OPEN
+    )
+    assert ws.dpg.values["tree_summary"].startswith("匹配 ")
+
+
+def test_tree_filter_clear_restores_rows_and_the_collapsed_groups():
+    ws = _workspace()
+    ws._build_tree_panel()
+    collapse, group = ws.dpg.callbacks["tree_expand_root_sensors"]
+    _invoke(collapse, group)
+    callback, user_data = ws.dpg.callbacks["tree_filter"]
+    _invoke(callback, user_data, "tracker")
+    _invoke(callback, user_data, "")
+    config = ws.dpg.config
+    assert config["tree_branch_root_arm"]["show"] is True
+    assert config["tree_row_arm_base"]["show"] is True
+    assert config["tree_children_root_sensors"]["show"] is False
+    assert config["tree_expand_root_sensors"]["label"] == (
+        studio_gui.studio_ui.TREE_CHEVRON_CLOSED
+    )
+    assert ws.dpg.values["tree_summary"] == ws._tree_summary()
+
+
+def test_expand_and_collapse_all_reach_every_group():
+    ws = _workspace()
+    ws._build_tree_panel()
+    callback, user_data = ws.dpg.callbacks["btn_tree_collapse_all"]
+    _invoke(callback, user_data)
+    for group_id in studio_state.TREE_GROUPS:
+        assert ws.dpg.config[f"tree_children_{group_id}"]["show"] is False
+        assert ws.dpg.config[f"tree_expand_{group_id}"]["label"] == (
+            studio_gui.studio_ui.TREE_CHEVRON_CLOSED
+        )
+    callback, user_data = ws.dpg.callbacks["btn_tree_expand_all"]
+    _invoke(callback, user_data)
+    for group_id in studio_state.TREE_GROUPS:
+        assert ws.dpg.config[f"tree_children_{group_id}"]["show"] is True
+        assert ws.dpg.config[f"tree_expand_{group_id}"]["label"] == (
+            studio_gui.studio_ui.TREE_CHEVRON_OPEN
+        )
+
+
+def test_hidden_layers_dim_their_row_and_badge_but_selection_wins():
+    ws = _workspace()
+    ws._build_tree_panel()
+    ws.state.layers["arm"] = False
+    ws._sync_tree_checks()
+    palette = studio_gui.studio_ui.PALETTE
+    assert ws.dpg.themes["tree_sel_arm_base"] == "studio_theme_tree_hidden"
+    assert ws.dpg.themes["tree_sel_root_arm"] == "studio_theme_tree_hidden"
+    assert ws.dpg.config["tree_icon_arm_base"]["color"] == palette["text_muted"]
+    assert ws.dpg.config["tree_gicon_root_arm"]["color"] == palette["text_muted"]
+    # A visible sibling keeps its subsystem colour.
+    assert ws.dpg.config["tree_icon_sensor_tracker"]["color"] == palette["info"]
+    ws.state.selected = "arm_base"
+    ws._sync_tree_checks()
+    assert ws.dpg.themes["tree_sel_arm_base"] == "studio_theme_tree_selected"
+
+
 def test_show_all_layers_recovers_after_hiding_everything():
     ws = _workspace()
     ws._build_tree_panel()
@@ -612,42 +785,41 @@ def test_view_toggle_syncs_checkbox_and_menu_entry():
     ws = _workspace()
     ws._apply({"kind": "view", "name": "tracker_left", "value": True})
     assert ws.view_windows["tracker_left"] is True
-    # Opening a feed selects its tab; the tab bar is what makes it visible.
+    # Opening a feed makes it the primary panel and keeps its control in sync.
     assert ws._preview_tab == "tracker_left"
     assert ws.dpg.values["chk_tracker_left"] is True
+    assert ws.dpg.values["view_toggle_tracker_left"] is True
     assert ws.dpg.values["menu_view_tracker_left"] is True
 
     ws._apply({"kind": "view", "name": "tracker_left", "value": False})
     ws._arrange_previews()
-    assert ws.dpg.config["tab_view_tracker_left"]["show"] is False
+    assert ws.dpg.config["view_panel_tracker_left"]["show"] is False
     assert ws.dpg.values["chk_tracker_left"] is False
+    assert ws.dpg.values["view_toggle_tracker_left"] is False
 
 
-def test_preview_routing_follows_the_docked_strip():
+def test_preview_routing_follows_every_checked_panel():
     ws = _workspace()
     ws._plan = studio_layout.plan_viewport((1920, 1080), 0)
     ws._geo = studio_layout.compute_geometry(1800, 1000)
     ws.view_windows["tracker_left"] = True
     ws.view_windows["scanner_camera"] = True
     ws._arrange_previews()
-    # Exactly one tab is on screen; the hit test follows that picture only.
-    active = ws._preview_tab
-    assert active == "tracker_left"
-    origin = ws._preview_origins[active]
-    cell_w = ws._preview_cell_w
+    # Both checked feeds are on screen side by side; each picture owns its
+    # own hit rectangle.
+    assert ws._preview_tab == "tracker_left"
+    assert set(ws._preview_origins) == {"tracker_left", "scanner_camera"}
+    left = ws._preview_origins["tracker_left"]
+    second = ws._preview_origins["scanner_camera"]
     image_h = ws._preview_image_h
-    assert ws._preview_at(origin[0] + 5, origin[1] + 5) == "tracker_left"
-    assert ws._preview_at(origin[0] + cell_w + 3, origin[1] + 5) is None
-    assert ws._preview_at(origin[0] + 5, origin[1] + image_h + 3) is None
-    # Selecting the other tab moves the hit test with it.
-    ws._preview_tab = "scanner_camera"
-    ws._arrange_previews()
-    assert ws._preview_at(origin[0] + 5, origin[1] + 5) == "scanner_camera"
+    assert ws._preview_at(left[0] + 5, left[1] + 5) == "tracker_left"
+    assert ws._preview_at(second[0] + 5, second[1] + 5) == "scanner_camera"
+    assert ws._preview_at(left[0] + 5, left[1] + image_h + 3) is None
     # A closed preview must never swallow a drag.
     ws.view_windows["tracker_left"] = False
     ws.view_windows["scanner_camera"] = False
     ws._arrange_previews()
-    assert ws._preview_at(origin[0] + 5, origin[1] + 5) is None
+    assert ws._preview_at(left[0] + 5, left[1] + 5) is None
 
 
 def test_layout_now_resizes_the_columns_to_the_live_client_area():

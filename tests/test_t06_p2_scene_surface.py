@@ -91,6 +91,39 @@ def test_no_surface_hit_is_recorded_not_silently_measured():
     assert all(code == missing for code in report.per_point_worst_failure)
 
 
+def test_first_hit_on_a_different_surface_does_not_cover_the_target():
+    """A ray landing on another face must not be credited to the sample.
+
+    The sample sits 20 mm below the top face (an underside point hidden by the
+    part). The camera ray is clear and hits the top face at the nominal 490 mm
+    standoff, so the hit itself is valid -- but it acquired the top face, not
+    the requested sample. Before the surface-match gate this reported full
+    coverage for a target the scanner cannot see.
+    """
+    samples = core.SamplePointSet()
+    samples.positions = [[0.0, 0.0, -20.0]]
+    samples.normals = [[0.0, 0.0, -1.0]]
+    samples.weights = [1.0]
+    samples.ids = ["hidden_under_top"]
+    tolerance = core.Tolerance()
+    tolerance.position_tol_mm = 0.05
+    tolerance.angular_tol_rad = 0.35
+    tolerance.coverage_threshold = 1.0
+    target = core.DetectionTarget()
+    target.id = "target_under_top"
+    target.kind = core.TargetKind.CAD_FACE
+    target.samples = samples
+    target.tolerance = tolerance
+
+    report = _report(_plane_scene(z=0.0), target)
+    assert report.footprint_basis == core.FootprintBasis.SCENE_SURFACE
+    assert report.global_coverage == 0.0
+    assert report.per_point_covered == [False]
+    assert report.per_point_worst_failure[0] == int(
+        core.MeasurementFailure.SURFACE_MISMATCH
+    )
+
+
 def test_scene_surface_report_is_byte_deterministic():
     scene = _plane_scene(z=0.0)
     first = _report(scene, _center_target(0.0)).to_json()

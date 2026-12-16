@@ -1,0 +1,53 @@
+{
+  "schema_version": "0.1",
+  "_note": "位姿状态得分（Pose Score HUD）的权重与阈值。改这里即可调分，不改代码；缺省值即 docs/design/04-位姿评分配置与阈值.md 中列出的那一张表。启动时可用 INSPECT_STUDIO_SCORE_CONFIG=<路径> 指向另一份覆盖文件。所有权重和为 1，否则 sim.pose_score.ScoreConfig.problems() 会报错。",
+  "_units": {
+    "distance": "mm",
+    "angle": "deg",
+    "speed": "deg/s",
+    "accel": "deg/s^2",
+    "ratio": "0..1"
+  },
+  "weights": {
+    "collision": 0.35,
+    "tracker": 0.2,
+    "coverage": 0.3,
+    "continuity": 0.15
+  },
+  "_blocked_total_cap": "任一维度阻断时总分封顶（不清零）：40 分仍能看出其余三项的好坏，清零则什么也看不出",
+  "blocked_total_cap": 40.0,
+  "collision": {
+    "_note": "≥ ok 得 100；warn..ok 线性 60→100；0..warn 线性 20→60；≤0（穿透）为 0 并阻断",
+    "ok_distance_mm": 25.0,
+    "warn_distance_mm": 10.0,
+    "count_pair_limit": 8
+  },
+  "tracker": {
+    "_note": "得分 = 100 × 正确配对 / 期望；少于 min_matched 无法定位（阻断），低于 min_match_ratio 封顶 55",
+    "min_matched": 4,
+    "min_match_ratio": 0.6,
+    "min_marker_diameter_px": 2.0,
+    "warn_match_ratio": 0.85
+  },
+  "coverage": {
+    "_note": "得分 = 100 × 有效覆盖率 / 目标；重叠超过上限时扣 overlap_penalty",
+    "target_ratio": 0.95,
+    "warn_ratio": 0.8,
+    "max_overlap_ratio": 0.6,
+    "overlap_penalty": 5.0
+  },
+  "continuity": {
+    "_note": "五项惩罚（跳变/角速度/角加速度/奇异值比/限位占用）加权，内部权重和必须为 1",
+    "max_jump_deg": 12.0,
+    "soft_jump_deg": 4.0,
+    "max_speed_deg_s": 90.0,
+    "max_accel_deg_s2": 300.0,
+    "min_singular_ratio": 0.02,
+    "limit_warn_fraction": 0.9,
+    "jump_weight": 0.4,
+    "speed_weight": 0.25,
+    "accel_weight": 0.15,
+    "singular_weight": 0.1,
+    "limit_weight": 0.1
+  }
+}

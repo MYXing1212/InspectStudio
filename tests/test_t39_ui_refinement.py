@@ -55,8 +55,42 @@ def test_tool_rail_uses_symbols_instead_of_vertical_cjk_words():
 def test_tree_badges_cover_every_scene_group():
     for group in studio_state.TREE_GROUPS:
         assert group in studio_ui.TREE_ICONS, f"{group} has no badge"
-    for glyph in list(studio_ui.TREE_ICONS.values()) + [studio_ui.TREE_GUIDE]:
-        assert _font_draws(glyph), f"U+{ord(glyph):04X} has no glyph"
+        assert group in studio_ui.TREE_TONES, f"{group} has no subsystem tone"
+    # Every glyph the tree prints must exist in the UI face: the chevrons and
+    # the box-drawing elbows join the badges through the same guard.
+    printed = (
+        list(studio_ui.TREE_ICONS.values())
+        + [studio_ui.TREE_GUIDE]
+        + list(studio_ui.TREE_GLYPHS)
+    )
+    for chunk in printed:
+        for glyph in chunk:
+            assert _font_draws(glyph), f"U+{ord(glyph):04X} has no glyph"
+
+
+def test_every_tree_layer_has_a_subsystem_tone():
+    for _node_id, _label, layer in studio_state.SCENE_TREE:
+        if not layer:
+            continue
+        assert layer in studio_ui.TREE_TONES, f"layer {layer} has no tone"
+        assert layer in studio_ui.TREE_ICONS, f"layer {layer} has no badge"
+        assert studio_ui.TREE_TONES[layer] in studio_ui.PALETTE
+
+
+def test_tree_band_tints_are_subtle_and_subsystem_distinct():
+    base = studio_ui.PALETTE["bg_panel_alt"]
+    tints = {}
+    for group in studio_state.TREE_GROUPS:
+        tone = studio_ui.TREE_TONES[group]
+        tint = studio_ui.tree_band_tint(tone)
+        tints[group] = tint
+        for channel, b, t in zip(tint, base, studio_ui.PALETTE[tone]):
+            assert min(b, t) <= channel <= max(b, t)
+            assert abs(channel - b) <= 40, "band must stay a whisper, not a block"
+    assert len(set(tints.values())) >= 4, "six groups need distinguishable bands"
+    # The name width keeps one eye column; a narrow panel floors at readable.
+    assert studio_ui.tree_name_width(316) == 316 - 100
+    assert studio_ui.tree_name_width(120) == 80
 
 
 def test_single_noun_for_the_imported_model():
@@ -187,10 +221,9 @@ def test_camera_placeholder_is_not_a_flat_black_frame():
     assert tuple(int(v) for v in frame[0, 0]) == studio_gui._SCENE_BG_RGB
 
 
-def test_dock_tabs_have_an_active_overline():
-    assert '"studio_theme_dock_tabs"' in GUI_SRC
-    assert '"mvThemeCol_TabSelectedOverline"' in GUI_SRC
-    assert '"preview_tabs", "studio_theme_dock_tabs"' in GUI_SRC
+def test_dock_surface_has_its_own_instrument_rack_theme():
+    assert '"studio_theme_dock"' in GUI_SRC
+    assert '"preview_dock", "studio_theme_dock"' in GUI_SRC
 
 
 def test_canvas_selection_highlights_the_matching_tree_row():

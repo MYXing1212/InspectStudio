@@ -39,6 +39,8 @@ _skbuild/
 *.lib
 *.exp
 *.obj
+# The industrial sample library ships a checked-in OBJ (manifest-pinned).
+!tests/data/*.obj
 *.o
 *.a
 *.nvcc

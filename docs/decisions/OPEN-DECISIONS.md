@@ -1533,3 +1533,617 @@ UI 与相机修复」）以自己的分支为准重写了 `studio_gui.py`（4600
 
 **验证**：全量 **1705 passed / 8 skipped**（拉取后 1676 → 恢复 +24 例新守卫 + 5 例拍分离守卫，
 另有 4 例打桩签名随 `render_scene(defer_present=...)` 更新）。
+
+
+## 第十三轮 · 主界面「位姿得分」HUD（2026-12-14）
+
+任务书要求把「当前位姿状态得分」做成常驻、实时、可追溯到具体几何的 HUD。四条评分维度全部
+由 `sim/pose_probe.py` 从**画布同源的几何**实测，`sim/pose_score.py` 只做纯函数折算，UI 只订阅
+快照渲染。本轮记录三条必须记住的判断。
+
+### 1. 自碰撞按「几何相邻」判定，不按胶囊索引差（内核缺陷规避）
+
+实测：演示臂在 q=0 时每个位姿都被内核判 `self_collision`，最小距离恒 `-125 mm = -(70+55)`，
+命中对是胶囊 0 与胶囊 2。根因不是臂在碰自己，而是
+`CollisionChecker::AddSelfCollision` 用 `|linkIndex 差| <= 1` 认定「相邻、跳过」，而 URDF 的
+`link_2 / link_3` 原点都是 `[0,0,0]`（零长度连杆），于是共享关节端点的胶囊 0 与 2 索引差为 2、
+不在豁免内，`segment-segment` 距离 0 再减两个半径就得到 `-(r_a + r_b)` 的深穿透。
+
+处理（`sim/pose_probe.py::CollisionProbe._self_collision`）：
+
+- 相邻性改判**几何**：两胶囊共享端点（距离 < 1e-6）= 关节连接，不计碰撞；其余按
+  `segment_distance - r_a - r_b <= margin` 判；
+- 胶囊集合仍由内核 `build_link_capsules()` 给出，包络与规划器一致，只替换相邻判定；
+- 内核若仍报自碰撞而我们不采纳，**必须写进 `detail`**（「内核自碰撞判定未采纳：命中对在关节处
+  共享端点（零长度连杆）」），并把 `mesh_index == -2` 的内核结论整体作废（`min_distance_mm`
+  也不采纳），否则 `-125 mm` 会从后门回到 HUD。
+
+不采纳范围严格限定在 `mesh_index == -2`（link-link）；涉及工件（-1）或障碍（>= 0）的内核
+结论一律保留。300 个随机位姿扫掠验证没有矫枉过正：88/300 仍判碰撞，含工件命中与真实自碰撞
+（如连杆 1 与连杆 4 折叠 -114.5 mm）。回归 `tests/test_t54_pose_score.py` 5 例。
+
+### 2. HUD 垂直预算实测，不求和（第一版把第 3、4 行裁掉了）
+
+第一版按 `46 + 4×20 + 10 = 136` 估高度，真机截图只剩「碰撞 / 标志点」两行。实测
+（`_score_hud_metrics()` 导出 `get_item_pos / get_item_rect_size`）：头 36 px、每行 36 px、
+**行距 43 px**、上下留白 8 px → 折叠态 **224 px**，展开正文 **422 px**（4 条证据 + 3 条告警 + 时间戳）。
+现已改为：
+
+- `studio_ui.SCORE_HUD_*` 常量 = 实测值（种子）；
+- `_score_hud_height()` 以 `_measure_score_hud_content()` 的**上一帧真实矩形**为准，实测值粘住
+  （下一帧测不到也不回退），没有实测时才用种子；
+- 展开态高于画布时按 `image_h - 28` 封顶并允许卡片内滚动（`no_scrollbar=False`，内容装得下时
+  DPG 不画滚动条）；画布高 < 224 px 时首屏给总分 + 前两条 + 滚动，这是「四分项常驻」在小画布上的
+  唯一自洽解。
+- 度量随报告导出（`report["hud"]`），t55 两例钉住「按实测增长」与「封顶 + 可滚动」。
+
+### 3. 评分节拍落在 60 Hz 帧网格上：0.1 s 实测只有 9.1 Hz
+
+评分只能发生在 `pump()` 的一帧，60 Hz 循环把节拍量化到 16.9 ms 整数倍：100 ms 请求被服务在
+**第 6 帧**（101 ms）→ 实测 **9.1 Hz**；80 ms 落在**第 5 帧**（84 ms）→ 实测 **11.9 Hz**。
+故 `_SCORE_MIN_INTERVAL_S = 0.08`。帧率与评分节拍不再靠算式推断，由
+`run_studio()` 写进验收报告 `loop.frame_hz / loop.score_hz`（`frames` 计数）。
+
+### 4. 卡片文字与按钮：字体与控件高度必须一致
+
+「明细 / 定位」按钮初版 `height=20` 配 26 px 主体字：标签上下各被裁一半；`width=48` 再横向裁掉
+两个 CJK 字。现改为绑定 caption 字体（22 px）+ `height=24` + 不设宽度（由标签定宽），并把四行
+标签用表意空格补齐到同宽（`studio_ui.score_row_caption()`），否则「标志点」把进度条推右一格、
+四条条看起来像四把不同的尺子；条宽 96 → 140（实测行内空档 82 px）。
+
+### 验证
+
+- 全量 **1761 passed / 8 skipped**（基线 1753 + 自碰撞 5 + 卡片实测 2 + 标签对齐 1）。
+- 真机（`--studio --urdf configs/demo_arm.urdf`，默认桌面尺寸）：`位姿得分 70 C·警告`，
+  碰撞 100（最小 50.0 mm、碰撞对 0）、标志点 100（240/240）、覆盖 0（1734 采样全超视场，
+  与 3D 视口一致）、连贯 100（奇异值比 0.039）；告警仅 `coverage_low`，与画布相符。
+- `loop` 实测：1280×720 / 1600×900 均 59 Hz 帧率、11.9–12.0 Hz 评分节拍。
+- 证据截图 `results/pose_score_window.png`、`results/pose_score_hud.png`（卡片 1:1 裁剪）、
+  报告 `results/pose_score_report.json`。
+
+## 第十四轮（2026-12-15）：肘部视觉自碰撞不报 —— 评分碰撞项改用 URDF 视觉图元
+
+### 现象与根因
+
+- 截图位姿 `q = [0, 61.0, 70.1, 53.6, 0, 0]°`：画布上 `link_2` 肘部球/鼓与 `link_3` 前臂套筒
+  明显互相穿透，HUD 碰撞项却显示 **100（碰撞 否，最小距离 50.0 mm）**。
+- 根因 1：评分自碰撞走的是内核胶囊 + `configs/robot.json::link_radii_mm = [70,65,55,45,38,32,30]`
+  （`TODO_CONFIRM` 占位值），与 URDF 视觉图元尺寸无关；该位姿胶囊间最小距离仍有 50 mm。
+- 根因 2：胶囊按「共享端点即连接」跳过相邻连杆，肘部 `link_2 ↔ link_3` 本来就不会被检查。
+- 根因 3：不能直接把视觉图元任意重叠都算碰撞——演示臂在关节处本就把球、套筒、轴套深埋在一起
+  （q=0 时 44 对图元重叠，最深 105 mm）。
+
+### 修复
+
+- `sim/pose_probe.py` 新增 `VisualSelfCollisionModel`：对 URDF 视觉图元（sphere/cylinder/box）
+  在连杆局部系按 10 mm 格距采样、随实时连杆帧变换，计算穿透深度（>0 在体内）。
+- 规则：不共享关节枢轴的连杆不得互穿（>10 mm 容差即碰撞）；共享同一关节枢轴的连杆（按枢轴
+  世界坐标分组，零长度连杆链自然并入）只允许在**关节嵌套球**内互穿——球的半径由该模型零位
+  （q=0）时共享该枢轴各连杆已存在的最大互穿半径实测 + 10 mm 容差，不是写死的数字。
+- `CollisionProbe.configure(..., urdf=...)` / `ScoreEngine.configure_scene(..., urdf=...)` 接入
+  URDF；`studio_gui._configure_score_scene` 传 `self._urdf`，`_score_geometry_key` 纳入
+  `id(self._urdf)` 以在加载/更换 URDF 后重建。有 URDF 视觉时以视觉判定为准（内核胶囊自碰撞
+  结论未采纳并在 detail 说明）；无 URDF 或只有 mesh 视觉时退回原胶囊相邻判定，不静默清零。
+- 命中以 `CollisionPair(self_collision=True, distance_mm=-深度)` 进入报告：最小距离变负、碰撞分 0、
+  阻断并出 `collision_blocked` 告警（定位到「关节 3 ↔ 自碰撞」）。
+
+### 验证（实测）
+
+- 位姿 `[0, 61.0, 70.1, 53.6, 0, 0]°`（`INSPECT_STUDIO_Q` + `INSPECT_STUDIO_SCORE_JSON`）：
+  碰撞分 **0**、`blocked=true`、最小距离 **-71.6 mm**、碰撞对 1（连杆 3 与连杆 4）、
+  alert 含 `collision_blocked` + `total_blocked`；报告 `results/pose_score_collision_fix_report.json`。
+- 零位 `[0]*6`：碰撞分 **100**、最小距离 50.0 mm、无碰撞告警、总分 70.0 与修复前一致。
+- 模型直测点（`VisualSelfCollisionModel`）：q=0、J3=-45°、J2=61°、J4=53.6°、J5=60°、J1=90°、
+  J6=90° 均 clean；J3≥约 20° 起 `link_2~link_3` 报穿透；J2=-90° 报 `base_link~link_2` 88 mm。
+- 单次 measure ~10 ms（31 图元 / 55 717 采样点），仅挂在 12 Hz 评分节拍上；几何装配一次性建模型 ~10 ms。
+  模型带“连杆帧未变”缓存（帧按 0.001 四舍五入），静止时 measure 0.0–0.1 ms，不拖累空闲帧率；
+  实测静置 9 s：loop 58.0 Hz / score 11.8 Hz（基线 59.7 / 12.0），拖动时每个评分拍多 ~10 ms。
+- `tests/test_t54_pose_score.py` 新增 5 例（截图位姿必报、关节嵌套不误报、大臂压基座、
+  帧不匹配返回 None、探针优先视觉模型且阻断评分）→ t54 40 passed、t54+t55 61 passed；
+  全量 **1766 passed / 8 skipped**（基线 1761 + 新增 5）。
+
+## 第十五轮（2026-12-15）：碰撞部件红色高光增强，解除后自动取消
+
+### 需求与设计
+
+- 操作者要求：碰撞的部分在画布上用**红色高光**增强显示，碰撞解除后自动取消。
+- 参考 MoveIt/RViz、RoboDk 等碰撞检查器的做法：发生实际穿透的连杆整体变红；本项目选择
+  **覆盖壳体**而不是改材质 `base_color`——演示臂有用 `(0.03, ...)` 深色碳壳，乘法染色提不亮，
+  而 Open3D `MaterialRecord` 也没有可用的自发光/透明开关。
+- 触发只看实际穿透（`collided=True` 且存在 `distance_mm ≤ 0` 的碰撞对）；仅进入安全裕度
+  警告区间（正距离）不染红，保证「红 = 穿透/阻断」。
+- 自碰撞必须同时染红两根连杆：`CollisionPair` 新增 `other_link_index`（以及 `primitives`），
+  `CollisionProbe.measure` 的视觉自碰撞与胶囊自碰撞分支一并写入，UI 不解析中文标签取索引。
+
+### 实现
+
+- `sim/urdf_visual.py::build_link_highlight_meshes`：复用 `build_link_meshes` 的同一套图元与连杆帧，
+  取指定连杆的视觉图元，沿顶点法向膨胀 2 mm、涂 `(1.0, 0.16, 0.12)`，返回 `(urdf:name, geom, link_index)`。
+- `sim/studio_gui.py`：
+  - `_collision_highlight_links_from_report` 从碰撞报告收集连杆索引（无负距离对时退到最近一对）。
+  - `_sync_collision_highlight` 挂在 `_apply_score_hud`（12 Hz 评分节拍）：目标集合变化才动场景；
+    `_apply_collision_highlight` 以 `__collision_hl__:urdf:<link>:<part>` 加覆盖层，绑定进
+    `_pose_bindings` 跟随连杆位姿增量（不每帧重建），并从 `_prop_boxes` 剔除（拾取/检查器不变）；
+    跳过末端 `tool0` 夹爪（已被 Scanner 替代）。`_layer_group` / `_prop_label` 剥离前缀。
+  - `_clear_collision_highlight` 删除场景几何、`_added_props`、`_prop_boxes` 与绑定；目标集合变空、
+    换 URDF（`_load_urdf` 调 `_sync_collision_highlight(None)`）立即清理，并置 `_scene_dirty=True` 重绘。
+  - `_populate_scene` 末尾重建高亮，场景重建（URDF/图层变化）不丢红壳；`report["collision_highlight"]`
+    导出状态供验收。
+
+### 验证（实测）
+
+- 截图位姿 `q = [0, 61.0, 70.1, 53.6, 0, 0]°`（`INSPECT_STUDIO_Q`）：
+  `collision_highlight = {active: true, link_indices: [2, 3], link_names: [link_2, link_3], meshes: 11}`，
+  碰撞 0 / blocked；截图 `results/pose_score_hl.png` 中上臂与前臂整体呈红色高光，
+  报告 `results/pose_score_hl_report.json`。
+- 零位 `[0]*6`：`collision_highlight.active=false, meshes=0`，碰撞 100、总分 70.0 与修复前一致；
+  截图 `results/pose_score_hl_q0.png` 中连杆为原色（黄/钢/深灰），报告 `results/pose_score_hl_q0_report.json`。
+- 性能：截图位姿静置 12 s 实测 loop **58.5 Hz** / score **11.8 Hz**（高亮前基线 58.0 / 11.8），
+  红色壳体跟随位姿，不触发逐帧几何重建。
+- 测试：`tests/test_t54_pose_score.py` 新增 1 例（高亮壳体覆盖双连杆、红色、向外膨胀）；
+  新文件 `tests/test_t56_collision_highlight.py` 7 例（双连杆染红与绑定、清除清干净并请求重绘、
+  警告距离不染红、臂-工件只染臂侧且跳过 tool0、随位姿增量移动、换 URDF 立即清、图层/标签映射）。
+  评分相关 69 passed（t54 41 + t55 21 + t56 7）；全量 **1774 passed / 8 skipped**（基线 1766 + 8）。
+
+## 第十六轮（2026-12-15）：全库缺陷排查与修复
+
+### 修掉的缺陷（均配回归测试 `tests/test_t57_codebase_bugfix.py` 15 例）
+
+1. **`sim/studio_gui.py::_build_ui` 裸 `add_font`（NameError 被 `except Exception: pass` 吞掉）**：
+   `studio_mono_font` 与 `studio_cjk_font_display` 永远注册失败 → 总分不用 display 字号、
+   数值不用等宽字体。改为 `dpg.add_font(...)`；新增符号表扫描测试，任何 sim 模块出现未定义全局名即失败。
+2. **`sim/robot_kinematics.py::rotation_error` 的 π 分支**：相对旋转恰为 180° 时返回
+   `sqrt(diag+1)*π`（非单位轴，误差达 2.3 rad），改为 `(R+I)/2` 取最大对角轴并用非对角元定符号、
+   归一化后乘 π；`R @ exp(e) ≈ T` 往返误差 ~1e-15。
+3. **评分历史把「未测」画成 0 分红**：`ScoreHistory.put` 缺省维度填 `0.0`，`ScoreEngine.observe`
+   也把 `available=False` 的维度（score=0）写进历史 → `sim/score_heatmap.py` 把未测维度画成
+   error 红、`blocked` 判据（`collision<=0`）在 collision 不可用时误判阻断、`describe()` 对 None 报错。
+   现在缺失/不可用维度存 `None`，热力条画 muted 灰（与文档「no data 不得像 bad score」一致），
+   `blocked` 仅在显式数值 ≤0 时成立，`describe()` 只在有值维度里取最差。
+4. **`sim/pose_probe.py::_series_metrics` 加速度索引错位**：`speeds` 与 `times` 索引差一位且用
+   `times[i+1]-times[i-1]`（把相邻段中点间隔算成 2 倍）；改为按段记录 `(speed, midpoint)`，
+   加速度 = 相邻段速度差 / 中点时间差；无时间戳时诚实返回 0。示例：不等间隔序列旧值 4.167，
+   新值 8.333 °/s²。
+5. **`sim/preview_transform.py::apply_zoom_pan` 源/目标尺寸不等**：放大分支用目标尺寸算 crop 框去裁
+   源图、缩小分支按目标尺寸重采样源图 → 半尺寸预览缓冲时裁错区域/拉伸。改为先把源等比贴合到
+   画布尺寸再做缩放平移（identity 分支行为不变）。
+6. **`sim/viewpoint_sampling.py::look_at_poses` 光学轴反向**：`pose[:3,2] = forward` 使局部 -Z
+   指向远离中心（与 docstring 及 `sensor_views` 的 local -Z 约定相反，目标点 depth<0）。
+   改为 `z_axis = direction`、`right = cross(ref, z_axis)`、`true_up = cross(z_axis, right)`；
+   同步修正 `tests/test_t26` 断言并加 depth=+radius 校验。
+7. **`sim/pose_probe.py::CollisionProbe.measure` 的 `link_source` 判据**：原为
+   `"urdf" if sensor_offset_mm else "link_frames"`（与胶囊来源无关，带传感器偏置就误报 urdf）；
+   胶囊恒由传入连杆帧构建，统一报 `"link_frames"`。
+8. **评分配置卫生**：`DEFAULT_CONFIG["collision"]["margin_scale"]` 是死键（从未被读取）→ 删除；
+   `ScoreConfig.problems()` 补 `coverage.warn_ratio`、`max_overlap_ratio`、`overlap_penalty`、
+   `limit_warn_fraction` 的范围校验；`score_coverage` 的 `dominant` 只从正计数桶里挑；
+   `score_continuity` 的 tone 阈值 65 改为 `_tone_for` 默认 70，与 `studio_ui.score_tone` 一致。
+
+### 核实后判定「非缺陷」未改
+
+- `scan_coverage.py` 未知 reason 归 `"quality"`：内核 reason 已全量覆盖（`REASON_CODES`），
+  `CoverageReport.buckets` 文档即五桶，属防御性默认，不改。
+- `hand_eye._rotvec` 的 `sin_half < 1e-9` 分支是 θ≈0 的极限（θ=π 时 sin_half=1 走正常分支）。
+- `studio_gui._collision_highlight_links_from_report` 在 `collided=True` 但无负距离对时退到最近一对：
+  与 `collided` 语义一致（内核判撞必有负距离/阻断），保留。
+
+### 验证
+
+- 新文件 `tests/test_t57_codebase_bugfix.py` 15 例全过；受影响 6 个测试文件 117 passed；
+  全量 **1789 passed / 8 skipped**（45.06 s，基线 1774 + 15）。
+
+## 第十七轮（2026-12-15）：底部预览停靠条改为可勾选多路并排（界面升级）
+
+### 需求
+- 四类预览（Tracker 左目 / Tracker 右目 / Scanner 相机 / Scanner 视场点云）由标签页（一次只显示一路）
+  改为可勾选（checkable）形式，任意组合 1–4 路同时打开；整体观感更贴近工业级仿真软件。
+
+### 设计
+- **停靠条头部 `preview_dock_bar`**：标题「传感器预览」+ 四个 `dpg.checkbox`（tag `view_toggle_<name>`，
+  回调 `_on_dock_view_toggle` 走 `view` action）+ 摘要 `preview_dock_summary`（`N/4 路` / `未开启`）
+  + 「全开 / 收起」两枚 52 px 按钮（`views:all` / `views:none`）。
+- **并排面板**：`preview_row` 横向组内每路一个 `view_panel_<name>` 子窗（`show=False` 起步，由
+  `_arrange_previews` 控制）；面板内保留原 `bar_<name>`（标题 + 模式 combo + 复位/聚焦/关闭三按钮）、
+  `img_<name>`、`hud_<name>`。任选 1–4 路都以等宽列并排显示，取消勾选即隐藏该列。
+- **纯布局函数 `studio_layout.multiview_dock_geometry(available_w, count, *, max_h=380,
+  header_h=44, panel_chrome_h=130, gap=GAP) -> (panel_w, image_w, image_h, dock_h)`**：
+  列宽均分可用宽度；高度预算与单路时代一致（`PREVIEW_ASPECT` 画面 + 头部 + 面板 chrome），
+  因此开 1 路或 4 路都不会加高停靠条、不会挤压 3D 画布；列窄于高度预算时画面按比例缩小并居中。
+- **`_arrange_previews` 重写**：可用宽度扣除窗口与停靠子窗的双内边距
+  （`client_w - 2*WINDOW_PAD - 2*WINDOW_PAD_X`，修复 4 路时第 4 列右缘被裁）；预算上限
+  `_MAX_PREVIEW_DOCK_H = 380`；同步 `view_toggle_<name>` / `chk_<name>` / `menu_view_<name>` 与摘要；
+  每路 `_preview_origins`（回退原点按列中心计算）；`_preview_at` 对每个可见面板命中，全部测不到时回退
+  `_preview_window_at`。
+- **状态同步**：`_pump_window_state` 改读 `view_panel_<name>` 的 `show`（原 `tab_view_*`），关闭时同步
+  置 False 三处入口；`_apply(kind="view")` 同步 `view_toggle_<name>`。
+- **工业级观感**：停靠条表面主题 `studio_theme_dock`（`ChildBg / Border / WindowPadding` 规格，
+  替代旧 `studio_theme_dock_tabs` 的 Tab 色）；面板工具栏用紧凑题名 `_PREVIEW_SHORT_TITLES`
+  （左目 / 右目 / 相机 / 视场点云，完整名保留在头部 checkbox 与题名 tooltip 上，避免 4 列时把“×”
+  挤出面板）、caption 字体、模式 combo 宽 84、三个按钮宽 30、HUD `wrap` 封顶 360（宽列也稳定两行）；
+  `DOCK_HEADER_H = 44`、`DOCK_PANEL_CHROME_H = 130`（合计 `DOCK_TAB_CHROME_H = 174`），保证两行 HUD 完整；
+  默认字体/配色沿用设计令牌。
+- **清理**：删除不再使用的 `studio_layout.tabbed_dock_geometry` 与 `studio_gui._initial_preview_dock_height`；
+  `docked_preview_geometry` 保留（仍有调用与测试）。
+
+### 验证
+- 测试更新：`test_t15_preview_zoom_pan.py`（录制 dpg 支持 `add_checkbox`）、`test_t17_studio_layout.py`
+  （`view_toggle_*`/`view_panel_*` 同步、多面板命中）、`test_t28_preview_dock.py`
+  （`test_multiview_geometry_splits_the_row_and_keeps_one_height_budget`、
+  `test_arrange_materialises_every_checked_feed_in_one_row`、
+  `test_any_checkbox_subset_is_shown_and_unchecked_panels_stay_hidden`、关闭一路保留其余）、
+  `test_t39_ui_refinement.py`（dock 表面主题）。
+- 全量 **1791 passed / 8 skipped**（44.16 s，基线 1789 + 2）。
+- 真机截图（PrintWindow，`--views` 全开）：`results/ui_window_4.png` —— 头部
+  「传感器预览 ☑ Tracker · 左目 ☑ Tracker · 右目 ☑ Scanner · 相机 ☑ Scanner · 视场点云 4/4 路 全开 收起」，
+  下方四列并排，每列题名/模式 combo / ← ⊕ × 三按钮与两行 HUD 完整，第 4 列不再被窗口右缘裁切；
+  两路组合 `results/ui_window_2.png`（Tracker 左目 + Scanner 视场点云，头部 2/4 路、两列加宽、HUD 两行完整）。
+
+## 第十八轮（2026-12-16）：左侧对象树层级与工业级观感升级
+
+### 需求
+- 左侧对象树层次感差、不直观：组标题与子项样式相同，`整组可见` 与子项混排，长期只看到一两行。
+
+### 设计
+- **分组标题行**（`tree_group_row_<g>`）：`▼/▽` 折叠箭头（`tree_expand_<g>`，主题
+  `studio_theme_tree_chevron`，悬浮才显底）+ 无标签复选框 `tree_group_<g>` + 子系统色徽标 +
+  可选中标题 `tree_sel_<g>`（`机械臂 · 3`，根节点由此也能选中高亮）。
+- **子项行**（`tree_row_<node>`）：10 px 缩进 + 盒绘引导线 `├─` / `└─`（末项，`text_muted` 色）+
+  复选框 `tree_chk_<node>` + 按子系统着色徽标（`studio_ui.TREE_TONES`：臂=青绿、场景=蓝、
+  工件=琥珀、标志点/站点=黄、路径=绿、网格=灰）+ `tree_sel_<node>` 名称选中带（caption 字号，
+  弱于组标题 body 字号形成两层层级）。
+- **紧凑题名 `_tree_primary_label`**：中文主标题上树（`基座 / base_link`→`基座`、`机械臂 (Robot Arm)`→`机械臂`），
+  英文释义保留在 tooltip 与右侧属性检查器；`关节连杆 (6 轴)` 这类非译名的括号注记保留。
+- **紧凑头部**：标题行加统计 `6 组 · 14 项`（`tree_summary`）；「＋ 导入工件」「全部显示」并排
+  （caption 字号、带 tooltip）；工件读数改题注字号；原来头部占掉大半面板。
+- **树体独立滚动**：`tree_panel` 改 `no_scrollbar=True` 固定头部，内嵌 `tree_body` 子窗按
+  `_TREE_BODY_HEADER_H = 160` 显式计算高度（`_apply_geometry` 随窗口尺寸刷新）——
+  负高度填充会让树体越过面板且无滚动条，低层分组完全不可达；现滚动条可见、wheel 可滚。
+- 新增令牌（`studio_ui`）：`TREE_CHEVRON_OPEN/CLOSED`（msyh 无 U+25B6/U+25B8，闭合态用 `▽`）、
+  `TREE_BRANCH/TREE_BRANCH_LAST`、`TREE_INDENT`、`TREE_GLYPHS`、`TREE_TONES`，全部过字体覆盖守卫。
+
+### 验证
+- 测试：`tests/test_t17_studio_layout.py` 新增 4 例（组标题可选中且带计数、折叠/展开不丢状态、
+  引导线/色调/树体/箭头主题、`_tree_primary_label` 保留注记）；`tests/test_t39_ui_refinement.py`
+  扩展字形守卫覆盖 `TREE_GLYPHS`，新增 1 例（每个图层都有徽标与合法色调）。
+- 全量 **1796 passed / 8 skipped**（82.14 s，基线 1791 + 5）。
+- 真机截图：`results/ui_window_4.png`、`results/ui_tree_panel.png` —— 头部「场景对象 6 组 · 14 项」
+  与并排按钮，分组行（▼ ☑ ◆ 机械臂 · 3）与缩进子行（├─ ☑ ◆ 基座 / 关节连杆 (6 轴) / └─ 末端工具），
+  树体右侧滚动条可见，层级一眼可辨。
+
+## 第十九轮（2026-12-16）：对象树工业级层级重做（色带分组 / 右置眼列 / 筛选 / 全展开）
+
+### 需求
+- 第十八轮后用户仍反馈「左侧对象树层次感还是很差，不够直观清晰」。复盘真机截图发现根因不在
+  引导线而在**行权重**：可见性复选框用 body 字号（26 px）画成 ~32 px 大方块横在每行中部，
+  组标题与子项同底色同权重，行距被大复选框撑到 ~40 px，一屏只容一两行，层级被压平。
+
+### 设计（对照 RoboDK / Process Simulate 的对象树惯例）
+- **子系统色带分组头**：每组一条独立着色的横带（`tree_band_<g>` 子窗，主题
+  `studio_theme_tree_band_<g>`，`studio_ui.tree_band_tint(tone)` = 0.84·panel_alt + 0.16·子系统色），
+  带内 body 字号名称 + 成员数、`▼/▽` 折叠箭头（ resting 全透明、悬浮才显底）、子系统徽标、
+  右端整组眼开关。色带是比字重更强的分组线索，六组六色一眼可分。
+- **右置紧凑眼列**：可见性改为 caption 字号 + 1 px 框的小方框（主题 `studio_theme_tree_eye`，
+  CheckMark=accent），统一钉在每行右缘（工业软件惯例），不再 squat 在行中部。
+  名称选中带宽度由 `studio_ui.tree_name_width(inner)` 统一计算，组带与子行共用同一宽度，
+  保证所有眼开关落在同一右列、所有名称在同一 x 结束。
+- **子行降阶收紧**：caption 字号、`TREE_ROW_GAP=2` 的 28 px 行距（原 ~40 px）；缩进
+  `TREE_INDENT=6` + 固定宽引导标签 `TREE_ELBOW_W=22`（`studio_theme_tree_elbow`，居中）使引导列
+  恰好悬在折叠箭头列正下方（`TREE_INDENT + TREE_ELBOW_W == TREE_CHEVRON_W`）。
+- **隐藏对象退隐**：`_tree_row_theme` 选中优先、整组/单行全隐藏时换 `studio_theme_tree_hidden`
+  （muted 文字 + 中性 hover），徽标同步改 muted 色；`_sync_tree_checks` 按状态签名缓存避免每帧重绑。
+- ** live 筛选 + 全展开/收起**：头部新增 `tree_filter` 输入（按名称/图层/节点 id 子串匹配，
+  命中分组自动展开、计数改 `匹配 n / total`），`btn_tree_expand_all` / `btn_tree_collapse_all`
+  一键触达全部分组；清空筛选恢复行集合与操作者原有折叠状态。
+- 头部高度常量 `_TREE_BODY_HEADER_H` 160→192（多一行筛选行）；`_apply_geometry` 同步刷新
+  色带宽、名称宽、筛选框宽，任意面板宽度下眼列不错位。
+
+### 验证
+- 测试：t17 新增 5 例（色带/眼列/名称宽一致、筛选隐藏非命中并自动展开、清空恢复折叠、
+  全展开/收起触达每组、隐藏退隐但选中优先）+ 扩展结构断言；t39 新增 1 例（色带微染且子系统可分、
+  名称宽纯函数）；t15 期望回调表加入筛选/全展开/收起。
+- 全量 **1802 passed / 8 skipped**（41.21 s，基线 1796 + 6）。
+- 真机截图：`results/ui_window_4.png`、`results/ui_tree_panel.png` —— 青绿色带「机械臂 · 3」
+  带右端眼开关，缩进子行（├─ ◆ 基座 / 关节连杆 (6 轴) / └─ 末端工具）caption 收紧、眼列右对齐，
+  下一组蓝色带露边，层级一眼可辨。
+
+## 第二十轮（2026-12-16）：执行效率全面审查（GPU 现状核实 + 预览/遮挡算法加速）
+
+### 需求
+- 全面审查并改进软件执行效率，使用 GPU 加速，提高渲染、算法等性能。
+
+### 现状核实（实测，不猜测）
+- **3D 渲染已是 GPU**：Open3D 0.20.0 `rendering.OffscreenRenderer` 使用 Filament + **Vulkan**，
+  日志确认物理设备 **NVIDIA GeForce RTX 4070 Ti SUPER**（驱动 610.88，feature level 3）；主视图
+  与 Tracker/Scanner 预览的 RGB 渲染都走这块 GPU，无需额外改动。
+- **Open3D 0.20.0 无 CUDA**：`o3d.core.cuda.device_count() == 0`；GPU 深度读回在该驱动上不可用
+  （`render_to_depth_image(False)` 全 1.0，`True` 为负数/NaN 垃圾值），所以预览深度缓冲不能靠
+  Filament 回读，仍由几何解析计算；解析路径改用 Open3D 内置多线程 **Embree 光线投射**
+  （`o3d.t.geometry.RaycastingScene`，编译 C++，非 GPU 但比 Python/NumPy 快 1~2 个数量级）。
+- **原生 CUDA 内核保持 fail-closed**：`inspect_core` 安装构建为 `cuda=OFF`（`CudaBackend.available()==False`、
+  `stage_cuda_available()==False`），`--backend cuda` 按设计返回 `BACKEND_MISMATCH`；现有 t05/t13/
+  stage_kernels 测试正是锁定该行为，且 CUDA 原语核未接入任何业务路径，因此不重编 `USE_CUDA=ON`，
+  文档如实注明加速范围为「渲染 GPU + 深度/遮挡 CPU 多线程光线投射 + NumPy 向量化」。
+- **规划主链路已足够快**：CLI 全流程 wall 1.13 s（cProfile 0.79 s 中 open3d import 0.42 s、
+  `write_image` 0.28 s；规划器 `fk_capsule` 0.5 ms、碰撞 2.7 ms），无需改动。
+
+### 实现（每项都用参考实现做了逐像素/逐位对拍）
+| 热点 | 改前 | 改后 | 一致性 |
+| --- | --- | --- | --- |
+| `camera_sim.depth_from_geometry` 640×400 / 2748 三角 | 111.8–118 ms | 7.3 ms（30 marker 8.1 ms） | 有效像素 34551 完全相同，最大深度差 0.00043 mm |
+| `scan_coverage.rasterise_depth` 240×160 / 2748 三角 | 100.2 ms | 1.6 ms | 有效像素 31680 完全相同，最大深度差 0.0085 mm |
+| `sensor_views.scanner_pointcloud` 2748 三角 | 20.7–21.3 ms | 0.22 ms | 点/颜色逐位相同（批量化 RNG 保持 C-order 流） |
+| `sensor_views.render_pointcloud_image` 3000 点 | 387–391 ms | 6.0 ms | 图像逐像素相同（含短颜色表回退灰） |
+| `camera_sim.depth_colormap` 640×400 | 21.4–21.9 ms | 5.8 ms | 16 384 项 uint8 LUT，单通道误差 ≤1 码，无效像素完全相同 |
+| 预览下采样 1440×900→640×400 | 10.7 ms（LANCZOS） | 4.3 ms（BOX） | 仅预览缩放；`_texture_data`/`lens_effects` 已测得融合反而更慢，保持原样 |
+| `_rotate_surface_points` 4702 顶点 | 3.73 ms | 0.23 ms | 仍返回 `list[list[float]]` |
+
+- `depth_from_geometry` / `rasterise_depth` 保留原 NumPy 边函数光栅器作为**精确回退**：
+  缺少 raycasting、或几何触及近裁剪面（传感器局部 z ≤ 1 mm）时自动走旧实现；场景按几何哈希缓存，
+  单次构建 ~1.7 ms，后续仅光线求交。
+- `scanner_pointcloud` 同时修复 ndarray 顶点/三角直接传入会因 `or []` 抛
+  「truth value ambiguous」的问题。
+- 面板/视口缓存更新不动：`_texture_data` 仍用暂存缓冲 + `copyto` + 原地乘，`lens_effects` 仍用
+  原地 float32 运算（两者此前已优化，本轮实测融合方案无收益）。
+- 扫描覆盖快速层 `evaluate_coverage` 内核逐点判定循环仍是主要成本（~13 ms/帧，GUI 已按 40 ms 节流），
+  refined 层现在只比 fast 多 ~2 ms（原 ~100 ms 遮挡栅格化）。
+
+### 验证
+- 新增 `tests/test_t40_perf_acceleration.py`（8 例）：LUT 色图对照逐 stop 参考（≤1 码 + 端点/无效像素）、
+  raycast 深度 vs NumPy 光栅器 + 强制回退、点云采样逐位对照旧 RNG 逐三角循环（含越界三角跳过 + ndarray 输入）、
+  点云预览逐像素对照旧循环 + 短颜色表回退、`rasterise_depth` raycast/回退对照、近裁剪面回退、
+  `_rotate_surface_points` 类型与数值、预览下采样 FILTER 源码约束。
+- 定向回归 t07/t08/t11/t19/t25/t29/t37/t39 + t40：**143 passed**。
+- 全量 **1810 passed / 8 skipped**（42.62 s，基线 1802 + 8）。
+- 真机截图：`results/ui_window_4.png` —— Studio 正常启动，Tracker 左右目预览、状态栏与 4 路预览坞渲染正常。
+- 基准脚本（gitignored）：`results/_perf_check_round20.py`、`results/_perf_check_depth.py`、
+  `results/_perf_micro.py`、`results/_perf_depth_gpu_probe.py`、`results/_perf_cli_timing.py`。
+
+## 第二十一轮（2026-12-16）：启用 CUDA 构建并修复构建链问题
+
+### 需求
+- 构建请将 CUDA 启用，并修复构建遇到的问题。
+
+### 构建链问题与修复（实测）
+| 问题 | 根因 | 修复 |
+| --- | --- | --- |
+| CMake 检测 CUDA 失败 | 机器级环境变量 `CMAKE_CUDA_COMPILER` 指向未安装的 CUDA v12.5 `nvcc.exe`（实际仅装 v12.8） | `CMakeLists.txt` 配置前丢弃不存在的 env/cache 编译路径，再按 `CUDA_PATH/bin/nvcc.exe` 兜底；`scripts/build_core.sh` 同步清理失效 env |
+| 既有 `build/skbuild` 无法复用 | 缓存由 VS 18 2026 + workbuddy Python 3.13.12 生成，与当前 MSVC 14.44 / VS2022 环境不一致 | 旧树改名 `build/skbuild_cpu_backup`，用 `.venv/Scripts/python.exe -m cmake -G "Visual Studio 17 2022" -A x64 -DUSE_CUDA=ON` 重建规范树；脚本按缓存 `CMAKE_GENERATOR_INSTANCE` 推导 `vcvars64.bat` |
+| 构建脚本选错解释器 | 直接调用 PATH 中的 `python`（C:\Python314），与 `.venv` 不一致 | `build_core.sh` 优先 `<repo>/.venv/Scripts/python.exe`（可用 `INSPECT_STUDIO_PYTHON` 覆盖）执行 cmake 与 site-packages 同步 |
+| `import inspect_core` 报 DLL load failed | CUDA 版 `.pyd` 动态依赖 `cudart64_12.dll`；Python 3.8+ 不再从 `PATH` 解析扩展依赖，且许可证台账禁止把 cudart 打进 wheel | `inspect_studio/__init__.py` 启动时将 `CUDA_PATH`、`CUDA_PATH_V*` 及默认 CUDA 根目录下的 `bin` 通过 `os.add_dll_directory` 注册（句柄保活、幂等）；`tests/conftest.py` 与内联子进程探针先 `import inspect_studio` |
+| 工作台运行中覆盖 `.pyd` 失败（Device or resource busy） | Windows 允许重命名已映射的 DLL 但不允许覆盖写 | `build_core.sh` 同步失败时把旧 `.pyd` 改名移开再写入新文件，新进程立即使用新构建 |
+
+### 启用方式
+- `CMakeLists.txt`：`option(USE_CUDA ... ON)` 默认开启；无 nvcc 时打印 WARNING 并以 `INSPECT_USE_CUDA=0` 编译 CPU 回退（`-DUSE_CUDA=OFF` 可显式强制）。CUDA 路径保持动态 `CUDA::cudart` + `INSPECT_USE_CUDA=1` + `INSPECT_SEMANTIC_CUDA=0`（语义 StageKind 内核继续 fail-closed）。
+- 重建结果：`.venv/Lib/site-packages/inspect_core.cp313-win_amd64.pyd` 报告
+  `inspect_core 0.1.0 | cxxstd=17 | cuda=ON | stage=T04-2c`，`CudaBackend.available()==True`、
+  `kernel_registered()==True`、`stage_cuda_available()==False`。
+- 旧 CPU-only 树保留在 gitignored 的 `build/skbuild_cpu_backup/`。
+
+### 测试适配与新增
+- `tests/test_t05_cli.py`：`--backend cuda` 在两种构建下都因语义 stage 缺失返回 `BACKEND_MISMATCH`，断言改为按实际构建检查 `cuda=ON/OFF` 与 `semantic_stage_available is False`。
+- `tests/test_t05_config_resolution.py`：3 个内联子进程探针在 `import inspect_core` 前 `import inspect_studio` 注册 DLL 目录。
+- 新增 `tests/test_t58_cuda_build_enablement.py`（5 例）：CMake 默认 ON + CPU 回退 + 动态 cudart、失效 `CMAKE_CUDA_COMPILER` 清理、构建脚本 venv/cache-vcvars 约束、`CUDA_PATH` 候选与幂等注册、CUDA 构建原语内核可用而语义 stage 仍 fail-closed。
+- `tests/test_t13_cuda_parity.py` 在真实 RTX 4070 Ti SUPER 上 9/9 通过（此前 6 例 skip：三 kernel parity、阈值等值、空数组、+inf 阈值、10 万点、verify 3/3）。
+- 全量 **1821 passed / 2 skipped**（82.55 s，基线 1810 + 6 CUDA 实跑 + 5 新增）；剩余 2 skip 为语义 CUDA stage 占位与既有环境性跳过。
+- 额外验证：带失效 `CMAKE_CUDA_COMPILER=v12.5` 环境重复 configure 成功且日志出现 `ignoring stale CMAKE_CUDA_COMPILER env`；工作台占用旧 `.pyd` 时 `build_core.sh` 走改名路径同步成功。
+
+### 补充（启动脚本探针修复）
+- `启动InspectStudio.bat` 的 `:probe` 子过程直接 `import inspect_core`，未注册 CUDA runtime 目录，导致 `.venv` 被误判为不可用（`No usable Python environment found`）。探针在导入前按 `CUDA_PATH`/`CUDA_PATH_V*` 调用 `os.add_dll_directory`（句柄保存在 `dll` 列表内），`启动InspectStudio.bat check` 恢复通过；`test_t58_cuda_build_enablement.py` 增加探针顺序回归断言。
+
+## 第二十二轮（2026-12-16）：UI/UX 工业级设计整改
+
+### 需求
+- 按 8 节整改建议重构整体布局、工具栏、场景树、3D 浮层、右侧面板、预览坞、状态栏与视觉令牌。
+
+### 实现
+- **布局**：`studio_layout.py` 宽屏固定左树 260–280 / 右面板 300–320 / 预览坞 `_MIN_PREVIEW_DOCK_H=220`、`_MAX_PREVIEW_DOCK_H=260`，中间视口吸收余量；全局 `WindowRounding 0 / FrameRounding 2 / ChildRounding 2 / TabRounding 0` 与 1px 边框。
+- **工具栏**：仅保留全局组并用 3 条竖线分隔——文件（导入工件）、视图（等轴/顶视/正视，零参闭包回调）、仿真控制（上一站/播放/下一站，与视口胶囊同步禁用态和 `‖ 暂停` 文案）、辅助（标志点编号/日志/帮助）；`btn_tb_replan`、`btn_tb_capture` 从工具栏移除。
+- **左侧场景树**：分组行改 2px 主色竖条（`tree_band_bar_*` + `studio_theme_tree_bar`），不再整行高饱和填充；底部 `tree_footer` 固定 44px 显示“选中：未选择”与弱化格式标签；`tree_workpiece_hint` 导入脉冲提示随 `part_path` 显隐。
+- **3D 浮层**：空状态卡缩为紧凑可拖拽卡片（`_empty_card_offset/_empty_drag/_empty_card_at`，限位在画面内，拖拽不触发相机旋转）；得分 HUD 值列使用等宽字体，玻璃卡 rgba(20,24,28,217)。
+- **右侧面板**：规划页①仅保留“当前选中对象”信息卡+可见性开关（`chk_inspector_visible`，`_on_inspector_visibility_toggle`），删除 `obj_chk_*` 与重复导入按钮；表单标签列固定 110px（300 面板→110/120，320→110/140）；标签栏 `draw_selected_overline=True`；关节示教行 J1–J6 固定标签 + 滑块 + `kin_value_*` 可编辑数值框（±0.5 步进、`%.1f°`），隐藏旧 `kin_angle_*` 读超因兼容保留；底部固定“开始规划   [F5]”40px 主按钮，上方绿色 `plan_sync_dot`/`plan_bar_state` 状态灯。
+- **预览坞**：顶部勾选改为短标题（左目/右目/相机/视场点云）；每路标题栏新增加载灯 `lamp_*`（● 同步 / ○ 离线）与工具图标；无帧时显示居中弱化 `empty_hint_*`；HUD 与汇总使用等宽字体。
+- **状态栏**：六个独立胶囊（规划/覆盖率/档位/站点/参数/可扫面）各带语义色圆点与独立数值，窄屏隐藏档位/可扫面；旧 `status_dot`/`studio_status` 保留隐藏以兼容既有契约；右侧提示弱化。
+- **令牌**：`studio_ui.PALETTE` 对齐 #0B0E11/#15191E/#1E242B/#2B323B/#2ECC71/#F5A623/#E74C3C/#2F81F7；`TREE_INDENT=16`、`TREE_ICON_W=22`。
+
+### 测试
+- 新增 `tests/test_t59_ui_redesign.py`（21 例）：令牌色值、三栏宽度区间与预览坞高度、工具栏分组与播放同步、场景树底栏/脉冲/竖条、去重后的规划页与可见性开关、110px 表单网格、关节数值框与同步、固定主按钮、六个状态胶囊数值/配色、预览加载灯与空提示、空状态卡拖拽与得分等宽。
+- 全量 pytest：`1843 passed, 2 skipped`（含 Windows 临时文件 `os.replace` 一次偶发 PermissionError，单测复跑通过）。
+
+## 第二十三轮（2026-12-16）：工业零件测试样本库（tests/data）
+
+### 需求
+- 下载几类典型结构光三维测量工件（电池壳、车门、结构件等，STEP/IGS/STL 等格式）放进 `tests/data`，
+  供几何导入与后续扫描/规划测试使用。
+
+### 结果：11 个零件 / 27 个文件，共约 7.8 MB，单位统一 mm
+- **自建代表性扫描工件（Apache-2.0，原创）** — 由 `scripts/generate_sample_parts.py`（OCP 直接构造，
+  约 3 秒可重建）生成 STEP(AP214) + IGES(MM) + 二进制 STL：
+  - `battery_tray` 640×490×97：4 mm 薄壁开口托盘、法兰 16×Ø9 螺栓孔、2 纵 3 横加强筋、端壁走线口、4 凸台盲孔；
+  - `car_door_inner_panel` 920×540×16：2.5 mm 冲压板、玻璃窗口+凸起窗框、扬声器凸台+4 螺钉孔、检修口围边、
+    2 铰链板 + 1 锁扣板、4 条压筋、线束/排水孔；
+  - `structural_bracket` 230×170×78：底板 4×Ø11 + 2 腰形减重槽、Ø96 塔柱+顶盖、Ø28 通孔/Ø46 沉孔、4×Ø8 端盖孔、3 加强筋；
+  - `flange_housing` Ø184×100：法兰 6×Ø11 螺栓圆、阶梯孔系（Ø72/Ø60/Ø80）、径向油口 Ø10+Ø18；另导出 `.obj`/`.ply`。
+- **开放许可下载件（保留出处/署名/许可证，逐文件 sha256 入 manifest）**：
+  - `battery_case_tab5.step`（CC BY 4.0，Mozgi512/Clientre5）—— 128×80×21 注塑电池壳；
+  - `shock_tower_front.stp`（MIT，NVIDIA-Omniverse/RC-Car-CAD）—— 拓扑优化前减振塔；
+  - `servo_futaba_s3003.iges`（MIT，同上）—— 真实 IGES 多曲面装配体，覆盖 `.iges` 路径；
+  - `gantry_plate.step/.stl`（CC BY-SA 4.0，FreeCAD/FreeCAD-library，含 OpenBuilds 设计）；
+  - `t8_housing_bracket.step/.stl`、`bearing_608zz.step/.stl`（CC BY 3.0，FreeCAD-library）；
+  - `fanuc_crx10ia_{base_link,link_1,link_2,link_3}_mm.stl`（BSD-3，ros-industrial/fanuc；上游米制已 ×1000 转 mm）。
+- **清单与文档**：`tests/data/manifest.json`（schema 1；逐文件 sha256/bytes/顶点/三角面/包围盒 + 来源/许可证/署名/
+  source URL）、`tests/data/README.md`（分类表 + 重建/校验命令）、`docs/许可证审查记录.md` §九（下载件登记）。
+- **回归测试**：新增 `tests/test_t60_industrial_parts_dataset.py`（15 例，9.2 s）—— manifest 与磁盘文件一一对应
+  且校验和一致、无重复内容；全部 27 个文件经 `SceneBuilder.load_mesh` 读回并复现记录的毫米级包围盒
+  （防米/微米单位错位）；来源/许可证/署名字段齐全；自建件具备 STEP+IGES+STL 三件套；README 覆盖每个零件与文件。
+
+### 验证
+- 全量 pytest：**1858 passed / 2 skipped**（95.73 s；基线 1843 + 15）。
+- 真机/离屏渲染预览：`results/industrial_parts_generated.png`（4 个自建件）、
+  `results/industrial_parts_downloaded.png`（电池壳/减振塔/龙门板/舵机 IGES）外形正确。
+
+## 第二十四轮（2026-12-16）：规划结果导出 / 重新导入复现 / 回放视频 / 自动导出
+
+### 需求
+- 软件能导出路径规划结果，并重新导入复现；可生成路径规划结果视频并播放；每次路径规划执行后自动导出结果。
+
+### 实现
+- **便携结果包 `plan_bundle.py`**：`plan_bundle.json` 自包含 `payload`（场景数据集、轨迹、覆盖率、站点帧、时间轴、闸门、参数）、可选 `report`、`digest`（SHA-256 规范化摘要）、`trajectory_digest`/`timeline_digest`。`export_plan_bundle`/`load_plan_bundle` 校验 kind/schema/digest/必填字段；`reproduce_plan_bundle` 校验时间轴 `frame_count`、站点帧/关节角/轨迹站数一致、内嵌报告轨迹摘要一致。写文件不加入时间戳/PID/路径，重复导出字节一致。
+- **自动导出**：`default_export_root()` 默认 `<repo>/results/plans`，可用 `INSPECT_STUDIO_EXPORT_DIR` 覆盖；`auto_export_plan` 按 bundle 摘要前 16 位建目录 `plan_<digest16>`，写 `plan_bundle.json` + `trajectory.json` + `coverage.json` + `summary.md`。CLI `run` 每次规划完成（含不可行诊断）自动导出；`--out` 目录额外写入 `plan_bundle.json`；Studio 每次 F5 重规划应用（`_apply_committed_replan`）及导出按钮均写同一内容寻址目录；`_replan_payload` 也自动导出。
+- **视频 `plan_video.py`**：基于 Pillow 离屏渲染确定性动画 GIF（默认 960×600/8fps/最多 200 帧）：静态背景（工件/障碍三角面画家算法 + 路径 + 站点标记）、逐帧机械臂骨架/传感器位姿/FOV/覆盖率/时间戳 HUD、进度条；CJK 字体自动探测（msyh/simhei 等）；有 ffmpeg 时支持 `.mp4`，无 ffmpeg 明确报错并建议 `.gif`；`play_plan_video` 调用平台默认播放器（Windows `os.startfile`）。
+- **CLI**：新增 `replay --input plan_bundle.json [--out DIR] [--video PATH] [--play] [--fps/--width/--height] [--part-offset]`，校验并输出复现摘要/重建产物/视频/播放；`run` 新增 `--plan-video PATH`、`--video-fps`、`--part-offset X,Y,Z`。bundle 错误映射为 `CONFIG_INVALID`（exit 2），details 保留 `PLAN_BUNDLE_*` 子码。
+- **工件摆放**：配置新增 `cell.scene.workpiece_translation_mm=[x,y,z]`（`LoadedConfig.workpiece_translation_mm()` 校验），`scenario._workpiece_mesh` 平移规划网格顶点并在 dataset 记录 `translation_mm`，源文件不改；CLI `--part-offset` 写入该 override，并传给 Studio `_load_part(path, translation)` 保持显示与规划一致。
+- **Studio UI**：文件菜单新增「导入规划结果…」（`plan_dialog`/`_on_plan_selected`/`_apply_imported_plan`，校验后整体替换 payload、参数、清本地导入网格、重建 `StudioViewModel.seed_plan` 并同步首帧）、「生成规划视频」（`_on_generate_plan_video`）与「播放规划视频」（`_on_play_plan_video`）；导出按钮允许时调用 `_export_plan_bundle_now()` 写真实文件并在状态提示显示路径，同时保留既有的门禁/队列契约。
+
+### 测试
+- 新增 `tests/test_t61_plan_export_replay_video.py`（13 例）：bundle 确定性/往返/篡改与内部不一致拒绝、内容寻址自动导出、GIF 多帧尺寸/循环、字体与空 payload 拒绝、CLI replay 子进程往返与错误信封、工件平移应用到场景与无效配置拒绝、`--part-offset` 解析、Studio 真实导出/按钮钩子/导入替换视图模型/视频生成与播放钩子、菜单入口静态契约。
+- 实机端到端：`flange_housing.stl --part-offset 320,-130,30` 规划 coverage=0.833333、28 站、valid=true、exit 0；`--out` 生成 `plan_bundle.json`；`replay` 复现 station_count=28/frame_count=240 并渲染 960×600/200 帧 GIF；抽帧检查动画画面与中文 HUD 正常。
+
+## 第二十五轮（2026-12-16）：工业零件规划测试迭代一（flange_housing）
+
+### 需求
+- 从 `tests/data` 选择 1–3 个工业零件，对测量路径规划做详细测试并输出报告；记录功能/UIUX 问题并整改；共迭代三次。迭代一选用 `flange_housing.*`（STL/OBJ/PLY/STEP/IGS）。
+
+### 实测
+- 摆放 `--part-offset 320,-130,36`、向上表面 16 点目标（去重 15 点，tolerance=0.6）：STL/OBJ/PLY/STEP/IGS 五格式均 exit 0、valid、28 站、coverage 0.733333、仿真 `passed_approximate`；low/mid 一致；trapezoidal 20.513 s、scurve 31.062 s；rl 与 rule 同站同覆盖；两次运行确定性产物（含 `plan_bundle.json`）逐字节一致。
+- `--target-coverage 0.8`（mid/high）正确 exit 3 `COVERAGE_SHORTFALL`（0.733333，缺 p0000/p0006/p0013/p0014）；无偏移原始 CAD 全部 27 段碰撞 + 0 覆盖 exit 3；无 `--target-spec` 与坏 `--part-offset` 正确 exit 2。
+- 导出→`replay`→GIF：reproduced=true、28 站/240 帧、200 帧 480×300 GIF。
+
+### 发现与整改
+1. **`validate` 漏校验平移**：`cell.scene.workpiece_translation_mm=[1,2]` 原返回 ok。`_command_validate` 显式执行 `workpiece_translation_mm()` 校验并输出 `workpiece.mesh_path/translation_mm`；非法值 exit 2 `CONFIG_INVALID`。
+2. **未平移 CAD 碰撞无操作提示**：新增 `_workpiece_placement_hint`，网格已配置、平移为零且存在碰撞段时在不可行错误 details 写 `placement_hint`（`WORKPIECE_AT_ORIGIN`、包围盒、示例 `--part-offset 320,-130,36` 与说明）。
+3. **IGES 原生库污染 stdout**：OCCT 读取 IGES 向 fd1 打印 `Total number of loaded entities 340.`。`sim/scene_builder.py` 增 `_native_stdout_to_stderr()`：B-rep `ReadFile/TransferRoots` 期间在 fd 层把 fd1 指向 stderr 并恢复，CLI stdout 恒为单一 JSON。
+4. **bundle 时间轴/版本不一致**：`_studio_payload` 重复构建空 `plan_version` 时间轴，导致 bundle `plan_version=""`、timeline_digest 与报告不同。改为复用已校验的 `simulation["timeline"]`，否则用 `plan_version_for(fingerprint)` 构建；`plan_bundle.build/reproduce` 增加 report `plan_version` 兜底兼容旧包。
+5. **`--target-coverage` 文档/提示误导**：帮助明确其仅控制规划器停止目标，仿真/导出闸门用 `--target-spec` 的 `tolerance.coverage_threshold`；两者不一致时 CLI stderr 输出 note。
+
+### 测试与文档
+- 新增 `tests/test_t62_industrial_planning_iterations.py` 6 例（IGES stdout 纯净、validate 平移、摆放提示、payload 复用时间轴、bundle 报告版本兜底、帮助文案）；相关 56 passed。
+- 全量 pytest：**1877 passed, 2 skipped**（54.14 s）。
+- 新增跟踪文档：`docs/工业零件测量路径规划测试报告.md`（含迭代一工件/用例/问题/整改/验证详情）。
+
+## 第二十六轮（2026-12-16）：工业零件规划测试迭代二（structural_bracket）
+
+### 实测
+- `tests/data/structural_bracket.stl/.step/.igs`，摆放 `--part-offset 320,-130,36`，向上表面 12 点目标，`tolerance.coverage_threshold=0.6`。
+- STL low/mid/high、RL、STEP（5040 面）、IGS（5320 面）：全部 exit 0、valid、28 站、coverage 0.833333、仿真 `passed_approximate`；trapezoidal 20.513 s、scurve 31.062 s；`--target-coverage 0.8` 成功且 plan_version 与基线相同；0.9 正确 exit 3 `COVERAGE_SHORTFALL`（缺 p0006/p0007）；未摆放 CAD exit 3 `COLLISION_DETECTED`（27 段碰撞、12 点未覆盖）且 `placement_hint=WORKPIECE_AT_ORIGIN`（迭代一整改复验）。
+- 导出→`replay --video` GIF 480×300 4 fps 200 帧 1,907,671 字节；`replay --part-offset 320,-130,36` 发现重复叠加缺陷。
+
+### 发现与整改
+1. **回放 `--part-offset` 累加而非覆盖（F2-1）**：bundle 已含放置后顶点，旧实现再加偏移使 320,-130,36 变 640,-260,72。新增 `_override_workpiece_translation` 以 `translation_mm` 为旧值仅施加差值、记录绝对新值，幂等；`_command_replay` JSON 输出 `workpiece_translation_mm`，`replay_summary.json`/`summary.md` 记录覆盖；帮助改为“绝对覆盖”。
+2. **bundle 摘要一致性漏检（F2-2）**：`reproduce_plan_bundle` 补校验 top-level `timeline_digest` 与 payload 时间轴、`station_count` 与站点帧数量，不一致抛 `PlanBundleError(PLAN_BUNDLE_INVALID)`（field=`timeline_digest`/`station_count`）。
+
+### 回归与验证
+- `tests/test_t62_industrial_planning_iterations.py` 新增 3 例（偏移绝对值/幂等/归零还原、CLI 回放覆盖记录、bundle 摘要不一致拒绝），t61+t62 共 **22 passed**。
+- 真实 bracket bundle 回放复跑：exit0、reproduced=true、translation 320,-130,36、28 站/240 帧。
+- 全量 pytest：**1880 passed, 2 skipped**（54.79 s）。
+- 报告文档 `docs/工业零件测量路径规划测试报告.md` 追加迭代二章节。
+
+## 第二十七轮（2026-12-16）：工业零件规划测试迭代三（bearing_608zz）
+
+### 实测
+- `tests/data/bearing_608zz.stl/.step`，摆放 `--part-offset 320,-130,36`，向上表面 8 点目标，`position_tol_mm=0.5`、`coverage_threshold=0.6`。
+- 整改前发现 `scene.targets.point_count=1`（8 点被压成 1 样本），覆盖率 1.0/0.0 只代表单点；`--out` 错误 details 的 artifacts 丢父路径。
+- 整改后：STL low/mid/high、STEP、RL、`--target-coverage 0.8/1.0` 均 exit0/valid/28 站/coverage 1.0/8 个点；trapezoidal 20.513 s、scurve 31.062 s；两次运行确定性产物字节一致（仅 timing 不同）；replay+vide 28 站/240 帧、translation 320,-130,36、200 帧 480×300 GIF 1,879,769 字节；未摆放 CAD exit3 COLLISION 27 段、未覆盖 8 点、placement_hint 正常，artifact 路径为完整 `E:\tmp\it3b\b_raw_out\report.json`。
+- 回归迭代一：`flange_housing.stl` mid 目标点 15→16，coverage 0.75（12/16），valid 28 站。
+
+### 发现与整改
+1. **点云 ROI 被误抽稀（F3-1，内核）**：`cpp/src/DetectionTarget.cpp` `FromPointCloudRegion` 用 `NominalSpacing = clamp(200*position_tol,1,50)` 网格抽稀，position_tol=0.5 → 50 mm 步长，22 mm 轴承 8 点全进同一格 → 1 样本。改为 `Decimate(region.points, 0.1)` 只合并重合点（保留 256 上限与确定性）；重建并同步内核 `.pyd`。
+2. **CLI 错误 artifact 路径丢父目录（F3-2）**：新增 `_artifact_refs(out_dir, written)` 返回 `str(out_dir / filename)`，`EXPORT_BLOCKED` 与不可行分支复用。
+3. **Studio 零件摆放不可见（U3-1）**：`_StudioWorkspace._part_translation` 初始化/导入规划结果清零/`_load_part` 记录并在 `part_path_text`、状态提示显示“平移 (x, y, z) mm”。
+
+### 回归与验证
+- `tests/test_t62_industrial_planning_iterations.py` 新增 3 例（点云 ROI 保留点/重合点合并、artifact 路径、Studio 摆放反馈），该文件 **12 passed**。
+- 全量 pytest：**1883 passed, 2 skipped**（54.31 s）。
+- 报告文档追加迭代三章节与三轮总结。
+
+## 第二十八轮（2026-12-16）：测试方法沉淀 + 自动化自检/排错/迭代跟踪能力
+
+### 需求
+- 总结测试方法与经验、常见易错点；形成自动测试、自动排错、迭代更新能力；作为后续持续迭代规划算法、渲染、可视化、UIUX 的基础。
+
+### 实现
+- 新增 `python/inspect_studio/self_audit.py`：
+  - 6 个内置契约探针 `BUILTIN_CHECKS`：核心/CUDA 加载、点云 ROI 采样（8 点保留+重合合并）、bundle 往返/确定性/篡改拒绝、规划视频 GIF 渲染、CLI 子命令/帮助/回放偏移/artifact 路径、Studio 菜单与摆放反馈静态契约。
+  - `diagnose_failure` + `DIAGNOSIS_RULES`：按签名归类为 TRANSIENT_FILE_LOCK / NATIVE_STDOUT_POLLUTION / CORE_BUILD_MISSING / BUNDLE_INTEGRITY / TARGET_SAMPLING / CONFIG_VALIDATION / VISUALIZATION_RENDER / STUDIO_UI / UNCLASSIFIED_FAILURE，附摘要与建议。
+  - `run_pytest_stage`：对瞬时 Windows 文件锁失败仅重跑提取出的失败节点（`--retries`），永久失败立即返回并保留诊断；`run_audit` 聚合 quick/standard/full 档位。
+  - `write_audit_report` 写 `audit.json` + 中文 `audit.md`；`append_audit_history` 追加 `results/self_audit/history.jsonl`（提交号/档位/状态/诊断码/重试次数）；CLI `python -m inspect_studio.self_audit --tier quick|standard|full [--targets ...] [--out DIR] [--history [PATH]]`，stdout 用 ASCII 转义 JSON 保证 Windows 重定向可解析。
+- 新增 `docs/测试方法与自动化自检.md`：测试方法、常见故障清单（含症状/根因/回归保护）、自检命令、诊断码扩展方式、持续迭代流程。
+- 新增 `tests/test_t63_self_audit.py`（16 例）：内置探针全通过、签名分诊参数化、未知失败兜底、pytest 统计/失败节点解析、瞬时锁失败仅重跑失败节点后通过、永久失败不重试、audit 聚合、报告/历史追加、CLI quick 输出。
+
+### 验证
+- 自检 `--tier quick` 通过；`--tier standard` 通过（内置探针 + t61/t62）；定向 t61+t62+t63 **41 passed**。
+- 全量 pytest：**1899 passed, 2 skipped**（54.83 s）。
+- 已有工业零件三轮整改提交：迭代一 `67aa1a4`、迭代二 `5572f56`、迭代三 `6415042`。远端推送因本机到 github.com:443 连接失败暂未完成，恢复网络后重试 `git push`。
+
+## 第二十九轮（2026-12-16）：工业零件规划测试迭代四（battery_tray）
+
+### 实测
+- `tests/data/battery_tray.stl/.step/.igs`（640×490×97 mm）；旧锚点 `320,-130,36` 世界包围盒 x0…640/y-375…115 覆盖机器人基座（70+5=75 mm 净空），27 段全部碰撞；按整改后 hint 建议 `395,-320,36`（x75…715/y-565…-75/z36…133）无碰撞。
+- `395,-320,36` + 向上表面 16 点目标：`spec_30`（阈值 0.3）STL low/mid/high 均 exit0/valid/28 站/覆盖率 0.3125（5/16），plan_version `plan-5ddbfa7d2c00`/`plan-c6649af301ef`/`plan-0a0790fbc5ea`；STL 4420 面/6448 点，STEP/IGS 均 6916 面（3424/5828 点），plan_version `plan-acb9fc972446`/`plan-57ea6657570c`；RL+transitions 与规则策略同 plan_version；`spec_60` 目标 0.6 → exit3 `COVERAGE_SHORTFALL`、覆盖率 0.3125、11 未覆盖点；`spec_60` + target-coverage 0.3 → 规划 valid 但报告 `simulation_failed` 且闸门 `coverage_shortfall`，stderr note 提示两者来源。
+- 时间律：`trapezoidal` 不带 `--time-law-assume` 为 `skipped`（skip_reason 列出 6 关节缺速度/加速度/加加速度上限）；带 assume 时 trapezoidal `ok` 21.9965 s、scurve `ok` 32.5715 s，28 航点时间单调。
+- 确定性：两次 mid 运行 report/trajectory/coverage/uncovered_points/summary/plan_bundle/scene.png 字节一致（仅 timing.json 不同）；自动导出 bundle `plan_b1178b685b5bb32f`；replay+video exit0/reproduced=true/28 站 240 帧/translation 395,-320,36/GIF 200 帧 480×300 2,067,133 B，抽帧均值 27.16/28.24/29.22 非空。
+- 负向：raw CAD exit3 COLLISION 27 段 + hint WORKPIECE_AT_ORIGIN 建议 395,-320,36；旧锚点 exit3 + hint WORKPIECE_OVERLAPS_ROBOT_BASE；非法 offset `395,-320` exit2 CONFIG_INVALID。
+
+### 发现与整改
+1. **F4-1 Filament 首帧全黑仍声称 rendered（渲染/可视化）**：`sim/visualizer.py` 原样写入首次 `render_to_image()`，探针确认首帧唯一颜色 1/均值 0、重试同 renderer 第 2 次即正常（均值 204.97、颜色 1419）。新增 `_frame_problem`（全黑均值<1.5 / 未点亮像素>1% 判 torn）与 `OFFSCREEN_RENDER_ATTEMPTS=3`，`render()` 在同一 renderer 上最多重试 3 次，仍损坏则回退 PLY 返回 degraded 且不写 scene.png；不重建 renderer 避免 Filament 析构崩溃。整改后 scene.png 668,491 B、均值 219.62、4,574 色，三档与两次运行字节一致。
+2. **F4-2 平移后大型工件覆盖机器人基座无摆放建议**：`_workpiece_placement_hint` 原来只处理 translation=0 且固定示例 320,-130,36。现按世界包围盒与 `link_radii_mm[0]+safety_margin_mm` 净空判断：平移非零且 AABB 到基座轴距离 < 75 mm → `WORKPIECE_OVERLAPS_ROBOT_BASE`；按锚点 (320,-130)/底高 36 计算建议偏移，仍侵入净空则沿 X/Y 推到净空象限（托盘得 `395,-320,36`），输出 `suggested_translation_mm`/`base_clearance_mm`/动态 `option`；未平移 CAD 也按包围盒给净空建议；已净空或远置件返回 None。
+3. **F4-3 不可行 hint 仅存在于 JSON、stderr 无提示**：不可行分支补 `_log(f"{code}: {message}")` 与 `_log(f"placement hint [{code}]: ...")`。
+
+### 回归与验证
+- `tests/test_t62_industrial_planning_iterations.py` 更新/新增 6 例（hint 平移净空/远置、stderr hint 子进程、假 renderer 黑→撕裂→正常重试、恒黑降级 PLY、frame 分类）；`test_t62...` **17 passed**；定向 t62+t63+t10+t05 **73 passed**。
+- 全量 pytest：**1904 passed, 2 skipped**（57.50 s）。
+- 报告文档追加迭代四章节与总结行；结果文件保存在 `E:/tmp/it4`（不入版本库）。
+
+## 第三十轮（2026-12-16）：工业零件规划测试迭代五（battery_case_tab5）
+
+### 实测
+- `tests/data/battery_case_tab5.step`（128×80×21 mm，8,962 面/4,474 点，STEP AP214）；原始 CAD 坐标 x -1326.4…-1198.4、y 0…80、z 332.86…353.86；`--part-offset 1582.4,-170,-296.86` 后世界包围盒 x256…384、y-210…-50、z36…57。
+- 16 点向上表面规格（阈值 0.6）：low/mid/high、`--target-coverage 0.8`、RL+transitions、trapezoidal/scurve assume 均 exit0/valid/28 站/coverage 0.875（14/16），`total_travel≈1134.75`；plan_version low `plan-d80f66f321a8`/mid `plan-abf13dc3e5c8`/high `plan-5d50ca6ec8de`；`--target-coverage 0.9` → exit3 COVERAGE_SHORTFALL（0.875，未覆盖 p0005/p0012）。时间律 21.9965 s / 32.5715 s。确定性 7 产物字节一致；scene.png 1280×800/650,115 B/均值 224.24/4,455 色。replay+video：reproduced=true、28 站/240 帧、0.875、GIF 200 帧 480×300 1,941,040 B 抽帧非空。缺 spec → exit2 CONFIG_INVALID（field=cell.scene.workpiece_mesh_path）。
+
+### 发现与整改
+1. **F5-1 目标规格与摆放网格不重叠仍静默 valid（功能/校验诊断）**：`scenario.py` 新增 `_validate_targets_overlap_workpiece`，`build_scenario` 在配置工件网格时调用；网格顶点 AABB 外扩 10 mm 内无任何目标点则抛 `ConfigError(CONFIG_INVALID, field="target_spec")`，消息与 violations 列出两套包围盒并提示核对 `--part-offset`/`cell.scene.workpiece_translation_mm`。空/缺 positions、空网格、未配置网格保持原行为。
+- 整改前基线：`battery_case_tab5.step` + placed spec 无 offset → exit0/valid/0.875；整改后 → exit2 CONFIG_INVALID、field=target_spec、violation_count=2。
+
+### 回归与验证
+- `tests/test_t62_industrial_planning_iterations.py` 新增 2 例（disjoint 拒绝/边缘 10 mm 通过/空数据不误报；真实 CLI 子进程 exit2 错误信封与包围盒消息）；定向 t62+t41+t12 **41 passed**。
+- 全量 pytest：**1906 passed, 2 skipped**（57.90 s）。
+- 报告文档追加迭代五章节与总结行；结果文件保存在 `E:/tmp/it5`（不入版本库）。
+
+## 第三十一轮（2026-12-16）：工业零件规划测试迭代六（shock_tower_front）
+
+### 实测
+- `tests/data/shock_tower_front.stp`（69.42×58×37 mm，6,784 面/3,098 点，STEP `.stp` 别名）；`--part-offset 162.5,-130,6` 后世界包围盒 x285.29…354.71、y-159…-101、z36…73。
+- 16 点向上表面规格阈值 0.6 → exit3 COVERAGE_SHORTFALL、覆盖率 0.375（6/16）、10 未覆盖点（p0001/2/3/4/5/7/8/11/14/15），plan `plan-9f0041ad48d8`；派生阈值 0.3：low/mid/high、RL+transitions、trapezoidal/scurve assume 均 exit0/valid/28 站/coverage 0.375（6/16），travel≈1134.75；plan_version low `plan-ecaeebac972e`/mid `plan-f1defd0f75cb`/high `plan-e4ab89ef3ca9`。时间律 20.5131 s / 31.0621 s。确定性 7 产物字节一致；scene.png 1280×800/648,659 B/均值 224.30/4,068 色。replay+video：reproduced=true、28 站/240 帧、0.375、digest `sha256:26adb2ea…`、GIF 200 帧 480×300 1,936,846 B 抽帧非空。raw+placed spec → exit2 CONFIG_INVALID field=target_spec；缺 spec → exit2 CONFIG_INVALID field=cell.scene.workpiece_mesh_path。
+- 能力边界：窄高件固定 28 工位仅 6/16 可达，warnings 含 `policy_stopped_early`、`coverage_certificate_stations_appended: count=21`、`collision_proof_partial`。
+
+### 发现与整改
+1. **F6-1 覆盖不足 stderr 缺乏可操作诊断（诊断/可用性）**：`cli.py` 新增 `_coverage_shortfall_detail`，输出 `coverage shortfall: achieved x < target y; uncovered m/n: p…`（短标签、最多 12 个、超出 `(+N more)`）；不可行分支 `COVERAGE_SHORTFALL` 时 `_log` 该行，JSON 信封不变。
+
+### 回归与验证
+- `tests/test_t62_industrial_planning_iterations.py` 新增 2 例（短标签截断/空列表；真实 shock_tower_front CLI exit3 与 stderr 精确 10/16 标签）；t62 **21 passed**。
+- 全量 pytest：**1908 passed, 2 skipped**（61.25 s）；结果文件保存在 `E:/tmp/it6`（不入版本库）。
+
+## 第三十二轮（2026-12-16）：工业零件规划测试迭代七（servo_futaba_s3003）
+
+### 实测
+- `tests/data/servo_futaba_s3003.iges`（22,102 面/11,019 点，仓库仅 `.iges`）；原始包围盒 x-27.3…28.8、y0…47.8、z-18.2…18.2；`--part-offset 319.2,-153.9,54.25` 后世界包围盒约 x291.9…348.0、y-153.9…-106.1、z36.05…72.45（验证消息 1 位小数）。
+- 16 点向上表面规格阈值 0.6 → exit3 COVERAGE_SHORTFALL、覆盖率 0.4375（7/16）、9 未覆盖点（p0001/2/3/5/6/8/9/11/13），stderr 输出 F6-1 诊断行 `coverage shortfall: achieved 0.4375 < target 0.6000; uncovered 9/16: …`。派生阈值 0.3：low/mid/high、RL+transitions、trapezoidal/scurve assume 均 exit0/valid/28 站/0.4375，travel≈1134.75；plan_version low `plan-4b777dab290c`/mid `plan-85c92a2499d8`（rl/trap/scurve/det 同）/high `plan-e3b7f027051b`。时间律 20.5131 s / 31.0621 s。确定性 7 产物字节一致；scene.png 1280×800/648,022 B/均值 224.31/3,897 色。replay+video：reproduced=true、28 站/240 帧、0.4375、digest `sha256:29ac40de0674b402ef2db49bef60190bd61eb51686282d88f2105c76745957d4`、GIF 200 帧 480×300 1,930,927 B 抽帧非空。raw+placed spec → exit2 CONFIG_INVALID field=target_spec；缺 spec → exit2 CONFIG_INVALID field=cell.scene.workpiece_mesh_path；IGES banner 仅在 stderr。
+
+### 发现与整改
+1. **F7-1 目标/网格不匹配缺少数值摆放建议（诊断/可用性）**：`scenario.py` 新增 `suggested_workpiece_translation(bounds, clearance=0, translation=(0,0,0))` 与 `format_part_offset_option`（锚点 320,-130/底面 z36/基座净空推移/基于当前平移返回替换偏移）；`_validate_targets_overlap_workpiece` 增加可选 `clearance`/`translation` 参数，消息与 `cell.scene.workpiece_translation_mm` violation 附 `suggested workbench placement: --part-offset …`；`build_scenario` 传入 `link_radii_mm[0]+safety_margin_mm` 与 `workpiece_translation_mm()`；`cli._workpiece_placement_hint` 复用共享函数/格式化，消除重复实现且保持 F4 行为。舵机 raw 结果建议 `--part-offset 319.2321,-153.9,54.2499`（实际 319.2,-153.9,54.25）。
+
+### 回归与验证
+- `tests/test_t62_industrial_planning_iterations.py` 新增 2 例（共享建议函数锚点/净空/已平移；真实 servo `.iges` CLI 不匹配错误含数值建议）；t62 **23 passed**，t62+t41+t12 **45 passed**。
+- 全量 pytest：**1910 passed, 2 skipped**（63.74 s）；结果文件保存在 `E:/tmp/it7`（不入版本库）。
+
+## 第三十三轮（2026-12-16）：工业零件规划测试迭代八（gantry_plate）
+
+### 实测
+- `tests/data/gantry_plate.step`（7,064 面/1,722 点）与 `gantry_plate.stl`（5,344 面/3,876 点）；`--part-offset 320,-130,36`，raw bounds x-32.8…32.8、y-32.8…32.8、z0…3；16 点向上规格（x287.7…351.5/y-162.2…-97.8/z39.02）阈值 0.6 → low/mid/high 均 exit0/valid/28 站/覆盖率 1.0/旅行≈1134.752；plan_version step low `plan-328af497a062`/mid `plan-f2688426247a`/high `plan-c7b544370779`，stl low `plan-bbb10db7e79e`/mid `plan-4044ed3e2ea4`/high `plan-5b906b563055`；RL+transitions（39,791 B）与 mid 同 plan；trap/scurve assume `motion_timing.status=ok` 20.5131 s/31.0621 s；复跑整改后 step/stl mid 仍 exit0/1.0/同 plan_version。确定性 step 与 stl 各 7 产物字节一致（仅 timing.json 异）；scene.png 1280×800 step 648,896 B/均值 224.29/4,111 色、stl 648,711 B/均值 224.29/4,036 色；图层 measurement_stations=28、heatmap_points=16、heatmap_uncovered_points=0。replay+video：reproduced=true、28 站/240 帧、1.0、plan `plan-f2688426247a`、digest `sha256:4290aebc64a34d7b27bc2a44438b46ecd36cd7d1b5b1de44a60ff55f67272fcd`、timeline `sha256:65c5b9ce…`、trajectory `sha256:2057e080…`、GIF 200 帧 480×300 1,926,644 B/50.0 s，抽帧均值 21.21/22.28/23.33、128/128/128 色。raw+placed spec → exit2 CONFIG_INVALID target_spec violation_count=2，建议 `--part-offset 320,-130,36`；缺 spec → exit2 CONFIG_INVALID field=cell.scene.workpiece_mesh_path。CLI 报告 coverage 权威为 `native_measurability`（`footprintBasis=kNominalPlane`、`standoffDeviationMm=0.0`、`backend=cpu-ref-v1`）。
+
+### 发现与整改
+1. **F8-1 显式点云法向被 sensor_hint 翻转致假覆盖（算法/正确性）**：17 点下表面/孔内规格（末点 `[320,-130,36]` 法向 `[0,0,-1]`，`sensor_hint=[0,0,1]`）整改前 exit0/valid/28 站/覆盖率 1.0(17/17)/`plan-fef11c614e35`；根因 `DetectionTarget.cpp::FromPointCloudRegion` 对显式法向也 `OrientToward(normal, region.sensorHint)`。整改：仅缺失或无效（非有限/零长度）法向走 `PcaNormal`+`sensor_hint` 定向；显式有效法向只单位化不翻转。重建内核后同一命令 exit3 COVERAGE_SHORTFALL、覆盖率 0.9412（16/17）、未覆盖 p0016、stderr `coverage shortfall: achieved 0.9412 < target 1.0000; uncovered 1/17: p0016`，报告热力图 p0016 `unmeasurable`（`incidence_exceeded`）。
+2. **F8-2 P2 首中其他表面仍计目标覆盖（算法/正确性）**：`Imaging.h` 新增 `MeasurementFailure::kSurfaceMismatch`（`surface_mismatch`）并在 `bindings.cpp` 暴露 `SURFACE_MISMATCH`；`CoverageEvaluator.cpp` 逐采样 `surfaceMatched` 门控：首中点距目标采样点 > `positionTolMm+1e-9` 记录 `perPointWorstFailure=kSurfaceMismatch` 且不计覆盖，首中表面仍用于 standoff 偏差评估。
+
+### 回归与验证
+- `tests/test_t62_industrial_planning_iterations.py` 新增 2 例（显式法向保留/PCA 仍按 hint；真实 gantry_plate.step + 17 点下表面规格 CLI exit3、16/17、p0016、stderr 诊断与报告分类）；`tests/test_t06_p2_scene_surface.py` 新增 1 例（首中不同表面不覆盖目标、worst failure=SURFACE_MISMATCH）。
+- 针对性测试：t06_p2+t02+t18+t12+t62 → **85 passed**（14.30 s）；全量 pytest **1913 passed, 2 skipped**（67.17 s）；内核重建成功（`cuda=ON`）。结果文件保存在 `E:/tmp/it8`（不入版本库）。

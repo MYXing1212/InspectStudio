@@ -71,8 +71,10 @@ set "CAND=%~1"
 rem Import success is not enough: a stale .pyd imports fine but lacks the
 rem post-phase-2 bindings, and the GUI then dies deep inside the CLI with
 rem AttributeError. Check the contract up front and report which candidate
-rem failed and why.
-%CAND% -c "import inspect_core as c, open3d, dearpygui, urdf_parser_py; r = c.MeasurabilityBatchResult(); assert hasattr(r, 'all_pose_verdicts') and hasattr(r, 'classification_counts'), 'stale kernel: measurability'; assert hasattr(c, 'run_stage'), 'stale kernel: stage'; assert hasattr(c, 'build_simulation_timeline'), 'stale kernel: simulation'" >nul 2>&1
+rem failed and why. A CUDA-built pyd also needs cudart64_12.dll: Python 3.8+
+rem ignores PATH for extension dependencies, so register the toolkit bin dirs
+rem (kept in dll) before importing inspect_core.
+%CAND% -c "import os; paths=[os.environ.get('CUDA_PATH','')]+[os.environ[k] for k in os.environ if k.startswith('CUDA_PATH_V')]; dll=[os.add_dll_directory(p+chr(92)+'bin') for p in paths if p and os.path.isdir(p+chr(92)+'bin')]; import inspect_core as c, open3d, dearpygui, urdf_parser_py; r = c.MeasurabilityBatchResult(); assert hasattr(r, 'all_pose_verdicts') and hasattr(r, 'classification_counts'), 'stale kernel: measurability'; assert hasattr(c, 'run_stage'), 'stale kernel: stage'; assert hasattr(c, 'build_simulation_timeline'), 'stale kernel: simulation'" >nul 2>&1
 if !errorlevel! equ 0 (
     set "PYEXE=%CAND%"
     set "PYFAIL="

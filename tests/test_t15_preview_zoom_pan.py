@@ -124,6 +124,9 @@ class _RecordingDpg:
     def add_button(self, *_a, **kwargs):
         self.callbacks[kwargs["tag"]] = (kwargs.get("callback"), kwargs.get("user_data"))
 
+    def add_checkbox(self, *_a, **kwargs):
+        self.callbacks[kwargs["tag"]] = (kwargs.get("callback"), kwargs.get("user_data"))
+
 
 def _workspace():
     ws = object.__new__(studio_gui._StudioWorkspace)

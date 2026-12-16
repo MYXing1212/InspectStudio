@@ -1,0 +1,491 @@
+{
+  "schema": 1,
+  "units": "mm",
+  "note": "InspectStudio 测试用工业零件样本：自建（Apache-2.0）与开放许可下载件；逐文件 sha256 见 files。",
+  "parts": [
+    {
+      "id": "battery_tray",
+      "category": "电池壳 / 电池托盘",
+      "title": "EV 电池包下托盘（薄壁壳体 + 加强筋 + 法兰螺栓孔）",
+      "origin": "generated",
+      "license": "Apache-2.0",
+      "attribution": "InspectStudio Team（项目自建资产）",
+      "source": "scripts/generate_sample_parts.py",
+      "notes": "4 mm 薄壁开口托盘，640×490 外周法兰 16×Ø9 螺栓孔，2 纵 3 横加强筋，端壁走线口，4 角凸台盲孔。",
+      "envelope_mm": [
+        640.0,
+        490.0,
+        97.0
+      ],
+      "files": {
+        "battery_tray.step": {
+          "sha256": "b674db3a2c5e1e71ddc6519bac5726407a022e25837710387815738106bcb62e",
+          "bytes": 452367,
+          "vertices": 3424,
+          "triangles": 6916,
+          "bbox_mm": [
+            640.0,
+            490.0,
+            97.0
+          ]
+        },
+        "battery_tray.igs": {
+          "sha256": "eab598a2a9c86bf6b096d839a4dfcc7a5e2aa9dcbc8d7a07d1149037b5d478f7",
+          "bytes": 460890,
+          "vertices": 5828,
+          "triangles": 6916,
+          "bbox_mm": [
+            640.0,
+            490.0,
+            97.0
+          ]
+        },
+        "battery_tray.stl": {
+          "sha256": "5b7a4a321302861a8394b4bf5419fdbfd38fc01ce57444cda32c5c5371b8eaf0",
+          "bytes": 221084,
+          "vertices": 6448,
+          "triangles": 4420,
+          "bbox_mm": [
+            640.0,
+            490.0,
+            97.0
+          ]
+        }
+      }
+    },
+    {
+      "id": "car_door_inner_panel",
+      "category": "汽车覆盖件 / 车门",
+      "title": "冲压车门内板（窗口框 + 扬声器座 + 加强筋 + 铰链/锁扣加强板）",
+      "origin": "generated",
+      "license": "Apache-2.0",
+      "attribution": "InspectStudio Team（项目自建资产）",
+      "source": "scripts/generate_sample_parts.py",
+      "notes": "920×540 mm、2.5 mm 薄板；窗口开口与凸起窗框、扬声器凸台与 4 螺钉孔、检修口围边、2 铰链板 + 1 锁扣板、4 条压筋、线束孔与排水孔。",
+      "envelope_mm": [
+        920.0,
+        540.0,
+        16.0
+      ],
+      "files": {
+        "car_door_inner_panel.step": {
+          "sha256": "f7687fadf0acf9267a1958c2dedea0fc89827712d2cd8da0281bed09e1aa3941",
+          "bytes": 498560,
+          "vertices": 5151,
+          "triangles": 10378,
+          "bbox_mm": [
+            920.0,
+            540.0,
+            16.0
+          ]
+        },
+        "car_door_inner_panel.igs": {
+          "sha256": "d237cc79ee4b6402d7a516cdeebdd5600faae63fe9b57ff1649f8ae561cbcef7",
+          "bytes": 512811,
+          "vertices": 7498,
+          "triangles": 10378,
+          "bbox_mm": [
+            920.0,
+            540.0,
+            16.0
+          ]
+        },
+        "car_door_inner_panel.stl": {
+          "sha256": "738e0f7464afa0ebc7eadb87178069c0170ea3f12b70894334e8d7b70b6dd52b",
+          "bytes": 281484,
+          "vertices": 7482,
+          "triangles": 5628,
+          "bbox_mm": [
+            920.0,
+            540.0,
+            16.0
+          ]
+        }
+      }
+    },
+    {
+      "id": "structural_bracket",
+      "category": "结构件 / 支架",
+      "title": "压铸安装支架（底板减重槽 + 中心塔柱 + 三向加强筋）",
+      "origin": "generated",
+      "license": "Apache-2.0",
+      "attribution": "InspectStudio Team（项目自建资产）",
+      "source": "scripts/generate_sample_parts.py",
+      "notes": "230×170×78 mm；R24 圆角底板 4×Ø11 安装孔、2 腰形减重槽、Ø96 塔柱 + 顶盖、Ø28 通孔 + Ø46 沉孔、4×Ø8 端盖螺钉孔、3 条三角加强筋。",
+      "envelope_mm": [
+        230.0,
+        170.0,
+        78.0
+      ],
+      "files": {
+        "structural_bracket.step": {
+          "sha256": "4d8454855a4a8042ffcfeed56ca80568ec37c2cfccea5f7a91aebfe7760c8945",
+          "bytes": 180900,
+          "vertices": 2508,
+          "triangles": 5040,
+          "bbox_mm": [
+            230.0,
+            170.0,
+            78.0
+          ]
+        },
+        "structural_bracket.igs": {
+          "sha256": "08267710bae4eb3c158a2b8e99b145227dc193bd731f4246ef52fcc987d98f4b",
+          "bytes": 209709,
+          "vertices": 4328,
+          "triangles": 5320,
+          "bbox_mm": [
+            230.0,
+            170.0,
+            78.0
+          ]
+        },
+        "structural_bracket.stl": {
+          "sha256": "7de4f6f8a231dfccb07fb73fa3b1d7adc29740cb536eedecb7449f4cab54844f",
+          "bytes": 129984,
+          "vertices": 3885,
+          "triangles": 2598,
+          "bbox_mm": [
+            230.0,
+            170.0,
+            78.0
+          ]
+        }
+      }
+    },
+    {
+      "id": "flange_housing",
+      "category": "壳体 / 回转体法兰",
+      "title": "法兰轴承壳体（阶梯孔 + 螺栓圆 + 径向油口）",
+      "origin": "generated",
+      "license": "Apache-2.0",
+      "attribution": "InspectStudio Team（项目自建资产）",
+      "source": "scripts/generate_sample_parts.py",
+      "notes": "Ø184 法兰 6×Ø11 螺栓圆、Ø110 筒体、Ø60 通孔、底/顶阶梯沉孔、Ø10 径向油口 + Ø18 沉孔；另附 OBJ/PLY 网格版本。",
+      "envelope_mm": [
+        184.0,
+        183.98,
+        100.0
+      ],
+      "files": {
+        "flange_housing.step": {
+          "sha256": "484be0b0888dd165b284254a4288bc64e696d756599094bd4ef899092bfa6e9c",
+          "bytes": 103171,
+          "vertices": 2596,
+          "triangles": 5220,
+          "bbox_mm": [
+            184.0,
+            183.98,
+            100.0
+          ]
+        },
+        "flange_housing.igs": {
+          "sha256": "d880c673c1bb3dbc9d48363900c988ba95619f4b94270b9c7bb56c2fa34bd9ee",
+          "bytes": 137052,
+          "vertices": 21535,
+          "triangles": 38280,
+          "bbox_mm": [
+            184.0,
+            184.0,
+            100.0
+          ]
+        },
+        "flange_housing.stl": {
+          "sha256": "5748fdd1a4c00c6438d3d048ad6fbc0dab79eded5ff39f1ab061c9cd4f96906c",
+          "bytes": 124984,
+          "vertices": 3983,
+          "triangles": 2498,
+          "bbox_mm": [
+            184.0,
+            183.85,
+            100.0
+          ]
+        },
+        "flange_housing.obj": {
+          "sha256": "610b450fe58ab6dbc3057cb58a9507ee56629f6b77d3885f64011b7e8452101f",
+          "bytes": 255045,
+          "vertices": 3983,
+          "triangles": 2498,
+          "bbox_mm": [
+            184.0,
+            183.85,
+            100.0
+          ]
+        },
+        "flange_housing.ply": {
+          "sha256": "2e952a6b81e13e8f9e0a78d6ba08d9721e02ccd87d054fcecae8b86498b09f0c",
+          "bytes": 223920,
+          "vertices": 3983,
+          "triangles": 2498,
+          "bbox_mm": [
+            184.0,
+            183.85,
+            100.0
+          ]
+        }
+      }
+    },
+    {
+      "id": "battery_case_tab5",
+      "category": "电池壳",
+      "title": "设备锂电池壳（M5Stack Tab5，CC BY 4.0）",
+      "origin": "downloaded",
+      "license": "CC-BY-4.0",
+      "attribution": "Clientre 5 CAD data by Mozgi512 (https://github.com/Mozgi512/Clientre5), CC BY 4.0",
+      "source": "https://github.com/Mozgi512/Clientre5/blob/main/cad/Tab5_battery_case.step",
+      "notes": "Autodesk Fusion 导出的 STEP AP214，单位 mm；128×80×21 mm 注塑电池壳，含卡扣/开窗。",
+      "envelope_mm": [
+        128.0,
+        80.0,
+        21.0
+      ],
+      "files": {
+        "battery_case_tab5.step": {
+          "sha256": "af14930adc68b8317dced566cec95c41ba9f14196cdb0bf1d7e3da696751a693",
+          "bytes": 217737,
+          "vertices": 4474,
+          "triangles": 8962,
+          "bbox_mm": [
+            128.0,
+            80.0,
+            21.0
+          ]
+        }
+      }
+    },
+    {
+      "id": "shock_tower_front",
+      "category": "汽车结构件",
+      "title": "汽车前减振塔（拓扑优化件，MIT）",
+      "origin": "downloaded",
+      "license": "MIT",
+      "attribution": "NVIDIA-Omniverse/RC-Car-CAD (MIT License)",
+      "source": "https://github.com/NVIDIA-Omniverse/RC-Car-CAD/blob/main/ShockTowerFront/_ShockTowerFront.stp",
+      "notes": "STEP（.stp）实体，自由曲面/有机拓扑外形，适合验证 STEP 别名与复杂 B-rep 三角化。",
+      "envelope_mm": [
+        69.42,
+        58.0,
+        37.0
+      ],
+      "files": {
+        "shock_tower_front.stp": {
+          "sha256": "2976ade8367276bb3b8bee84209c521ed458e18a65b309d1ca742170efeec699",
+          "bytes": 255632,
+          "vertices": 3098,
+          "triangles": 6784,
+          "bbox_mm": [
+            69.42,
+            58.0,
+            37.0
+          ]
+        }
+      }
+    },
+    {
+      "id": "gantry_plate",
+      "category": "结构件 / 安装板",
+      "title": "OpenBuilds 20 mm V-slot 龙门安装板",
+      "origin": "downloaded",
+      "license": "CC-BY-SA-4.0",
+      "attribution": "FreeCAD Parts Library contributors；含 OpenBuilds, LLC 设计（按目录 LICENSE 为 CC BY-SA 4.0）",
+      "source": "https://github.com/FreeCAD/FreeCAD-library/tree/master/Mechanical%20Parts/Mountings/Gantry_plate",
+      "notes": "65.5×65.5×3 mm 铝板，多组沉头孔与 V-slot 定位特征；该文件遵循 CC BY-SA 4.0（同类保留）。",
+      "envelope_mm": [
+        65.5,
+        65.5,
+        3.0
+      ],
+      "files": {
+        "gantry_plate.step": {
+          "sha256": "d936ffdb6d4454e20d12dbfced4d1e6919f55af160b0aac447860457bc623960",
+          "bytes": 489072,
+          "vertices": 1722,
+          "triangles": 7064,
+          "bbox_mm": [
+            65.5,
+            65.5,
+            3.0
+          ]
+        },
+        "gantry_plate.stl": {
+          "sha256": "2113099163ca2cc8c5d5b8fdadfcbb77e6f0e2b47879f76ff96765f5647fe353",
+          "bytes": 267284,
+          "vertices": 3876,
+          "triangles": 5344,
+          "bbox_mm": [
+            65.5,
+            65.5,
+            3.0
+          ]
+        }
+      }
+    },
+    {
+      "id": "t8_housing_bracket",
+      "category": "结构件 / 支架",
+      "title": "T8 丝杆轴承座支架（FreeCAD Parts Library）",
+      "origin": "downloaded",
+      "license": "CC-BY-3.0",
+      "attribution": "FreeCAD Parts Library contributors (https://github.com/FreeCAD/FreeCAD-library)",
+      "source": "https://github.com/FreeCAD/FreeCAD-library/tree/master/Mechanical%20Parts/Mountings/T8_housing_bracket",
+      "notes": "34×30×30 mm 轴承座支架，含圆柱座、安装孔与加强过渡。",
+      "envelope_mm": [
+        34.0,
+        30.0,
+        30.0
+      ],
+      "files": {
+        "t8_housing_bracket.step": {
+          "sha256": "a40963b851c4d64dae6d251461883a02c3650b4467e4087b9250a65bb99f1b74",
+          "bytes": 63261,
+          "vertices": 982,
+          "triangles": 1972,
+          "bbox_mm": [
+            34.0,
+            30.0,
+            30.0
+          ]
+        },
+        "t8_housing_bracket.stl": {
+          "sha256": "6681044efd91b3c1279d248ff8c4b7326a3da64497c5d03638a59c120ba6ee08",
+          "bytes": 70684,
+          "vertices": 2710,
+          "triangles": 1412,
+          "bbox_mm": [
+            34.0,
+            30.0,
+            30.0
+          ]
+        }
+      }
+    },
+    {
+      "id": "bearing_608zz",
+      "category": "标准件 / 轴承",
+      "title": "608ZZ 深沟球轴承（FreeCAD Parts Library）",
+      "origin": "downloaded",
+      "license": "CC-BY-3.0",
+      "attribution": "FreeCAD Parts Library contributors (https://github.com/FreeCAD/FreeCAD-library)",
+      "source": "https://github.com/FreeCAD/FreeCAD-library/tree/master/Mechanical%20Parts/Bearings",
+      "notes": "22×22×7 mm 标准轴承，内外圈+保持架回转面，适合小尺寸多曲率测试。",
+      "envelope_mm": [
+        22.0,
+        21.98,
+        7.0
+      ],
+      "files": {
+        "bearing_608zz.step": {
+          "sha256": "45246a4cf1bc63c8186ad8de22a74f44a63aecb450294356592c321bf281e3d3",
+          "bytes": 39363,
+          "vertices": 884,
+          "triangles": 1768,
+          "bbox_mm": [
+            22.0,
+            21.98,
+            7.0
+          ]
+        },
+        "bearing_608zz.stl": {
+          "sha256": "eef786ad404c7e180d2c55eeac1e33c7152770b9d451ec197c3923153d8a30e2",
+          "bytes": 41684,
+          "vertices": 1422,
+          "triangles": 832,
+          "bbox_mm": [
+            22.0,
+            21.91,
+            7.0
+          ]
+        }
+      }
+    },
+    {
+      "id": "servo_futaba_s3003",
+      "category": "执行器 / 伺服",
+      "title": "Futaba S3003 舵机（真实 IGES 文件，MIT）",
+      "origin": "downloaded",
+      "license": "MIT",
+      "attribution": "NVIDIA-Omniverse/RC-Car-CAD (MIT License)",
+      "source": "https://github.com/NVIDIA-Omniverse/RC-Car-CAD/blob/main/Servo%20Futaba%20S3003%20v6.iges",
+      "notes": "真实 IGES 多曲面装配体，用于覆盖 .iges 读取与复杂曲面三角化路径。",
+      "envelope_mm": [
+        56.04,
+        47.8,
+        36.5
+      ],
+      "files": {
+        "servo_futaba_s3003.iges": {
+          "sha256": "984fac39eff5204c5ce5878f765b705b51e500538bdd04954321684ed58724d2",
+          "bytes": 2042010,
+          "vertices": 11019,
+          "triangles": 22102,
+          "bbox_mm": [
+            56.04,
+            47.8,
+            36.5
+          ]
+        }
+      }
+    },
+    {
+      "id": "fanuc_crx10ia",
+      "category": "工业机器人连杆铸件",
+      "title": "FANUC CRX-10iA 协作机器人连杆（base_link、link_1..3，BSD-3）",
+      "origin": "downloaded",
+      "license": "BSD-3-Clause",
+      "attribution": "ROS-Industrial Fanuc (TU Delft Robotics Institute), https://github.com/ros-industrial/fanuc",
+      "source": "https://github.com/ros-industrial/fanuc/tree/noetic-devel/fanuc_crx10ia_support/meshes/crx10ial/visual",
+      "notes": "上游为 ROS 米制单位 STL；已用 Open3D 统一 ×1000 缩放到毫米（几何不变），文件后缀 _mm 标识。",
+      "envelope_mm": [
+        223.42,
+        222.41,
+        857.36
+      ],
+      "files": {
+        "fanuc_crx10ia_base_link_mm.stl": {
+          "sha256": "62214192c8705a3448998937f6449e0a5498914ac958c6e913bb15cd35a9f134",
+          "bytes": 25984,
+          "vertices": 1170,
+          "triangles": 518,
+          "bbox_mm": [
+            193.8,
+            189.94,
+            85.0
+          ]
+        },
+        "fanuc_crx10ia_link_1_mm.stl": {
+          "sha256": "5c58f85ac60fe341db7d3a18804fff61693ae03576a9ca55c3e4f79796e5cac8",
+          "bytes": 174784,
+          "vertices": 9252,
+          "triangles": 3494,
+          "bbox_mm": [
+            158.0,
+            199.2,
+            239.2
+          ]
+        },
+        "fanuc_crx10ia_link_2_mm.stl": {
+          "sha256": "01e29dd1780b9e56c6036cd4383d87b43989d7046f5ff6dce738d7fbcc7b42a0",
+          "bytes": 181384,
+          "vertices": 9962,
+          "triangles": 3626,
+          "bbox_mm": [
+            158.0,
+            222.41,
+            857.36
+          ]
+        },
+        "fanuc_crx10ia_link_3_mm.stl": {
+          "sha256": "85345bfc8d99eb7718deab18e3775ed4b00d1f4fbcd6428e1f448c5d88a29c8f",
+          "bytes": 338184,
+          "vertices": 16294,
+          "triangles": 6762,
+          "bbox_mm": [
+            223.42,
+            138.89,
+            140.43
+          ]
+        }
+      }
+    }
+  ]
+}

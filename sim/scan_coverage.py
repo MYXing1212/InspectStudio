@@ -31,12 +31,15 @@ Costs (measured on the reference cell, RTX 4070 Ti SUPER host)
 :data:`MAX_SAMPLES`; a 4.7 k-vertex part is ~10 ms for the kernel pass plus the
 back-face cull, which the GUI throttles so a joint drag stays interactive.
 
-The *exact* occlusion pass is a different story: a 240x160 depth buffer over
-2748 triangles rasterises in ~103 ms (the hot spot is one ``np.meshgrid`` per
-triangle).  That is far too slow to run per frame, so it is a second tier that
-only runs once the pose has settled -- see ``_SCAN_SETTLE_S`` in the GUI.  Above
-:data:`DEPTH_TRIANGLE_LIMIT` triangles it is skipped entirely and the result is
-labelled as an approximation.
+The *exact* occlusion pass used to be a different story: a 240x160 depth
+buffer over 2748 triangles rasterised in ~103 ms (the hot spot was one
+``np.meshgrid`` per triangle), far too slow to run per frame.  It now casts
+one ray per pixel through Open3D's multi-threaded Embree scene (~3 ms on the
+same part), with the original NumPy edge-function rasteriser kept as the
+fallback for missing raycasting or near-plane geometry; it is still a second
+tier that only runs once the pose has settled -- see ``_SCAN_SETTLE_S`` in
+the GUI.  Above :data:`DEPTH_TRIANGLE_LIMIT` triangles it is skipped entirely
+and the result is labelled as an approximation.
 """
 
 from __future__ import annotations
@@ -52,6 +55,8 @@ __all__ = [
     "COLOR_UNSCANNABLE",
     "DEPTH_TRIANGLE_LIMIT",
     "MAX_SAMPLES",
+    "REASON_COLORS",
+    "REASON_CODES",
     "ProbeSet",
     "ScanOverlay",
     "ScanResult",
@@ -61,6 +66,7 @@ __all__ = [
     "rasterise_depth",
     "sensor_geometry",
     "vertex_colors",
+    "vertex_colors_by_reason",
 ]
 
 #: Amber for "measurable from here".  Calibrated against *rendered pixels*, not
@@ -87,6 +93,60 @@ COLOR_SCANNABLE: Tuple[float, float, float] = (1.00, 0.14, 0.00)
 #: Slate for "not measurable from here": also tone-mapped (renders ~(96,105,122)),
 #: dark enough that the amber patch is unmistakable against it.
 COLOR_UNSCANNABLE: Tuple[float, float, float] = (0.10, 0.11, 0.14)
+
+# ---------------------------------------------------------------------------
+# Reason-coded palette (score panel: "按原因着色")
+# ---------------------------------------------------------------------------
+#: Why a sample was rejected, as a small integer per vertex.  Six buckets is
+#: what an operator can tell apart on a shaded body; the eleven kernel codes map
+#: onto them 1:1 or many:1 (:data:`REASON_CODES`), so the palette can never
+#: grow a seventh colour without a deliberate edit here.
+#:
+#: ``0`` covered / ``1`` out of FOV / ``2`` out of depth / ``3`` too oblique /
+#: ``4`` occluded / ``5`` imaging quality / ``6`` unmapped kernel reason /
+#: ``255`` no probe (a strided mesh left this vertex unsampled).
+COVERED_CODE = 0
+FOV_CODE = 1
+DOF_CODE = 2
+INCIDENCE_CODE = 3
+OCCLUDED_CODE = 4
+QUALITY_CODE = 5
+OTHER_CODE = 6
+UNSAMPLED_CODE = 255
+
+#: Kernel reason string -> bucket code.  A code that is not listed here lands in
+#: ``OTHER_CODE`` and is still counted, so a new kernel reason shows up as
+#: "其它" instead of vanishing from the histogram.
+REASON_CODES: Dict[str, int] = {
+    "out_of_fov": FOV_CODE,
+    "behind_sensor": FOV_CODE,
+    "projector_outside_fov": FOV_CODE,
+    "out_of_dof": DOF_CODE,
+    "incidence": INCIDENCE_CODE,
+    "projector_incidence": INCIDENCE_CODE,
+    "occluded": OCCLUDED_CODE,
+    "low_modulation": QUALITY_CODE,
+    "low_contrast": QUALITY_CODE,
+    "specular_glare": QUALITY_CODE,
+    "saturated": QUALITY_CODE,
+}
+
+#: Bucket -> linear vertex colour.  Same constraint as the amber/slate pair
+#: above: Filament's tone map plus the studio lighting compress saturation, so
+#: each colour spends its budget on one dominant channel and the six are
+#: separated by *which* channel moves, not only how far.  Verified against
+#: rendered pixels (see the T54 notes): green/red/yellow/purple separate by
+#: 55 output levels or more on their dominant channel.
+REASON_COLORS: Dict[int, Tuple[float, float, float]] = {
+    COVERED_CODE: (0.00, 0.90, 0.10),      # green   -- measurable from here
+    FOV_CODE: (0.30, 0.32, 0.36),          # slate   -- outside the field of view
+    DOF_CODE: (0.55, 0.12, 0.95),          # purple  -- outside the depth of field
+    INCIDENCE_CODE: (0.95, 0.85, 0.05),    # yellow  -- too oblique
+    OCCLUDED_CODE: (1.00, 0.06, 0.04),     # red     -- blocked by geometry
+    QUALITY_CODE: (1.00, 0.45, 0.00),      # orange  -- imaging quality
+    OTHER_CODE: (0.16, 0.18, 0.22),        # near-black -- unmapped reason
+    UNSAMPLED_CODE: (0.10, 0.11, 0.14),    # old slate -- not sampled
+}
 
 #: Sample budget: 9000 points x 1.8 us ~= 16 ms per evaluation.
 MAX_SAMPLES = 9000
@@ -381,6 +441,130 @@ def project(
     return u, v, depth
 
 
+#: Single-entry cache for the raycast scene of the current workpiece layers.
+_RAYCAST_SCENE: Dict[str, Any] = {"key": None, "scene": None}
+_RAY_GRID_CACHE: Dict[Tuple[float, float, float, float, int, int], np.ndarray] = {}
+
+
+def _import_raycast() -> Optional[Any]:
+    """Returns the ``open3d`` module when its Embree raycasting is usable."""
+    try:
+        import open3d as o3d
+    except Exception:  # pragma: no cover - open3d is a declared dependency
+        return None
+    geometry = getattr(getattr(o3d, "t", None), "geometry", None)
+    if geometry is None or not hasattr(geometry, "RaycastingScene"):
+        return None
+    return o3d
+
+
+def _sensor_ray_directions(
+    fx: float, fy: float, cx: float, cy: float, width: int, height: int
+) -> np.ndarray:
+    """Cached ``(height*width, 3)`` sensor-convention ray directions (+Z forward)."""
+    key = (round(float(fx), 6), round(float(fy), 6), round(float(cx), 6), round(float(cy), 6), int(width), int(height))
+    cached = _RAY_GRID_CACHE.get(key)
+    if cached is not None:
+        return cached
+    us = (np.arange(width, dtype=np.float32) + 0.5 - np.float32(cx)) / np.float32(fx)
+    vs = (np.float32(cy) - np.arange(height, dtype=np.float32) - 0.5) / np.float32(fy)
+    grid = np.empty((height * width, 3), dtype=np.float32)
+    grid[:, 0] = np.broadcast_to(us[None, :], (height, width)).reshape(-1)
+    grid[:, 1] = np.broadcast_to(vs[:, None], (height, width)).reshape(-1)
+    grid[:, 2] = 1.0
+    if len(_RAY_GRID_CACHE) >= 8:
+        _RAY_GRID_CACHE.clear()
+    _RAY_GRID_CACHE[key] = grid
+    return grid
+
+
+def _raycast_scene(o3d: Any, geometry_list: Sequence[Tuple[Any, Any]]) -> Dict[str, Any]:
+    """Builds (once) a combined Embree scene for all mesh layers."""
+    arrays: List[Tuple[np.ndarray, np.ndarray]] = []
+    keys: List[Tuple[Any, ...]] = []
+    for vertices, triangles in geometry_list:
+        verts = _as_vertices(vertices)
+        tris = _as_triangles(triangles)
+        if len(verts) == 0 or len(tris) == 0:
+            continue
+        arrays.append((verts, tris))
+        keys.append((verts.shape, tris.shape, hash(verts.tobytes()), hash(tris.tobytes())))
+    if not arrays:
+        return {"scene": None, "arrays": arrays}
+    key = tuple(keys)
+    if _RAYCAST_SCENE["key"] == key:
+        return {"scene": _RAYCAST_SCENE["scene"], "arrays": arrays}
+    verts_all = np.concatenate([item[0] for item in arrays], axis=0)
+    tris_all: List[np.ndarray] = []
+    offset = 0
+    for verts, tris in arrays:
+        tris_all.append(tris + offset)
+        offset += len(verts)
+    combined = np.concatenate(tris_all, axis=0)
+    in_range = ((combined >= 0) & (combined < len(verts_all))).all(axis=1)
+    combined = combined[in_range]
+    scene = None
+    if len(combined):
+        mesh = o3d.t.geometry.TriangleMesh(
+            o3d.core.Tensor(np.ascontiguousarray(verts_all, dtype=np.float32)),
+            o3d.core.Tensor(np.ascontiguousarray(combined, dtype=np.int32)),
+        )
+        scene = o3d.t.geometry.RaycastingScene()
+        scene.add_triangles(mesh)
+    _RAYCAST_SCENE["key"] = key
+    _RAYCAST_SCENE["scene"] = scene
+    return {"scene": scene, "arrays": arrays}
+
+
+def _raycast_depth(
+    geometry_list: Sequence[Tuple[Any, Any]],
+    matrix: np.ndarray,
+    fx: float,
+    fy: float,
+    cx: float,
+    cy: float,
+    width: int,
+    height: int,
+) -> Optional[np.ndarray]:
+    """Exact sensor-convention depth buffer via Open3D's Embree raycasting.
+
+    Rays start at the sensor origin and run along ``(x, y, 1)`` in sensor
+    space; the hit parameter is then exactly the local ``z`` (depth), so the
+    buffer agrees with :func:`project`.  Returns ``None`` when raycasting is
+    unavailable or any vertex sits on/behind the near plane -- the legacy
+    edge-function rasteriser then handles that (rare) pose exactly.
+    """
+    o3d = _import_raycast()
+    if o3d is None:
+        return None
+    built = _raycast_scene(o3d, geometry_list)
+    if not built["arrays"]:
+        return np.zeros((height, width), dtype=np.float32)
+    scene = built["scene"]
+    if scene is None:
+        return np.zeros((height, width), dtype=np.float32)
+    rotation = matrix[:3, :3]
+    origin = matrix[:3, 3]
+    for verts, _tris in built["arrays"]:
+        local_z = ((verts - origin) @ rotation)[:, 2]
+        if float(np.min(local_z)) <= 1.0:
+            return None
+    grid = _sensor_ray_directions(fx, fy, cx, cy, width, height)
+    directions = (grid.astype(np.float64) @ rotation.T).astype(np.float32)
+    rays = np.empty((len(grid), 6), dtype=np.float32)
+    rays[:, :3] = origin.astype(np.float32)
+    rays[:, 3:] = directions
+    try:
+        answer = scene.cast_rays(o3d.core.Tensor(rays))
+        t_hit = answer["t_hit"].numpy().reshape(height, width)
+    except Exception:  # pragma: no cover - defensive: fall back to NumPy
+        return None
+    hit = np.isfinite(t_hit) & (t_hit > 1.0)
+    buffer = np.zeros((height, width), dtype=np.float32)
+    buffer[hit] = t_hit[hit]
+    return buffer
+
+
 def rasterise_depth(
     geometry_list: Sequence[Tuple[Any, Any]],
     pose: np.ndarray,
@@ -394,10 +578,19 @@ def rasterise_depth(
     the sensor convention, so the buffer and :func:`project` agree pixel for
     pixel.  Everything is clipped to the image: a triangle straddling the
     camera plane is skipped rather than producing garbage.
+
+    The fast path casts one ray per pixel through Open3D's Embree scene
+    (multi-threaded C++, ~3 ms instead of ~100 ms for the 2748-triangle
+    reference part); the NumPy edge-function rasteriser stays as the exact
+    fallback whenever raycasting is unavailable or geometry touches the near
+    plane.
     """
-    nearest = np.full((height, width), np.inf, dtype=np.float32)
-    fx, fy, cx, cy = sensor.intrinsics(width, height)
     matrix = np.asarray(pose, dtype=float).reshape(4, 4)
+    fx, fy, cx, cy = sensor.intrinsics(width, height)
+    raycast = _raycast_depth(geometry_list, matrix, fx, fy, cx, cy, width, height)
+    if raycast is not None:
+        return raycast
+    nearest = np.full((height, width), np.inf, dtype=np.float32)
     rotation = matrix[:3, :3]
     origin = matrix[:3, 3]
     for vertices, triangles in geometry_list:
@@ -501,6 +694,10 @@ class ScanResult:
     reasons: Dict[str, int] = field(default_factory=dict)
     available: bool = True
     detail: str = ""
+    #: Same indexing as :attr:`coverage`; one :data:`REASON_CODES` bucket per
+    #: display vertex.  ``None`` when the sampling mode could not map a verdict
+    #: onto a vertex (the overlay then keeps the coverage blend).
+    reason_codes: Optional[np.ndarray] = None
 
     @property
     def percent(self) -> float:
@@ -564,18 +761,22 @@ def evaluate_coverage(
 
     mask = np.zeros(probes.size, dtype=bool)
     quality = np.zeros(probes.size, dtype=float)
+    codes = np.full(probes.size, UNSAMPLED_CODE, dtype=np.uint8)
     reasons: Dict[str, int] = {}
+    is_measurable = sensor.is_measurable
+    probe_points = probes.points
+    probe_normals = probes.normals
     for index in range(probes.size):
-        verdict = sensor.is_measurable(
-            probes.points[index], probes.normals[index], pose, profile
-        )
+        verdict = is_measurable(probe_points[index], probe_normals[index], pose, profile)
         measurable = bool(getattr(verdict, "measurable", False))
         mask[index] = measurable
         if measurable:
             quality[index] = float(getattr(verdict, "quality", 0.0) or 0.0)
+            codes[index] = COVERED_CODE
         else:
             reason = str(getattr(verdict, "reason", "") or "rejected")
             reasons[reason] = reasons.get(reason, 0) + 1
+            codes[index] = np.uint8(REASON_CODES.get(reason, OTHER_CODE))
 
     geometry = sensor_geometry(getattr(sensor, "params", lambda: None)())
     blocked = np.zeros(probes.size, dtype=bool)
@@ -600,6 +801,10 @@ def evaluate_coverage(
         hidden = int(np.count_nonzero(mask & blocked))
         if hidden:
             reasons["occluded"] = reasons.get("occluded", 0) + hidden
+        # An occluded sample is *the* actionable case, so it owns the colour
+        # even when the kernel also rejected it for incidence -- occlusion is
+        # what the operator can fix by moving, the angle usually follows.
+        codes[mask & blocked] = np.uint8(OCCLUDED_CODE)
         mask &= ~blocked
 
     coverage, per_face = _coverage_maps(probes, mask, quality, tris, len(verts))
@@ -619,7 +824,31 @@ def evaluate_coverage(
         covered=covered,
         total=total,
         reasons=dict(sorted(reasons.items(), key=lambda item: -item[1])),
+        reason_codes=_reason_map(probes, codes, len(verts)),
     )
+
+
+def _reason_map(
+    probes: ProbeSet, codes: np.ndarray, vertex_count: int
+) -> Optional[np.ndarray]:
+    """Projects per-sample buckets onto the display mesh, or ``None``.
+
+    ``vertex`` and ``subdivided`` modes are 1:1 (the refined copy *is* what is
+    drawn), so the array can be handed back unchanged.  A strided mesh only
+    probed a subset; the rest keeps :data:`UNSAMPLED_CODE` and is drawn in the
+    old slate, because inventing a reason for a vertex nobody tested would be
+    exactly the "advertise an unmeasured region" failure the overlay's
+    docstring is about.
+    """
+    if probes.mode in ("vertex", "subdivided"):
+        return codes
+    if probes.mode != "strided" or vertex_count <= 0:
+        return None
+    out = np.full(vertex_count, UNSAMPLED_CODE, dtype=np.uint8)
+    indices = probes.probe_indices
+    if len(indices) == len(codes):
+        out[indices] = codes
+    return out
 
 
 def _coverage_maps(
@@ -701,6 +930,32 @@ def vertex_colors(coverage: np.ndarray) -> np.ndarray:
     base = np.asarray(COLOR_UNSCANNABLE, dtype=float)
     hot = np.asarray(COLOR_SCANNABLE, dtype=float)
     return (base[None, :] * (1.0 - values[:, None]) + hot[None, :] * values[:, None])
+
+
+def vertex_colors_by_reason(
+    coverage: np.ndarray, codes: Optional[np.ndarray]
+) -> Optional[np.ndarray]:
+    """One flat colour per :data:`REASON_CODES` bucket; ``None`` when unusable.
+
+    The blend :func:`vertex_colors` answers "how much can I measure"; this
+    answers "why not", which is the question the score panel's legend poses.
+    A length mismatch returns ``None`` rather than a shorter array -- the
+    caller keeps the previous colouring instead of raising inside Open3D.
+    """
+    if codes is None:
+        return None
+    values = np.asarray(coverage, dtype=float).reshape(-1)
+    buckets = np.asarray(codes, dtype=int).reshape(-1)
+    if len(values) != len(buckets) or len(values) == 0:
+        return None
+    colors = np.zeros((len(buckets), 3), dtype=float)
+    for code, colour in REASON_COLORS.items():
+        colors[buckets == int(code)] = colour
+    # A covered sample keeps the *green* even if quality was mediocre: the
+    # palette is about rejection reasons, and a half-quality covered point is
+    # still measurable from here.
+    colors[values > 0.0] = REASON_COLORS[COVERED_CODE]
+    return colors
 
 
 # ---------------------------------------------------------------------------

@@ -906,6 +906,26 @@ class LoadedConfig:
         path = _get(self.documents["cell"], "scene.workpiece_mesh_path")
         return self._resolve(path)
 
+    def workpiece_translation_mm(self) -> List[float]:
+        """Optional rigid translation applied to a configured workpiece mesh.
+
+        CAD fixtures are commonly modelled around their own origin while the
+        workcell expects the part on the plate at positive X/Y.  The three
+        values move the planning mesh (and its dataset) without rewriting the
+        source file.  Missing values mean the historic identity placement.
+        """
+        raw = _get(self.documents["cell"], "scene.workpiece_translation_mm")
+        if raw is None:
+            return [0.0, 0.0, 0.0]
+        if not isinstance(raw, (list, tuple)) or len(raw) != 3 or not all(
+            _is_number(item) for item in raw
+        ):
+            raise ConfigError(
+                "cell.scene.workpiece_translation_mm must be [x, y, z] millimetres",
+                field="cell.scene.workpiece_translation_mm",
+            )
+        return [float(item) for item in raw]
+
     def obstacle_mesh_paths(self) -> List[str]:
         """Configured obstacle meshes, resolved against ``config_dir``."""
         paths = _get(self.documents["cell"], "scene.obstacle_mesh_paths", [])

@@ -83,12 +83,18 @@ def apply_zoom_pan(
     px, py = clamp_preview_pan(z, pan_x, pan_y, target_w, target_h)
     resample = getattr(getattr(Image, "Resampling", Image), "LANCZOS")
     picture = Image.fromarray(source)
+    if (src_w, src_h) != (target_w, target_h):
+        # Fit the source onto the canvas first so every crop/zoom below works
+        # in target pixel coordinates; otherwise a crop box derived from the
+        # target size would slice the wrong fraction of a differently sized
+        # source (e.g. a half-resolution preview buffer).
+        picture = picture.resize((target_w, target_h), resample)
 
     if abs(z - 1.0) < 1e-9:
         # At identity the pan clamp is zero, so this is a pure pass-through.
         if (src_w, src_h) == (target_w, target_h):
             return source.copy()
-        return np.asarray(picture.resize((target_w, target_h), resample)).astype(np.uint8)
+        return np.asarray(picture).astype(np.uint8)
 
     if z > 1.0:
         crop_w = target_w / z

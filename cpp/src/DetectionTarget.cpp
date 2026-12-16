@@ -314,7 +314,13 @@ DetectionTarget TargetNormalizer::FromPointCloudRegion(
   const std::string targetId =
       MakeTargetId("pcd", region.regionId, TargetKind::kPcdRegion);
 
-  std::vector<std::size_t> indices = Decimate(region.points, NominalSpacing(tolerance));
+  // Explicit ROI points are caller-supplied inspection targets, not a dense
+  // surface to be thinned by the analytic 200*position_tol sampling stride.
+  // That stride (clamped to 50 mm for a 0.5 mm tolerance) collapsed every
+  // point of a 22 mm bearing ROI into a single grid cell and reported 100 %
+  // coverage for one sample. Only coincident points are merged here; the
+  // upper bound on samples is still enforced by Decimate.
+  std::vector<std::size_t> indices = Decimate(region.points, 0.1);
   if (indices.empty()) {
     // Keep four deterministic representatives even for a degenerate ROI.
     const std::size_t count = std::min<std::size_t>(kMinSamplesPerTarget,
@@ -329,11 +335,22 @@ DetectionTarget TargetNormalizer::FromPointCloudRegion(
   normals.reserve(indices.size());
   for (std::size_t index : indices) {
     positions.push_back(region.points[index]);
-    Vec3 normal = index < region.normals.size() ? region.normals[index]
-                                                : PcaNormal(region.points, index,
-                                                            region.sensorHint);
-    normal = SafeNormalized(normal, region.sensorHint);
-    OrientToward(normal, region.sensorHint);
+    Vec3 normal;
+    const bool provided =
+        index < region.normals.size() && region.normals[index].allFinite() &&
+        region.normals[index].norm() >= 1e-12;
+    if (provided) {
+      // Caller-supplied normals are authoritative. Orienting them toward the
+      // sensor hint would flip an underside/back-face target to face the
+      // scanner and report false coverage for a surface the scanner cannot
+      // see. The hint only disambiguates PCA normals estimated when no normal
+      // was provided (or the provided one is unusable).
+      normal = region.normals[index].normalized();
+    } else {
+      normal = PcaNormal(region.points, index, region.sensorHint);
+      normal = SafeNormalized(normal, region.sensorHint);
+      OrientToward(normal, region.sensorHint);
+    }
     normals.push_back(normal);
   }
   return Finalize(targetId, TargetKind::kPcdRegion, positions, normals,

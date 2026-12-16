@@ -31,6 +31,23 @@ __all__ = [
     "TOOL_RAIL",
     "TREE_ICONS",
     "TREE_GUIDE",
+    "TREE_CHEVRON_OPEN",
+    "TREE_CHEVRON_CLOSED",
+    "TREE_BRANCH",
+    "TREE_BRANCH_LAST",
+    "TREE_INDENT",
+    "TREE_GLYPHS",
+    "TREE_TONES",
+    "TREE_CHEVRON_W",
+    "TREE_ELBOW_W",
+    "TREE_ICON_W",
+    "TREE_BAND_PAD",
+    "TREE_BAND_H",
+    "TREE_EYE_W",
+    "TREE_ROW_GAP",
+    "TREE_COL_GAP",
+    "tree_band_tint",
+    "tree_name_width",
     "BANNER_ECHO_MAX",
     "CUBE_SIZE",
     "CUBE_MARGIN",
@@ -49,6 +66,25 @@ __all__ = [
     "panel_split",
     "MIN_TASK_SCROLL_H",
     "DOCK_TAB_CHROME_H",
+    "DOCK_HEADER_H",
+    "DOCK_PANEL_CHROME_H",
+    "SCORE_TONES",
+    "SCORE_BAR_THEMES",
+    "SCORE_TEXT_THEMES",
+    "SCORE_GLYPHS",
+    "SCORE_ROW_LABELS",
+    "SCORE_HUD_W",
+    "SCORE_HUD_BAR_W",
+    "SCORE_HUD_PAD",
+    "SCORE_HUD_COLLAPSED_H",
+    "SCORE_HUD_BODY_H",
+    "SCORE_HUD_EXPANDED_H",
+    "SCORE_HUD_ROW_H",
+    "SCORE_HUD_EV_H",
+    "SCORE_HUD_ALERT_ROWS",
+    "SCORE_STRIP_SLOTS",
+    "score_row_caption",
+    "score_tone",
     "region_of",
     "clamp_region",
 ]
@@ -60,33 +96,32 @@ __all__ = [
 #: above it, and inputs are darker than the panel they live on -- that inverted
 #: third step is what makes a field read as "type here" without a heavy border.
 PALETTE: Dict[str, Tuple[int, int, int]] = {
-    "bg_app": (13, 15, 20),          # #0D0F14  window / viewport surround
-    "bg_panel": (21, 24, 32),        # #151820  side panels, dock
-    "bg_panel_alt": (26, 30, 40),    # #1A1E28  banners, headers, toolbars
-    "bg_input": (15, 18, 25),        # #0F1219  combo / input / slider track
-    "bg_hover": (35, 41, 54),        # #232936
-    "bg_active": (44, 52, 68),       # #2C3444
-    "border": (37, 42, 55),          # #252A37  1 px hairlines only
-    "border_strong": (52, 60, 76),   # #343C4C  focus / selected frame
-    "text": (232, 237, 245),         # #E8EDF5  titles, values
-    "text_dim": (158, 168, 184),     # #9EA8B8  secondary labels
-    "text_muted": (104, 114, 132),   # #687284  hints, disabled
-    "accent": (0, 176, 165),         # #00B0A5  brand / primary action
-    "accent_hover": (0, 205, 192),
-    "accent_active": (0, 230, 215),
-    "accent_soft": (0, 116, 110),    # filled row behind a selected tab
-    "ok": (78, 201, 137),
-    "warn": (242, 169, 59),
-    "error": (232, 92, 92),
-    "info": (86, 156, 232),
-    "select": (255, 204, 92),        # #FFCC5C  selection brackets
-    "scene_bg": (16, 18, 25),        # rendered viewport background
+    "bg_app": (11, 14, 17),          # #0B0E11  window / viewport surround
+    "bg_panel": (21, 25, 30),        # #15191E  side panels, dock
+    "bg_panel_alt": (30, 36, 43),    # #1E242B  banners, headers, controls
+    "bg_input": (17, 21, 26),        # #11151A  combo / input / slider track
+    "bg_hover": (38, 46, 56),        # #262E38  hovered control surface
+    "bg_active": (48, 58, 70),       # #303A46  pressed control surface
+    "border": (43, 50, 59),          # #2B323B  1 px low-contrast hairlines
+    "border_strong": (63, 73, 85),   # #3F4955  focus / selected frame
+    "text": (230, 236, 243),         # #E6ECF3  titles, values
+    "text_dim": (154, 165, 178),     # #9AA5B2  secondary labels
+    "text_muted": (98, 109, 123),    # #626D7B  hints, disabled
+    "accent": (47, 129, 247),        # #2F81F7  primary action / selection
+    "accent_hover": (84, 152, 250),
+    "accent_active": (32, 108, 222),
+    "accent_soft": (30, 64, 110),    # filled row behind a selected tab
+    "ok": (46, 204, 113),            # #2ECC71  normal / synced
+    "warn": (245, 166, 35),          # #F5A623  warning / score C
+    "error": (231, 76, 60),          # #E74C3C  error / collision
+    "info": (91, 164, 232),
+    "select": (255, 196, 84),        # #FFC454  selection brackets
+    "scene_bg": (11, 14, 17),        # rendered viewport background
     # LineSet vertex colours are linear and Filament tone-maps them down hard:
-    # the old (10,11,14) / (22,25,31) pair rendered *darker than the 16,18,25
-    # background*, so the ground plane was effectively invisible.  These land
-    # a few steps above the background without competing with the robot.
-    "grid": (44, 52, 68),
-    "grid_axis": (82, 96, 120),
+    # keep the ground plane a few steps above the background without competing
+    # with the robot; axis lines stay one step brighter.
+    "grid": (42, 52, 64),
+    "grid_axis": (78, 92, 110),
 }
 
 #: Severity -> (colour, glyph).  Red is reserved for a hard failure; a stale
@@ -108,7 +143,7 @@ FONT_MONO = ("Consolas", "Cascadia Mono", "DejaVu Sans Mono", "Courier New")
 #: desktop scaling, so 26 client px ~= 17 pt).  Ratios, not absolutes: the
 #: builder multiplies by ``INSPECT_STUDIO_FONT_SIZE / 26``.
 FONT_TIERS: Dict[str, float] = {
-    "display": 1.15,   # panel titles
+    "display": 1.6,    # the pose score -- one headline per screen
     "body": 1.0,       # labels, values
     "caption": 0.85,   # hints, evidence lines
     "mono": 0.95,      # numeric readouts
@@ -151,6 +186,89 @@ TREE_ICONS: Dict[str, str] = {
 }
 #: Vertical guide printed before a child row; the font covers box drawing.
 TREE_GUIDE = "│"
+#: Disclosure chevrons for a collapsible group header.  msyh has the solid
+#: down triangle (open) and its hollow twin (closed); U+25B6 / U+25B8 are not
+#: in the face, so the closed state uses the hollow triangle instead of a
+#: glyph that would silently render as a missing-box.
+TREE_CHEVRON_OPEN = "▼"
+TREE_CHEVRON_CLOSED = "▽"
+#: Box-drawing elbows joining a child row to its group header.
+TREE_BRANCH = "├─"
+TREE_BRANCH_LAST = "└─"
+#: Horizontal indent of the child column relative to a group header.  The
+#: indent plus the elbow column equals the chevron column, so the guide line
+#: hangs exactly under the disclosure arrow of its group.
+TREE_INDENT = 16
+#: Disclosure chevron button width in a group band.
+TREE_CHEVRON_W = 28
+#: Fixed-width flat label carrying one elbow, so every guide glyph lands on
+#: the same x regardless of the face's box-drawing metrics.
+TREE_ELBOW_W = 12
+#: Fixed icon column so every subsystem badge sits on one vertical axis.
+TREE_ICON_W = 22
+#: Horizontal padding inside a group band and inside the scrolling tree body.
+#: Both share it so band rows and leaf rows start on one left edge.
+TREE_BAND_PAD = 4
+#: Group band height: one body-font line plus breathing room.  Leaf rows are
+#: caption tier and pack tighter, which is what makes the band read as a head.
+TREE_BAND_H = 36
+#: Compact visibility box (caption font + 1 px frame padding), the industrial
+#: "eye" column pinned to the right edge of every row.
+TREE_EYE_W = 24
+#: Vertical item spacing inside the tree body: a 26 px caption row on a 28 px
+#: pitch, instead of the 40 px pitch a body-font checkbox used to force.
+TREE_ROW_GAP = 2
+#: Horizontal item spacing inside a band / leaf row.
+TREE_COL_GAP = 6
+#: Every non-icon glyph the tree prints, checked by the font-coverage guard.
+TREE_GLYPHS: Tuple[str, ...] = (
+    TREE_CHEVRON_OPEN,
+    TREE_CHEVRON_CLOSED,
+    TREE_BRANCH,
+    TREE_BRANCH_LAST,
+)
+#: Subsystem -> palette key for the coloured node badge.  One hue per
+#: subsystem group (arm = teal, scene = blue, path = green, ...) so a row is
+#: recognisable before the label is read; red is deliberately absent.
+TREE_TONES: Dict[str, str] = {
+    "root_arm": "accent", "arm": "accent",
+    "root_scene": "info",
+    "workpiece": "warn",
+    "scan_coverage": "info",
+    "markers": "select",
+    "heatmap": "warn",
+    "obstacles": "text_dim",
+    "root_external": "info", "turntable": "info",
+    "root_sensors": "info",
+    "tracker": "info",
+    "scanner": "accent",
+    "stations": "select",
+    "root_path": "ok", "path": "ok",
+    "root_ref": "text_muted", "grid": "text_muted",
+}
+
+
+def tree_band_tint(tone_key: str) -> Tuple[int, int, int]:
+    """Background of one subsystem's group band.
+
+    A whisper of the subsystem hue over the raised panel surface: enough that
+    six groups read as six blocks before any label is parsed, never enough to
+    fight the text or the coloured badge sitting on top of it.
+    """
+    base = PALETTE["bg_panel_alt"]
+    tone = PALETTE.get(tone_key, PALETTE["text_dim"])
+    return tuple(int(round(b * 0.84 + t * 0.16)) for b, t in zip(base, tone))
+
+
+def tree_name_width(inner: int) -> int:
+    """Width of the name selectable in a band row *and* a leaf row.
+
+    Both rows reserve the same columns -- left padding, chevron/elbow block,
+    icon, the eye box and the item gaps -- so one width keeps every eye on a
+    single right-hand column and every name ending where the eye begins.
+    """
+    left = TREE_BAND_PAD + TREE_CHEVRON_W + TREE_COL_GAP + TREE_ICON_W + TREE_COL_GAP
+    return max(80, int(inner) - left - TREE_COL_GAP - TREE_EYE_W - TREE_BAND_PAD)
 #: Longest headline echoed from the plan banner into the status bar.  The
 #: banner itself is a paragraph; the status line is a *status*, not a second
 #: place to read the same paragraph.
@@ -349,8 +467,138 @@ def joint_dock_height(
     floor = JOINT_DOCK_HEADER_H + JOINT_DOCK_ROW_H + JOINT_DOCK_PAD_H
     cap = max(floor, int(float(available_h) * JOINT_DOCK_MAX_SHARE))
     return min(needed, cap)
-#: Tab strip + per-feed control row + HUD line inside the bottom dock.
-DOCK_TAB_CHROME_H = 104
+#: Bottom dock chrome: the shared header band (feed checkboxes) plus one
+#: feed's own control row and HUD line.  Kept as the sum so the old single
+#: height budget still describes the multi-view dock.
+DOCK_HEADER_H = 34
+DOCK_PANEL_CHROME_H = 92
+DOCK_TAB_CHROME_H = DOCK_HEADER_H + DOCK_PANEL_CHROME_H
+
+
+# ---------------------------------------------------------------------------
+# Pose-score HUD (the always-on overlay in the 3D corner)
+# ---------------------------------------------------------------------------
+#: Four semantic tones, one per verdict.  The HUD carries a glyph and a word as
+#: well (see :data:`STATUS_TONES`): "red" alone is not a message.
+SCORE_TONES: Dict[str, Tuple[int, int, int]] = {
+    "ok": PALETTE["ok"],
+    "warn": PALETTE["warn"],
+    "error": PALETTE["error"],
+    "idle": PALETTE["text_muted"],
+}
+
+#: Tone -> the per-item bar theme :meth:`_bind_state_themes` registers.  A
+#: progress bar's fill is ``PlotHistogram``, which the global theme leaves at
+#: DearPyGui's default orange; four rows of orange would read as four warnings.
+SCORE_BAR_THEMES: Dict[str, str] = {
+    "ok": "studio_theme_bar_ok",
+    "warn": "studio_theme_bar_warn",
+    "error": "studio_theme_bar_error",
+    "idle": "studio_theme_bar_idle",
+}
+
+#: Tone -> the per-item *text* theme for the headline, the grade word, the
+#: row glyphs and the blocking banner.  A number in grey next to a red bar is
+#: exactly the "colour is the only carrier" failure the design system forbids.
+SCORE_TEXT_THEMES: Dict[str, str] = {
+    "ok": "studio_theme_score_ok",
+    "warn": "studio_theme_score_warn",
+    "error": "studio_theme_score_error",
+    "idle": "studio_theme_score_idle",
+}
+
+#: Tone -> glyph.  Never colour alone: the mark changes with the verdict, and
+#: every one of these is covered by the UI font (see test_t38).
+SCORE_GLYPHS: Dict[str, str] = {
+    "ok": "●",
+    "warn": "▲",
+    "error": "×",
+    "idle": "◎",
+}
+
+#: Dimension -> short label for the always-visible rows.  Four CJK characters
+#: is the widest that still leaves room for a 92 px bar at 308 px.
+SCORE_ROW_LABELS: Dict[str, str] = {
+    "collision": "碰撞",
+    "tracker": "标志点",
+    "coverage": "覆盖",
+    "continuity": "连贯",
+}
+
+
+def score_row_caption(key: str) -> str:
+    """The row label padded to a common width, so the four bars line up.
+
+    ``标志点`` is one glyph wider than the others; without the pad its bar
+    starts one character to the right and the four bars read as four different
+    scales.  An ideographic space keeps the columns aligned in the same CJK
+    font as the labels (DPG text items have no width of their own).
+    """
+    label = SCORE_ROW_LABELS.get(key, key)
+    widest = max(len(value) for value in SCORE_ROW_LABELS.values())
+    return label + "\u3000" * max(0, widest - len(label))
+
+#: HUD geometry, client px at the default 26 px font.  308 px wide is the
+#: narrowest width where "正确匹配 18 / 20" plus a 92 px bar fits without the
+#: value clipping.  ``COLLAPSED`` is what the operator gets by default: the
+#: headline *and* the four dimensions, because a total without its parts is a
+#: number nobody can act on.  ``EXPANDED`` adds one evidence line per dimension
+#: plus three alert rows.
+#: HUD geometry, client px at the default 26 px font.  308 px wide is the
+#: narrowest width where "正确匹配 18 / 20" plus a 92 px bar fits without the
+#: value clipping.  ``COLLAPSED`` is what the operator gets by default: the
+#: headline *and* the four dimensions, because a total without its parts is a
+#: number nobody can act on.  ``EXPANDED`` adds one evidence line per dimension
+#: plus three alert rows.
+#:
+#: The numbers below are **measured**, not summed: the live card reports a
+#: 36 px head, 36 px rows on a 43 px pitch and 8 px padding (``_score_hud_metrics``
+#: exports the rects).  The first version guessed 46/20 and rows three and four
+#: fell outside the card -- text lays out by line height, so a budget built by
+#: adding the height passed to ``add_text`` is always short.
+SCORE_HUD_W = 308
+#: Row bar width.  Measured against the live card: dot + a three-glyph label +
+#: this bar + a three-digit value uses 288 px of the 308 px card, i.e. the row
+#: fills the card instead of leaving the right quarter empty.
+SCORE_HUD_BAR_W = 140
+SCORE_HUD_PAD = 8
+SCORE_HUD_HEAD_H = 36
+SCORE_HUD_ROW_H = 43        # pitch, i.e. 36 px row + 7 px item spacing
+SCORE_HUD_EV_H = 18
+SCORE_HUD_ALERT_H = 20
+SCORE_HUD_ALERT_ROWS = 3
+SCORE_HUD_COLLAPSED_H = (
+    SCORE_HUD_PAD + SCORE_HUD_HEAD_H + 4 * SCORE_HUD_ROW_H + SCORE_HUD_PAD
+)
+#: Measured body height (four evidence lines + three alert rows + the stamp).
+SCORE_HUD_BODY_H = 422
+SCORE_HUD_EXPANDED_H = SCORE_HUD_COLLAPSED_H + SCORE_HUD_BODY_H
+#: Slots pre-allocated in the timeline strip.  A fixed count keeps the picture
+#: from growing sideways while playback fills it (see ``score_heatmap``).
+SCORE_STRIP_SLOTS = 16
+
+
+def score_tone(score: Any, blocked: bool = False) -> str:
+    """Tone for a 0..100 sub-score (or ``None`` for "not measured").
+
+    The three cut-offs are the design system's, not the scorer's: 85 is where
+    the palette stops saying "good", 70 is where it stops saying "acceptable".
+    ``blocked`` wins over both -- a blocking dimension is red whatever its
+    arithmetic says.
+    """
+    if blocked:
+        return "error"
+    if score is None:
+        return "idle"
+    try:
+        value = float(score)
+    except (TypeError, ValueError):
+        return "idle"
+    if value >= 85.0:
+        return "ok"
+    if value >= 70.0:
+        return "warn"
+    return "error"
 
 
 def rail_commands() -> List[str]:
