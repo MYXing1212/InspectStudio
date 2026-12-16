@@ -1948,3 +1948,35 @@ UI 与相机修复」）以自己的分支为准重写了 `studio_gui.py`（4600
 ### 测试
 - 新增 `tests/test_t59_ui_redesign.py`（21 例）：令牌色值、三栏宽度区间与预览坞高度、工具栏分组与播放同步、场景树底栏/脉冲/竖条、去重后的规划页与可见性开关、110px 表单网格、关节数值框与同步、固定主按钮、六个状态胶囊数值/配色、预览加载灯与空提示、空状态卡拖拽与得分等宽。
 - 全量 pytest：`1843 passed, 2 skipped`（含 Windows 临时文件 `os.replace` 一次偶发 PermissionError，单测复跑通过）。
+
+## 第二十三轮（2026-12-16）：工业零件测试样本库（tests/data）
+
+### 需求
+- 下载几类典型结构光三维测量工件（电池壳、车门、结构件等，STEP/IGS/STL 等格式）放进 `tests/data`，
+  供几何导入与后续扫描/规划测试使用。
+
+### 结果：11 个零件 / 27 个文件，共约 7.8 MB，单位统一 mm
+- **自建代表性扫描工件（Apache-2.0，原创）** — 由 `scripts/generate_sample_parts.py`（OCP 直接构造，
+  约 3 秒可重建）生成 STEP(AP214) + IGES(MM) + 二进制 STL：
+  - `battery_tray` 640×490×97：4 mm 薄壁开口托盘、法兰 16×Ø9 螺栓孔、2 纵 3 横加强筋、端壁走线口、4 凸台盲孔；
+  - `car_door_inner_panel` 920×540×16：2.5 mm 冲压板、玻璃窗口+凸起窗框、扬声器凸台+4 螺钉孔、检修口围边、
+    2 铰链板 + 1 锁扣板、4 条压筋、线束/排水孔；
+  - `structural_bracket` 230×170×78：底板 4×Ø11 + 2 腰形减重槽、Ø96 塔柱+顶盖、Ø28 通孔/Ø46 沉孔、4×Ø8 端盖孔、3 加强筋；
+  - `flange_housing` Ø184×100：法兰 6×Ø11 螺栓圆、阶梯孔系（Ø72/Ø60/Ø80）、径向油口 Ø10+Ø18；另导出 `.obj`/`.ply`。
+- **开放许可下载件（保留出处/署名/许可证，逐文件 sha256 入 manifest）**：
+  - `battery_case_tab5.step`（CC BY 4.0，Mozgi512/Clientre5）—— 128×80×21 注塑电池壳；
+  - `shock_tower_front.stp`（MIT，NVIDIA-Omniverse/RC-Car-CAD）—— 拓扑优化前减振塔；
+  - `servo_futaba_s3003.iges`（MIT，同上）—— 真实 IGES 多曲面装配体，覆盖 `.iges` 路径；
+  - `gantry_plate.step/.stl`（CC BY-SA 4.0，FreeCAD/FreeCAD-library，含 OpenBuilds 设计）；
+  - `t8_housing_bracket.step/.stl`、`bearing_608zz.step/.stl`（CC BY 3.0，FreeCAD-library）；
+  - `fanuc_crx10ia_{base_link,link_1,link_2,link_3}_mm.stl`（BSD-3，ros-industrial/fanuc；上游米制已 ×1000 转 mm）。
+- **清单与文档**：`tests/data/manifest.json`（schema 1；逐文件 sha256/bytes/顶点/三角面/包围盒 + 来源/许可证/署名/
+  source URL）、`tests/data/README.md`（分类表 + 重建/校验命令）、`docs/许可证审查记录.md` §九（下载件登记）。
+- **回归测试**：新增 `tests/test_t60_industrial_parts_dataset.py`（15 例，9.2 s）—— manifest 与磁盘文件一一对应
+  且校验和一致、无重复内容；全部 27 个文件经 `SceneBuilder.load_mesh` 读回并复现记录的毫米级包围盒
+  （防米/微米单位错位）；来源/许可证/署名字段齐全；自建件具备 STEP+IGES+STL 三件套；README 覆盖每个零件与文件。
+
+### 验证
+- 全量 pytest：**1858 passed / 2 skipped**（95.73 s；基线 1843 + 15）。
+- 真机/离屏渲染预览：`results/industrial_parts_generated.png`（4 个自建件）、
+  `results/industrial_parts_downloaded.png`（电池壳/减振塔/龙门板/舵机 IGES）外形正确。
