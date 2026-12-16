@@ -1926,3 +1926,6 @@ UI 与相机修复」）以自己的分支为准重写了 `studio_gui.py`（4600
 - `tests/test_t13_cuda_parity.py` 在真实 RTX 4070 Ti SUPER 上 9/9 通过（此前 6 例 skip：三 kernel parity、阈值等值、空数组、+inf 阈值、10 万点、verify 3/3）。
 - 全量 **1821 passed / 2 skipped**（82.55 s，基线 1810 + 6 CUDA 实跑 + 5 新增）；剩余 2 skip 为语义 CUDA stage 占位与既有环境性跳过。
 - 额外验证：带失效 `CMAKE_CUDA_COMPILER=v12.5` 环境重复 configure 成功且日志出现 `ignoring stale CMAKE_CUDA_COMPILER env`；工作台占用旧 `.pyd` 时 `build_core.sh` 走改名路径同步成功。
+
+### 补充（启动脚本探针修复）
+- `启动InspectStudio.bat` 的 `:probe` 子过程直接 `import inspect_core`，未注册 CUDA runtime 目录，导致 `.venv` 被误判为不可用（`No usable Python environment found`）。探针在导入前按 `CUDA_PATH`/`CUDA_PATH_V*` 调用 `os.add_dll_directory`（句柄保存在 `dll` 列表内），`启动InspectStudio.bat check` 恢复通过；`test_t58_cuda_build_enablement.py` 增加探针顺序回归断言。

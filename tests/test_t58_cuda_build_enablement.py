@@ -72,6 +72,13 @@ def test_runtime_registers_cuda_dll_directory_from_cuda_path(monkeypatch, tmp_pa
         assert all(path in inspect_studio._CUDA_DLL_DIRECTORIES for path in first)
 
 
+def test_launcher_probe_registers_cuda_runtime_before_importing_the_kernel():
+    launcher = (ROOT / "启动InspectStudio.bat").read_text(encoding="utf-8", errors="replace")
+    probe = launcher.split(":probe", 1)[1]
+    assert "add_dll_directory" in probe
+    assert probe.index("add_dll_directory") < probe.index("import inspect_core")
+
+
 def test_cuda_build_exposes_primitive_kernels_but_semantics_stay_fail_closed():
     if "cuda=ON" not in core.build_info():
         pytest.skip("built without a CUDA toolkit; CPU fallback build")
