@@ -1,0 +1,10 @@
+# Model assets under tests/data are checksum-pinned in manifest.json; never
+# translate their line endings on checkout (STEP/IGES/OBJ are text, STL/PLY
+# may be binary).
+tests/data/*.step -text
+tests/data/*.stp -text
+tests/data/*.igs -text
+tests/data/*.iges -text
+tests/data/*.obj -text
+tests/data/*.stl binary
+tests/data/*.ply binary
