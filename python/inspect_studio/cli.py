@@ -2571,10 +2571,7 @@ def _command_run(args: argparse.Namespace) -> int:
                     "gate_code": gate.get("code"),
                     "warnings": [str(item) for item in gate.get("warnings", [])],
                     "plan_version": report.get("plan_version"),
-                    "artifacts": {
-                        name: f"{out_dir.name}/{path.name}"
-                        for name, path in sorted(written.items())
-                    } if written else {},
+                    "artifacts": _artifact_refs(out_dir, written) if written else {},
                 },
             )
         _emit(report)
@@ -2611,9 +2608,7 @@ def _command_run(args: argparse.Namespace) -> int:
         "visualization_status": str(visualization.get("status") or ""),
     }
     if written:
-        details["artifacts"] = {
-            name: f"{out_dir.name}/{path.name}" for name, path in sorted(written.items())
-        }
+        details["artifacts"] = _artifact_refs(out_dir, written)
     placement_hint = _workpiece_placement_hint(
         config, scenario, report["collision"]["blocked_segment_indices"]
     )
@@ -2743,6 +2738,20 @@ def _payload_workpiece_translation(payload: Mapping[str, Any]) -> List[float]:
         except (TypeError, ValueError):
             pass
     return [0.0, 0.0, 0.0]
+
+
+def _artifact_refs(out_dir: Path, written: Mapping[str, Any]) -> Dict[str, str]:
+    """Keeps the caller's ``--out`` path in error envelopes.
+
+    Error details used to report only ``<out_dir.name>/<file>``, dropping any
+    parent directories, so an artefact written to a nested or absolute ``--out``
+    could not be located from the JSON error alone.
+    """
+    refs: Dict[str, str] = {}
+    for name, path in sorted(written.items()):
+        filename = Path(str(path)).name
+        refs[str(name)] = str(out_dir / filename)
+    return refs
 
 
 def _sensor_for(scenario: Scenario) -> Any:

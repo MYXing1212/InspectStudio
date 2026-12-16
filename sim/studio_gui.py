@@ -1033,6 +1033,8 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         self._imported_mesh: Optional[Any] = None
         self._imported_bounds: Optional[Tuple[np.ndarray, np.ndarray]] = None
         self._imported_geometry: Optional[Dict[str, Any]] = None  # vertices/triangles for previews
+        #: Absolute workpiece translation (mm) applied when the part was loaded.
+        self._part_translation: Tuple[float, float, float] = (0.0, 0.0, 0.0)
         self._scene_signature_cache: Optional[Tuple[Any, ...]] = None
         self._joint_slider_rows = 0   # requested teach-pendant slider count
         self._joint_slider_rows_built = -1  # rows currently built in DPG
@@ -13695,6 +13697,7 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         self._imported_mesh = None
         self._imported_bounds = None
         self._imported_geometry = None
+        self._part_translation = (0.0, 0.0, 0.0)
         self._scene_signature_cache = None
         params = payload.get("parameters") or {}
         if isinstance(params, Mapping):
@@ -13820,8 +13823,10 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         try:
             data = scene_builder.SceneBuilder().load_mesh(path)
             loaded_vertices = np.asarray(data.vertices, dtype=float).reshape(-1, 3)
+            applied_translation = (0.0, 0.0, 0.0)
             if translation is not None:
                 offset = np.asarray(translation, dtype=float).reshape(3)
+                applied_translation = tuple(float(value) for value in offset)
                 if np.any(np.abs(offset) > 1e-12):
                     loaded_vertices = loaded_vertices + offset
             mesh = visualizer._make_mesh(
@@ -13852,6 +13857,7 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         low, high = vertices.min(axis=0), vertices.max(axis=0)
         self._imported_mesh = mesh
         self._imported_bounds = (low, high)
+        self._part_translation = applied_translation
         # R1: keep the rasterisable geometry so all four previews (tracker L/R,
         # scanner camera, scanner pointcloud) align on the imported part too.
         self._imported_geometry = {"vertices": vertices, "triangles": triangles}
@@ -13881,11 +13887,18 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             self.state,
             {"kind": "part", "value": path, "triangles": len(data.triangles)},
         )
+        placement_suffix = ""
+        if any(abs(value) > 1e-12 for value in applied_translation):
+            placement_suffix = " · 平移 (" + ", ".join(
+                f"{value:g}" for value in applied_translation
+            ) + ") mm"
         self.dpg.set_value(
             "part_path_text",
-            f"{os.path.basename(path)} · {len(data.triangles)} 三角面",
+            f"{os.path.basename(path)} · {len(data.triangles)} 三角面{placement_suffix}",
         )
         self._status_hint = f"已导入 {os.path.basename(path)}"
+        if placement_suffix:
+            self._status_hint += placement_suffix.replace(" · ", "（", 1) + "）"
         self._scene_dirty = True
         self._queue_previews()
         self._sync_tree_checks()

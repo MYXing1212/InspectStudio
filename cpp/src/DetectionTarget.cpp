@@ -314,7 +314,13 @@ DetectionTarget TargetNormalizer::FromPointCloudRegion(
   const std::string targetId =
       MakeTargetId("pcd", region.regionId, TargetKind::kPcdRegion);
 
-  std::vector<std::size_t> indices = Decimate(region.points, NominalSpacing(tolerance));
+  // Explicit ROI points are caller-supplied inspection targets, not a dense
+  // surface to be thinned by the analytic 200*position_tol sampling stride.
+  // That stride (clamped to 50 mm for a 0.5 mm tolerance) collapsed every
+  // point of a 22 mm bearing ROI into a single grid cell and reported 100 %
+  // coverage for one sample. Only coincident points are merged here; the
+  // upper bound on samples is still enforced by Decimate.
+  std::vector<std::size_t> indices = Decimate(region.points, 0.1);
   if (indices.empty()) {
     // Keep four deterministic representatives even for a degenerate ROI.
     const std::size_t count = std::min<std::size_t>(kMinSamplesPerTarget,

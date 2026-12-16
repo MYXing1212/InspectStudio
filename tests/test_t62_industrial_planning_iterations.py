@@ -274,3 +274,93 @@ def test_bundle_rejects_timeline_digest_and_station_count_mismatches() -> None:
         plan_bundle.reproduce_plan_bundle(wrong_stations)
     assert info.value.code == "PLAN_BUNDLE_INVALID"
     assert info.value.field == "station_count"
+
+
+# ---------------------------------------------------------------------------
+# Iteration 3 -- bearing_608zz: dense ROI sampling, artifact paths, placement UI
+# ---------------------------------------------------------------------------
+
+
+def test_point_cloud_roi_keeps_explicit_points_within_tolerance_stride() -> None:
+    from inspect_studio import target_spec
+
+    points = [
+        [324.7285, -130.8501, 43.02],
+        [309.8268, -129.0296, 43.02],
+        [317.9159, -120.0005, 43.02],
+        [316.0643, -139.4224, 43.02],
+        [326.9319, -122.4916, 43.02],
+        [324.2991, -138.7157, 43.02],
+        [316.4496, -126.7522, 43.02],
+        [315.3810, -133.2274, 43.02],
+    ]
+    spec = {
+        "targets": [
+            {
+                "id": "bearing_upward_faces",
+                "source_kind": "point_cloud_region",
+                "points_mm": points,
+                "normals": [[0.0, 0.0, 1.0]] * len(points),
+                "tolerance": {
+                    "position_tol_mm": 0.5,
+                    "angular_tol_rad": 0.35,
+                    "coverage_threshold": 0.6,
+                },
+            }
+        ]
+    }
+    targets, datasets = target_spec.build_targets_from_spec(spec, 42)
+    assert len(targets) == 1
+    assert len(datasets[0]["point_ids"]) == len(points)
+    assert datasets[0]["positions"][0] == pytest.approx(points[0])
+
+    # Only coincident points are merged; nearby but distinct ROI points survive.
+    duplicate = {
+        "targets": [
+            {
+                "id": "dup",
+                "source_kind": "point_cloud_region",
+                "points_mm": [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [10.0, 0.0, 0.0]],
+            }
+        ]
+    }
+    _, dup_datasets = target_spec.build_targets_from_spec(duplicate, 42)
+    assert len(dup_datasets[0]["point_ids"]) == 2
+
+
+def test_error_artifact_refs_keep_the_requested_out_directory(tmp_path: Path) -> None:
+    out_dir = tmp_path / "nested" / "run"
+    refs = cli._artifact_refs(
+        out_dir,
+        {"report": out_dir / "report.json", "coverage": out_dir / "coverage.json"},
+    )
+    assert refs["report"] == str(out_dir / "report.json")
+    assert refs["coverage"] == str(out_dir / "coverage.json")
+    relative = Path("results") / "run"
+    relative_refs = cli._artifact_refs(relative, {"report": relative / "report.json"})
+    assert relative_refs["report"] == str(relative / "report.json")
+
+
+def test_studio_part_import_reports_applied_placement(tmp_path: Path) -> None:
+    o3d = pytest.importorskip("open3d")
+    from test_t11_gui_audit_fixes import _gui_workspace, _tiny_stl
+
+    ws = _gui_workspace()
+    ws.o3d = o3d
+    ws._queue_previews = lambda: None
+    ws._sync_tree_checks = lambda: None
+    ws._center = [250.0, -150.0, 350.0]
+    ws._distance = 1650.0
+    part = tmp_path / "part.stl"
+    _tiny_stl(part)
+
+    ws._load_part(str(part), [320.0, -130.0, 36.0])
+    assert ws._part_translation == (320.0, -130.0, 36.0)
+    assert ws._imported_bounds[0] == pytest.approx([320.0, -130.0, 36.0])
+    assert "平移 (320, -130, 36) mm" in ws.dpg.values["part_path_text"]
+    assert "平移 (320, -130, 36) mm" in ws._status_hint
+
+    ws._load_part(str(part))
+    assert ws._part_translation == (0.0, 0.0, 0.0)
+    assert "平移" not in ws.dpg.values["part_path_text"]
+    assert ws._status_hint == f"已导入 {part.name}"

@@ -2036,3 +2036,21 @@ UI 与相机修复」）以自己的分支为准重写了 `studio_gui.py`（4600
 - 真实 bracket bundle 回放复跑：exit0、reproduced=true、translation 320,-130,36、28 站/240 帧。
 - 全量 pytest：**1880 passed, 2 skipped**（54.79 s）。
 - 报告文档 `docs/工业零件测量路径规划测试报告.md` 追加迭代二章节。
+
+## 第二十七轮（2026-12-16）：工业零件规划测试迭代三（bearing_608zz）
+
+### 实测
+- `tests/data/bearing_608zz.stl/.step`，摆放 `--part-offset 320,-130,36`，向上表面 8 点目标，`position_tol_mm=0.5`、`coverage_threshold=0.6`。
+- 整改前发现 `scene.targets.point_count=1`（8 点被压成 1 样本），覆盖率 1.0/0.0 只代表单点；`--out` 错误 details 的 artifacts 丢父路径。
+- 整改后：STL low/mid/high、STEP、RL、`--target-coverage 0.8/1.0` 均 exit0/valid/28 站/coverage 1.0/8 个点；trapezoidal 20.513 s、scurve 31.062 s；两次运行确定性产物字节一致（仅 timing 不同）；replay+vide 28 站/240 帧、translation 320,-130,36、200 帧 480×300 GIF 1,879,769 字节；未摆放 CAD exit3 COLLISION 27 段、未覆盖 8 点、placement_hint 正常，artifact 路径为完整 `E:\tmp\it3b\b_raw_out\report.json`。
+- 回归迭代一：`flange_housing.stl` mid 目标点 15→16，coverage 0.75（12/16），valid 28 站。
+
+### 发现与整改
+1. **点云 ROI 被误抽稀（F3-1，内核）**：`cpp/src/DetectionTarget.cpp` `FromPointCloudRegion` 用 `NominalSpacing = clamp(200*position_tol,1,50)` 网格抽稀，position_tol=0.5 → 50 mm 步长，22 mm 轴承 8 点全进同一格 → 1 样本。改为 `Decimate(region.points, 0.1)` 只合并重合点（保留 256 上限与确定性）；重建并同步内核 `.pyd`。
+2. **CLI 错误 artifact 路径丢父目录（F3-2）**：新增 `_artifact_refs(out_dir, written)` 返回 `str(out_dir / filename)`，`EXPORT_BLOCKED` 与不可行分支复用。
+3. **Studio 零件摆放不可见（U3-1）**：`_StudioWorkspace._part_translation` 初始化/导入规划结果清零/`_load_part` 记录并在 `part_path_text`、状态提示显示“平移 (x, y, z) mm”。
+
+### 回归与验证
+- `tests/test_t62_industrial_planning_iterations.py` 新增 3 例（点云 ROI 保留点/重合点合并、artifact 路径、Studio 摆放反馈），该文件 **12 passed**。
+- 全量 pytest：**1883 passed, 2 skipped**（54.31 s）。
+- 报告文档追加迭代三章节与三轮总结。
