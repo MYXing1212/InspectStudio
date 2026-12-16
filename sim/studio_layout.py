@@ -138,12 +138,16 @@ SCENE_CHROME_H = 72
 TOOL_RAIL_W = 48
 
 MIN_SCENE_W = 500
-MIN_TREE_W = 300
-MIN_PANEL_W = 400
+MIN_TREE_W = 260
+MIN_PANEL_W = 300
 MIN_BODY_H = 460
 MIN_WINDOW_W = (
     TOOL_RAIL_W + MIN_SCENE_W + MIN_TREE_W + MIN_PANEL_W + 2 * WINDOW_PAD + 3 * GAP
 )
+#: Client-inner width at which the third column appears.  Kept at the historical
+#: breakpoint (1302 + padding) so shrinking the side columns does not silently
+#: promote a 1280 laptop to the three-column layout.
+WIDE_MIN_INNER = 1302 + WINDOW_PAD
 
 #: Width at which the scene tree stops fitting next to the canvas + controls.
 #: Below this the tree collapses and the operator gets canvas + controls.
@@ -156,13 +160,13 @@ NARROW_MIN_W = TOOL_RAIL_W + MIN_SCENE_W + 2 * WINDOW_PAD + GAP
 #: this, otherwise its rows become unreadable.
 MIN_SIDE_W = 260
 
-TREE_RATIO = 0.15
-PANEL_RATIO = 0.25
-MAX_TREE_W = 380
+TREE_RATIO = 0.16
+PANEL_RATIO = 0.22
+MAX_TREE_W = 280
 #: The parameter rows are a fixed 404 px wide (176 px label + 220 px field),
 #: so a panel much wider than this is dead space rather than room for controls.
 #: The extra width goes to the 3D view, which is what the operator is looking at.
-MAX_PANEL_W = 450
+MAX_PANEL_W = 320
 #: Smallest workspace that still shows a usable 3D view next to a side wall.
 MIN_DOCKED_APP_W = 1180
 #: Gap kept between a floating preview and the viewport edge.
@@ -266,7 +270,7 @@ def layout_mode_for(window_w: int) -> str:
     bar with no way to scroll them back.
     """
     width = max(1, int(window_w))
-    if width >= MIN_WINDOW_W + WINDOW_PAD:
+    if width >= max(MIN_WINDOW_W + WINDOW_PAD, WIDE_MIN_INNER):
         return "wide"
     if width >= COMPACT_MIN_W:
         return "compact"

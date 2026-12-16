@@ -40,6 +40,7 @@ __all__ = [
     "TREE_TONES",
     "TREE_CHEVRON_W",
     "TREE_ELBOW_W",
+    "TREE_ICON_W",
     "TREE_BAND_PAD",
     "TREE_BAND_H",
     "TREE_EYE_W",
@@ -95,33 +96,32 @@ __all__ = [
 #: above it, and inputs are darker than the panel they live on -- that inverted
 #: third step is what makes a field read as "type here" without a heavy border.
 PALETTE: Dict[str, Tuple[int, int, int]] = {
-    "bg_app": (13, 15, 20),          # #0D0F14  window / viewport surround
-    "bg_panel": (21, 24, 32),        # #151820  side panels, dock
-    "bg_panel_alt": (26, 30, 40),    # #1A1E28  banners, headers, toolbars
-    "bg_input": (15, 18, 25),        # #0F1219  combo / input / slider track
-    "bg_hover": (35, 41, 54),        # #232936
-    "bg_active": (44, 52, 68),       # #2C3444
-    "border": (37, 42, 55),          # #252A37  1 px hairlines only
-    "border_strong": (52, 60, 76),   # #343C4C  focus / selected frame
-    "text": (232, 237, 245),         # #E8EDF5  titles, values
-    "text_dim": (158, 168, 184),     # #9EA8B8  secondary labels
-    "text_muted": (104, 114, 132),   # #687284  hints, disabled
-    "accent": (0, 176, 165),         # #00B0A5  brand / primary action
-    "accent_hover": (0, 205, 192),
-    "accent_active": (0, 230, 215),
-    "accent_soft": (0, 116, 110),    # filled row behind a selected tab
-    "ok": (78, 201, 137),
-    "warn": (242, 169, 59),
-    "error": (232, 92, 92),
-    "info": (86, 156, 232),
-    "select": (255, 204, 92),        # #FFCC5C  selection brackets
-    "scene_bg": (16, 18, 25),        # rendered viewport background
+    "bg_app": (11, 14, 17),          # #0B0E11  window / viewport surround
+    "bg_panel": (21, 25, 30),        # #15191E  side panels, dock
+    "bg_panel_alt": (30, 36, 43),    # #1E242B  banners, headers, controls
+    "bg_input": (17, 21, 26),        # #11151A  combo / input / slider track
+    "bg_hover": (38, 46, 56),        # #262E38  hovered control surface
+    "bg_active": (48, 58, 70),       # #303A46  pressed control surface
+    "border": (43, 50, 59),          # #2B323B  1 px low-contrast hairlines
+    "border_strong": (63, 73, 85),   # #3F4955  focus / selected frame
+    "text": (230, 236, 243),         # #E6ECF3  titles, values
+    "text_dim": (154, 165, 178),     # #9AA5B2  secondary labels
+    "text_muted": (98, 109, 123),    # #626D7B  hints, disabled
+    "accent": (47, 129, 247),        # #2F81F7  primary action / selection
+    "accent_hover": (84, 152, 250),
+    "accent_active": (32, 108, 222),
+    "accent_soft": (30, 64, 110),    # filled row behind a selected tab
+    "ok": (46, 204, 113),            # #2ECC71  normal / synced
+    "warn": (245, 166, 35),          # #F5A623  warning / score C
+    "error": (231, 76, 60),          # #E74C3C  error / collision
+    "info": (91, 164, 232),
+    "select": (255, 196, 84),        # #FFC454  selection brackets
+    "scene_bg": (11, 14, 17),        # rendered viewport background
     # LineSet vertex colours are linear and Filament tone-maps them down hard:
-    # the old (10,11,14) / (22,25,31) pair rendered *darker than the 16,18,25
-    # background*, so the ground plane was effectively invisible.  These land
-    # a few steps above the background without competing with the robot.
-    "grid": (44, 52, 68),
-    "grid_axis": (82, 96, 120),
+    # keep the ground plane a few steps above the background without competing
+    # with the robot; axis lines stay one step brighter.
+    "grid": (42, 52, 64),
+    "grid_axis": (78, 92, 110),
 }
 
 #: Severity -> (colour, glyph).  Red is reserved for a hard failure; a stale
@@ -198,12 +198,14 @@ TREE_BRANCH_LAST = "└─"
 #: Horizontal indent of the child column relative to a group header.  The
 #: indent plus the elbow column equals the chevron column, so the guide line
 #: hangs exactly under the disclosure arrow of its group.
-TREE_INDENT = 6
+TREE_INDENT = 16
 #: Disclosure chevron button width in a group band.
 TREE_CHEVRON_W = 28
 #: Fixed-width flat label carrying one elbow, so every guide glyph lands on
 #: the same x regardless of the face's box-drawing metrics.
-TREE_ELBOW_W = 22
+TREE_ELBOW_W = 12
+#: Fixed icon column so every subsystem badge sits on one vertical axis.
+TREE_ICON_W = 22
 #: Horizontal padding inside a group band and inside the scrolling tree body.
 #: Both share it so band rows and leaf rows start on one left edge.
 TREE_BAND_PAD = 4
@@ -265,7 +267,7 @@ def tree_name_width(inner: int) -> int:
     icon, the eye box and the item gaps -- so one width keeps every eye on a
     single right-hand column and every name ending where the eye begins.
     """
-    left = TREE_BAND_PAD + TREE_CHEVRON_W + TREE_COL_GAP + 22 + TREE_COL_GAP
+    left = TREE_BAND_PAD + TREE_CHEVRON_W + TREE_COL_GAP + TREE_ICON_W + TREE_COL_GAP
     return max(80, int(inner) - left - TREE_COL_GAP - TREE_EYE_W - TREE_BAND_PAD)
 #: Longest headline echoed from the plan banner into the status bar.  The
 #: banner itself is a paragraph; the status line is a *status*, not a second
@@ -468,8 +470,8 @@ def joint_dock_height(
 #: Bottom dock chrome: the shared header band (feed checkboxes) plus one
 #: feed's own control row and HUD line.  Kept as the sum so the old single
 #: height budget still describes the multi-view dock.
-DOCK_HEADER_H = 44
-DOCK_PANEL_CHROME_H = 130
+DOCK_HEADER_H = 34
+DOCK_PANEL_CHROME_H = 92
 DOCK_TAB_CHROME_H = DOCK_HEADER_H + DOCK_PANEL_CHROME_H
 
 

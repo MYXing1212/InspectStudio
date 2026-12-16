@@ -1929,3 +1929,22 @@ UI 与相机修复」）以自己的分支为准重写了 `studio_gui.py`（4600
 
 ### 补充（启动脚本探针修复）
 - `启动InspectStudio.bat` 的 `:probe` 子过程直接 `import inspect_core`，未注册 CUDA runtime 目录，导致 `.venv` 被误判为不可用（`No usable Python environment found`）。探针在导入前按 `CUDA_PATH`/`CUDA_PATH_V*` 调用 `os.add_dll_directory`（句柄保存在 `dll` 列表内），`启动InspectStudio.bat check` 恢复通过；`test_t58_cuda_build_enablement.py` 增加探针顺序回归断言。
+
+## 第二十二轮（2026-12-16）：UI/UX 工业级设计整改
+
+### 需求
+- 按 8 节整改建议重构整体布局、工具栏、场景树、3D 浮层、右侧面板、预览坞、状态栏与视觉令牌。
+
+### 实现
+- **布局**：`studio_layout.py` 宽屏固定左树 260–280 / 右面板 300–320 / 预览坞 `_MIN_PREVIEW_DOCK_H=220`、`_MAX_PREVIEW_DOCK_H=260`，中间视口吸收余量；全局 `WindowRounding 0 / FrameRounding 2 / ChildRounding 2 / TabRounding 0` 与 1px 边框。
+- **工具栏**：仅保留全局组并用 3 条竖线分隔——文件（导入工件）、视图（等轴/顶视/正视，零参闭包回调）、仿真控制（上一站/播放/下一站，与视口胶囊同步禁用态和 `‖ 暂停` 文案）、辅助（标志点编号/日志/帮助）；`btn_tb_replan`、`btn_tb_capture` 从工具栏移除。
+- **左侧场景树**：分组行改 2px 主色竖条（`tree_band_bar_*` + `studio_theme_tree_bar`），不再整行高饱和填充；底部 `tree_footer` 固定 44px 显示“选中：未选择”与弱化格式标签；`tree_workpiece_hint` 导入脉冲提示随 `part_path` 显隐。
+- **3D 浮层**：空状态卡缩为紧凑可拖拽卡片（`_empty_card_offset/_empty_drag/_empty_card_at`，限位在画面内，拖拽不触发相机旋转）；得分 HUD 值列使用等宽字体，玻璃卡 rgba(20,24,28,217)。
+- **右侧面板**：规划页①仅保留“当前选中对象”信息卡+可见性开关（`chk_inspector_visible`，`_on_inspector_visibility_toggle`），删除 `obj_chk_*` 与重复导入按钮；表单标签列固定 110px（300 面板→110/120，320→110/140）；标签栏 `draw_selected_overline=True`；关节示教行 J1–J6 固定标签 + 滑块 + `kin_value_*` 可编辑数值框（±0.5 步进、`%.1f°`），隐藏旧 `kin_angle_*` 读超因兼容保留；底部固定“开始规划   [F5]”40px 主按钮，上方绿色 `plan_sync_dot`/`plan_bar_state` 状态灯。
+- **预览坞**：顶部勾选改为短标题（左目/右目/相机/视场点云）；每路标题栏新增加载灯 `lamp_*`（● 同步 / ○ 离线）与工具图标；无帧时显示居中弱化 `empty_hint_*`；HUD 与汇总使用等宽字体。
+- **状态栏**：六个独立胶囊（规划/覆盖率/档位/站点/参数/可扫面）各带语义色圆点与独立数值，窄屏隐藏档位/可扫面；旧 `status_dot`/`studio_status` 保留隐藏以兼容既有契约；右侧提示弱化。
+- **令牌**：`studio_ui.PALETTE` 对齐 #0B0E11/#15191E/#1E242B/#2B323B/#2ECC71/#F5A623/#E74C3C/#2F81F7；`TREE_INDENT=16`、`TREE_ICON_W=22`。
+
+### 测试
+- 新增 `tests/test_t59_ui_redesign.py`（21 例）：令牌色值、三栏宽度区间与预览坞高度、工具栏分组与播放同步、场景树底栏/脉冲/竖条、去重后的规划页与可见性开关、110px 表单网格、关节数值框与同步、固定主按钮、六个状态胶囊数值/配色、预览加载灯与空提示、空状态卡拖拽与得分等宽。
+- 全量 pytest：`1843 passed, 2 skipped`（含 Windows 临时文件 `os.replace` 一次偶发 PermissionError，单测复跑通过）。
