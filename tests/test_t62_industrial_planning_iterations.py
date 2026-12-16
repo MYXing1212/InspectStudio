@@ -1037,3 +1037,114 @@ def test_cli_gantry_underside_target_reports_shortfall(tmp_path: Path) -> None:
     assert coverage["per_point_covered"][-1] is False
     assert coverage["heatmap"]["classification"][-1] == "unmeasurable"
     assert coverage["classification"]["reason_counts"]["incidence_exceeded"] == 1
+
+
+# ---------------------------------------------------------------------------
+# Iteration 9 -- t8_housing_bracket: heatmap evidence linked to plan version
+# ---------------------------------------------------------------------------
+
+_T8_POINTS = [
+    [320.9135, -135.0, 56.6006],
+    [305.3271, -117.2295, 66.02],
+    [334.6729, -117.2295, 66.02],
+    [304.9963, -142.3324, 66.02],
+    [335.0037, -142.3324, 66.02],
+    [319.9387, -140.0, 40.33],
+    [308.2955, -120.3851, 49.9656],
+    [331.7045, -120.3851, 49.9656],
+    [307.0188, -139.9366, 50.266],
+    [333.7607, -140.9111, 50.8669],
+    [320.2607, -125.0, 44.9353],
+    [318.4529, -117.0634, 66.02],
+    [316.6994, -141.0606, 66.02],
+    [330.4395, -127.2652, 66.02],
+    [309.4582, -127.1719, 66.02],
+    [325.6667, -143.1094, 66.02],
+]
+_T8_NORMALS = [
+    [-0.5156, 0.0, 0.8569],
+    [0.0, 0.0, 1.0],
+    [0.0, 0.0, 1.0],
+    [0.0, 0.0, 1.0],
+    [0.0, 0.0, 1.0],
+    [0.0, 0.0, 1.0],
+    [-0.3155, 0.4112, 0.8552],
+    [0.3155, 0.4112, 0.8552],
+    [0.5139, -0.0677, 0.8552],
+    [-0.4641, 0.2311, 0.8551],
+    [-0.0308, 0.0, 0.9995],
+    [0.0, 0.0, 1.0],
+    [0.0, 0.0, 1.0],
+    [0.0, 0.0, 1.0],
+    [0.0, 0.0, 1.0],
+    [0.0, 0.0, 1.0],
+]
+
+
+def test_cli_heatmap_plan_version_matches_report_and_bundle(tmp_path: Path) -> None:
+    """Native heatmap evidence must name the plan it belongs to.
+
+    The heatmap is built from the native batch before the run fingerprint (and
+    plan version) exists, so ``coverage.heatmap.plan_version`` used to be ``""``
+    even though the report and bundle carried a real version. The digest is
+    deliberately unchanged because it excludes plan_version.
+    """
+    spec = tmp_path / "t8_spec.json"
+    spec.write_text(
+        json.dumps(
+            {
+                "schema_version": "1.0",
+                "seed": 42,
+                "targets": [
+                    {
+                        "id": "t8_housing_bracket_upward_faces",
+                        "source_kind": "point_cloud_region",
+                        "kind": "PCD_REGION",
+                        "points_mm": _T8_POINTS,
+                        "normals": _T8_NORMALS,
+                        "sensor_hint": [0.0, 0.0, 1.0],
+                        "tolerance": {
+                            "position_tol_mm": 0.5,
+                            "angular_tol_rad": 0.35,
+                            "coverage_threshold": 0.3,
+                        },
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    env = dict(os.environ)
+    paths = [str(ROOT), str(ROOT / "python")]
+    if env.get("PYTHONPATH"):
+        paths.append(env["PYTHONPATH"])
+    env["PYTHONPATH"] = os.pathsep.join(paths)
+    env["INSPECT_STUDIO_EXPORT_DIR"] = str(tmp_path / "exports")
+    out = tmp_path / "out"
+    completed = subprocess.run(
+        [
+            sys.executable, "-m", "inspect_studio.cli", "run",
+            "--part", str(DATA / "t8_housing_bracket.step"),
+            "--part-offset", "320,-130,50",
+            "--target-spec", str(spec),
+            "--target-coverage", "0.3",
+            "--fidelity", "low", "--headless",
+            "--out", str(out),
+        ],
+        cwd=str(ROOT), env=env, capture_output=True, text=True,
+        encoding="utf-8", timeout=180,
+    )
+    assert completed.returncode == 0, completed.stderr
+    report = json.loads(completed.stdout)
+    plan_version = report["plan_version"]
+    assert plan_version.startswith("plan-")
+    assert report["coverage"]["heatmap"]["plan_version"] == plan_version
+    assert report["coverage"]["heatmap"]["heatmap_digest"].startswith("sha256:")
+    coverage_file = json.loads((out / "coverage.json").read_text(encoding="utf-8"))
+    assert coverage_file["heatmap"]["plan_version"] == plan_version
+    bundle = json.loads((out / "plan_bundle.json").read_text(encoding="utf-8"))
+    assert (
+        bundle["payload"]["coverage_payload"]["heatmap"]["plan_version"]
+        == plan_version
+    )
+    assert bundle["report"]["coverage"]["heatmap"]["plan_version"] == plan_version

@@ -69,7 +69,7 @@ from .config import (
     default_config_dir,
     load_config,
 )
-from .fingerprint import fingerprint_from_run
+from .fingerprint import fingerprint_from_run, plan_version_for
 from .report import (
     PlanningOutcome,
     _coverage_threshold,
@@ -1781,6 +1781,14 @@ def _enrich_plan_with_scanner(
         sampling_digest=native["sampling_digest"] if native else None,
         backend_semantic_version=("cpu-ref-v1" if backend == "cpu" else f"{backend}-semantic-v1"),
     )
+    if native is not None:
+        # The heatmap is built from the native batch before the run fingerprint
+        # (and therefore the plan version) exists, leaving its plan_version
+        # empty in reports and exported bundles. Stamp the same version the
+        # report/gate use; the heatmap digest deliberately excludes it.
+        heatmap_payload = native.get("heatmap")
+        if isinstance(heatmap_payload, dict):
+            heatmap_payload["plan_version"] = plan_version_for(fingerprint)
     context = core.SimulationContext()
     context.has_robot = True
     context.robot = scenario.chain
