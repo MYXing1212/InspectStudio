@@ -2195,4 +2195,4 @@ UI 与相机修复」）以自己的分支为准重写了 `studio_gui.py`（4600
 
 ### 回归与验证
 - 新增 `tests/test_t64_studio_import_pose_sync.py`（21 例，见报告“后续修复”小节）；`tests/test_t09_studio_kinematics_ui.py` 更新 `test_manual_joint_takes_over_a_frozen_timeline_frame` 断言为新语义。
-- 定向 9 模块 **230 passed**（1.65 s）；全量 pytest **1936 passed, 2 skipped**（72.66 s）。结果与日志在 `results/verification/studio_import_fix/`（`verification.json`、`pytest_full.txt`、5 张快照，均不入版本库）。
+- 定向 9 模块 **230 passed**（1.65 s）；全量 pytest **1936 passed, 2 skipped**（72.66 s）。变基到远端 `4c26026`（合入远端 `8196c04`、`60dd395`）后：定向 8 模块 **140 passed**（1.07 s），全量 **1953 passed, 2 skipped**（71.81 s）。结果与日志在 `results/verification/studio_import_fix/`（`verification.json`、`pytest_full.txt`、5 张快照，均不入版本库）。
