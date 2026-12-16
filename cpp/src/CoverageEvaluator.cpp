@@ -153,6 +153,12 @@ CoverageReport EvaluateImpl(const std::vector<DetectionTarget>& targets,
     Vec3Vec evalPositions = positions;
     Vec3Vec evalNormals(sampleCount);
     std::vector<char> surfaceHit(sampleCount, 1U);
+    // A camera ray that lands on a different surface (e.g. the top face when
+    // the target sample sits on the underside) still measures that first-hit
+    // surface (kept for standoff deviation), but it did not acquire the
+    // requested sample. Gate coverage on the hit matching the nominal sample
+    // within the target's position tolerance.
+    std::vector<char> surfaceMatched(sampleCount, 1U);
     for (std::size_t j = 0; j < sampleCount; ++j) {
       evalNormals[j] = samples[j].normal;
     }
@@ -181,6 +187,14 @@ CoverageReport EvaluateImpl(const std::vector<DetectionTarget>& targets,
         }
         evalPositions[j] = hitPoint;
         evalNormals[j] = hitNormal;
+        const double positionTolerance =
+            targets[samples[j].targetIndex].tolerance.positionTolMm;
+        if ((hitPoint - samples[j].position).norm() > positionTolerance + 1e-9) {
+          surfaceMatched[j] = 0U;
+          report.perPointWorstFailure[j] = std::max(
+              report.perPointWorstFailure[j],
+              static_cast<int>(MeasurementFailure::kSurfaceMismatch));
+        }
         // Contract (CoverageEvaluator.h): signed median of actual standoff
         // minus the sensor's nominal working distance, not the distance to
         // the nominal sample plane. Keep every hit so the median follows the
@@ -257,8 +271,8 @@ CoverageReport EvaluateImpl(const std::vector<DetectionTarget>& targets,
                     ErrorCode::kInternal,
                     "coverage sampling backend returned an inconsistent result");
       for (std::size_t j = 0; j < sampleCount; ++j) {
-        if (surfaceHit[j] == 0U || covResult.flags[j] == 0U ||
-            rayResult.flags[j] == 0U) continue;
+        if (surfaceHit[j] == 0U || surfaceMatched[j] == 0U ||
+            covResult.flags[j] == 0U || rayResult.flags[j] == 0U) continue;
         row[j] = std::max(row[j], qualities[j]);
         if (qualities[j] > observedQuality[j]) {
           observedQuality[j] = qualities[j];

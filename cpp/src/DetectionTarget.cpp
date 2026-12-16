@@ -335,11 +335,22 @@ DetectionTarget TargetNormalizer::FromPointCloudRegion(
   normals.reserve(indices.size());
   for (std::size_t index : indices) {
     positions.push_back(region.points[index]);
-    Vec3 normal = index < region.normals.size() ? region.normals[index]
-                                                : PcaNormal(region.points, index,
-                                                            region.sensorHint);
-    normal = SafeNormalized(normal, region.sensorHint);
-    OrientToward(normal, region.sensorHint);
+    Vec3 normal;
+    const bool provided =
+        index < region.normals.size() && region.normals[index].allFinite() &&
+        region.normals[index].norm() >= 1e-12;
+    if (provided) {
+      // Caller-supplied normals are authoritative. Orienting them toward the
+      // sensor hint would flip an underside/back-face target to face the
+      // scanner and report false coverage for a surface the scanner cannot
+      // see. The hint only disambiguates PCA normals estimated when no normal
+      // was provided (or the provided one is unusable).
+      normal = region.normals[index].normalized();
+    } else {
+      normal = PcaNormal(region.points, index, region.sensorHint);
+      normal = SafeNormalized(normal, region.sensorHint);
+      OrientToward(normal, region.sensorHint);
+    }
     normals.push_back(normal);
   }
   return Finalize(targetId, TargetKind::kPcdRegion, positions, normals,

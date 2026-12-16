@@ -2134,3 +2134,16 @@ UI 与相机修复」）以自己的分支为准重写了 `studio_gui.py`（4600
 ### 回归与验证
 - `tests/test_t62_industrial_planning_iterations.py` 新增 2 例（共享建议函数锚点/净空/已平移；真实 servo `.iges` CLI 不匹配错误含数值建议）；t62 **23 passed**，t62+t41+t12 **45 passed**。
 - 全量 pytest：**1910 passed, 2 skipped**（63.74 s）；结果文件保存在 `E:/tmp/it7`（不入版本库）。
+
+## 第三十三轮（2026-12-16）：工业零件规划测试迭代八（gantry_plate）
+
+### 实测
+- `tests/data/gantry_plate.step`（7,064 面/1,722 点）与 `gantry_plate.stl`（5,344 面/3,876 点）；`--part-offset 320,-130,36`，raw bounds x-32.8…32.8、y-32.8…32.8、z0…3；16 点向上规格（x287.7…351.5/y-162.2…-97.8/z39.02）阈值 0.6 → low/mid/high 均 exit0/valid/28 站/覆盖率 1.0/旅行≈1134.752；plan_version step low `plan-328af497a062`/mid `plan-f2688426247a`/high `plan-c7b544370779`，stl low `plan-bbb10db7e79e`/mid `plan-4044ed3e2ea4`/high `plan-5b906b563055`；RL+transitions（39,791 B）与 mid 同 plan；trap/scurve assume `motion_timing.status=ok` 20.5131 s/31.0621 s；复跑整改后 step/stl mid 仍 exit0/1.0/同 plan_version。确定性 step 与 stl 各 7 产物字节一致（仅 timing.json 异）；scene.png 1280×800 step 648,896 B/均值 224.29/4,111 色、stl 648,711 B/均值 224.29/4,036 色；图层 measurement_stations=28、heatmap_points=16、heatmap_uncovered_points=0。replay+video：reproduced=true、28 站/240 帧、1.0、plan `plan-f2688426247a`、digest `sha256:4290aebc64a34d7b27bc2a44438b46ecd36cd7d1b5b1de44a60ff55f67272fcd`、timeline `sha256:65c5b9ce…`、trajectory `sha256:2057e080…`、GIF 200 帧 480×300 1,926,644 B/50.0 s，抽帧均值 21.21/22.28/23.33、128/128/128 色。raw+placed spec → exit2 CONFIG_INVALID target_spec violation_count=2，建议 `--part-offset 320,-130,36`；缺 spec → exit2 CONFIG_INVALID field=cell.scene.workpiece_mesh_path。CLI 报告 coverage 权威为 `native_measurability`（`footprintBasis=kNominalPlane`、`standoffDeviationMm=0.0`、`backend=cpu-ref-v1`）。
+
+### 发现与整改
+1. **F8-1 显式点云法向被 sensor_hint 翻转致假覆盖（算法/正确性）**：17 点下表面/孔内规格（末点 `[320,-130,36]` 法向 `[0,0,-1]`，`sensor_hint=[0,0,1]`）整改前 exit0/valid/28 站/覆盖率 1.0(17/17)/`plan-fef11c614e35`；根因 `DetectionTarget.cpp::FromPointCloudRegion` 对显式法向也 `OrientToward(normal, region.sensorHint)`。整改：仅缺失或无效（非有限/零长度）法向走 `PcaNormal`+`sensor_hint` 定向；显式有效法向只单位化不翻转。重建内核后同一命令 exit3 COVERAGE_SHORTFALL、覆盖率 0.9412（16/17）、未覆盖 p0016、stderr `coverage shortfall: achieved 0.9412 < target 1.0000; uncovered 1/17: p0016`，报告热力图 p0016 `unmeasurable`（`incidence_exceeded`）。
+2. **F8-2 P2 首中其他表面仍计目标覆盖（算法/正确性）**：`Imaging.h` 新增 `MeasurementFailure::kSurfaceMismatch`（`surface_mismatch`）并在 `bindings.cpp` 暴露 `SURFACE_MISMATCH`；`CoverageEvaluator.cpp` 逐采样 `surfaceMatched` 门控：首中点距目标采样点 > `positionTolMm+1e-9` 记录 `perPointWorstFailure=kSurfaceMismatch` 且不计覆盖，首中表面仍用于 standoff 偏差评估。
+
+### 回归与验证
+- `tests/test_t62_industrial_planning_iterations.py` 新增 2 例（显式法向保留/PCA 仍按 hint；真实 gantry_plate.step + 17 点下表面规格 CLI exit3、16/17、p0016、stderr 诊断与报告分类）；`tests/test_t06_p2_scene_surface.py` 新增 1 例（首中不同表面不覆盖目标、worst failure=SURFACE_MISMATCH）。
+- 针对性测试：t06_p2+t02+t18+t12+t62 → **85 passed**（14.30 s）；全量 pytest **1913 passed, 2 skipped**（67.17 s）；内核重建成功（`cuda=ON`）。结果文件保存在 `E:/tmp/it8`（不入版本库）。

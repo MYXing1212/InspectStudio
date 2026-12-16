@@ -886,3 +886,154 @@ def test_cli_target_mismatch_suggests_numeric_part_offset_for_iges(
     assert "--part-offset 319.2321,-153.9,54.2499" in (
         document["details"]["violations"][1]["message"]
     )
+
+
+# ---------------------------------------------------------------------------
+# Iteration 8 -- gantry_plate: explicit normals and first-hit surface identity
+# ---------------------------------------------------------------------------
+
+_GANTRY_POINTS = [
+    [324.1704, -130.1476, 39.02],
+    [287.7462, -98.7987, 39.02],
+    [287.8429, -161.4989, 39.02],
+    [351.4989, -97.8429, 39.02],
+    [351.4989, -162.1571, 39.02],
+    [290.3532, -129.9124, 39.02],
+    [321.0833, -161.5667, 39.02],
+    [321.2387, -99.6292, 39.02],
+    [349.3, -130.0, 39.02],
+    [306.4155, -145.853, 39.02],
+    [304.4425, -114.2261, 39.02],
+    [336.0096, -113.9717, 39.02],
+    [335.9048, -148.1641, 39.02],
+    [306.2296, -129.8524, 39.02],
+    [303.3667, -160.3583, 39.02],
+    [303.3667, -99.6417, 39.02],
+    [320.0, -130.0, 36.0],
+]
+_GANTRY_NORMALS = [[0.0, 0.0, 1.0]] * 16 + [[0.0, 0.0, -1.0]]
+
+
+def test_point_cloud_region_keeps_explicit_normals_against_sensor_hint() -> None:
+    """The sensor hint disambiguates PCA normals, not caller-provided ones."""
+    import inspect_core as core
+    from inspect_studio import target_spec
+
+    document = {
+        "schema_version": "1.0",
+        "seed": 42,
+        "targets": [
+            {
+                "id": "underside_plate",
+                "source_kind": "point_cloud_region",
+                "kind": "PCD_REGION",
+                "points_mm": [
+                    [0.0, 0.0, 0.0],
+                    [10.0, 0.0, 0.0],
+                    [0.0, 10.0, 0.0],
+                    [10.0, 10.0, 0.0],
+                ],
+                "normals": [[0.0, 0.0, -1.0]] * 4,
+                "sensor_hint": [0.0, 0.0, 1.0],
+                "tolerance": {
+                    "position_tol_mm": 0.5,
+                    "angular_tol_rad": 0.35,
+                    "coverage_threshold": 1.0,
+                },
+            }
+        ],
+    }
+    targets, datasets = target_spec.build_targets_from_spec(document, 42)
+    assert [float(v) for v in targets[0].samples.normals[0]] == pytest.approx(
+        [0.0, 0.0, -1.0]
+    )
+    assert [float(v) for v in datasets[0]["normals"][0]] == pytest.approx(
+        [0.0, 0.0, -1.0]
+    )
+
+    # Without provided normals, PCA estimates still orient toward sensor_hint.
+    region = core.PointCloudRegion()
+    region.region_id = "pca_only"
+    region.points = [
+        [0.0, 0.0, 0.0],
+        [10.0, 0.0, 0.0],
+        [0.0, 10.0, 0.0],
+        [10.0, 10.0, 0.0],
+    ]
+    region.sensor_hint = [0.0, 0.0, 1.0]
+    tolerance = core.Tolerance()
+    tolerance.position_tol_mm = 0.5
+    tolerance.angular_tol_rad = 0.35
+    tolerance.coverage_threshold = 1.0
+    pca_target = core.TargetNormalizer().from_point_cloud_region(region, tolerance)
+    assert all(float(normal[2]) > 0.0 for normal in pca_target.samples.normals)
+
+
+def test_cli_gantry_underside_target_reports_shortfall(tmp_path: Path) -> None:
+    """A normal pointing at the workpiece underside must not be flipped upward.
+
+    Point p0016 sits in the gantry plate's central hole with an explicit -Z
+    normal. Before the fix ``OrientToward`` flipped it to +Z and the run
+    reported 17/17 coverage (exit 0). After the fix the sample is unmeasurable
+    (incidence_exceeded) and the CLI exits 3 with the shortfall diagnostic.
+    """
+    spec = tmp_path / "gantry_underside_spec.json"
+    spec.write_text(
+        json.dumps(
+            {
+                "schema_version": "1.0",
+                "seed": 42,
+                "targets": [
+                    {
+                        "id": "gantry_plate_upward_faces",
+                        "source_kind": "point_cloud_region",
+                        "kind": "PCD_REGION",
+                        "points_mm": _GANTRY_POINTS,
+                        "normals": _GANTRY_NORMALS,
+                        "sensor_hint": [0.0, 0.0, 1.0],
+                        "tolerance": {
+                            "position_tol_mm": 0.5,
+                            "angular_tol_rad": 0.35,
+                            "coverage_threshold": 1.0,
+                        },
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    env = dict(os.environ)
+    paths = [str(ROOT), str(ROOT / "python")]
+    if env.get("PYTHONPATH"):
+        paths.append(env["PYTHONPATH"])
+    env["PYTHONPATH"] = os.pathsep.join(paths)
+    env["INSPECT_STUDIO_EXPORT_DIR"] = str(tmp_path / "exports")
+    out = tmp_path / "out"
+    completed = subprocess.run(
+        [
+            sys.executable, "-m", "inspect_studio.cli", "run",
+            "--part", str(DATA / "gantry_plate.step"),
+            "--part-offset", "320,-130,36",
+            "--target-spec", str(spec),
+            "--target-coverage", "1.0",
+            "--fidelity", "mid", "--headless",
+            "--out", str(out),
+        ],
+        cwd=str(ROOT), env=env, capture_output=True, text=True,
+        encoding="utf-8", timeout=180,
+    )
+    assert completed.returncode == 3, completed.stderr
+    document = json.loads(completed.stdout)
+    assert document["code"] == "COVERAGE_SHORTFALL"
+    details = document["details"]
+    assert details["global_coverage"] == pytest.approx(16.0 / 17.0)
+    assert details["uncovered_point_ids"][0].endswith(":p0016")
+    assert (
+        "coverage shortfall: achieved 0.9412 < target 1.0000; "
+        "uncovered 1/17: p0016"
+    ) in completed.stderr
+    report = json.loads((out / "report.json").read_text(encoding="utf-8"))
+    coverage = report["coverage"]
+    assert coverage["per_point_covered"][-1] is False
+    assert coverage["heatmap"]["classification"][-1] == "unmeasurable"
+    assert coverage["classification"]["reason_counts"]["incidence_exceeded"] == 1
