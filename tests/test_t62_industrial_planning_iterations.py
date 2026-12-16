@@ -796,3 +796,93 @@ def test_cli_coverage_shortfall_logs_achieved_target_and_uncovered_points(
         "coverage shortfall: achieved 0.3750 < target 0.6000; uncovered 10/16: "
         "p0001, p0002, p0003, p0004, p0005, p0007, p0008, p0011, p0014, p0015"
     ) in completed.stderr
+
+
+# ---------------------------------------------------------------------------
+# Iteration 7 -- servo_futaba_s3003: placement suggestion in target mismatch
+# ---------------------------------------------------------------------------
+
+
+def test_workpiece_placement_suggestion_matches_hint_anchor_and_clearance() -> None:
+    from inspect_studio import scenario
+
+    # Raw servo mesh bounds: centre (0.75, 23.9), bottom -18.2 -> anchor placement.
+    raw = {"min": [-27.3, 0.0, -18.2], "max": [28.8, 47.8, 18.2]}
+    assert scenario.suggested_workpiece_translation(raw, clearance=75.0) == [
+        319.25,
+        -153.9,
+        54.2,
+    ]
+    # Large tray whose anchor placement covers the base must be pushed clear.
+    tray = {"min": [-320.0, -245.0, 0.0], "max": [320.0, 245.0, 97.0]}
+    assert scenario.suggested_workpiece_translation(tray, clearance=75.0) == [
+        395.0,
+        -320.0,
+        36.0,
+    ]
+    # A translated world AABB yields a replacement offset relative to the
+    # current translation instead of double-applying it.
+    placed = {"min": [0.0, -375.0, 36.0], "max": [640.0, 115.0, 133.0]}
+    assert scenario.suggested_workpiece_translation(
+        placed, clearance=75.0, translation=[320.0, -130.0, 36.0]
+    ) == [395.0, -320.0, 36.0]
+    assert scenario.format_part_offset_option([395.0, -320.0, 36.0]) == (
+        "--part-offset 395,-320,36"
+    )
+
+
+def test_cli_target_mismatch_suggests_numeric_part_offset_for_iges(
+    tmp_path: Path,
+) -> None:
+    spec = tmp_path / "placed_servo_spec.json"
+    spec.write_text(
+        json.dumps(
+            {
+                "schema_version": "1.0",
+                "seed": 42,
+                "targets": [
+                    {
+                        "id": "placed_servo_top",
+                        "source_kind": "point_cloud_region",
+                        "kind": "PCD_REGION",
+                        "points_mm": [[320.0, -130.0, 50.0]],
+                        "normals": [[0.0, 0.0, 1.0]],
+                        "tolerance": {
+                            "position_tol_mm": 0.5,
+                            "angular_tol_rad": 0.35,
+                            "coverage_threshold": 0.3,
+                        },
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    env = dict(os.environ)
+    paths = [str(ROOT), str(ROOT / "python")]
+    if env.get("PYTHONPATH"):
+        paths.append(env["PYTHONPATH"])
+    env["PYTHONPATH"] = os.pathsep.join(paths)
+    completed = subprocess.run(
+        [
+            sys.executable, "-m", "inspect_studio.cli", "run",
+            "--part", str(DATA / "servo_futaba_s3003.iges"),
+            "--target-spec", str(spec),
+            "--target-coverage", "0.3",
+            "--fidelity", "mid", "--headless",
+            "--out", str(tmp_path / "out"),
+        ],
+        cwd=str(ROOT), env=env, capture_output=True, text=True,
+        encoding="utf-8", timeout=180,
+    )
+    assert completed.returncode == 2, completed.stderr
+    document = json.loads(completed.stdout)
+    assert document["code"] == "CONFIG_INVALID"
+    assert document["details"]["field"] == "target_spec"
+    assert (
+        "suggested workbench placement: --part-offset 319.2321,-153.9,54.2499"
+        in document["message"]
+    )
+    assert "--part-offset 319.2321,-153.9,54.2499" in (
+        document["details"]["violations"][1]["message"]
+    )

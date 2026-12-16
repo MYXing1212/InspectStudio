@@ -84,7 +84,9 @@ from .scenario import (
     _joint_limits,
     build_fidelity_profile,
     build_scenario,
+    format_part_offset_option,
     probe_kernel_params,
+    suggested_workpiece_translation,
 )
 
 __all__ = [
@@ -1023,35 +1025,14 @@ def _workpiece_placement_hint(
         if _bounds_distance_to_origin_xy(bounds) >= clearance - 1e-9:
             return None
 
-    anchor_xy = (320.0, -130.0)
-    anchor_z = 36.0
     if bounds:
-        size_x = bounds["max"][0] - bounds["min"][0]
-        size_y = bounds["max"][1] - bounds["min"][1]
-        # World placement that centres the part at the workcell anchor with
-        # its bottom at the historical 36 mm plate offset.
-        placed_min_x = anchor_xy[0] - size_x * 0.5
-        placed_max_x = anchor_xy[0] + size_x * 0.5
-        placed_min_y = anchor_xy[1] - size_y * 0.5
-        placed_max_y = anchor_xy[1] + size_y * 0.5
-        anchor_bounds = {
-            "min": [placed_min_x, placed_min_y],
-            "max": [placed_max_x, placed_max_y],
-        }
-        if clearance > 0.0 and _bounds_distance_to_origin_xy(anchor_bounds) < clearance:
-            shift_x = max(0.0, clearance - placed_min_x)
-            shift_y = min(0.0, -clearance - placed_max_y)
-            anchor_xy = (anchor_xy[0] + shift_x, anchor_xy[1] + shift_y)
-        delta = [
-            anchor_xy[0] - (bounds["min"][0] + bounds["max"][0]) * 0.5,
-            anchor_xy[1] - (bounds["min"][1] + bounds["max"][1]) * 0.5,
-            anchor_z - bounds["min"][2],
-        ]
-        suggested = [round(translation[i] + delta[i], 4) for i in range(3)]
+        suggested = suggested_workpiece_translation(
+            bounds, clearance=clearance, translation=translation
+        )
     else:
         suggested = [320.0, -130.0, 36.0]
 
-    option = f"--part-offset {_placement_offset_text(suggested)}"
+    option = format_part_offset_option(suggested)
     if translated:
         code = "WORKPIECE_OVERLAPS_ROBOT_BASE"
         message = (

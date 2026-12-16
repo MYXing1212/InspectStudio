@@ -2121,3 +2121,16 @@ UI 与相机修复」）以自己的分支为准重写了 `studio_gui.py`（4600
 ### 回归与验证
 - `tests/test_t62_industrial_planning_iterations.py` 新增 2 例（短标签截断/空列表；真实 shock_tower_front CLI exit3 与 stderr 精确 10/16 标签）；t62 **21 passed**。
 - 全量 pytest：**1908 passed, 2 skipped**（61.25 s）；结果文件保存在 `E:/tmp/it6`（不入版本库）。
+
+## 第三十二轮（2026-12-16）：工业零件规划测试迭代七（servo_futaba_s3003）
+
+### 实测
+- `tests/data/servo_futaba_s3003.iges`（22,102 面/11,019 点，仓库仅 `.iges`）；原始包围盒 x-27.3…28.8、y0…47.8、z-18.2…18.2；`--part-offset 319.2,-153.9,54.25` 后世界包围盒约 x291.9…348.0、y-153.9…-106.1、z36.05…72.45（验证消息 1 位小数）。
+- 16 点向上表面规格阈值 0.6 → exit3 COVERAGE_SHORTFALL、覆盖率 0.4375（7/16）、9 未覆盖点（p0001/2/3/5/6/8/9/11/13），stderr 输出 F6-1 诊断行 `coverage shortfall: achieved 0.4375 < target 0.6000; uncovered 9/16: …`。派生阈值 0.3：low/mid/high、RL+transitions、trapezoidal/scurve assume 均 exit0/valid/28 站/0.4375，travel≈1134.75；plan_version low `plan-4b777dab290c`/mid `plan-85c92a2499d8`（rl/trap/scurve/det 同）/high `plan-e3b7f027051b`。时间律 20.5131 s / 31.0621 s。确定性 7 产物字节一致；scene.png 1280×800/648,022 B/均值 224.31/3,897 色。replay+video：reproduced=true、28 站/240 帧、0.4375、digest `sha256:29ac40de0674b402ef2db49bef60190bd61eb51686282d88f2105c76745957d4`、GIF 200 帧 480×300 1,930,927 B 抽帧非空。raw+placed spec → exit2 CONFIG_INVALID field=target_spec；缺 spec → exit2 CONFIG_INVALID field=cell.scene.workpiece_mesh_path；IGES banner 仅在 stderr。
+
+### 发现与整改
+1. **F7-1 目标/网格不匹配缺少数值摆放建议（诊断/可用性）**：`scenario.py` 新增 `suggested_workpiece_translation(bounds, clearance=0, translation=(0,0,0))` 与 `format_part_offset_option`（锚点 320,-130/底面 z36/基座净空推移/基于当前平移返回替换偏移）；`_validate_targets_overlap_workpiece` 增加可选 `clearance`/`translation` 参数，消息与 `cell.scene.workpiece_translation_mm` violation 附 `suggested workbench placement: --part-offset …`；`build_scenario` 传入 `link_radii_mm[0]+safety_margin_mm` 与 `workpiece_translation_mm()`；`cli._workpiece_placement_hint` 复用共享函数/格式化，消除重复实现且保持 F4 行为。舵机 raw 结果建议 `--part-offset 319.2321,-153.9,54.2499`（实际 319.2,-153.9,54.25）。
+
+### 回归与验证
+- `tests/test_t62_industrial_planning_iterations.py` 新增 2 例（共享建议函数锚点/净空/已平移；真实 servo `.iges` CLI 不匹配错误含数值建议）；t62 **23 passed**，t62+t41+t12 **45 passed**。
+- 全量 pytest：**1910 passed, 2 skipped**（63.74 s）；结果文件保存在 `E:/tmp/it7`（不入版本库）。
