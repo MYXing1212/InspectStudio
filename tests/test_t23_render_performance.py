@@ -517,3 +517,116 @@ def test_a_teach_drag_keeps_the_sensor_feeds_for_the_settle_frame():
     ws._pose_drag_until = time.perf_counter() - 0.001  # the drag ended
     ws.pump()
     assert ws._preview_renders, "the feeds catch up as soon as the arm stops"
+
+
+def test_preview_upload_waits_for_a_tick_with_no_gpu_readback():
+    """A preview's read-back and DPG texture upload must never share a frame.
+
+    Filament's Vulkan read-back is corrupted by DPG's D3D11 texture upload in
+    the same frame (65/140 torn frames in a controlled probe, 0/140 when the
+    two are split). ``_render_preview_view`` therefore only queues the paint,
+    and the pump's presentation tick flushes it alongside the canvas.
+    """
+    ws = _PumpWorkspace()
+    for name in ("_queue_preview_paint", "_flush_pending_uploads"):
+        setattr(ws, name, getattr(studio_gui._StudioWorkspace, name).__get__(ws))
+    painted = []
+    ws._paint_preview = lambda name: painted.append(name)
+
+    # The read tick: a preview finished rendering but must not upload yet.
+    ws._queue_preview_paint("tracker_left")
+    assert painted == []
+    assert ws._pending_preview_paints == ["tracker_left"]
+
+    # The presentation tick: both textures go up, and no GPU read happens.
+    ws._pending_upload = np.zeros((4, 4, 3), dtype=np.uint8)
+    ws._queue_previews()
+    ws.pump()
+
+    assert painted == ["tracker_left"]
+    assert ws._canvas_uploads, "the canvas frame must be presented on the same tick"
+    assert ws._preview_renders == [], "a presentation tick runs no camera read-back"
+    assert ws._pending_preview_paints == []
+    assert ws._pending_upload is None
+
+
+def test_flush_reports_whether_anything_was_uploaded():
+    ws = _PumpWorkspace()
+    for name in ("_queue_preview_paint", "_flush_pending_uploads"):
+        setattr(ws, name, getattr(studio_gui._StudioWorkspace, name).__get__(ws))
+    assert ws._flush_pending_uploads() is False
+    ws._queue_preview_paint("tracker_left")
+    ws._paint_preview = lambda name: None
+    assert ws._flush_pending_uploads() is True
+    assert ws._flush_pending_uploads() is False
+
+
+def test_gpu_read_budget_allows_one_render_per_pump_tick():
+    """Filament read-back tears when two GPU reads share one DPG frame.
+
+    Measured 1%/32%/55%/66% damaged at 1/2/3/4 reads per frame. The canvas
+    and all previews therefore draw from one shared, once-per-tick budget.
+    """
+    ws = _PumpWorkspace()
+    ws._gpu_reads_this_tick = 0
+    claim = studio_gui._StudioWorkspace._claim_gpu_read.__get__(ws)
+    assert claim() is True
+    assert claim() is False
+    assert claim() is False
+    ws._gpu_reads_this_tick = 0
+    assert claim() is True
+
+
+def test_gpu_read_budget_is_unmetered_outside_a_pump_tick():
+    """Headless snapshots and unit tests call render helpers with no tick."""
+    ws = _PumpWorkspace()
+    ws._gpu_reads_this_tick = None
+    claim = studio_gui._StudioWorkspace._claim_gpu_read.__get__(ws)
+    assert claim() is True
+    assert claim() is True  # no tick boundary -> no competing read in one frame
+
+
+def test_second_preview_in_a_tick_is_deferred_not_damaged():
+    """A budget-deferred preview is re-queued without a damaged-frame streak."""
+    ws = _PumpWorkspace()
+    ws._gpu_reads_this_tick = 0
+    studio_gui._StudioWorkspace._claim_gpu_read.__get__(ws)()  # slot spent
+    for name in ("_claim_gpu_read", "_defer_preview"):
+        setattr(ws, name, getattr(studio_gui._StudioWorkspace, name).__get__(ws))
+    ws._previews_pending = []
+    ws._preview_retry_streak = {}
+    ws._render_camera_frame = lambda *a, **k: pytest.fail("must not read again")
+    context = {"cameras_2d": [{}, {}], "markers": {}, "workpiece": {},
+               "scanner_pose": {}, "render_fov": 55.0, "fov_w": None, "fov_h": None}
+    studio_gui._StudioWorkspace._render_preview_view(ws, "tracker_right", context)
+    assert ws._previews_pending == ["tracker_right"]
+    assert ws._previews_dirty is True
+    assert ws._preview_retry_streak == {}, "a budget defer is not a damaged frame"
+
+
+def test_opengl_backend_bypasses_the_vulkan_read_budget():
+    """The one-read budget exists only for the fragile Vulkan read-back.
+
+    ``run_studio`` selects Filament's OpenGL backend (sim/render_backend.py);
+    its read-back is synchronous, so a tick may read the canvas *and* the
+    previews without tearing.  Applying the Vulkan budget there would freeze
+    the previews behind the continuously repainting canvas.
+    """
+    ws = _PumpWorkspace()
+    ws._render_backend = True
+    ws._gpu_reads_this_tick = 0
+    claim = studio_gui._StudioWorkspace._claim_gpu_read.__get__(ws)
+    assert claim() is True
+    assert claim() is True
+    assert claim() is True
+    assert ws._gpu_reads_this_tick == 0, "OpenGL does not spend the Vulkan budget"
+
+
+def test_opengl_backend_presents_the_canvas_in_the_same_tick():
+    """No one-tick upload stage on OpenGL: paint and present share the tick."""
+    ws = _PumpWorkspace()
+    ws._render_backend = True
+    frame = np.zeros((4, 4, 3), dtype=np.uint8)
+    studio_gui._StudioWorkspace._present_canvas.__get__(ws)(frame)
+    assert ws._pending_upload is None
+    assert len(ws._canvas_uploads) == 1

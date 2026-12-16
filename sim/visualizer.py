@@ -676,6 +676,16 @@ def render(
         )
 
     with _stdout_to_stderr():
+        # Filament's Vulkan offscreen read-back can return all-black buffers
+        # after a few hundred frames; the OpenGL backend is reliable on the
+        # same host.  Select it before the process-wide engine is created (see
+        # sim/render_backend.py).  Best-effort: no-op on other builds.
+        try:
+            from sim import render_backend
+
+            render_backend.select_opengl_backend()
+        except Exception:  # pragma: no cover - best-effort, direct execution
+            pass
         try:
             renderer = o3d.visualization.rendering.OffscreenRenderer(
                 int(width), int(height)

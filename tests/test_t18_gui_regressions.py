@@ -169,6 +169,63 @@ def test_a_help_window_closed_from_its_title_bar_clears_the_open_flag():
     assert ws._help_open is False
 
 
+def test_a_hidden_title_bar_state_is_a_real_close():
+    """DPG clears ``show`` when the operator clicks the title-bar X."""
+    ws = _workspace()
+    ws._help_open = True
+    ws.dpg.get_item_configuration = lambda _tag: {"show": False}
+    ws.dpg.is_item_visible = lambda _tag: True
+
+    ws._pump_window_state()
+
+    assert ws._help_open is False
+
+
+def test_a_transient_visibility_false_does_not_close_the_help_window():
+    """Clicking 导入工件 must not clear the "help is open" flag.
+
+    While a file dialog is in front, DPG may report the help window as not
+    visible.  That is occlusion, not a close; a stale flag would make the next
+    F1 toggle the wrong way.
+    """
+    ws = _workspace()
+    ws._help_open = True
+    ws.dpg.get_item_configuration = lambda _tag: {"show": True}
+    ws.dpg.is_item_visible = lambda _tag: False
+
+    ws._pump_window_state()
+
+    assert ws._help_open is True
+
+
+def test_the_workspace_does_not_raise_itself_above_floating_windows():
+    """A ribbon click used to push the help window behind the workspace.
+
+    The workspace covers the viewport, so DPG's default "bring to front on
+    focus" made every other window appear to vanish as soon as a toolbar
+    button was clicked.
+    """
+    flags = studio_gui._StudioWorkspace._main_window_kwargs()
+    assert flags["tag"] == "studio_main"
+    assert flags["no_bring_to_front_on_focus"] is True
+
+
+def test_opening_a_file_dialog_does_not_close_other_windows():
+    """Dialogs are focused into the foreground, never shown at state's cost."""
+    ws = _workspace()
+    shown = []
+    focused = []
+    ws.dpg.show_item = shown.append
+    ws.dpg.focus_item = focused.append
+    ws._help_open = True
+
+    ws._show_dialog("part_dialog")
+
+    assert shown == ["part_dialog"]
+    assert focused == ["part_dialog"]
+    assert ws._help_open is True  # untouched: the help window stays open
+
+
 # ---------------------------------------------------------------------------
 # Responsive parameter rows
 # ---------------------------------------------------------------------------

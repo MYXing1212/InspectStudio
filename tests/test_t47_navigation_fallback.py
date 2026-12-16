@@ -181,6 +181,31 @@ def test_navigation_frame_never_raises_when_pil_is_unavailable(monkeypatch):
     assert frame.shape == (studio_gui._SCENE_H, studio_gui._SCENE_W, 3)
 
 
+def test_navigation_frame_is_writable_and_accepts_the_2d_overlays():
+    """Regression: Pillow's ``np.asarray`` is read-only.
+
+    The wireframe fallback feeds the same ``_compose_overlays`` path as a GPU
+    frame; ``_paint_region`` blends into the canvas in place.  Before the fix
+    every fallback tick raised ``ValueError: assignment destination is
+    read-only`` inside ``pump()`` (logged as "渲染帧异常已自动恢复" forever),
+    so the fallback never produced a frame.
+    """
+    ws = _bare_ws()
+    frame = WS._navigation_frame(ws)
+    assert frame.flags.writeable is True
+
+    painted = WS._compose_overlays(ws, frame)
+    assert painted.shape == frame.shape
+    assert painted.flags.writeable is True
+
+    # A read-only frame from any future producer must be copied, not crash.
+    readonly = np.array(frame, copy=True)
+    readonly.setflags(write=False)
+    recovered = WS._compose_overlays(ws, readonly)
+    assert recovered.shape == frame.shape
+    assert recovered.flags.writeable is True
+
+
 def test_navigation_colour_palette_is_distinct():
     colours = {
         studio_gui._navigation_colour(name)
@@ -275,6 +300,7 @@ def test_watchdog_enters_fallback_after_a_sustained_black_run():
     WS._pump_render_health(ws)
     assert ws._nav_fallback is True
     assert "线框导航" in ws._status_hint
+    assert "F8" in ws._status_hint  # operator can probe for GPU recovery
     assert ws._scene_dirty is True
     assert ws._last_scene_paint == 0.0
     assert any(

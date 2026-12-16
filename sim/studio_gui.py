@@ -37,6 +37,7 @@ from sim import (  # noqa: E402
     studio_log,
     interactive,
     preview_transform,
+    render_backend,
     robot_kinematics,
     scan_coverage,
     scene_builder,
@@ -142,6 +143,11 @@ _SCENE_BG_RGB = (16, 18, 25)
 #: camera gesture therefore uses one attempt per paint (the second is strongly
 #: correlated and rarely rescues a frame); the next pump tick re-arms an
 #: uncorrelated retry.  Idle/structural paints keep the full budget.
+#:
+#: NOTE: the numbers above are for Filament's **Vulkan** read-back.  The
+#: reference host now defaults to the OpenGL backend (see
+#: ``sim/render_backend.py``), whose read-back is synchronous; the retry and
+#: damage accounting still apply to any residual torn frame.
 _RENDER_ATTEMPTS = 2
 #: Consecutive damaged paints after which the canvas stops re-arming itself.
 #: Each re-arm costs one render (45 ms), so an unbounded streak would pin the
@@ -206,20 +212,24 @@ _RENDER_HEALTH_RETRY_S = 0.4
 _RENDER_HEALTH_DECAY_S = 1.5
 _DAMAGE_HEALTH_THRESHOLD = 12
 #: Once the read-back has been damaged this long without a single complete
-#: frame, the GPU channel is declared dead.  Live probes on the reference
-#: machine (DPG 2.3.1 / D3D11 + Open3D 0.20 / Filament Vulkan) showed the
-#: failure is *process-wide and irreversible*: after ~100 paints every later
-#: ``render_to_image`` returns an all-zero buffer, a brand-new Filament engine
-#: reads all-zero too, and destroying the old one aborts the process.  Smaller
-#: textures, fresh buffers, throttled uploads and frame interleaving only
-#: delayed it.  No in-process recovery exists, so the canvas drops to a CPU
+#: frame, the GPU channel is declared dead.  Probes on the reference machine
+#: (DPG 2.3.1 / D3D11 + Open3D 0.20 / Filament **Vulkan**) showed the failure
+#: is process-wide: after ~100-400 read-backs every later ``render_to_image``
+#: returns an all-zero buffer.  The root cause is the Vulkan read-back itself:
+#: ``run_studio`` now selects Filament's **OpenGL** backend before the engine
+#: is created (``sim/render_backend.py``; 300/300 reads clean on the same
+#: host), so this fallback is reserved for machines where OpenGL cannot be
+#: selected or the channel still dies.  The canvas then drops to a CPU
 #: wireframe rebuilt from the live camera on every gesture -- orbit, zoom and
-#: pan therefore stay visibly responsive instead of freezing on a stale frame.
-_NAV_FALLBACK_STREAK = 24
-_NAV_FALLBACK_AFTER_S = 1.5
+#: pan stay visibly responsive instead of freezing on a stale frame.  The
+#: wireframe is the *last* resort: a dead channel has to survive a long,
+#: uninterrupted black run before the canvas gives up on 3D (the Vulkan path
+#: also budgets one read per tick and isolates uploads; OpenGL bypasses both).
+_NAV_FALLBACK_STREAK = 60
+_NAV_FALLBACK_AFTER_S = 5.0
 #: While in wireframe mode, spend one GPU read every few seconds: a driver
 #: that recovers on its own restores the full 3D view without a restart.
-_NAV_RECOVERY_PROBE_S = 3.0
+_NAV_RECOVERY_PROBE_S = 6.0
 #: Left-hand label column and control width used by every parameter row. The
 #: two numbers are fixed so labels line up down the panel; they are sized for
 #: the 26 px CJK font (7 glyphs) and must not be derived from the panel width,
@@ -897,6 +907,20 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         #: Finished canvas picture waiting for a tick that does no read-back
         #: (see :meth:`_present_canvas`). ``None`` when nothing is queued.
         self._pending_upload: Optional[np.ndarray] = None
+        #: Preview names whose pixels are ready but whose DPG texture upload
+        #: must wait for a tick that performs no GPU read-back. A sensor feed
+        #: calls ``render_to_image`` *and* ``set_value(tex_*)`` in the same
+        #: method; performing both in one DPG frame is what damages Filament's
+        #: read-back (measured: 65/140 torn frames; 0/140 when the two are
+        #: split across frames). See :meth:`_flush_pending_uploads`.
+        self._pending_preview_paints: List[str] = []
+        #: Number of ``render_to_image`` calls already made on the current
+        #: pump tick. Filament's read-back tolerates exactly ONE per DPG frame;
+        #: a second one in the same frame tears 32% of reads, a third 55%
+        #: (measured on this machine, 100 frames per level). Every GPU read
+        #: entry point claims a slot from this budget; exhausted callers leave
+        #: their work queued for the next tick instead of reading anyway.
+        self._gpu_reads_this_tick: Optional[int] = None
         self._paint_ms = 0.0                # smoothed cost of one canvas paint
         self._turntable_geometry_stale = False  # overlay probes need the new angle
         # --- replan: worker thread + busy/progress state ----------------------
@@ -1183,6 +1207,13 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                 pass
         if os.environ.get("INSPECT_STUDIO_DEMO", "").strip().lower() in ("1", "true", "yes"):
             self._kin_demo = True
+        # Filament's Vulkan offscreen read-back dies after a few hundred frames
+        # on the reference host; the CPU wireframe is only the last-resort
+        # fallback for that.  Select the OpenGL backend *before* the engine is
+        # created -- see sim/render_backend.py for the measurements.  The
+        # helper is best-effort and leaves the default backend alone if the
+        # Open3D build does not expose SelectBackend.
+        self._render_backend = render_backend.select_opengl_backend()
         self.renderer = rendering.OffscreenRenderer(_SCENE_W, _SCENE_H)
         self.scene = self.renderer.scene
         #: prop name -> (geometry, material) for everything currently in the
@@ -1681,14 +1712,7 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         self._build_gizmo_popup()
 
         geo = self._geometry()
-        with dpg.window(
-            label="InspectStudio · Studio",
-            tag="studio_main",
-            no_title_bar=True,
-            no_resize=True,
-            no_move=True,
-            no_scrollbar=True,
-        ):
+        with dpg.window(**self._main_window_kwargs()):
             # ---- top chrome: one icon toolbar, then the plan banner --------
             # High-frequency verbs live on the toolbar with a tooltip; the
             # menu bar keeps only the low-frequency ones.  The old build put
@@ -3121,6 +3145,37 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         self._layout_dirty = True
 
     # ------------------------------------------------------------------
+    # Window coexistence
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _main_window_kwargs() -> Dict[str, Any]:
+        """Flags for the full-viewport workspace window.
+
+        DearPyGui raises a window to the top of ImGui's stack whenever it takes
+        focus.  The workspace covers the whole viewport, so one click on its
+        ribbon (for example the 导入工件 button) pushed the separately created
+        help / console / error windows *behind* it.  They were never closed --
+        they were simply hidden under the workspace and looked as if they had
+        vanished, which made the UI feel like only one window could exist.
+
+        ``no_bring_to_front_on_focus`` is DPG's wrapper for
+        ``ImGuiWindowFlags_NoBringToFrontOnFocus``: the workspace still gets
+        keyboard focus, but keeps its creation z-order.  The floating windows
+        are created after it, so they stay visible while the operator keeps
+        working in the main window.  Clicking a floating window still raises
+        that window normally, which is the expected behaviour.
+        """
+        return {
+            "label": "InspectStudio · Studio",
+            "tag": "studio_main",
+            "no_title_bar": True,
+            "no_resize": True,
+            "no_move": True,
+            "no_scrollbar": True,
+            "no_bring_to_front_on_focus": True,
+        }
+
+    # ------------------------------------------------------------------
     # Menu + hotkeys
     # ------------------------------------------------------------------
     def _build_menu_bar(self) -> None:
@@ -3405,15 +3460,34 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         reserving screen space for a hidden preview, ``_preview_at`` kept
         swallowing scene drags in that rectangle, and F1 needed two presses
         (the first one just cleared the stale "open" flag).
+
+        Only a real close counts.  Being covered by another window is not a
+        close: the file dialog opened by 导入工件 sits above the help window
+        for a moment, but both windows are still open afterwards.
         """
         is_visible = getattr(self.dpg, "is_item_visible", None)
         if is_visible is None:
             return
-        try:
-            if getattr(self, "_help_open", False) and not is_visible("help_window"):
+        if getattr(self, "_help_open", False):
+            # The title-bar X clears the window's ``show`` configuration.  Ask
+            # for that authoritative flag first: ``is_item_visible`` can also
+            # read false while a file dialog or another window is in front,
+            # and treating that as a close would silently clear _help_open.
+            # The next F1 would then only re-show an already open window.
+            closed = None
+            getter = getattr(self.dpg, "get_item_configuration", None)
+            if getter is not None:
+                try:
+                    closed = not bool(getter("help_window").get("show"))
+                except Exception:  # pragma: no cover - fake/legacy DPG
+                    closed = None
+            if closed is None:
+                try:
+                    closed = not bool(is_visible("help_window"))
+                except Exception:  # pragma: no cover - DPG build dependent
+                    closed = False
+            if closed:
                 self._help_open = False
-        except Exception:  # pragma: no cover - DPG build dependent
-            pass
         for name in list(getattr(self, "view_windows", {})):
             if not self.view_windows.get(name):
                 continue
@@ -4213,9 +4287,7 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                     )
                     dpg.add_button(
                         label="导出 PNG…", tag="btn_capture_save", width=112,
-                        callback=lambda: dpg.configure_item(
-                            "capture_save_dialog", show=True
-                        ),
+                        callback=lambda: self._show_dialog("capture_save_dialog"),
                     )
             with self._card_container("cap_error_card"):
                 dpg.add_text("× 取图失败", tag="cap_error_title")
@@ -6351,6 +6423,14 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
 
     def _compose_overlays(self, rgb: np.ndarray) -> np.ndarray:
         """Selection brackets (only when settled) and the navigation cube."""
+        if not rgb.flags.writeable:
+            # The overlay painters blend into the canvas in place.  Both frame
+            # producers (GPU read-back, CPU wireframe) hand over writable
+            # buffers; this guard keeps a read-only frame from aborting the
+            # paint loop -- it used to raise ValueError from ``_paint_region``
+            # on every tick of the wireframe fallback (PIL's ``np.asarray`` is
+            # read-only).
+            rgb = np.array(rgb, copy=True)
         if float(getattr(self, "_canvas_scale", 1.0)) >= 0.999:
             # During the interactive tier the picture is transient and the
             # brackets would cost a few ms on every orbit frame for no benefit.
@@ -7564,13 +7644,14 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             and damage_since
             and now - damage_since >= _NAV_FALLBACK_AFTER_S
         ):
-            # No in-process GPU recovery exists on this driver stack. Switch
-            # to a picture that is recomputed from the live camera, so the
+            # The OpenGL backend normally prevents this point from being
+            # reached; on the Vulkan backend the read-back can die for good.
+            # Switch to a picture recomputed from the live camera, so the
             # operator keeps seeing rotation / zoom / pan respond.
             self._nav_fallback = True
             self._nav_probe_at = now
             self._status_hint = (
-                "3D 渲染读回不可用，已切换线框导航（旋转/缩放/平移仍可用）"
+                "3D 渲染读回不可用，已切换线框导航（旋转/缩放/平移仍可用，F8 可重试 3D）"
             )
             self._log_render_health("WARN", self._status_hint)
             self._scene_dirty = True
@@ -8910,8 +8991,37 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         frame[:, :] = np.asarray(_SCENE_BG_RGB, dtype=np.uint8)
         return frame
 
-    def _grab_frame(self) -> Optional[np.ndarray]:
+    def _claim_gpu_read(self) -> bool:
+        """Reserves the single ``render_to_image`` slot allowed per pump tick.
+
+        The budget exists for Filament's Vulkan read-back, which tears more the
+        more reads share a DPG frame (measured on the reference host: 1% / 32%
+        / 55% / 66% damaged at 1/2/3/4 reads per frame).  The OpenGL backend
+        selected by ``run_studio`` has a synchronous read-back
+        (``sim/render_backend.py``), so the budget is bypassed there: a tick
+        may read the canvas *and* the previews, and uploads share the tick.
+        On Vulkan, callers that cannot get a slot must defer, never read
+        anyway.  The counter is reset at the top of pump().  Bare test
+        workspaces carry no ``_render_backend`` attribute and keep the budget.
+        """
+        if bool(getattr(self, "_render_backend", False)):
+            return True
+        # The budget is a *pump-tick* constraint. Direct calls outside pump
+        # (headless snapshots, unit tests) have no tick boundary and are not
+        # competing with another read in the same DPG frame, so they are
+        # unmetered. ``None`` means "no tick in progress".
+        if getattr(self, "_gpu_reads_this_tick", None) is None:
+            return True
+        used = int(self._gpu_reads_this_tick)
+        if used >= 1:
+            return False
+        self._gpu_reads_this_tick = used + 1
+        return True
+
+    def _grab_frame(self, *, claim: bool = True) -> Optional[np.ndarray]:
         """Returns the current frame as ``H x W x 3``, or ``None`` on failure."""
+        if claim and not self._claim_gpu_read():
+            return None
         try:
             raw = self.renderer.render_to_image()
         except Exception:  # pragma: no cover - environmental renderer failure
@@ -9065,7 +9175,12 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                 outline=(224, 168, 78),
             )
             draw.text((pad * 2, pad * 2), label, fill=(240, 196, 120), font=font)
-            return np.asarray(image, dtype=np.uint8)
+            # ``np.asarray(PIL.Image)`` is read-only, and the 2D overlays blend
+            # into the canvas in place (``_paint_region``).  Hand them a
+            # writable copy, exactly like a GPU read-back.  Before this, every
+            # wireframe tick raised "assignment destination is read-only" in
+            # the pump and the fallback path never produced a frame.
+            return np.array(image, dtype=np.uint8)
         except Exception:  # pragma: no cover - always keep a paintable frame
             return self._placeholder_frame()
 
@@ -9405,6 +9520,11 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
     def _present_canvas(self, rgb: np.ndarray) -> None:
         """Holds a painted frame until a tick that does no read-back shows it.
 
+        This staging is for the Vulkan backend only: ``run_studio`` selects
+        Filament's OpenGL backend (``sim/render_backend.py``) and then uploads
+        in the same tick (`_render_backend`).  It remains as the mitigation
+        for builds where OpenGL cannot be selected.
+
         This is the fix for the whole "the canvas freezes while I drag a joint"
         family of reports, and it is a timing fix, not a rendering one.
 
@@ -9444,6 +9564,12 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         next to the 60 ms+ of a single retried paint -- and a 3.9 MB copy, which
         is the price of not aliasing the renderer's buffer.
         """
+        if bool(getattr(self, "_render_backend", False)):
+            # OpenGL read-back is synchronous: present in the same tick.  The
+            # staged upload exists only to survive the Vulkan read-back
+            # failure, and would just add a frame of latency here.
+            self._upload_canvas(rgb)
+            return
         self._pending_upload = np.array(rgb, dtype=np.uint8, copy=True)
 
     def _queue_previews(self) -> None:
@@ -9681,6 +9807,43 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                 out_w=int(image.shape[1]), out_h=int(image.shape[0]),
             )
         return image
+
+    def _queue_preview_paint(self, name: str) -> None:
+        """Defers one preview's texture upload to the next presentation tick.
+
+        The frame itself is already computed and cached in ``self.frames``;
+        only the GPU upload is deferred. Queuing a name twice is harmless --
+        the flush paints the latest cached frame once.
+        """
+        pending = getattr(self, "_pending_preview_paints", None)
+        if pending is None:
+            pending = self._pending_preview_paints = []
+        if name not in pending:
+            pending.append(name)
+
+    def _flush_pending_uploads(self) -> bool:
+        """Uploads every finished texture on a tick that does no read-back.
+
+        Returns True when anything was uploaded; the caller must then skip all
+        ``render_to_image`` work for this tick. Keeping the two phases apart is
+        the fix for the torn/black canvas: a DPG (D3D11) texture upload and an
+        Open3D (Filament/Vulkan) offscreen read in the same frame corrupt the
+        read-back buffer. A controlled probe measured 65/140 damaged frames
+        when both happened in one frame and 0/140 when they were split.
+        """
+        uploaded = False
+        canvas = getattr(self, "_pending_upload", None)
+        if canvas is not None:
+            self._pending_upload = None
+            self._upload_canvas(canvas)
+            uploaded = True
+        paints = getattr(self, "_pending_preview_paints", None)
+        if paints:
+            self._pending_preview_paints = []
+            for name in paints:
+                self._paint_preview(name)
+            uploaded = True
+        return uploaded
 
     def _paint_preview(self, name: str) -> None:
         frame = self.frames.get(name)
@@ -10129,6 +10292,19 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             "station_index": resolved_station_index,
         }
 
+    def _defer_preview(self, name: str) -> None:
+        """Re-arms a preview whose GPU read was deferred by the per-tick budget.
+
+        Distinct from :meth:`_requeue_failed_preview`: a budget defer is not a
+        damaged frame and must not consume the limited damage-retry streak.
+        """
+        pending = getattr(self, "_previews_pending", None)
+        if pending is None:
+            pending = self._previews_pending = []
+        if name not in pending:
+            pending.append(name)
+        self._previews_dirty = True
+
     def _requeue_failed_preview(self, name: str) -> None:
         """Re-arm one preview after a damaged GPU read, with a hard cap.
 
@@ -10153,6 +10329,15 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
 
     def _render_preview_view(self, name: str, context: Dict[str, Any]) -> None:
         """Renders exactly one preview window from a pose snapshot."""
+        # One GPU read per DPG frame, shared with the 3D canvas. If this tick's
+        # slot is already spent, leave the frame on screen and re-arm the
+        # request; two reads in one frame tear 32% of buffers on this stack.
+        claim = getattr(self, "_claim_gpu_read", None)
+        defer = getattr(self, "_defer_preview", None)
+        if claim is not None and not claim():
+            if defer is not None:
+                defer(name)
+            return
         cameras_2d = context["cameras_2d"]
         markers = context["markers"]
         workpiece = context["workpiece"]
@@ -10224,7 +10409,12 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             self.frames[name] = camera_sim.ViewFrame(
                 rgb, pose=scanner_pose, fov_deg=render_fov, depth_mm=depth, label=name
             )
-        self._paint_preview(name)
+        # Vulkan: defer the matching DPG texture upload to a tick with no
+        # read-back (see :meth:`_flush_pending_uploads`).  OpenGL: upload now.
+        if bool(getattr(self, "_render_backend", False)):
+            self._paint_preview(name)
+        else:
+            self._queue_preview_paint(name)
         streak = getattr(self, "_preview_retry_streak", None)
         if streak is not None:
             streak.pop(name, None)
@@ -10848,6 +11038,9 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         ``1 / playback_speed`` seconds (min 4 fps to avoid flooding the CPU
         preview renderer).
         """
+        # One GPU read per DPG frame, shared by the canvas and every preview.
+        # Reset the budget before any stage can render this tick.
+        self._gpu_reads_this_tick = 0
         # Resolve deferred camera interaction first. All DPG queries and GPU
         # renders happen here in the main loop, never in a DPG event callback
         # that might be flushed during teardown.
@@ -10971,15 +11164,22 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             self._canvas_scale = 1.0
             self._scene_dirty = True
             self._last_scene_paint = 0.0  # the settle frame must not wait a tick
-        # Present first, and on a tick of its own: the frame painted last tick
-        # goes up now, and this tick does not render (see ``_present_canvas``).
-        pending_upload = getattr(self, "_pending_upload", None)
-        if pending_upload is not None:
-            self._pending_upload = None
-            self._upload_canvas(pending_upload)
-            present_only = True
-        else:
-            present_only = False
+        # Present first, and on a tick of its own: every texture finished last
+        # tick (the 3D canvas *and* the sensor previews) goes up now, and this
+        # tick performs NO render_to_image at all. DPG's D3D11 upload and
+        # Filament's Vulkan read-back must never share a frame -- that was the
+        # real source of the torn/black frames and the early wireframe fallback.
+        flush = getattr(self, "_flush_pending_uploads", None)
+        if flush is not None:
+            present_only = bool(flush())
+        else:  # bare test workspaces stub only the canvas half
+            pending_upload = getattr(self, "_pending_upload", None)
+            if pending_upload is not None:
+                self._pending_upload = None
+                self._upload_canvas(pending_upload)
+                present_only = True
+            else:
+                present_only = False
         # The 3D canvas repaints at most ~30 fps while a pose changes; the
         # flag stays set and the freshest pose is painted on the next tick.
         painted_pose = False
@@ -11025,7 +11225,11 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                 # difference the operator feels as "orbiting is laggy".
                 previous = getattr(self, "_paint_ms", 0.0)
                 self._paint_ms = spent if previous <= 0.0 else previous * 0.85 + spent * 0.15
-        if getattr(self, "_previews_dirty", False) and not pose_drag:
+        if (
+            getattr(self, "_previews_dirty", False)
+            and not pose_drag
+            and not present_only
+        ):
             skip = False
             if painted_pose:
                 # One GPU read-back per tick. A sensor feed is a full scene
@@ -11298,12 +11502,30 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                     pass
         self._refresh_labels()
 
+    def _show_dialog(self, tag: str) -> None:
+        """Open a file dialog above the persistent floating windows.
+
+        Dialogs and the help / console / error windows are siblings; DPG draws
+        them in focus order.  Focusing the dialog for this one frame brings it
+        in front without touching the state of any other window, so the help
+        window is still there when the dialog closes.  Guarded like the other
+        optional DPG entry points for fake harnesses and older builds.
+        """
+        self.dpg.show_item(tag)
+        focus = getattr(self.dpg, "focus_item", None)
+        if focus is None:
+            return
+        try:
+            focus(tag)
+        except Exception:  # pragma: no cover - depends on DPG build
+            pass
+
     def _on_import_part(self) -> None:
         # The dialog is a widget command, not a query, so opening it from the
         # menu / hotkey callback is safe; the file itself is loaded in pump().
         self._status_hint = "选择工件文件（STL / OBJ / PLY / STEP / IGES）"
         self._refresh_labels()
-        self.dpg.show_item("part_dialog")
+        self._show_dialog("part_dialog")
 
     def _on_part_selected(self, _sender: Any, app_data: Any) -> None:
         # File dialogs run on DPG's callbacks: only stash the path, the actual
@@ -11449,7 +11671,7 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         self._refresh_labels()
 
     def _on_import_urdf(self) -> None:
-        self.dpg.show_item("urdf_dialog")
+        self._show_dialog("urdf_dialog")
 
     def _on_urdf_selected(self, _sender: Any, app_data: Any) -> None:
         path = _dialog_path(app_data)
