@@ -429,7 +429,11 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         default=1.0,
         metavar="X",
-        help="global coverage acceptance threshold in (0, 1] (default: 1.0)",
+        help=(
+            "planner coverage target in (0, 1] (default: 1.0). The "
+            "simulation/export gate still checks the detection target's "
+            "tolerance.coverage_threshold from --target-spec"
+        ),
     )
     run.add_argument(
         "--target-spec",
@@ -906,6 +910,55 @@ def _evaluator_for(scenario: Scenario, backend: str = "cpu") -> Any:
     return evaluator
 
 
+def _workpiece_placement_hint(
+    config: LoadedConfig,
+    scenario: Any,
+    blocked_segment_indices: Sequence[Any],
+) -> Optional[Dict[str, Any]]:
+    """Explains the common untranslated-CAD collision in actionable terms.
+
+    Industrial fixtures under ``tests/data`` are modelled around their own
+    origin, while the workcell sits in positive X/Y.  Planning such a mesh with
+    no ``--part-offset`` blocks every segment, but the bare COLLISION_DETECTED
+    verdict never told the operator that moving the part is the fix.
+    """
+    try:
+        mesh_path = config.workpiece_mesh_path()
+        translation = config.workpiece_translation_mm()
+    except ConfigError:
+        return None
+    if not mesh_path or any(abs(float(value)) > 1e-12 for value in translation):
+        return None
+    if not blocked_segment_indices:
+        return None
+    bounds: Dict[str, List[float]] = {}
+    dataset = getattr(scenario, "dataset", None) or {}
+    workpiece = dataset.get("workpiece") if isinstance(dataset, Mapping) else None
+    vertices = workpiece.get("vertices") if isinstance(workpiece, Mapping) else None
+    if isinstance(vertices, list) and vertices:
+        axes = list(zip(*vertices))
+        try:
+            bounds = {
+                "min": [round(min(float(v) for v in axis), 4) for axis in axes[:3]],
+                "max": [round(max(float(v) for v in axis), 4) for axis in axes[:3]],
+            }
+        except (TypeError, ValueError):
+            bounds = {}
+    return {
+        "code": "WORKPIECE_AT_ORIGIN",
+        "message": (
+            "the workpiece mesh is used at its CAD origin (translation "
+            "[0, 0, 0]); CAD fixtures modelled around their own origin can "
+            "overlap the robot base or miss the detection targets and block "
+            "the whole trajectory. Pass --part-offset X,Y,Z to place it on "
+            "the workcell plate (for example --part-offset 320,-130,36)."
+        ),
+        "translation_mm": [0.0, 0.0, 0.0],
+        "bounds_mm": bounds,
+        "option": "--part-offset 320,-130,36",
+    }
+
+
 def _infeasibility(
     trajectory: Any,
     visible_count: int,
@@ -1215,6 +1268,9 @@ def _command_validate(args: argparse.Namespace) -> int:
     """``validate``: load + structurally validate, then print the provenance."""
     config = _load(args)
     sensor_type, sensor_source = config.resolve_active_sensor(None)
+    # Optional accessors are validated lazily; ``validate`` is the command whose
+    # whole job is to surface malformed configuration, so call them here.
+    translation = config.workpiece_translation_mm()
     payload = {
         "status": "ok",
         "schema_version": "0.1",
@@ -1224,6 +1280,10 @@ def _command_validate(args: argparse.Namespace) -> int:
             "mode": config.collision_mode(),
             "link_radii_count": len(config.link_radii_mm()),
             "safety_margin_mm": config.safety_margin_mm(),
+        },
+        "workpiece": {
+            "mesh_path": config.workpiece_mesh_path(),
+            "translation_mm": translation,
         },
     }
     _emit(payload)
@@ -1971,19 +2031,35 @@ def _studio_payload(
         # candidate station would ever use.
         "joint_limits": [list(pair) for pair in _joint_limits(config)],
     }
-    try:
-        fingerprint_text = (
-            str(input_fingerprint.digest())
-            if input_fingerprint is not None and callable(getattr(input_fingerprint, "digest", None))
-            else ""
-        )
-        simulation_timeline = simulation_pipeline.build_timeline_payload(
-            trajectory, motion_timing, input_fingerprint=fingerprint_text,
-            context=simulation_context,
-        )
-    except Exception as exc:
-        simulation_timeline = None
-        _log(f"simulation timeline unavailable: {type(exc).__name__}: {exc}")
+    simulation_timeline: Optional[Dict[str, Any]] = None
+    existing_timeline = (
+        simulation.get("timeline") if isinstance(simulation, Mapping) else None
+    )
+    if isinstance(existing_timeline, Mapping) and existing_timeline:
+        # The validated simulation timeline already carries the real
+        # plan_version and digest.  Rebuilding it here without a plan_version
+        # produced a second, diverging timeline whose digest/version disagreed
+        # with the report and left exported bundles with an empty plan_version.
+        simulation_timeline = dict(existing_timeline)
+    else:
+        try:
+            fingerprint_text = (
+                str(input_fingerprint.digest())
+                if input_fingerprint is not None and callable(getattr(input_fingerprint, "digest", None))
+                else ""
+            )
+            plan_version = ""
+            if input_fingerprint is not None:
+                from .fingerprint import plan_version_for
+
+                plan_version = plan_version_for(input_fingerprint)
+            simulation_timeline = simulation_pipeline.build_timeline_payload(
+                trajectory, motion_timing, input_fingerprint=fingerprint_text,
+                plan_version=plan_version, context=simulation_context,
+            )
+        except Exception as exc:
+            simulation_timeline = None
+            _log(f"simulation timeline unavailable: {type(exc).__name__}: {exc}")
     coverage_payload = json.loads(coverage.to_json())
     native_payload = dict(native_measurability or {})
     native_heatmap = native_payload.get("heatmap")
@@ -2378,6 +2454,13 @@ def _command_run(args: argparse.Namespace) -> int:
     # Every planning execution auto-exports a portable, digest-sealed bundle.
     if not exported_before_gui:
         _auto_export_quietly(export_payload, report=report)
+    target_tolerance = _coverage_threshold(scenario)
+    if abs(float(args.target_coverage) - target_tolerance) > 1e-9:
+        _log(
+            f"note: --target-coverage {float(args.target_coverage):g} steers the planner; "
+            f"the simulation/export gate uses target-spec coverage_threshold "
+            f"{target_tolerance:g}"
+        )
 
     video_summary: Optional[Dict[str, Any]] = None
     video_path = getattr(args, "plan_video", None)
@@ -2491,6 +2574,11 @@ def _command_run(args: argparse.Namespace) -> int:
         details["artifacts"] = {
             name: f"{out_dir.name}/{path.name}" for name, path in sorted(written.items())
         }
+    placement_hint = _workpiece_placement_hint(
+        config, scenario, report["collision"]["blocked_segment_indices"]
+    )
+    if placement_hint is not None:
+        details["placement_hint"] = placement_hint
     return _emit_error(code, message, details)
 
 

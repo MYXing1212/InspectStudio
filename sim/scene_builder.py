@@ -18,8 +18,10 @@ from __future__ import annotations
 
 import math
 import os
+import sys
+from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
 
 __all__ = [
     "DEFAULT_BREP_TOLERANCE_MM",
@@ -35,6 +37,40 @@ _MESH_FORMATS = {"STL", "PLY", "OBJ"}
 
 class SceneBuildError(RuntimeError):
     """Raised for unreadable geometry, missing optional backends or bad input."""
+
+
+@contextmanager
+def _native_stdout_to_stderr() -> Iterator[None]:
+    """Keeps C++ library banners off stdout while a native reader runs.
+
+    OCCT's IGES/STEP readers print progress lines such as
+    ``Total number of loaded entities 340.`` straight to file descriptor 1.
+    The CLI promises stdout is exactly one JSON document, so during the native
+    read fd 1 is pointed at stderr and restored afterwards.  Redirecting at the
+    descriptor level (rather than rebinding ``sys.stdout``) is required because
+    the write happens in C++.
+    """
+    try:
+        sys.stdout.flush()
+        saved = os.dup(1)
+    except (OSError, ValueError):  # pragma: no cover - exotic platform
+        yield
+        return
+    devnull = None
+    try:
+        try:
+            os.dup2(2, 1)
+        except OSError:  # pragma: no cover - no stderr handle
+            devnull = os.open(os.devnull, os.O_WRONLY)
+            os.dup2(devnull, 1)
+        yield
+    finally:
+        try:
+            if devnull is not None:
+                os.close(devnull)
+            os.dup2(saved, 1)
+        finally:
+            os.close(saved)
 
 
 def _import_ocp() -> Any:
@@ -246,26 +282,27 @@ class SceneBuilder:
 
         extension = os.path.splitext(path)[1].lstrip(".").upper()
         try:
-            if extension in {"STEP", "STP"}:
-                from OCP.STEPControl import STEPControl_Reader
+            with _native_stdout_to_stderr():
+                if extension in {"STEP", "STP"}:
+                    from OCP.STEPControl import STEPControl_Reader
 
-                reader = STEPControl_Reader()
-                status = reader.ReadFile(path)
-                if status != IFSelect_RetDone:
-                    raise SceneBuildError(f"STEP reader rejected {path}: {status}")
-                reader.TransferRoots()
-                shape = reader.OneShape()
-            elif extension in {"IGES", "IGS"}:
-                from OCP.IGESControl import IGESControl_Reader
+                    reader = STEPControl_Reader()
+                    status = reader.ReadFile(path)
+                    if status != IFSelect_RetDone:
+                        raise SceneBuildError(f"STEP reader rejected {path}: {status}")
+                    reader.TransferRoots()
+                    shape = reader.OneShape()
+                elif extension in {"IGES", "IGS"}:
+                    from OCP.IGESControl import IGESControl_Reader
 
-                reader = IGESControl_Reader()
-                status = reader.ReadFile(path)
-                if status != IFSelect_RetDone:
-                    raise SceneBuildError(f"IGES reader rejected {path}: {status}")
-                reader.TransferRoots()
-                shape = reader.OneShape()
-            else:
-                raise SceneBuildError(f"unsupported B-rep format '.{extension}'")
+                    reader = IGESControl_Reader()
+                    status = reader.ReadFile(path)
+                    if status != IFSelect_RetDone:
+                        raise SceneBuildError(f"IGES reader rejected {path}: {status}")
+                    reader.TransferRoots()
+                    shape = reader.OneShape()
+                else:
+                    raise SceneBuildError(f"unsupported B-rep format '.{extension}'")
         except SceneBuildError:
             raise
         except Exception as exc:

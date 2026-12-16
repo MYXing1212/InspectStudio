@@ -127,6 +127,9 @@ def build_plan_bundle(
     coverage = clean_payload.get("coverage_payload") or {}
     timeline = clean_payload.get("simulation_timeline") or {}
     stations = clean_payload.get("station_link_frames") or []
+    report_version = ""
+    if isinstance(report, Mapping):
+        report_version = str(report.get("plan_version") or "")
     bundle: Dict[str, Any] = {
         "schema_version": BUNDLE_SCHEMA_VERSION,
         "kind": BUNDLE_KIND,
@@ -134,6 +137,7 @@ def build_plan_bundle(
             trajectory.get("plan_version")
             or timeline.get("plan_version")
             or clean_payload.get("plan_version")
+            or report_version
             or ""
         ),
         "trajectory_digest": _payload_digest(trajectory),
@@ -365,6 +369,7 @@ def reproduce_plan_bundle(bundle: Mapping[str, Any]) -> Tuple[Dict[str, Any], Di
             trajectory.get("plan_version")
             or (timeline.get("plan_version") if isinstance(timeline, Mapping) else "")
             or bundle.get("plan_version")
+            or (report.get("plan_version") if isinstance(report, Mapping) else "")
             or ""
         ),
         "trajectory_digest": trajectory_digest,

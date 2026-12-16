@@ -1997,3 +1997,25 @@ UI 与相机修复」）以自己的分支为准重写了 `studio_gui.py`（4600
 ### 测试
 - 新增 `tests/test_t61_plan_export_replay_video.py`（13 例）：bundle 确定性/往返/篡改与内部不一致拒绝、内容寻址自动导出、GIF 多帧尺寸/循环、字体与空 payload 拒绝、CLI replay 子进程往返与错误信封、工件平移应用到场景与无效配置拒绝、`--part-offset` 解析、Studio 真实导出/按钮钩子/导入替换视图模型/视频生成与播放钩子、菜单入口静态契约。
 - 实机端到端：`flange_housing.stl --part-offset 320,-130,30` 规划 coverage=0.833333、28 站、valid=true、exit 0；`--out` 生成 `plan_bundle.json`；`replay` 复现 station_count=28/frame_count=240 并渲染 960×600/200 帧 GIF；抽帧检查动画画面与中文 HUD 正常。
+
+## 第二十五轮（2026-12-16）：工业零件规划测试迭代一（flange_housing）
+
+### 需求
+- 从 `tests/data` 选择 1–3 个工业零件，对测量路径规划做详细测试并输出报告；记录功能/UIUX 问题并整改；共迭代三次。迭代一选用 `flange_housing.*`（STL/OBJ/PLY/STEP/IGS）。
+
+### 实测
+- 摆放 `--part-offset 320,-130,36`、向上表面 16 点目标（去重 15 点，tolerance=0.6）：STL/OBJ/PLY/STEP/IGS 五格式均 exit 0、valid、28 站、coverage 0.733333、仿真 `passed_approximate`；low/mid 一致；trapezoidal 20.513 s、scurve 31.062 s；rl 与 rule 同站同覆盖；两次运行确定性产物（含 `plan_bundle.json`）逐字节一致。
+- `--target-coverage 0.8`（mid/high）正确 exit 3 `COVERAGE_SHORTFALL`（0.733333，缺 p0000/p0006/p0013/p0014）；无偏移原始 CAD 全部 27 段碰撞 + 0 覆盖 exit 3；无 `--target-spec` 与坏 `--part-offset` 正确 exit 2。
+- 导出→`replay`→GIF：reproduced=true、28 站/240 帧、200 帧 480×300 GIF。
+
+### 发现与整改
+1. **`validate` 漏校验平移**：`cell.scene.workpiece_translation_mm=[1,2]` 原返回 ok。`_command_validate` 显式执行 `workpiece_translation_mm()` 校验并输出 `workpiece.mesh_path/translation_mm`；非法值 exit 2 `CONFIG_INVALID`。
+2. **未平移 CAD 碰撞无操作提示**：新增 `_workpiece_placement_hint`，网格已配置、平移为零且存在碰撞段时在不可行错误 details 写 `placement_hint`（`WORKPIECE_AT_ORIGIN`、包围盒、示例 `--part-offset 320,-130,36` 与说明）。
+3. **IGES 原生库污染 stdout**：OCCT 读取 IGES 向 fd1 打印 `Total number of loaded entities 340.`。`sim/scene_builder.py` 增 `_native_stdout_to_stderr()`：B-rep `ReadFile/TransferRoots` 期间在 fd 层把 fd1 指向 stderr 并恢复，CLI stdout 恒为单一 JSON。
+4. **bundle 时间轴/版本不一致**：`_studio_payload` 重复构建空 `plan_version` 时间轴，导致 bundle `plan_version=""`、timeline_digest 与报告不同。改为复用已校验的 `simulation["timeline"]`，否则用 `plan_version_for(fingerprint)` 构建；`plan_bundle.build/reproduce` 增加 report `plan_version` 兜底兼容旧包。
+5. **`--target-coverage` 文档/提示误导**：帮助明确其仅控制规划器停止目标，仿真/导出闸门用 `--target-spec` 的 `tolerance.coverage_threshold`；两者不一致时 CLI stderr 输出 note。
+
+### 测试与文档
+- 新增 `tests/test_t62_industrial_planning_iterations.py` 6 例（IGES stdout 纯净、validate 平移、摆放提示、payload 复用时间轴、bundle 报告版本兜底、帮助文案）；相关 56 passed。
+- 全量 pytest：**1877 passed, 2 skipped**（54.14 s）。
+- 新增跟踪文档：`docs/工业零件测量路径规划测试报告.md`（含迭代一工件/用例/问题/整改/验证详情）。
