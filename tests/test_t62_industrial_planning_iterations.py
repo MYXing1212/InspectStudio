@@ -1148,3 +1148,115 @@ def test_cli_heatmap_plan_version_matches_report_and_bundle(tmp_path: Path) -> N
         == plan_version
     )
     assert bundle["report"]["coverage"]["heatmap"]["plan_version"] == plan_version
+
+
+# ---------------------------------------------------------------------------
+# Iteration 10 -- car_door_inner_panel: large panel, .igs alias, reachability
+# ---------------------------------------------------------------------------
+
+_CAR_DOOR_POINTS = [
+    [531.5495, -381.7708, 38.52],
+    [81.5541, -99.5628, 38.52],
+    [983.8092, -107.6185, 38.52],
+    [83.3801, -593.0825, 38.52],
+    [973.797, -600.5048, 38.52],
+    [436.6667, -77.6667, 38.52],
+    [262.9938, -389.9037, 42.02],
+    [675.0103, -604.023, 38.52],
+    [820.5268, -387.759, 38.52],
+    [396.6333, -597.6667, 40.52],
+    [675.0, -80.3333, 38.52],
+    [84.0, -325.0, 38.52],
+    [992.3333, -330.0, 38.52],
+    [256.6077, -94.4246, 52.02],
+    [858.3333, -221.3333, 52.02],
+    [241.5476, -564.4698, 42.02],
+]
+
+
+def test_cli_car_door_igs_alias_keeps_large_panel_reachability_baseline(
+    tmp_path: Path,
+) -> None:
+    """A 920x540 mm door panel placed per the workbench hint stays feasible.
+
+    The panel is too large to both clear the robot base and sit under many of
+    the fixed candidate stations, so 0.25 (4/16) is the honest reachability
+    baseline: four targets on raised features near the station cluster are
+    measurable, the rest fail out_of_fov / out_of_dof / below_min_scan_distance.
+    This also pins the ``.igs`` spelling of the IGES container and verifies the
+    heatmap evidence carries the same plan_version as the report.
+    """
+    spec = tmp_path / "car_door_spec.json"
+    spec.write_text(
+        json.dumps(
+            {
+                "schema_version": "1.0",
+                "seed": 42,
+                "targets": [
+                    {
+                        "id": "car_door_inner_panel_upward_faces",
+                        "source_kind": "point_cloud_region",
+                        "kind": "PCD_REGION",
+                        "points_mm": _CAR_DOOR_POINTS,
+                        "normals": [[0.0, 0.0, 1.0]] * 16,
+                        "sensor_hint": [0.0, 0.0, 1.0],
+                        "tolerance": {
+                            "position_tol_mm": 0.5,
+                            "angular_tol_rad": 0.35,
+                            "coverage_threshold": 0.2,
+                        },
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    env = dict(os.environ)
+    paths = [str(ROOT), str(ROOT / "python")]
+    if env.get("PYTHONPATH"):
+        paths.append(env["PYTHONPATH"])
+    env["PYTHONPATH"] = os.pathsep.join(paths)
+    env["INSPECT_STUDIO_EXPORT_DIR"] = str(tmp_path / "exports")
+    out = tmp_path / "out"
+    completed = subprocess.run(
+        [
+            sys.executable, "-m", "inspect_studio.cli", "run",
+            "--part", str(DATA / "car_door_inner_panel.igs"),
+            "--part-offset", "535,-345,36",
+            "--target-spec", str(spec),
+            "--target-coverage", "0.2",
+            "--fidelity", "low", "--headless",
+            "--out", str(out),
+        ],
+        cwd=str(ROOT), env=env, capture_output=True, text=True,
+        encoding="utf-8", timeout=180,
+    )
+    assert completed.returncode == 0, completed.stderr
+    report = json.loads(completed.stdout)
+    assert report["status"] == "blocked"
+    assert any(
+        key.startswith("cell.scene.workpiece_format=IGES")
+        for key in report["config"]["applied_overrides"]
+    )
+    assert report["scene"]["workpiece"]["triangle_count"] == 10378
+    assert report["scene"]["workpiece"]["vertex_count"] == 7498
+    assert report["trajectory"]["measurement_station_count"] == 28
+    coverage = report["coverage"]
+    assert coverage["global_coverage"] == pytest.approx(0.25)
+    assert coverage["per_target_coverage"] == [pytest.approx(0.25)]
+    assert coverage["classification"]["class_counts"] == {
+        "best_measurable": 3,
+        "degraded_measurable": 1,
+        "unmeasurable": 12,
+    }
+    assert coverage["classification"]["reason_counts"] == {
+        "below_min_scan_distance": 11,
+        "incidence_exceeded": 5,
+        "ok": 4,
+        "out_of_dof": 11,
+        "out_of_fov": 12,
+    }
+    plan_version = report["plan_version"]
+    assert plan_version.startswith("plan-")
+    assert coverage["heatmap"]["plan_version"] == plan_version
+    assert coverage["heatmap"]["heatmap_digest"].startswith("sha256:")

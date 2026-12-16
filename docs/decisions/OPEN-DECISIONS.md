@@ -2158,3 +2158,15 @@ UI 与相机修复」）以自己的分支为准重写了 `studio_gui.py`（4600
 
 ### 回归与验证
 - `tests/test_t62_industrial_planning_iterations.py` 新增 1 例（真实 t8_housing_bracket.step + 16 点内嵌规格 low 档，断言 report/coverage.json/plan_bundle payload+report 的 heatmap.plan_version 等于顶层 plan_version，heatmap_digest 为 sha256 摘要）；t62+t05_cli+measurability_chain **78 passed**（35.23 s）；全量 pytest **1914 passed, 2 skipped**（68.93 s）。结果文件保存在 `E:/tmp/it9`（不入版本库）。
+
+## 第三十五轮（2026-12-16）：工业零件规划测试迭代十（car_door_inner_panel）
+
+### 实测
+- `car_door_inner_panel.step`（10,378 面/5,151 点）、`.stl`（5,628 面/7,482 点）、`.igs`（10,378 面/7,498 点，IGES loaded entities 2087）；raw bounds x[-460,460] y[-270,270] z[0,16]；放置建议与采用值 `--part-offset 535,-345,36`（世界包围盒 x75…995/y-615…-75/z36…52）；16 点向上规格（x81.55…992.33 / y-604.02…-77.67 / z38.52…52.02）。阈值 0.6 三种格式 mid 均 exit3 COVERAGE_SHORTFALL、覆盖率 0.25（4/16）、28 站、12 未覆盖 `p0000,p0001,p0002,p0003,p0004,p0007,p0008,p0009,p0010,p0012,p0014,p0015`，stderr `coverage shortfall: achieved 0.2500 < target 0.6000; uncovered 12/16: ...`。阈值 0.2 基线：step low/mid/high `plan-3651e5dfac8f`/`plan-d46d5f9cecad`/`plan-6a69a0c97be3`，stl `plan-b303a76fe4bb`/`plan-3730a6ec9181`/`plan-2b5321de90f6`，igs `plan-7734da4eeb40`/`plan-d6a535200ae3`/`plan-83e76e46d7c4`；9 次均 exit0/top blocked(6 gate reasons)/valid/28 站/覆盖率 0.25/travel≈1134.752，class best_measurable=3/degraded_measurable=1/unmeasurable=12，reason_counts below_min_scan_distance=11/incidence_exceeded=5/ok=4/out_of_dof=11/out_of_fov=12；覆盖行 `p0005,p0006,p0011,p0013`；heatmap_digest 全为 `sha256:eabc633541b68ff42f09957f40fff86c7ac4c96a88eda1fd42bde7bcc4176213` 且各 run heatmap.plan_version=顶层 plan。RL+transitions（83,889 B）同 mid plan；trap/scurve assume `motion_timing.status=ok` 21.9965 s/32.5715 s；三格式 det_a/b 7 产物字节一致仅 timing.json 异；scene.png 1280×800 step 668,940 B/均值221.74/4748 色，stl 657,666 B/221.70/4613 色，igs 666,558 B/221.73/4783 色；图层 workpiece_triangles=10378/5628/10378、stations=28、path_segments=27、heatmap_points=16、uncovered=12、arm_links=6、tracker=2。replay+video：reproduced=true、28 站/240 帧、0.25、plan-d46d5f9cecad、digest `sha256:4963d4b97303a910797ce66046bddbbfc38e5a3a6fc189eeed47c5d1db9c83f5`、timeline `sha256:3c3b76d8…`、trajectory `sha256:c3175389…`、GIF 200 帧 480×300 2,177,825 B/50.0 s，抽帧 0/10/99/199 均值 25.52/25.62/26.57/27.61、127/128/126/127 色，第 99 帧人工查看正常（120/240、t=0.50s、覆盖率 18.8%、站点 13）；回放 report/coverage.json 的 heatmap.plan_version 一致、heatmap_digest 不变。raw+placed spec → exit2 CONFIG_INVALID target_spec violation_count=2、建议 `--part-offset 535,-345,36`；nospec → exit2 CONFIG_INVALID `cell.scene.workpiece_mesh_path`。对照单轴偏移 `535,-130,36` 与 `320,-345,36` 均 exit3 COLLISION_DETECTED（27 段全部 blocked），验证双轴建议必要。
+
+### 发现与整改
+- 未发现新的产品缺陷；大尺寸面板 0.25（4/16）覆盖率为当前固定 28 站与扫描仪几何下的真实可达边界。
+- 补充回归测试 `test_cli_car_door_igs_alias_keeps_large_panel_reachability_baseline` 固定 `.igs` 别名、IGES 网格计数、0.25 分类/原因基线及热力图 `plan_version` 一致性。
+
+### 回归与验证
+- t62+t05_cli+measurability_chain **79 passed**（38.68 s）；全量 pytest **1915 passed, 2 skipped**（71.80 s）。结果文件保存在 `E:/tmp/it10`（不入版本库）。
