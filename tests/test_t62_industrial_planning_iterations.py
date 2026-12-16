@@ -185,3 +185,92 @@ def test_target_coverage_help_names_the_gate_threshold_source() -> None:
         action for action in run_parser._actions if action.dest == "target_coverage"
     )
     assert "tolerance.coverage_threshold" in target_action.help
+
+
+# ---------------------------------------------------------------------------
+# Iteration 2 -- structural_bracket: replay offset override and bundle checks
+# ---------------------------------------------------------------------------
+
+
+def _placed_payload(tmp_path: Path) -> dict:
+    from test_t61_plan_export_replay_video import _payload
+
+    payload = _payload()
+    workpiece = payload["scene_dataset"]["workpiece"]
+    workpiece["vertices"] = [
+        [300.0 + 320.0, -130.0 - 130.0, 100.0 + 36.0],
+        [340.0 + 320.0, -130.0 - 130.0, 100.0 + 36.0],
+        [340.0 + 320.0, -90.0 - 130.0, 100.0 + 36.0],
+        [300.0 + 320.0, -90.0 - 130.0, 100.0 + 36.0],
+        [300.0 + 320.0, -130.0 - 130.0, 140.0 + 36.0],
+        [340.0 + 320.0, -130.0 - 130.0, 140.0 + 36.0],
+        [340.0 + 320.0, -90.0 - 130.0, 140.0 + 36.0],
+        [300.0 + 320.0, -90.0 - 130.0, 140.0 + 36.0],
+    ]
+    workpiece["translation_mm"] = [320.0, -130.0, 36.0]
+    return payload
+
+
+def test_replay_offset_is_absolute_not_accumulated(tmp_path: Path) -> None:
+    payload = _placed_payload(tmp_path)
+    original = [row[:] for row in payload["scene_dataset"]["workpiece"]["vertices"]]
+
+    same = cli._override_workpiece_translation(payload, [320.0, -130.0, 36.0])
+    assert same == [320.0, -130.0, 36.0]
+    assert payload["scene_dataset"]["workpiece"]["vertices"] == original
+    assert payload["scene_dataset"]["workpiece"]["translation_mm"] == [320.0, -130.0, 36.0]
+
+    moved = cli._override_workpiece_translation(payload, [10.0, 20.0, 30.0])
+    assert moved == [10.0, 20.0, 30.0]
+    vertex = payload["scene_dataset"]["workpiece"]["vertices"][0]
+    assert vertex == pytest.approx([300.0 + 10.0, -130.0 + 20.0, 100.0 + 30.0])
+    assert payload["scene_dataset"]["workpiece"]["translation_mm"] == [10.0, 20.0, 30.0]
+
+    restored = cli._override_workpiece_translation(payload, [0.0, 0.0, 0.0])
+    assert restored == [0.0, 0.0, 0.0]
+    raw = payload["scene_dataset"]["workpiece"]["vertices"]
+    assert raw[0] == pytest.approx([300.0, -130.0, 100.0])
+    assert max(row[0] for row in raw) == pytest.approx(340.0)
+
+
+def test_cli_replay_reports_override_translation(tmp_path: Path) -> None:
+    bundle_path = plan_bundle.export_plan_bundle(_placed_payload(tmp_path), tmp_path / "bundle")
+    out_dir = tmp_path / "replay"
+    code, document = _run_cli(
+        "replay",
+        "--input",
+        str(bundle_path),
+        "--part-offset",
+        "320,-130,36",
+        "--out",
+        str(out_dir),
+    )
+    assert code == 0
+    assert document["reproduced"] is True
+    assert document["workpiece_translation_mm"] == [320.0, -130.0, 36.0]
+    summary = json.loads((out_dir / "replay_summary.json").read_text(encoding="utf-8"))
+    assert summary["workpiece_translation_mm"] == [320.0, -130.0, 36.0]
+    assert "工件平移覆盖" in (out_dir / "summary.md").read_text(encoding="utf-8")
+
+    code, untouched = _run_cli("replay", "--input", str(bundle_path))
+    assert code == 0
+    assert untouched["workpiece_translation_mm"] == [320.0, -130.0, 36.0]
+
+
+def test_bundle_rejects_timeline_digest_and_station_count_mismatches() -> None:
+    from test_t61_plan_export_replay_video import _payload
+
+    bundle = plan_bundle.build_plan_bundle(_payload())
+    wrong_timeline = json.loads(json.dumps(bundle))
+    wrong_timeline["payload"]["simulation_timeline"]["timeline_digest"] = "sha256:other"
+    with pytest.raises(plan_bundle.PlanBundleError) as info:
+        plan_bundle.reproduce_plan_bundle(wrong_timeline)
+    assert info.value.code == "PLAN_BUNDLE_INVALID"
+    assert info.value.field == "timeline_digest"
+
+    wrong_stations = json.loads(json.dumps(bundle))
+    wrong_stations["station_count"] = 5
+    with pytest.raises(plan_bundle.PlanBundleError) as info:
+        plan_bundle.reproduce_plan_bundle(wrong_stations)
+    assert info.value.code == "PLAN_BUNDLE_INVALID"
+    assert info.value.field == "station_count"

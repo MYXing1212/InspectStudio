@@ -622,7 +622,8 @@ def build_parser() -> argparse.ArgumentParser:
         dest="part_offset",
         default=None,
         metavar="X,Y,Z",
-        help="override the workpiece translation on replay (diagnostic aid)",
+        help="override the workpiece absolute translation on replay "
+        "(replaces the translation stored in the bundle; diagnostic aid)",
     )
 
     subparsers.add_parser(
@@ -785,6 +786,45 @@ def _parse_part_offset(raw: Any) -> List[float]:
             {"field": "--part-offset", "value": str(raw)},
         )
     return values
+
+
+def _override_workpiece_translation(
+    payload: Dict[str, Any], offset: Sequence[float]
+) -> List[float]:
+    """Sets a bundle workpiece's absolute translation without double-shifting.
+
+    A bundle carries geometry that was already translated when it was planned.
+    Adding a new ``--part-offset`` blindly stacked the offsets (replaying a
+    part exported at 320,-130,36 with the same flag moved it to 640,-260,72).
+    Replay therefore treats the option as an *override*: subtract the recorded
+    previous translation and apply the requested one, making repeated calls
+    idempotent.
+    """
+    target = [float(value) for value in offset]
+    dataset = payload.get("scene_dataset")
+    if not isinstance(dataset, dict):
+        return target
+    workpiece = dataset.get("workpiece")
+    if not isinstance(workpiece, dict):
+        return target
+    previous_raw = workpiece.get("translation_mm")
+    previous = [0.0, 0.0, 0.0]
+    if isinstance(previous_raw, (list, tuple)) and len(previous_raw) == 3:
+        try:
+            previous = [float(value) for value in previous_raw]
+        except (TypeError, ValueError):
+            previous = [0.0, 0.0, 0.0]
+    delta = [target[index] - previous[index] for index in range(3)]
+    vertices = workpiece.get("vertices")
+    if isinstance(vertices, list) and any(abs(value) > 1e-12 for value in delta):
+        dx, dy, dz = delta
+        workpiece["vertices"] = [
+            [coord[0] + dx, coord[1] + dy, coord[2] + dz]
+            for coord in vertices
+            if isinstance(coord, (list, tuple)) and len(coord) >= 3
+        ]
+    workpiece["translation_mm"] = list(target)
+    return list(target)
 
 
 def _apply_part_as_workpiece(args: argparse.Namespace) -> None:
@@ -2604,18 +2644,11 @@ def _command_replay(args: argparse.Namespace) -> int:
         ) from exc
 
     offset_raw = getattr(args, "part_offset", None)
+    translation_override: Optional[List[float]] = None
     if offset_raw not in (None, ""):
-        offset = _parse_part_offset(offset_raw)
-        dataset = payload.get("scene_dataset")
-        if isinstance(dataset, dict):
-            workpiece = dataset.get("workpiece")
-            if isinstance(workpiece, dict) and isinstance(workpiece.get("vertices"), list):
-                dx, dy, dz = offset
-                workpiece["vertices"] = [
-                    [coord[0] + dx, coord[1] + dy, coord[2] + dz]
-                    for coord in workpiece["vertices"]
-                ]
-                workpiece["translation_mm"] = list(offset)
+        translation_override = _override_workpiece_translation(
+            payload, _parse_part_offset(offset_raw)
+        )
 
     out_dir = Path(args.out) if args.out else None
     written: Dict[str, str] = {}
@@ -2624,10 +2657,11 @@ def _command_replay(args: argparse.Namespace) -> int:
         trajectory = payload.get("trajectory_payload") or {}
         coverage = payload.get("coverage_payload") or {}
         timeline = payload.get("simulation_timeline") or {}
+        replay_summary = {"summary": summary, "reproduced": True}
+        if translation_override is not None:
+            replay_summary["workpiece_translation_mm"] = list(translation_override)
         files = {
-            "replay_summary.json": bundle_dumps(
-                {"summary": summary, "reproduced": True}
-            ).encode("utf-8"),
+            "replay_summary.json": bundle_dumps(replay_summary).encode("utf-8"),
             "trajectory.json": bundle_dumps(trajectory).encode("utf-8"),
             "coverage.json": bundle_dumps(coverage).encode("utf-8"),
             "timeline.json": bundle_dumps(timeline).encode("utf-8"),
@@ -2646,6 +2680,12 @@ def _command_replay(args: argparse.Namespace) -> int:
             f"- 轨迹有效：{'是' if summary['valid'] else '否'}",
             "",
         ]
+        if translation_override is not None:
+            lines.append(
+                "- 工件平移覆盖："
+                + ", ".join(f"{value:g}" for value in translation_override)
+                + " mm（仅用于回放/视频显示，不重新规划）"
+            )
         files["summary.md"] = "\n".join(lines).encode("utf-8")
         for name, content in files.items():
             target = out_dir / name
@@ -2683,9 +2723,26 @@ def _command_replay(args: argparse.Namespace) -> int:
             "artifacts": written,
             "video": video_info,
             "played": played,
+            "workpiece_translation_mm": (
+                list(translation_override)
+                if translation_override is not None
+                else _payload_workpiece_translation(payload)
+            ),
         }
     )
     return EXIT_OK
+
+
+def _payload_workpiece_translation(payload: Mapping[str, Any]) -> List[float]:
+    dataset = payload.get("scene_dataset")
+    workpiece = dataset.get("workpiece") if isinstance(dataset, Mapping) else None
+    raw = workpiece.get("translation_mm") if isinstance(workpiece, Mapping) else None
+    if isinstance(raw, (list, tuple)) and len(raw) == 3:
+        try:
+            return [float(value) for value in raw]
+        except (TypeError, ValueError):
+            pass
+    return [0.0, 0.0, 0.0]
 
 
 def _sensor_for(scenario: Scenario) -> Any:

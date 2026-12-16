@@ -319,8 +319,10 @@ def reproduce_plan_bundle(bundle: Mapping[str, Any]) -> Tuple[Dict[str, Any], Di
     station_angles = list(payload.get("station_joint_angles") or [])
     timeline = payload.get("simulation_timeline")
     frames = []
+    timeline_digest = ""
     if isinstance(timeline, Mapping):
         frames = list(timeline.get("frames") or [])
+        timeline_digest = str(timeline.get("timeline_digest") or "")
         declared = timeline.get("frame_count")
         if declared is not None and int(declared) != len(frames):
             raise PlanBundleError(
@@ -328,6 +330,24 @@ def reproduce_plan_bundle(bundle: Mapping[str, Any]) -> Tuple[Dict[str, Any], Di
                 f"timeline frame_count {declared} != {len(frames)} frames",
                 field="payload.simulation_timeline.frame_count",
             )
+        declared_timeline_digest = str(bundle.get("timeline_digest") or "")
+        if declared_timeline_digest and timeline_digest and (
+            declared_timeline_digest != timeline_digest
+        ):
+            raise PlanBundleError(
+                "PLAN_BUNDLE_INVALID",
+                "payload timeline does not match the bundle timeline_digest",
+                field="timeline_digest",
+            )
+    declared_stations = bundle.get("station_count")
+    if declared_stations is not None and stations and (
+        int(declared_stations) != len(stations)
+    ):
+        raise PlanBundleError(
+            "PLAN_BUNDLE_INVALID",
+            f"bundle station_count {declared_stations} != {len(stations)} station frames",
+            field="station_count",
+        )
     if station_angles and stations and len(station_angles) != len(stations):
         raise PlanBundleError(
             "PLAN_BUNDLE_INVALID",

@@ -2019,3 +2019,20 @@ UI 与相机修复」）以自己的分支为准重写了 `studio_gui.py`（4600
 - 新增 `tests/test_t62_industrial_planning_iterations.py` 6 例（IGES stdout 纯净、validate 平移、摆放提示、payload 复用时间轴、bundle 报告版本兜底、帮助文案）；相关 56 passed。
 - 全量 pytest：**1877 passed, 2 skipped**（54.14 s）。
 - 新增跟踪文档：`docs/工业零件测量路径规划测试报告.md`（含迭代一工件/用例/问题/整改/验证详情）。
+
+## 第二十六轮（2026-12-16）：工业零件规划测试迭代二（structural_bracket）
+
+### 实测
+- `tests/data/structural_bracket.stl/.step/.igs`，摆放 `--part-offset 320,-130,36`，向上表面 12 点目标，`tolerance.coverage_threshold=0.6`。
+- STL low/mid/high、RL、STEP（5040 面）、IGS（5320 面）：全部 exit 0、valid、28 站、coverage 0.833333、仿真 `passed_approximate`；trapezoidal 20.513 s、scurve 31.062 s；`--target-coverage 0.8` 成功且 plan_version 与基线相同；0.9 正确 exit 3 `COVERAGE_SHORTFALL`（缺 p0006/p0007）；未摆放 CAD exit 3 `COLLISION_DETECTED`（27 段碰撞、12 点未覆盖）且 `placement_hint=WORKPIECE_AT_ORIGIN`（迭代一整改复验）。
+- 导出→`replay --video` GIF 480×300 4 fps 200 帧 1,907,671 字节；`replay --part-offset 320,-130,36` 发现重复叠加缺陷。
+
+### 发现与整改
+1. **回放 `--part-offset` 累加而非覆盖（F2-1）**：bundle 已含放置后顶点，旧实现再加偏移使 320,-130,36 变 640,-260,72。新增 `_override_workpiece_translation` 以 `translation_mm` 为旧值仅施加差值、记录绝对新值，幂等；`_command_replay` JSON 输出 `workpiece_translation_mm`，`replay_summary.json`/`summary.md` 记录覆盖；帮助改为“绝对覆盖”。
+2. **bundle 摘要一致性漏检（F2-2）**：`reproduce_plan_bundle` 补校验 top-level `timeline_digest` 与 payload 时间轴、`station_count` 与站点帧数量，不一致抛 `PlanBundleError(PLAN_BUNDLE_INVALID)`（field=`timeline_digest`/`station_count`）。
+
+### 回归与验证
+- `tests/test_t62_industrial_planning_iterations.py` 新增 3 例（偏移绝对值/幂等/归零还原、CLI 回放覆盖记录、bundle 摘要不一致拒绝），t61+t62 共 **22 passed**。
+- 真实 bracket bundle 回放复跑：exit0、reproduced=true、translation 320,-130,36、28 站/240 帧。
+- 全量 pytest：**1880 passed, 2 skipped**（54.79 s）。
+- 报告文档 `docs/工业零件测量路径规划测试报告.md` 追加迭代二章节。
