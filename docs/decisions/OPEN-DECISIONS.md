@@ -2054,3 +2054,22 @@ UI 与相机修复」）以自己的分支为准重写了 `studio_gui.py`（4600
 - `tests/test_t62_industrial_planning_iterations.py` 新增 3 例（点云 ROI 保留点/重合点合并、artifact 路径、Studio 摆放反馈），该文件 **12 passed**。
 - 全量 pytest：**1883 passed, 2 skipped**（54.31 s）。
 - 报告文档追加迭代三章节与三轮总结。
+
+## 第二十八轮（2026-12-16）：测试方法沉淀 + 自动化自检/排错/迭代跟踪能力
+
+### 需求
+- 总结测试方法与经验、常见易错点；形成自动测试、自动排错、迭代更新能力；作为后续持续迭代规划算法、渲染、可视化、UIUX 的基础。
+
+### 实现
+- 新增 `python/inspect_studio/self_audit.py`：
+  - 6 个内置契约探针 `BUILTIN_CHECKS`：核心/CUDA 加载、点云 ROI 采样（8 点保留+重合合并）、bundle 往返/确定性/篡改拒绝、规划视频 GIF 渲染、CLI 子命令/帮助/回放偏移/artifact 路径、Studio 菜单与摆放反馈静态契约。
+  - `diagnose_failure` + `DIAGNOSIS_RULES`：按签名归类为 TRANSIENT_FILE_LOCK / NATIVE_STDOUT_POLLUTION / CORE_BUILD_MISSING / BUNDLE_INTEGRITY / TARGET_SAMPLING / CONFIG_VALIDATION / VISUALIZATION_RENDER / STUDIO_UI / UNCLASSIFIED_FAILURE，附摘要与建议。
+  - `run_pytest_stage`：对瞬时 Windows 文件锁失败仅重跑提取出的失败节点（`--retries`），永久失败立即返回并保留诊断；`run_audit` 聚合 quick/standard/full 档位。
+  - `write_audit_report` 写 `audit.json` + 中文 `audit.md`；`append_audit_history` 追加 `results/self_audit/history.jsonl`（提交号/档位/状态/诊断码/重试次数）；CLI `python -m inspect_studio.self_audit --tier quick|standard|full [--targets ...] [--out DIR] [--history [PATH]]`，stdout 用 ASCII 转义 JSON 保证 Windows 重定向可解析。
+- 新增 `docs/测试方法与自动化自检.md`：测试方法、常见故障清单（含症状/根因/回归保护）、自检命令、诊断码扩展方式、持续迭代流程。
+- 新增 `tests/test_t63_self_audit.py`（16 例）：内置探针全通过、签名分诊参数化、未知失败兜底、pytest 统计/失败节点解析、瞬时锁失败仅重跑失败节点后通过、永久失败不重试、audit 聚合、报告/历史追加、CLI quick 输出。
+
+### 验证
+- 自检 `--tier quick` 通过；`--tier standard` 通过（内置探针 + t61/t62）；定向 t61+t62+t63 **41 passed**。
+- 全量 pytest：**1899 passed, 2 skipped**（54.83 s）。
+- 已有工业零件三轮整改提交：迭代一 `67aa1a4`、迭代二 `5572f56`、迭代三 `6415042`。远端推送因本机到 github.com:443 连接失败暂未完成，恢复网络后重试 `git push`。
