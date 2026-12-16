@@ -46,6 +46,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import sys
 import time
@@ -525,6 +526,31 @@ def build_parser() -> argparse.ArgumentParser:
         "stand-in box)",
     )
     run.add_argument(
+        "--part-offset",
+        dest="part_offset",
+        default=None,
+        metavar="X,Y,Z",
+        help="rigid millimetre translation applied to the workpiece mesh "
+        "(sets cell.scene.workpiece_translation_mm); CAD fixtures modelled "
+        "around their own origin usually need e.g. 320,-130,0 to sit on the "
+        "workcell plate",
+    )
+    run.add_argument(
+        "--plan-video",
+        dest="plan_video",
+        default=None,
+        metavar="PATH",
+        help="render the planning result timeline to an animated GIF (or MP4 "
+        "when ffmpeg is installed) at PATH",
+    )
+    run.add_argument(
+        "--video-fps",
+        dest="video_fps",
+        type=float,
+        default=8.0,
+        help="frame rate for --plan-video (default: 8)",
+    )
+    run.add_argument(
         "--views",
         nargs="*",
         default=[],
@@ -552,6 +578,48 @@ def build_parser() -> argparse.ArgumentParser:
         "documents without planning.",
     )
     _add_config_arguments(validate)
+
+    replay = subparsers.add_parser(
+        "replay",
+        help="load an exported plan bundle, verify it and replay its video",
+        description="Re-imports plan_bundle.json, verifies the digest and "
+        "internal consistency (station counts, timeline frames, report vs "
+        "payload trajectory) and optionally re-renders or plays its animation.",
+    )
+    replay.add_argument(
+        "--input",
+        required=True,
+        metavar="PATH",
+        help="plan_bundle.json (or the directory containing it)",
+    )
+    replay.add_argument(
+        "--out",
+        default=None,
+        metavar="DIR",
+        help="write reconstructed trajectory/coverage/timeline/replay summary into DIR",
+    )
+    replay.add_argument(
+        "--video",
+        default=None,
+        metavar="PATH",
+        help="render the re-imported plan timeline to an animated GIF at PATH",
+    )
+    replay.add_argument(
+        "--play",
+        action="store_true",
+        help="play the video (requires --video or an existing plan_preview.gif "
+        "next to the bundle)",
+    )
+    replay.add_argument("--fps", type=float, default=8.0, help="video frame rate (default: 8)")
+    replay.add_argument("--width", type=int, default=960, help="video width in pixels")
+    replay.add_argument("--height", type=int, default=600, help="video height in pixels")
+    replay.add_argument(
+        "--part-offset",
+        dest="part_offset",
+        default=None,
+        metavar="X,Y,Z",
+        help="override the workpiece translation on replay (diagnostic aid)",
+    )
 
     subparsers.add_parser(
         "schema",
@@ -686,6 +754,35 @@ _PART_FORMATS: Dict[str, str] = {
 }
 
 
+def _parse_part_offset(raw: Any) -> List[float]:
+    """Parses ``X,Y,Z`` (millimetres) into a validated 3-vector."""
+    if isinstance(raw, (list, tuple)) and len(raw) == 3:
+        values = [float(item) for item in raw]
+    else:
+        parts = [chunk.strip() for chunk in str(raw or "").split(",")]
+        if len(parts) != 3:
+            raise CliError(
+                "CONFIG_INVALID",
+                f"--part-offset expects X,Y,Z in millimetres, got {raw!r}",
+                {"field": "--part-offset", "value": str(raw)},
+            )
+        try:
+            values = [float(chunk) for chunk in parts]
+        except ValueError as exc:
+            raise CliError(
+                "CONFIG_INVALID",
+                f"--part-offset expects three numbers, got {raw!r}",
+                {"field": "--part-offset", "value": str(raw)},
+            ) from exc
+    if not all(math.isfinite(value) for value in values):
+        raise CliError(
+            "CONFIG_INVALID",
+            f"--part-offset must be finite, got {raw!r}",
+            {"field": "--part-offset", "value": str(raw)},
+        )
+    return values
+
+
 def _apply_part_as_workpiece(args: argparse.Namespace) -> None:
     """Routes ``--part`` into the planner when the run is not a Studio session.
 
@@ -707,6 +804,16 @@ def _apply_part_as_workpiece(args: argparse.Namespace) -> None:
         CliError: ``FILE_MISSING`` when the path does not exist,
             ``CONFIG_INVALID`` when the extension is not a supported mesh.
     """
+    offset_raw = getattr(args, "part_offset", None)
+    if offset_raw not in (None, ""):
+        offset = _parse_part_offset(offset_raw)
+        overrides = list(args.overrides or ())
+        overrides.append(
+            f"cell.scene.workpiece_translation_mm={json.dumps(offset)}"
+        )
+        args.overrides = overrides
+        args.plan_part_offset = offset
+        _log(f"--part-offset applied to workpiece mesh: {offset}")
     raw = str(getattr(args, "part", None) or "").strip()
     if not raw:
         return
@@ -1035,6 +1142,7 @@ def _render_visualization(
             urdf_path=str(getattr(args, "urdf", None) or ""),
             initial_views=tuple(getattr(args, "views", []) or []),
             part_path=str(getattr(args, "part", None) or ""),
+            part_offset=getattr(args, "plan_part_offset", None),
         )
         if result.get("status") != "degraded":
             return result
@@ -1723,6 +1831,22 @@ def _flange_to_sensor_payload(config: LoadedConfig) -> Dict[str, Any]:
     }
 
 
+def _auto_export_quietly(
+    payload: Mapping[str, Any],
+    report: Optional[Mapping[str, Any]] = None,
+) -> Optional[Path]:
+    """Writes the auto-export bundle; never lets an IO problem fail planning."""
+    try:
+        from .plan_bundle import auto_export_plan
+
+        path = auto_export_plan(payload, report=report)
+        _log(f"plan bundle exported: {path}")
+        return path
+    except Exception as exc:  # pragma: no cover - disk/permission dependent
+        _log(f"plan bundle export skipped: {type(exc).__name__}: {exc}")
+        return None
+
+
 def _replan_payload(args: argparse.Namespace, level: str) -> Optional[Dict[str, Any]]:
     """Replans at ``level`` and returns a viewer payload, or ``None`` on failure.
 
@@ -1776,7 +1900,7 @@ def _replan_payload(args: argparse.Namespace, level: str) -> Optional[Dict[str, 
     gate_preview = _plan_gate_section(
         outcome, planned.get("input_fingerprint"), simulation_preview
     )["export_gate"]
-    return _studio_payload(
+    payload = _studio_payload(
         args,
         config,
         scenario,
@@ -1792,6 +1916,10 @@ def _replan_payload(args: argparse.Namespace, level: str) -> Optional[Dict[str, 
         simulation_preview,
         gate_preview,
     )
+    # Every planning execution leaves a portable export behind, including the
+    # F5 replans triggered from the Studio ribbon.
+    _auto_export_quietly(payload)
+    return payload
 
 
 def _load_studio() -> Any:
@@ -2089,6 +2217,7 @@ def _run_studio_workbench(args: argparse.Namespace, config: LoadedConfig) -> int
         urdf_path=str(getattr(args, "urdf", None) or ""),
         initial_views=tuple(getattr(args, "views", []) or []),
         part_path=str(getattr(args, "part", None) or ""),
+        part_offset=getattr(args, "plan_part_offset", None),
     )
     return 0 if result.get("status") != "degraded" else 2
 
@@ -2197,6 +2326,32 @@ def _command_run(args: argparse.Namespace) -> int:
         "plan_state": "NO_PLAN" if infeasible else "PLAN_READY",
     }
 
+    # Self-contained payload: used for the automatic export, the optional
+    # video and the --out bundle.  Built before the visualization call so an
+    # interactive Studio session still has its initial plan exported before
+    # the GUI blocks the CLI thread.
+    export_payload = _studio_payload(
+        args,
+        config,
+        scenario,
+        trajectory,
+        coverage,
+        marker_visibility,
+        config.fidelity_level,
+        motion_timing,
+        planned.get("input_fingerprint"),
+        planned.get("simulation_context"),
+        planned.get("scanner_contract"),
+        planned.get("native_measurability"),
+        simulation_preview,
+        gate_preview,
+        plan_diagnostic,
+    )
+    exported_before_gui = False
+    if getattr(args, "studio", False) and not args.headless:
+        _auto_export_quietly(export_payload)
+        exported_before_gui = True
+
     visualization = _render_visualization(
         args, scenario, trajectory, coverage, marker_visibility, png_path,
         fidelity_level=config.fidelity_level, config=config,
@@ -2219,6 +2374,39 @@ def _command_run(args: argparse.Namespace) -> int:
         transitions = collect_transitions(planned.get("policies", []))
         if transitions is not None:
             extra_files["transitions.json"] = dumps(transitions).encode("utf-8")
+
+    # Every planning execution auto-exports a portable, digest-sealed bundle.
+    if not exported_before_gui:
+        _auto_export_quietly(export_payload, report=report)
+
+    video_summary: Optional[Dict[str, Any]] = None
+    video_path = getattr(args, "plan_video", None)
+    if video_path:
+        try:
+            from .plan_video import PlanVideoError, render_plan_video
+
+            video_summary = render_plan_video(
+                export_payload,
+                video_path,
+                fps=float(getattr(args, "video_fps", 8.0) or 8.0),
+            )
+            _log(
+                "plan video written: "
+                f"{video_summary['path']} ({video_summary['frame_count']} frames, "
+                f"{video_summary['width']}x{video_summary['height']})"
+            )
+        except Exception as exc:
+            _log(f"plan video skipped: {type(exc).__name__}: {exc}")
+
+    if out_dir is not None:
+        try:
+            from .plan_bundle import build_plan_bundle, dumps as bundle_dumps
+
+            extra_files["plan_bundle.json"] = bundle_dumps(
+                build_plan_bundle(export_payload, report)
+            ).encode("utf-8")
+        except Exception as exc:  # pragma: no cover - serialisation guard
+            _log(f"plan bundle sidecar skipped: {type(exc).__name__}: {exc}")
 
     written: Dict[str, Path] = {}
     if out_dir is not None:
@@ -2304,6 +2492,112 @@ def _command_run(args: argparse.Namespace) -> int:
             name: f"{out_dir.name}/{path.name}" for name, path in sorted(written.items())
         }
     return _emit_error(code, message, details)
+
+
+def _command_replay(args: argparse.Namespace) -> int:
+    """``replay``: re-imports an exported plan bundle and reproduces it."""
+    from .plan_bundle import (
+        PlanBundleError,
+        dumps as bundle_dumps,
+        load_plan_bundle,
+        reproduce_plan_bundle,
+    )
+    from .plan_video import PlanVideoError, play_plan_video, render_plan_video
+
+    source = Path(str(args.input))
+    try:
+        bundle = load_plan_bundle(source)
+        payload, summary = reproduce_plan_bundle(bundle)
+    except PlanBundleError as exc:
+        raise CliError(
+            "CONFIG_INVALID",
+            exc.message,
+            {"code": exc.code, "field": exc.field, "path": str(source)},
+        ) from exc
+
+    offset_raw = getattr(args, "part_offset", None)
+    if offset_raw not in (None, ""):
+        offset = _parse_part_offset(offset_raw)
+        dataset = payload.get("scene_dataset")
+        if isinstance(dataset, dict):
+            workpiece = dataset.get("workpiece")
+            if isinstance(workpiece, dict) and isinstance(workpiece.get("vertices"), list):
+                dx, dy, dz = offset
+                workpiece["vertices"] = [
+                    [coord[0] + dx, coord[1] + dy, coord[2] + dz]
+                    for coord in workpiece["vertices"]
+                ]
+                workpiece["translation_mm"] = list(offset)
+
+    out_dir = Path(args.out) if args.out else None
+    written: Dict[str, str] = {}
+    if out_dir is not None:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        trajectory = payload.get("trajectory_payload") or {}
+        coverage = payload.get("coverage_payload") or {}
+        timeline = payload.get("simulation_timeline") or {}
+        files = {
+            "replay_summary.json": bundle_dumps(
+                {"summary": summary, "reproduced": True}
+            ).encode("utf-8"),
+            "trajectory.json": bundle_dumps(trajectory).encode("utf-8"),
+            "coverage.json": bundle_dumps(coverage).encode("utf-8"),
+            "timeline.json": bundle_dumps(timeline).encode("utf-8"),
+        }
+        if isinstance(bundle.get("report"), Mapping):
+            files["report.json"] = bundle_dumps(bundle["report"]).encode("utf-8")
+        lines = [
+            "# InspectStudio 规划结果回放",
+            "",
+            f"- 结果摘要：`{summary['digest']}`",
+            f"- 轨迹摘要：`{summary['trajectory_digest']}`",
+            f"- 时间轴摘要：`{summary['timeline_digest'] or '（无）'}`",
+            f"- 测量站数：{summary['station_count']}",
+            f"- 时间轴帧数：{summary['frame_count']}",
+            f"- 全局覆盖率：{summary['coverage'] if summary['coverage'] is not None else '—'}",
+            f"- 轨迹有效：{'是' if summary['valid'] else '否'}",
+            "",
+        ]
+        files["summary.md"] = "\n".join(lines).encode("utf-8")
+        for name, content in files.items():
+            target = out_dir / name
+            target.write_bytes(content)
+            written[name] = str(target)
+
+    video_info: Optional[Dict[str, Any]] = None
+    video_path = getattr(args, "video", None)
+    should_play = bool(getattr(args, "play", False))
+    if should_play and not video_path:
+        bundle_dir = source if source.is_dir() else source.parent
+        video_path = str(bundle_dir / "plan_preview.gif")
+    if video_path:
+        try:
+            video_info = render_plan_video(
+                payload,
+                video_path,
+                width=int(getattr(args, "width", 960) or 960),
+                height=int(getattr(args, "height", 600) or 600),
+                fps=float(getattr(args, "fps", 8.0) or 8.0),
+            )
+        except PlanVideoError as exc:
+            raise CliError(
+                "CONFIG_INVALID",
+                str(exc),
+                {"stage": "replay.video", "path": str(video_path)},
+            ) from exc
+    played = bool(play_plan_video(video_info["path"])) if should_play and video_info else False
+
+    _emit(
+        {
+            "reproduced": True,
+            "summary": summary,
+            "input": str(source),
+            "artifacts": written,
+            "video": video_info,
+            "played": played,
+        }
+    )
+    return EXIT_OK
 
 
 def _sensor_for(scenario: Scenario) -> Any:
@@ -2490,6 +2784,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     try:
         if args.command == "run":
             return _command_run(args)
+        if args.command == "replay":
+            return _command_replay(args)
         if args.command == "validate":
             return _command_validate(args)
         if args.command == "schema":

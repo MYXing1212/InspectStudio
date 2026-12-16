@@ -1059,6 +1059,10 @@ def _workpiece_mesh(
         # honest repair is to recompute for every vertex, not to pad with zeros.
         normals = _face_normals(vertices, triangles)
 
+    translation = config.workpiece_translation_mm()
+    if any(abs(value) > 1e-12 for value in translation):
+        dx, dy, dz = translation
+        vertices = [[v[0] + dx, v[1] + dy, v[2] + dz] for v in vertices]
     mesh = core.Mesh()
     mesh.id = loaded.id or "workpiece"
     mesh.vertices = vertices
@@ -1070,6 +1074,8 @@ def _workpiece_mesh(
         "triangles": triangles,
         "source_path": path,
     }
+    if any(abs(value) > 1e-12 for value in translation):
+        dataset["translation_mm"] = list(translation)
     return mesh, dataset
 
 

@@ -1980,3 +1980,20 @@ UI 与相机修复」）以自己的分支为准重写了 `studio_gui.py`（4600
 - 全量 pytest：**1858 passed / 2 skipped**（95.73 s；基线 1843 + 15）。
 - 真机/离屏渲染预览：`results/industrial_parts_generated.png`（4 个自建件）、
   `results/industrial_parts_downloaded.png`（电池壳/减振塔/龙门板/舵机 IGES）外形正确。
+
+## 第二十四轮（2026-12-16）：规划结果导出 / 重新导入复现 / 回放视频 / 自动导出
+
+### 需求
+- 软件能导出路径规划结果，并重新导入复现；可生成路径规划结果视频并播放；每次路径规划执行后自动导出结果。
+
+### 实现
+- **便携结果包 `plan_bundle.py`**：`plan_bundle.json` 自包含 `payload`（场景数据集、轨迹、覆盖率、站点帧、时间轴、闸门、参数）、可选 `report`、`digest`（SHA-256 规范化摘要）、`trajectory_digest`/`timeline_digest`。`export_plan_bundle`/`load_plan_bundle` 校验 kind/schema/digest/必填字段；`reproduce_plan_bundle` 校验时间轴 `frame_count`、站点帧/关节角/轨迹站数一致、内嵌报告轨迹摘要一致。写文件不加入时间戳/PID/路径，重复导出字节一致。
+- **自动导出**：`default_export_root()` 默认 `<repo>/results/plans`，可用 `INSPECT_STUDIO_EXPORT_DIR` 覆盖；`auto_export_plan` 按 bundle 摘要前 16 位建目录 `plan_<digest16>`，写 `plan_bundle.json` + `trajectory.json` + `coverage.json` + `summary.md`。CLI `run` 每次规划完成（含不可行诊断）自动导出；`--out` 目录额外写入 `plan_bundle.json`；Studio 每次 F5 重规划应用（`_apply_committed_replan`）及导出按钮均写同一内容寻址目录；`_replan_payload` 也自动导出。
+- **视频 `plan_video.py`**：基于 Pillow 离屏渲染确定性动画 GIF（默认 960×600/8fps/最多 200 帧）：静态背景（工件/障碍三角面画家算法 + 路径 + 站点标记）、逐帧机械臂骨架/传感器位姿/FOV/覆盖率/时间戳 HUD、进度条；CJK 字体自动探测（msyh/simhei 等）；有 ffmpeg 时支持 `.mp4`，无 ffmpeg 明确报错并建议 `.gif`；`play_plan_video` 调用平台默认播放器（Windows `os.startfile`）。
+- **CLI**：新增 `replay --input plan_bundle.json [--out DIR] [--video PATH] [--play] [--fps/--width/--height] [--part-offset]`，校验并输出复现摘要/重建产物/视频/播放；`run` 新增 `--plan-video PATH`、`--video-fps`、`--part-offset X,Y,Z`。bundle 错误映射为 `CONFIG_INVALID`（exit 2），details 保留 `PLAN_BUNDLE_*` 子码。
+- **工件摆放**：配置新增 `cell.scene.workpiece_translation_mm=[x,y,z]`（`LoadedConfig.workpiece_translation_mm()` 校验），`scenario._workpiece_mesh` 平移规划网格顶点并在 dataset 记录 `translation_mm`，源文件不改；CLI `--part-offset` 写入该 override，并传给 Studio `_load_part(path, translation)` 保持显示与规划一致。
+- **Studio UI**：文件菜单新增「导入规划结果…」（`plan_dialog`/`_on_plan_selected`/`_apply_imported_plan`，校验后整体替换 payload、参数、清本地导入网格、重建 `StudioViewModel.seed_plan` 并同步首帧）、「生成规划视频」（`_on_generate_plan_video`）与「播放规划视频」（`_on_play_plan_video`）；导出按钮允许时调用 `_export_plan_bundle_now()` 写真实文件并在状态提示显示路径，同时保留既有的门禁/队列契约。
+
+### 测试
+- 新增 `tests/test_t61_plan_export_replay_video.py`（13 例）：bundle 确定性/往返/篡改与内部不一致拒绝、内容寻址自动导出、GIF 多帧尺寸/循环、字体与空 payload 拒绝、CLI replay 子进程往返与错误信封、工件平移应用到场景与无效配置拒绝、`--part-offset` 解析、Studio 真实导出/按钮钩子/导入替换视图模型/视频生成与播放钩子、菜单入口静态契约。
+- 实机端到端：`flange_housing.stl --part-offset 320,-130,30` 规划 coverage=0.833333、28 站、valid=true、exit 0；`--out` 生成 `plan_bundle.json`；`replay` 复现 station_count=28/frame_count=240 并渲染 960×600/200 帧 GIF；抽帧检查动画画面与中文 HUD 正常。

@@ -1019,6 +1019,12 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         #: The status bar turns amber until the next successful plan.
         self._params_dirty = False
         self._pending_part_path: Optional[str] = None
+        #: Pending import of a portable plan bundle (dialog callback -> pump).
+        self._pending_plan_import: Optional[str] = None
+        #: Last exported bundle and rendered video, surfaced in the status hint.
+        self._last_plan_export: Optional[str] = None
+        self._last_plan_video: Optional[str] = None
+        self._imported_plan_digest: str = ""
         # OS file drops are recorded by the Win32 WndProc and drained in pump(),
         # never handled inline: the B-rep triangulation / GPU upload belongs to
         # the render thread, exactly like the file dialog callback.
@@ -1998,6 +2004,7 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             side=getattr(self, "_side_pref", "auto"),
         )
         self._build_menu_bar()
+        self._build_plan_result_dialogs()
 
         # Handler registries must be created at viewport scope, not inside a
         # window/child-window context, or DPG rejects their children.
@@ -3986,9 +3993,24 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                 dpg.add_menu_item(
                     label="导入 URDF…", callback=self._on_import_urdf, shortcut=""
                 )
+                dpg.add_menu_item(
+                    label="导入规划结果…",
+                    tag="menu_import_plan",
+                    callback=self._on_import_plan,
+                )
                 dpg.add_separator()
                 dpg.add_menu_item(
                     label="导出结果…", callback=self._on_export_clicked
+                )
+                dpg.add_menu_item(
+                    label="生成规划视频",
+                    tag="menu_plan_video",
+                    callback=self._on_generate_plan_video,
+                )
+                dpg.add_menu_item(
+                    label="播放规划视频",
+                    tag="menu_play_video",
+                    callback=self._on_play_plan_video,
                 )
                 dpg.add_menu_item(
                     label="错误报告…", callback=self._on_export_error_report
@@ -13147,6 +13169,10 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         if pending:
             self._pending_part_path = None
             self._load_part(pending)
+        pending_plan = getattr(self, "_pending_plan_import", None)
+        if pending_plan:
+            self._pending_plan_import = None
+            self._apply_imported_plan(pending_plan)
         if getattr(self, "_kin_demo", False):
             self._kin_demo_step()
         # Guarded: the pump tests drive a bare object with the steps they need
@@ -13536,6 +13562,12 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                     configure(tag, label=label)
                 except Exception:  # pragma: no cover - depends on DPG build
                     pass
+        # Every applied planning replacement leaves a portable bundle behind;
+        # the CLI replan path writes the same content-addressed directory.
+        try:
+            self._export_plan_bundle_now()
+        except Exception:  # pragma: no cover - export must never break apply
+            pass
         self._refresh_labels()
 
     def _on_import_part(self) -> None:
@@ -13617,12 +13649,183 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         # Reuse the dialog's deferred slot: pump() below loads it this frame.
         self._pending_part_path = part
 
-    def _load_part(self, path: str) -> None:
+    def _build_plan_result_dialogs(self) -> None:
+        """File dialog for re-importing an exported plan bundle."""
+        dpg = self.dpg
+        with dpg.file_dialog(
+            directory_selector=False,
+            show=False,
+            callback=self._on_plan_selected,
+            tag="plan_dialog",
+            width=760,
+            height=480,
+        ):
+            if hasattr(dpg, "add_file_extension"):
+                dpg.add_file_extension(".json", color=(120, 200, 255, 255))
+
+    def _on_import_plan(self) -> None:
+        self._status_hint = "选择规划结果文件（plan_bundle.json）"
+        self._refresh_labels()
+        self.dpg.show_item("plan_dialog")
+
+    def _on_plan_selected(self, _sender: Any, app_data: Any) -> None:
+        path = _dialog_path(app_data)
+        if path:
+            self._pending_plan_import = path
+
+    def _apply_imported_plan(self, path: str) -> bool:
+        """Loads a digest-sealed bundle and replaces the displayed plan."""
+        try:
+            from inspect_studio.plan_bundle import (
+                load_plan_bundle,
+                reproduce_plan_bundle,
+            )
+
+            bundle = load_plan_bundle(path)
+            payload, summary = reproduce_plan_bundle(bundle)
+        except Exception as exc:
+            message = getattr(exc, "message", "") or f"{type(exc).__name__}: {exc}"
+            self._status_hint = f"导入规划结果失败：{message}"
+            self._log_event("ERROR", self._status_hint, source="import")
+            self._refresh_labels()
+            return False
+        payload = dict(payload)
+        # Drop any locally imported mesh: the imported bundle's scene dataset is
+        # authoritative for what was planned.
+        self._imported_mesh = None
+        self._imported_bounds = None
+        self._imported_geometry = None
+        self._scene_signature_cache = None
+        params = payload.get("parameters") or {}
+        if isinstance(params, Mapping):
+            for kind, key in (
+                ("fidelity", "fidelity"),
+                ("sensor", "sensor"),
+                ("target_coverage", "target_coverage"),
+                ("safety_margin", "safety_margin_mm"),
+                ("tracker_n_min", "tracker_n_min"),
+                ("occlusion", "occlusion"),
+            ):
+                if key in params and params[key] is not None:
+                    studio_state.apply_action(
+                        self.state, {"kind": kind, "value": params[key]}
+                    )
+        level = payload.get("fidelity_level")
+        if level in studio_state.FIDELITY_LEVELS:
+            self.state.fidelity = str(level)
+        self._apply_committed_replan(payload)
+        studio_state.apply_action(self.state, {"kind": "confirm"})
+        try:
+            from inspect_studio.studio_view_model import StudioViewModel
+
+            vm = StudioViewModel()
+            vm.seed_plan(payload)
+            self.view_model = vm
+        except Exception as exc:  # pragma: no cover - defensive
+            self._log_event(
+                "WARN", f"导入规划的结果模型未更新：{exc}", source="import"
+            )
+        self._vm_pending = None
+        self._vm_last_tick = 0.0
+        self._vm_scrub_until = 0.0
+        self._vm_cursor_key = None
+        self._timeline_frame = None
+        self._vm_last_hud = None
+        workpiece = (payload.get("scene_dataset") or {}).get("workpiece") or {}
+        source_path = str(workpiece.get("source_path") or "")
+        if source_path:
+            self.state.part_path = os.path.basename(source_path)
+            try:
+                self.dpg.set_value(
+                    "part_path_text", f"{os.path.basename(source_path)} · 规划结果导入"
+                )
+            except Exception:  # pragma: no cover - depends on DPG build
+                pass
+        elif workpiece and workpiece.get("id") != "workpiece_box":
+            self.state.part_path = "已导入规划工件"
+        self._imported_plan_digest = str(summary.get("digest") or "")
+        self._last_plan_export = os.path.abspath(path)
+        self._last_plan_video = None
+        digest_short = self._imported_plan_digest.split(":", 1)[-1][:12]
+        self._status_hint = (
+            f"已导入规划结果：{summary.get('station_count', 0)} 站 · "
+            f"覆盖率 {summary.get('coverage')} · {digest_short or os.path.basename(path)}"
+        )
+        self._log_event("INFO", self._status_hint, source="import")
+        self._refresh_labels()
+        return True
+
+    def _export_plan_bundle_now(self) -> Optional[str]:
+        """Writes the current payload as a portable bundle and returns its path."""
+        try:
+            from inspect_studio.plan_bundle import auto_export_plan
+
+            path = auto_export_plan(self.payload)
+            self._last_plan_export = str(path)
+            self._log_event("INFO", f"规划结果已导出：{path}", source="export")
+            return str(path)
+        except Exception as exc:
+            self._status_hint = f"导出失败：{type(exc).__name__}: {exc}"
+            self._log_event("ERROR", self._status_hint, source="export")
+            return None
+
+    def _default_plan_video_path(self) -> Path:
+        from inspect_studio.plan_bundle import build_plan_bundle, default_export_root
+
+        bundle = build_plan_bundle(self.payload)
+        digest = str(bundle["digest"]).split(":", 1)[-1][:16]
+        return default_export_root() / f"plan_{digest}" / "plan_preview.gif"
+
+    def _on_generate_plan_video(self) -> Optional[str]:
+        try:
+            from inspect_studio.plan_video import render_plan_video
+
+            target = self._default_plan_video_path()
+            info = render_plan_video(
+                self.payload, target, width=800, height=500, fps=8.0, max_frames=120
+            )
+            self._last_plan_video = str(info["path"])
+            self._status_hint = f"规划视频已生成：{info['path']}"
+            self._log_event(
+                "INFO",
+                f"规划视频已生成：{info['path']}（{info['frame_count']} 帧）",
+                source="video",
+            )
+            self._refresh_labels()
+            return str(info["path"])
+        except Exception as exc:
+            self._status_hint = f"生成规划视频失败：{type(exc).__name__}: {exc}"
+            self._log_event("ERROR", self._status_hint, source="video")
+            self._refresh_labels()
+            return None
+
+    def _on_play_plan_video(self) -> bool:
+        from inspect_studio import plan_video
+
+        path = self._last_plan_video
+        if not path or not os.path.isfile(path):
+            path = self._on_generate_plan_video()
+        if not path:
+            return False
+        if plan_video.play_plan_video(path):
+            self._status_hint = f"已打开规划视频：{path}"
+            self._refresh_labels()
+            return True
+        self._status_hint = f"无法调用视频播放器：{path}"
+        self._refresh_labels()
+        return False
+
+    def _load_part(self, path: str, translation: Optional[Sequence[float]] = None) -> None:
         """Imports a workpiece using the project's exact B-rep/mesh loader."""
         try:
             data = scene_builder.SceneBuilder().load_mesh(path)
+            loaded_vertices = np.asarray(data.vertices, dtype=float).reshape(-1, 3)
+            if translation is not None:
+                offset = np.asarray(translation, dtype=float).reshape(3)
+                if np.any(np.abs(offset) > 1e-12):
+                    loaded_vertices = loaded_vertices + offset
             mesh = visualizer._make_mesh(
-                self.o3d, data.vertices, data.triangles, (0.82, 0.84, 0.88)
+                self.o3d, loaded_vertices, data.triangles, (0.82, 0.84, 0.88)
             )
         except Exception as exc:
             self.state.last_action = f"part:failed:{type(exc).__name__}"
@@ -13638,13 +13841,13 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                 ),
                 traceback_text=traceback.format_exc(),
                 source="part",
-                retry=lambda: self._load_part(path),
+                retry=lambda: self._load_part(path, translation),
             )
             self.dpg.set_value("part_path_text", f"导入失败：{type(exc).__name__}")
             self._status_hint = f"工件导入失败：{error.detail} · {error.code}"
             self._refresh_labels()
             return
-        vertices = np.asarray(data.vertices, dtype=float).reshape(-1, 3)
+        vertices = loaded_vertices
         triangles = np.asarray(data.triangles, dtype=int).reshape(-1, 3)
         low, high = vertices.min(axis=0), vertices.max(axis=0)
         self._imported_mesh = mesh
@@ -14254,6 +14457,7 @@ def run_studio(
     initial_views: Sequence[str] = (),
     part_path: str = "",
     view_model: Optional[Any] = None,
+    part_offset: Optional[Sequence[float]] = None,
 ) -> Dict[str, Any]:
     """Opens the ribbon workspace and blocks until the viewport is closed."""
     available, reason = studio_available()
@@ -14275,7 +14479,7 @@ def run_studio(
         if part_path:
             # Called from the main flow (not a DPG event callback), so the
             # B-rep triangulation and GPU upload happen on the render thread.
-            workspace._load_part(str(part_path))
+            workspace._load_part(str(part_path), part_offset)
         # Size the window from the actual display. The sensor feeds are now a
         # dock inside the workspace, so no screen space is reserved for
         # floating windows: --views only decides which thumbnails are shown.

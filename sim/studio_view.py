@@ -348,7 +348,12 @@ class StudioViewMixin:
             self._refresh_labels()
             return
         self._vm_queue(("export_attempt", {}))
-        self._status_hint = "导出已放行（由 CLI/报告流程写出产物）"
+        exporter = getattr(self, "_export_plan_bundle_now", None)
+        exported = exporter() if callable(exporter) else None
+        if exported:
+            self._status_hint = f"规划结果已导出：{exported}"
+        else:
+            self._status_hint = "导出已放行（由 CLI/报告流程写出产物）"
         self._refresh_labels()
 
     # -- pump --------------------------------------------------------------
