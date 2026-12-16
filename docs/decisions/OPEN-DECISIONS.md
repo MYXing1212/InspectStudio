@@ -772,7 +772,7 @@ eye-to-hand 精确；异常样本可被识别并剔除。
 - 卡顿根因：每次 gizmo drag step 经 `joint_vector` → `_queue_previews()` 排 4 路 640×400 相机渲染，与 IK + 1440×900 画布重绘抢同一 tick。改为：拖动中只排 Tracker 双目（Scanner 两路释放后补）；pump 中拖动时预览隔 tick 渲染一次，两眼仍同帧同快照。
 - 新增 T29（8 例）：FOV 隐藏/Scanner 不受影响、开关位置源码契约、状态往返、损坏帧 gizmo 常显、完整帧刷新缓存、拖动只排双目。
 
-全量 **1323 passed / 7 skipped**；Tracker 预览导出图 `E:/tmp/view_snaps/view_tracker_left.png` 已确认黄色线框消失。
+全量 **1323 passed / 7 skipped**；Tracker 预览导出图 `results/verification/view_snaps/view_tracker_left.png`（原 `E:/tmp/view_snaps`，2026-12-17 迁回）已确认黄色线框消失。
 
 ### 2026-12-04 早（二）：Tracker / 工件位姿 Gizmo、右键菜单、W 坐标系切换
 
@@ -2042,7 +2042,7 @@ UI 与相机修复」）以自己的分支为准重写了 `studio_gui.py`（4600
 ### 实测
 - `tests/data/bearing_608zz.stl/.step`，摆放 `--part-offset 320,-130,36`，向上表面 8 点目标，`position_tol_mm=0.5`、`coverage_threshold=0.6`。
 - 整改前发现 `scene.targets.point_count=1`（8 点被压成 1 样本），覆盖率 1.0/0.0 只代表单点；`--out` 错误 details 的 artifacts 丢父路径。
-- 整改后：STL low/mid/high、STEP、RL、`--target-coverage 0.8/1.0` 均 exit0/valid/28 站/coverage 1.0/8 个点；trapezoidal 20.513 s、scurve 31.062 s；两次运行确定性产物字节一致（仅 timing 不同）；replay+vide 28 站/240 帧、translation 320,-130,36、200 帧 480×300 GIF 1,879,769 字节；未摆放 CAD exit3 COLLISION 27 段、未覆盖 8 点、placement_hint 正常，artifact 路径为完整 `E:\tmp\it3b\b_raw_out\report.json`。
+- 整改后：STL low/mid/high、STEP、RL、`--target-coverage 0.8/1.0` 均 exit0/valid/28 站/coverage 1.0/8 个点；trapezoidal 20.513 s、scurve 31.062 s；两次运行确定性产物字节一致（仅 timing 不同）；replay+vide 28 站/240 帧、translation 320,-130,36、200 帧 480×300 GIF 1,879,769 字节；未摆放 CAD exit3 COLLISION 27 段、未覆盖 8 点、placement_hint 正常，artifact 路径为完整 `results\verification\iteration3b\b_raw_out\report.json`（原 `E:\tmp\it3b`，2026-12-17 迁回）。
 - 回归迭代一：`flange_housing.stl` mid 目标点 15→16，coverage 0.75（12/16），valid 28 站。
 
 ### 发现与整改
@@ -2091,7 +2091,7 @@ UI 与相机修复」）以自己的分支为准重写了 `studio_gui.py`（4600
 ### 回归与验证
 - `tests/test_t62_industrial_planning_iterations.py` 更新/新增 6 例（hint 平移净空/远置、stderr hint 子进程、假 renderer 黑→撕裂→正常重试、恒黑降级 PLY、frame 分类）；`test_t62...` **17 passed**；定向 t62+t63+t10+t05 **73 passed**。
 - 全量 pytest：**1904 passed, 2 skipped**（57.50 s）。
-- 报告文档追加迭代四章节与总结行；结果文件保存在 `E:/tmp/it4`（不入版本库）。
+- 报告文档追加迭代四章节与总结行；结果文件保存在 `results/verification/iteration4`（2026-12-17 由 `E:/tmp/it4` 迁回，不入版本库）。
 
 ## 第三十轮（2026-12-16）：工业零件规划测试迭代五（battery_case_tab5）
 
@@ -2106,7 +2106,7 @@ UI 与相机修复」）以自己的分支为准重写了 `studio_gui.py`（4600
 ### 回归与验证
 - `tests/test_t62_industrial_planning_iterations.py` 新增 2 例（disjoint 拒绝/边缘 10 mm 通过/空数据不误报；真实 CLI 子进程 exit2 错误信封与包围盒消息）；定向 t62+t41+t12 **41 passed**。
 - 全量 pytest：**1906 passed, 2 skipped**（57.90 s）。
-- 报告文档追加迭代五章节与总结行；结果文件保存在 `E:/tmp/it5`（不入版本库）。
+- 报告文档追加迭代五章节与总结行；结果文件保存在 `results/verification/iteration5`（2026-12-17 由 `E:/tmp/it5` 迁回，不入版本库）。
 
 ## 第三十一轮（2026-12-16）：工业零件规划测试迭代六（shock_tower_front）
 
@@ -2120,7 +2120,7 @@ UI 与相机修复」）以自己的分支为准重写了 `studio_gui.py`（4600
 
 ### 回归与验证
 - `tests/test_t62_industrial_planning_iterations.py` 新增 2 例（短标签截断/空列表；真实 shock_tower_front CLI exit3 与 stderr 精确 10/16 标签）；t62 **21 passed**。
-- 全量 pytest：**1908 passed, 2 skipped**（61.25 s）；结果文件保存在 `E:/tmp/it6`（不入版本库）。
+- 全量 pytest：**1908 passed, 2 skipped**（61.25 s）；结果文件保存在 `results/verification/iteration6`（2026-12-17 由 `E:/tmp/it6` 迁回，不入版本库）。
 
 ## 第三十二轮（2026-12-16）：工业零件规划测试迭代七（servo_futaba_s3003）
 
@@ -2133,7 +2133,7 @@ UI 与相机修复」）以自己的分支为准重写了 `studio_gui.py`（4600
 
 ### 回归与验证
 - `tests/test_t62_industrial_planning_iterations.py` 新增 2 例（共享建议函数锚点/净空/已平移；真实 servo `.iges` CLI 不匹配错误含数值建议）；t62 **23 passed**，t62+t41+t12 **45 passed**。
-- 全量 pytest：**1910 passed, 2 skipped**（63.74 s）；结果文件保存在 `E:/tmp/it7`（不入版本库）。
+- 全量 pytest：**1910 passed, 2 skipped**（63.74 s）；结果文件保存在 `results/verification/iteration7`（2026-12-17 由 `E:/tmp/it7` 迁回，不入版本库）。
 
 ## 第三十三轮（2026-12-16）：工业零件规划测试迭代八（gantry_plate）
 
@@ -2146,7 +2146,7 @@ UI 与相机修复」）以自己的分支为准重写了 `studio_gui.py`（4600
 
 ### 回归与验证
 - `tests/test_t62_industrial_planning_iterations.py` 新增 2 例（显式法向保留/PCA 仍按 hint；真实 gantry_plate.step + 17 点下表面规格 CLI exit3、16/17、p0016、stderr 诊断与报告分类）；`tests/test_t06_p2_scene_surface.py` 新增 1 例（首中不同表面不覆盖目标、worst failure=SURFACE_MISMATCH）。
-- 针对性测试：t06_p2+t02+t18+t12+t62 → **85 passed**（14.30 s）；全量 pytest **1913 passed, 2 skipped**（67.17 s）；内核重建成功（`cuda=ON`）。结果文件保存在 `E:/tmp/it8`（不入版本库）。
+- 针对性测试：t06_p2+t02+t18+t12+t62 → **85 passed**（14.30 s）；全量 pytest **1913 passed, 2 skipped**（67.17 s）；内核重建成功（`cuda=ON`）。结果文件保存在 `results/verification/iteration8`（2026-12-17 由 `E:/tmp/it8` 迁回，不入版本库）。
 
 ## 第三十四轮（2026-12-16）：工业零件规划测试迭代九（t8_housing_bracket）
 
@@ -2157,7 +2157,7 @@ UI 与相机修复」）以自己的分支为准重写了 `studio_gui.py`（4600
 1. **F9-1 热力图证据 plan_version 恒为空（一致性/可追溯性）**：`_native_measurability_for_poses` 在运行指纹之前构建 HeatmapDataset，CLI 从未赋值 `plan_version`，导致 `coverage.heatmap.plan_version` 在 report/coverage.json/plan_bundle payload+report/replay 中均为 `""`，而报告顶层与 bundle 已有 `plan-570527e8653f`。整改：`python/inspect_studio/cli.py` `_enrich_plan_with_scanner` 在 `fingerprint_from_run` 后用 `plan_version_for(fingerprint)` 写入 `native["heatmap"]["plan_version"]`；报告/coverage.json/自动导出/bundle/replay 统一继承。`heatmap_digest`（按设计排除 plan_version，仍为 `sha256:a9efd27c1d329e1d6…`）与 timeline/trajectory 摘要不变；仅包含 coverage payload 的 bundle 整体摘要更新（旧 `sha256:3b455d34…` → 新 `sha256:ce87a194…`）。
 
 ### 回归与验证
-- `tests/test_t62_industrial_planning_iterations.py` 新增 1 例（真实 t8_housing_bracket.step + 16 点内嵌规格 low 档，断言 report/coverage.json/plan_bundle payload+report 的 heatmap.plan_version 等于顶层 plan_version，heatmap_digest 为 sha256 摘要）；t62+t05_cli+measurability_chain **78 passed**（35.23 s）；全量 pytest **1914 passed, 2 skipped**（68.93 s）。结果文件保存在 `E:/tmp/it9`（不入版本库）。
+- `tests/test_t62_industrial_planning_iterations.py` 新增 1 例（真实 t8_housing_bracket.step + 16 点内嵌规格 low 档，断言 report/coverage.json/plan_bundle payload+report 的 heatmap.plan_version 等于顶层 plan_version，heatmap_digest 为 sha256 摘要）；t62+t05_cli+measurability_chain **78 passed**（35.23 s）；全量 pytest **1914 passed, 2 skipped**（68.93 s）。结果文件保存在 `results/verification/iteration9`（2026-12-17 由 `E:/tmp/it9` 迁回，不入版本库）。
 
 ## 第三十五轮（2026-12-16）：工业零件规划测试迭代十（car_door_inner_panel）
 
@@ -2169,4 +2169,30 @@ UI 与相机修复」）以自己的分支为准重写了 `studio_gui.py`（4600
 - 补充回归测试 `test_cli_car_door_igs_alias_keeps_large_panel_reachability_baseline` 固定 `.igs` 别名、IGES 网格计数、0.25 分类/原因基线及热力图 `plan_version` 一致性。
 
 ### 回归与验证
-- t62+t05_cli+measurability_chain **79 passed**（38.68 s）；全量 pytest **1915 passed, 2 skipped**（71.80 s）。结果文件保存在 `E:/tmp/it10`（不入版本库）。
+- t62+t05_cli+measurability_chain **79 passed**（38.68 s）；全量 pytest **1915 passed, 2 skipped**（71.80 s）。结果文件保存在 `results/verification/iteration10`（2026-12-17 由 `E:/tmp/it10` 迁回，不入版本库）。
+
+## 第三十六轮（2026-12-17）：Studio 导入规划回放修复（位姿/碰撞/站切换同步）与结果目录整理
+
+### 用户报告
+- 导入 `E:\tmp\it10\car_step_mid_out\plan_bundle.json`（即 `results/verification/iteration10/car_step_mid_out/plan_bundle.json`，迭代十 `car_door_inner_panel` STEP mid，28 站）后：① 规划轨迹点存在明显碰撞，且“关节臂的关节之间居然分离了”；② 导入后无法点击上一/下一轨迹点或快速跳到某轨迹点，“点了上一站/下一站，关节角度确实在变化，但是预览界面根本没有更新”；③ 输出结果目录太乱，不要再写到 `E:/tmp`，统一放到 `./results`。
+
+### 根因（均在 Studio 层，冻结的 DH/URDF 约定不动）
+- 帧来源混用：内核 `KinematicChain`（`R(q) @ T_origin`，末帧含 `flange_to_sensor`）与 URDF/KDL 教学模型 `RobotKinematics.link_frames`（标准 URDF 关节序，末帧为法兰）在 J3/J4 不同；`_current_frames` 优先返回冻结时间轴帧（内核约定）摆 URDF 网格 → 断臂；`_sensor_frame` 对两条来源的 `flange_to_sensor` 叠加不一致。
+- 显示轨迹未重投影：waypoint `sensor_pose` 来自内核链，与 URDF 手臂站 0 偏差 279.7 mm；碰撞/位姿评分按错位站点评估 → HUD“阻断: 碰撞检测 总分封顶 28，碰撞 0”。
+- 站切换不同步游标/预览：`_apply` station 分支只改 `state` 与关节角并置 `_scene_dirty`；播放游标仍在旧帧，下一 tick `_sync_simulation_pose` 用旧帧覆盖姿态；`motion_timing.waypoint_times_s` 缺省时仿真面板 waypoint 步进不可用；native 帧路径不回写 `state.station_index`。
+
+### 整改
+- `sim/studio_gui.py`：`_current_frames` 在 URDF 路径一律 `kin.link_frames(joint_angles)`，`_pose_frame_source` 同源；`_sensor_frame` 仅 URDF 路径叠加一次 `flange_to_sensor`；`_capture_pose_source` 站点来源按 `kin.link_frames(station_q)[-1] @ flange_to_sensor`；新增 `_display_trajectory_payload`（按 `q_rad` 或回退 `station_joint_angles[i]` 重投影 `sensor_pose.position_mm/orientation`，不改 payload）并接入 `_populate_scene`；新增 `_timeline_time_for_station`/`_sync_timeline_to_station`，`_sync_station_pose(align_cursor=True)` 末尾 `seek_time` 到站首帧（`_applying_cursor_station` 防回环）；`_apply_committed_replan` 清 `_timeline_frame`/`_vm_cursor_key` 并同步站 0；`_load_urdf` 采纳当前帧/站关节角并清 `_vm_cursor_key`、置 `_score_final_dirty`。
+- `sim/studio_view.py`：`_sync_simulation_pose` native 分支调用新增 `_sync_station_from_frame` 回写 `station_index`/刷新标签/置 `_score_final_dirty`；兼容分支 `_vm_cursor_key` 早退、同站只采纳站姿态不反向 seek、跳站以 `_applying_cursor_station=True` 包裹 `_apply({"kind":"station_index"})`。
+- `python/inspect_studio/studio_view_model.py`：新增 `_waypoint_times_from_frames`（缺 `motion_timing.waypoint_times_s` 时由帧 `waypoint_index` 戳派生 waypoint 时间，校验 0..n-1 完整严格递增、首帧 0、与轨迹站数一致）；`timeline_from_payload` native 分支 basis 缺省 `"normalized"` 并在 reported 无效时使用派生值。
+- 目录整理：`results/` 顶层收敛为 `plans/`、`studio/`、`verification/`、`archive/legacy/`、`scripts/` + `results/README.md`（gitignored）；`E:/tmp` 的 it1..10/it3b/doc7..10.py/view_snaps 全部迁入 `results/verification/iterationN/`、`results/scripts/`；`scripts/build_core.sh` 临时目录改为仓库内 `build/tmp/`；`README.md` 新增“输出目录（全部在 `./results/` 下）”；报告与决策中的 `E:/tmp/...` 过时路径同步更新。
+
+### 真实离屏 Studio 验证
+- `results/verification/studio_import_fix/verify_studio_import_fix.py`（gitignored，真实 dpg+`pump`，1600×900，58 ticks）：`verification.json` `passed=True`（15/15 checks，errors=[]）。
+- 导入站 0：`pose_frame_source=kinematics`、`frames_match_urdf=True`、`sensor_pos_mm=[417.5,-178.5,727.7]`、`q_diff=0.0`、`display_wp_vs_sensor_mm=0.0`（修复前 279.7 mm）；碰撞分项 `score=100.0 blocked=False reasons=[]`，总分 `63.07 D`，无“阻断/封顶”；余下 `continuity_low`/`coverage_low` 告警属冻结 DH/URDF 约定，范围外。
+- 下一站 0→1：`station_index=1`、游标/帧 `waypoint_index=1`、`t=0.03766 s`、`q_diff=0.01409 rad`，`tracker_left` 预览 sha1 `e8dee0b818c1→e2401991ce76`；`score_station:16` → 站 16（`t=0.59414 s`）；`step_waypoint_forward` → 17（`t=0.6318 s`）/`backward` → 16；上一站 → 15（`t=0.55649 s`）；`seek_fraction 0.25` → idx=帧=waypoint=6（`t=0.25 s`）；`station_index:3` → 站 3（`t=0.11297 s`，预览 sha1 `4e0e3def49c9`）；`sim_waypoint_count=28`。
+- 快照 `results/verification/studio_import_fix/0{1..5}_*.png`（1440×900）人工查看：各关节连接完整，轨迹点/测量站坐标轴簇位于机械臂左侧不再穿插。
+
+### 回归与验证
+- 新增 `tests/test_t64_studio_import_pose_sync.py`（21 例，见报告“后续修复”小节）；`tests/test_t09_studio_kinematics_ui.py` 更新 `test_manual_joint_takes_over_a_frozen_timeline_frame` 断言为新语义。
+- 定向 9 模块 **230 passed**（1.65 s）；全量 pytest **1936 passed, 2 skipped**（72.66 s）。结果与日志在 `results/verification/studio_import_fix/`（`verification.json`、`pytest_full.txt`、5 张快照，均不入版本库）。

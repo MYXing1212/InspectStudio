@@ -18,8 +18,13 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-# C: is nearly full on this machine; keep every temporary file on E:.
-export TMP='E:\tmp' TEMP='E:\tmp' TMPDIR=/e/tmp
+# C: is nearly full on this machine; keep every temporary file inside the
+# repository's build/ tree (E:, same as the project, git-ignored) instead of
+# the old shared E:\tmp scratch directory.
+TMP_DIR="$PWD/build/tmp"
+mkdir -p "$TMP_DIR"
+TMP_WIN="$(cygpath -w "$TMP_DIR" 2>/dev/null || echo "$TMP_DIR")"
+export TMP="$TMP_WIN" TEMP="$TMP_WIN" TMPDIR="$TMP_DIR"
 export PYTHONPATH=
 export PATH="/c/Windows/System32:/c/Windows:$PATH"
 # MSBuild's ProcessStartInfo uses a case-insensitive dictionary and throws

@@ -422,7 +422,9 @@ class StudioViewMixin:
                 sync = getattr(self, "_sync_kinematics", None)
                 if sync is not None:
                     sync(sync_sliders=True)
+            self._sync_station_from_frame(frame, cursor)
             self._scene_dirty = True
+            self._score_final_dirty = True
             queue = getattr(self, "_queue_previews", None)
             if queue is not None:
                 queue()
@@ -436,11 +438,52 @@ class StudioViewMixin:
         key = (index, count)
         if key == getattr(self, "_vm_cursor_key", None):
             return
-        if index == getattr(self.state, "station_index", -1):
-            self._vm_cursor_key = key
-            return
         self._vm_cursor_key = key
-        self._apply({"kind": "station_index", "value": index})
+        if index == getattr(self.state, "station_index", -1):
+            # First pump for a legacy plan: the cursor already sits on this
+            # station, but a freshly loaded URDF may still show the manual
+            # pose.  Adopt the station joints without seeking the cursor back.
+            if getattr(self, "_robot_kin", None) is not None:
+                sync_pose = getattr(self, "_sync_station_pose", None)
+                if sync_pose is not None:
+                    sync_pose(align_cursor=False)
+            return
+        # The station jump is the cursor's own move; _sync_station_pose must
+        # not seek the timeline back to the station time and fight the drag.
+        self._applying_cursor_station = True
+        try:
+            self._apply({"kind": "station_index", "value": index})
+        finally:
+            self._applying_cursor_station = False
+
+    def _sync_station_from_frame(
+        self, frame: Mapping[str, Any], cursor: Mapping[str, Any]
+    ) -> None:
+        """Keeps the station readouts on the waypoint the timeline frame shows.
+
+        The timeline cursor moves through arbitrary time samples (playback,
+        slider, waypoint steps), which previously updated the 3D pose and the
+        joint readout but left ``state.station_index`` -- and therefore the
+        "站点 n/N" label and the station shortcuts -- on the old station.
+        """
+        station_count = int(getattr(self.state, "station_count", 0) or 0)
+        if station_count <= 0:
+            return
+        raw = frame.get("waypoint_index")
+        if raw is None:
+            raw = cursor.get("waypoint_index")
+        try:
+            index = int(raw)
+        except (TypeError, ValueError):
+            return
+        if not 0 <= index < station_count:
+            return
+        if index == getattr(self.state, "station_index", -1):
+            return
+        self.state.station_index = index
+        refresh = getattr(self, "_refresh_labels", None)
+        if refresh is not None:
+            refresh()
 
     def _sync_view_widgets(self, hud: Mapping[str, Any]) -> None:
         dpg = self.dpg

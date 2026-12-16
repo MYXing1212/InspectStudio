@@ -6029,6 +6029,33 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             stations = self.payload.get("station_link_frames") or []
             if not (0 <= resolved.station_index < len(stations)):
                 return None, None
+            kin = getattr(self, "_robot_kin", None)
+            joints = self.payload.get("station_joint_angles") or []
+            station_q = (
+                joints[resolved.station_index]
+                if resolved.station_index < len(joints)
+                else None
+            )
+            if (
+                kin is not None
+                and isinstance(station_q, Sequence)
+                and len(station_q) == kin.dof
+            ):
+                # Capture the station on the teaching model, the same arm the
+                # canvas draws: the kernel link frames belong to the other
+                # joint convention (see _current_frames).  The scanner camera
+                # still needs flange_to_sensor composed onto the flange frame.
+                try:
+                    frames = [
+                        np.asarray(frame, dtype=float)
+                        for frame in kin.link_frames(
+                            np.asarray([float(value) for value in station_q], dtype=float)
+                        )
+                    ]
+                except Exception:  # pragma: no cover - malformed station pose
+                    frames = []
+                if frames:
+                    return frames[-1] @ self._flange_to_sensor_matrix(), frames
             frames = [np.asarray(frame, dtype=float) for frame in stations[resolved.station_index]]
             return (frames[-1] if frames else None), frames
         if resolved.source == capture_workflow.SOURCE_TRAJECTORY:
@@ -8014,24 +8041,105 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
     # Rendering
     # ------------------------------------------------------------------
     def _current_frames(self, payload: Optional[Mapping[str, Any]] = None) -> List[Any]:
-        """Frames of the pose currently shown on the canvas."""
+        """Frames of the pose currently shown on the canvas.
 
-
+        With a URDF loaded the teaching model always owns the displayed arm:
+        its link meshes are tessellated in the standard URDF joint order
+        (``RobotKinematics.link_frames``), so returning a frozen timeline
+        frame here (the kernel's ``R(q) @ T_origin`` chain) posed one set of
+        meshes with the other convention -- the joints visibly came apart and
+        the scanner, previews and pose score all evaluated a different arm
+        than the one on screen.  The timeline frame only supplies the pose
+        when no URDF kinematics is available.
+        """
+        kin = getattr(self, "_robot_kin", None)
+        if kin is not None and len(self.state.joint_angles) == kin.dof:
+            return [frame.tolist() for frame in kin.link_frames(self.state.joint_angles)]
         frame = getattr(self, "_timeline_frame", None)
         if isinstance(frame, Mapping):
             frames = frame.get("link_frames") or []
             if isinstance(frames, Sequence) and frames:
                 return [list(item) for item in frames]
-        # Teaching mode drives both the 3D arm and the tool-mounted cameras.
-        kin = getattr(self, "_robot_kin", None)
-        if kin is not None and len(self.state.joint_angles) == kin.dof:
-            return [frame.tolist() for frame in kin.link_frames(self.state.joint_angles)]
         source = payload or self.payload
         frames = source.get("station_link_frames") or []
         index = self.state.station_index
         if 0 <= index < len(frames):
             return list(frames[index])
         return list(source.get("link_frames") or [])
+
+    def _display_trajectory_payload(
+        self, trajectory_payload: Mapping[str, Any]
+    ) -> Mapping[str, Any]:
+        """Trajectory poses re-projected into the frame the canvas displays.
+
+        Waypoint ``sensor_pose`` blocks in the payload were serialised by the
+        kernel chain (``R(q) @ T_origin``), while a loaded URDF is drawn from
+        ``RobotKinematics.link_frames`` (standard URDF joint order).  The two
+        chains disagree on J3/J4, so drawing the kernel poses next to the URDF
+        arm put the station axes and the path hundreds of millimetres away
+        from the scanner -- right through the links, which reads as a planned
+        collision the planner never reported.  Re-run forward kinematics for
+        each waypoint's ``q_rad`` on the displayed model and compose
+        ``flange_to_sensor`` so path, station axes, scanner prop and previews
+        all share one sensor frame.  The payload itself is never modified.
+        """
+        kin = getattr(self, "_robot_kin", None)
+        if kin is None or len(self.state.joint_angles) != kin.dof:
+            return trajectory_payload
+        waypoints = trajectory_payload.get("waypoints") or []
+        if not isinstance(waypoints, Sequence) or not waypoints:
+            return trajectory_payload
+        stations = self.payload.get("station_joint_angles") or []
+        flange_to_sensor = self._flange_to_sensor_matrix()
+        remapped: List[Any] = []
+        changed = False
+        for index, waypoint in enumerate(waypoints):
+            if not isinstance(waypoint, Mapping):
+                remapped.append(waypoint)
+                continue
+            q_values = waypoint.get("q_rad")
+            if not isinstance(q_values, Sequence) or len(q_values) != kin.dof:
+                q_values = (
+                    stations[index]
+                    if index < len(stations)
+                    and isinstance(stations[index], Sequence)
+                    and len(stations[index]) == kin.dof
+                    else None
+                )
+            if q_values is None:
+                remapped.append(waypoint)
+                continue
+            try:
+                joints = np.asarray([float(value) for value in q_values], dtype=float)
+                sensor = (
+                    np.asarray(kin.link_frames(joints)[-1], dtype=float)
+                    @ flange_to_sensor
+                )
+                quaternion = sensor_views._matrix_to_quaternion(sensor[:3, :3])
+            except Exception:  # pragma: no cover - malformed waypoint pose
+                remapped.append(waypoint)
+                continue
+            pose = dict(waypoint.get("sensor_pose") or {})
+            pose["position_mm"] = [float(value) for value in sensor[:3, 3]]
+            orientation = dict(pose.get("orientation") or {})
+            orientation.update(
+                {
+                    "qw": float(quaternion[0]),
+                    "qx": float(quaternion[1]),
+                    "qy": float(quaternion[2]),
+                    "qz": float(quaternion[3]),
+                }
+            )
+            pose["orientation"] = orientation
+            copy = dict(waypoint)
+            copy["sensor_pose"] = pose
+            remapped.append(copy)
+            changed = True
+        if not changed:
+            return trajectory_payload
+        result = dict(trajectory_payload)
+        result["waypoints"] = remapped
+        return result
 
     def _using_urdf_kinematics(self) -> bool:
         """True when ``_current_frames`` derives from the URDF teaching model.
@@ -9770,7 +9878,9 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             self.o3d,
             scene_dataset=source.get("scene_dataset") or {},
             coverage_payload=source.get("coverage_payload") or {},
-            trajectory_payload=source.get("trajectory_payload") or {},
+            trajectory_payload=self._display_trajectory_payload(
+                source.get("trajectory_payload") or {}
+            ),
             marker_visibility=source.get("marker_visibility"),
             link_frames=frames,
         )
@@ -10003,16 +10113,12 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         mixing them in one delta would tear the arm apart. The name is stored
         with the transform table and checked before it is reused.
 
-        This must follow the *same* priority as ``_current_frames``. Guessing
-        from DOF alone labels a frozen timeline frame as ``kinematics`` even
-        though it came from the kernel convention; a later teaching pose would
-        then be composed across both conventions.
+        This must follow the *same* priority as ``_current_frames``: whenever
+        URDF kinematics is active the displayed arm is the teaching model, no
+        matter whether a frozen timeline frame is installed for its metadata
+        and evidence.  Labelling that picture ``payload`` made the transform
+        table believe the old convention still owned the arm.
         """
-        frame = getattr(self, "_timeline_frame", None)
-        if isinstance(frame, Mapping):
-            frames = frame.get("link_frames") or []
-            if isinstance(frames, Sequence) and frames:
-                return "payload"
         return "kinematics" if self._using_urdf_kinematics() else "payload"
 
     def _update_object_transforms(self, setter: Callable[[str, Any], Any]) -> int:
@@ -12282,8 +12388,13 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         if kind in ("station", "station_index"):
             # With a URDF loaded the arm is posed from joint_angles, not from the
             # station link frames, so a station change has to write the station's
-            # joints back or the 3D arm simply does not move.
-            self._sync_station_pose()
+            # joints back or the 3D arm simply does not move.  A station jump
+            # issued by the playback cursor itself must not seek the cursor
+            # back to the same station (that would fight a slider drag).
+            if getattr(self, "_applying_cursor_station", False):
+                self._sync_station_pose(align_cursor=False)
+            else:
+                self._sync_station_pose()
         kinematics_kinds = (
             "joint_limits", "joint", "joint_vector", "joint_home",
             "teach_save", "teach_recall", "teach_clear", "ik", "traj_recall",
@@ -12455,13 +12566,71 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         self._status_hint = "回放中" if self._playing else "回放已暂停"
         self._refresh_labels()
 
-    def _sync_station_pose(self) -> None:
+    def _timeline_time_for_station(self, simulation: Any, index: int) -> Optional[float]:
+        """Time sample at which the view-model timeline reaches station ``index``."""
+        try:
+            times = tuple(float(value) for value in (simulation.sample_times or ()))
+        except (TypeError, ValueError):  # pragma: no cover - defensive
+            times = ()
+        frames = simulation.frames or ()
+        if frames and len(frames) == len(times):
+            # Native timeline: every interpolated frame is stamped with the
+            # waypoint it has reached, so the first frame carrying this index
+            # is the moment the arm sits on the station.
+            for position, frame in enumerate(frames):
+                if isinstance(frame, Mapping) and frame.get("waypoint_index") == index:
+                    return float(times[position])
+        waypoints = simulation.waypoint_times or ()
+        if 0 <= index < len(waypoints):
+            return float(waypoints[index])
+        # Legacy station timeline: one sample per station.
+        if (
+            len(times) == int(getattr(self.state, "station_count", 0) or 0)
+            and 0 <= index < len(times)
+        ):
+            return float(times[index])
+        return None
+
+    def _sync_timeline_to_station(self, index: int) -> None:
+        """Moves the simulation cursor to the frame that shows station ``index``.
+
+        The station buttons and score-alert locators change ``station_index``
+        directly and bypass the playback cursor.  Without this hand-over the
+        panel kept reporting the old frame, the next playback tick stomped the
+        station pose with the old timeline frame, and the evidence shown next
+        to the 3D preview described a different pose than the one rendered.
+        """
+        view_model = getattr(self, "view_model", None)
+        simulation = getattr(view_model, "simulation", None)
+        dispatch = getattr(view_model, "dispatch", None)
+        if simulation is None or dispatch is None:
+            return
+        target = self._timeline_time_for_station(simulation, index)
+        if target is None:
+            return
+        try:
+            current = float(simulation.cursor.time_s)
+        except Exception:  # pragma: no cover - defensive
+            current = None
+        if current is not None and abs(current - target) <= 1e-9:
+            return
+        try:
+            dispatch("simulation", command="seek_time", value=target)
+        except Exception as exc:  # pragma: no cover - a rejected seek must not break the click
+            self._status_hint = f"时间轴定位被拒绝：{type(exc).__name__}: {exc}"
+
+    def _sync_station_pose(self, align_cursor: bool = True) -> None:
         """Writes the current station's joint vector into the teaching model.
 
         No-op without a URDF: the arm skeleton then follows
         ``station_link_frames`` directly. With a URDF the two representations
         must agree, otherwise the sliders, the 3D arm and the tool previews all
         keep showing the manual pose while the status bar claims station N.
+
+        ``align_cursor`` keeps the playback cursor on the same station so the
+        timeline slider/readout and the frame evidence follow the click.  The
+        playback cursor's own station jumps pass ``False`` to avoid a seek
+        loop.
         """
         kin = getattr(self, "_robot_kin", None)
         if kin is None:
@@ -12476,6 +12645,8 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         self.state.joint_angles = joints
         self._sync_kinematics(sync_sliders=True)
         self._scene_dirty = True
+        if align_cursor:
+            self._sync_timeline_to_station(index)
 
     def _playback_step(self) -> None:
         """Advance one station during playback without touching the 3D GPU scene.
@@ -13752,6 +13923,13 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         self.state.last_action = "replan:applied"
         self._status_hint = f"重新规划已应用（第 {self._replans} 次）"
         self._scene_dirty = True
+        # A new plan starts at its first station: the old frozen timeline frame
+        # belongs to the superseded plan and the old cursor key would make
+        # _sync_simulation_pose skip the new frame 0 when counts/digests match.
+        self._timeline_frame = None
+        self._vm_cursor_key = None
+        self._sync_station_pose(align_cursor=False)
+        self._score_final_dirty = True
         # Fidelity / sensor may have changed: the measurability predicate is
         # built from those, so the overlay has to be rebuilt, not just refreshed.
         self._reset_scan_overlay()
@@ -14197,6 +14375,19 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             # A non-chain URDF can still be rendered; the teach panel stays
             # inactive rather than breaking the workspace.
             self._robot_kin = None
+        # The teaching model owns the displayed arm from this tick on, so adopt
+        # the pose the canvas is already showing instead of jumping to the
+        # initial zero vector: the live timeline frame's joints when one is
+        # installed, otherwise the selected station's.  Clearing the cursor key
+        # makes the next pump re-install that frame against the new model.
+        frame = getattr(self, "_timeline_frame", None)
+        q_values = frame.get("q_rad") if isinstance(frame, Mapping) else None
+        kin = getattr(self, "_robot_kin", None)
+        if kin is not None and isinstance(q_values, Sequence) and len(q_values) == kin.dof:
+            self.state.joint_angles = [float(value) for value in q_values]
+        elif kin is not None:
+            self._sync_station_pose(align_cursor=False)
+        self._vm_cursor_key = None
         studio_state.apply_action(
             self.state,
             {"kind": "urdf", "value": path, "link_count": len(robot.links)},
@@ -14207,6 +14398,7 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         # A new kinematic topology invalidates cached scene geometry.
         self._scene_signature_cache = None
         self._scene_dirty = True
+        self._score_final_dirty = True
         self._queue_previews()
         self._refresh_labels()
         self._sync_kinematics()

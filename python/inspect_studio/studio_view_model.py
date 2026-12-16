@@ -233,6 +233,54 @@ def _timeline_times(payload: Mapping[str, Any]) -> Optional[Tuple[Tuple[float, .
     return times, timeline
 
 
+def _waypoint_times_from_frames(
+    times: Tuple[float, ...],
+    timeline: Mapping[str, Any],
+    station_count: int,
+) -> Tuple[float, ...]:
+    """Derives waypoint times from the first frame stamped with each index.
+
+    The kernel simulator stamps every interpolated frame with the waypoint it
+    has reached, so the first sample carrying index ``i`` is the moment the
+    arm sits on waypoint ``i``.  Accepted only when the indices form the
+    complete, strictly increasing ``0..n-1`` sequence (and ``n`` agrees with
+    the trajectory's station count when one is known); otherwise ``()`` -- the
+    same "no waypoint stepping" answer as before.
+    """
+    frames = timeline.get("frames")
+    if not isinstance(frames, Sequence) or len(frames) != len(times):
+        return ()
+    first: Dict[int, float] = {}
+    for sample_time, frame in zip(times, frames):
+        if not isinstance(frame, Mapping):
+            return ()
+        raw = frame.get("waypoint_index")
+        if raw is None:
+            continue
+        try:
+            index = int(raw)
+        except (TypeError, ValueError):
+            return ()
+        if index < 0 or index in first:
+            continue
+        first[index] = float(sample_time)
+    if not first:
+        return ()
+    count = max(first) + 1
+    if len(first) != count:
+        return ()
+    if station_count and count != station_count:
+        return ()
+    sequence = tuple(first[index] for index in range(count))
+    if sequence[0] != 0.0:
+        return ()
+    if any(not later > earlier for earlier, later in zip(sequence, sequence[1:])):
+        return ()
+    if sequence[-1] > times[-1]:
+        return ()
+    return sequence
+
+
 def timeline_from_payload(
     payload: Mapping[str, Any],
 ) -> Tuple[Tuple[float, ...], Tuple[float, ...], str]:
@@ -240,8 +288,9 @@ def timeline_from_payload(
 
     A native ``simulation_timeline`` is authoritative and may contain many
     interpolated frames. Waypoint stepping remains separate and uses motion-law
-    waypoint times when present. Legacy payloads retain their station-based
-    compatibility behavior.
+    waypoint times when present; without them the waypoint stamps carried by
+    the timeline frames themselves supply the stepping times. Legacy payloads
+    retain their station-based compatibility behavior.
 
     Args:
         payload: Studio viewer payload.
@@ -253,6 +302,7 @@ def timeline_from_payload(
     native = _timeline_times(payload)
     if native is not None:
         times, timeline = native
+        basis = str(timeline.get("time_basis") or "normalized")
         # Waypoint stepping remains an independent cursor. A frame count must
         # never be treated as a station count.
         trajectory = _mapping(payload.get("trajectory_payload"))
@@ -268,8 +318,11 @@ def timeline_from_payload(
             if waypoint_times and waypoint_times[0] == 0.0 and all(
                 later > earlier for earlier, later in zip(waypoint_times, waypoint_times[1:])
             ) and waypoint_times[-1] <= times[-1]:
-                return times, waypoint_times, str(timeline.get("time_basis") or "normalized")
-        return times, (), str(timeline.get("time_basis") or "normalized")
+                return times, waypoint_times, basis
+        # The kernel simulator publishes no motion_timing block: derive the
+        # waypoint times from the frames' own waypoint stamps so the
+        # previous/next-waypoint controls are live instead of silently dead.
+        return times, _waypoint_times_from_frames(times, timeline, station_count), basis
 
     trajectory = _mapping(payload.get("trajectory_payload"))
     waypoints = trajectory.get("waypoints")

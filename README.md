@@ -129,6 +129,20 @@ python -m inspect_studio run --config configs/cell.json \
   --out results/studio
 ```
 
+## 输出目录（全部在 `./results/` 下）
+
+所有运行输出统一落在仓库工作目录的 `results/`（已 gitignore），不再写 `E:\tmp` 等仓库外临时目录：
+
+| 路径 | 说明 |
+| --- | --- |
+| `results/plans/plan_<digest16>/` | 每次规划完成后的自动导出（`plan_bundle.json`、`trajectory.json`、`coverage.json`、`summary.md`），可用 `INSPECT_STUDIO_EXPORT_DIR` 覆盖根目录；Studio F5 重规划与导出按钮、CLI `run` 均写这里 |
+| `results/studio/` | `启动InspectStudio.bat`（`--out results/studio`）的当前运行产物（`report.json`、`trajectory.json`、`coverage.json`、`summary.md` 等） |
+| `results/verification/<主题或iterationN>/` | 各轮验证/测试产物与脚本（第 1～10 轮迭代、gpu_scanner、性能、UI 专项等） |
+| `results/archive/legacy/` | 历史零散截图、日志与扫描候选目录（按原文件名归档） |
+| `results/scripts/` | 历史一次性排查脚本 |
+
+目录约定与历史文档路径的对应关系见 `results/README.md`。内核构建脚本 `scripts/build_core.sh` 的临时文件也放在仓库内 `build/tmp/`（同在 E 盘，不占 C 盘）。
+
 ## 命令行参数
 
 | 参数 | 说明 |

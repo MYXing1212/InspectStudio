@@ -86,7 +86,10 @@ def test_manual_joint_takes_over_a_frozen_timeline_frame():
     ws.state.joint_angles = list(q0)
     frozen = ws._robot_kin.link_frames(np.array(q0))
     ws._timeline_frame = {"link_frames": [frame.tolist() for frame in frozen]}
-    assert ws._pose_frame_source() == "payload"
+    # The teaching model owns the displayed arm even while a timeline frame
+    # is installed: the URDF meshes are tessellated in the URDF joint order,
+    # so posing them with the kernel's frame convention tore the joints apart.
+    assert ws._pose_frame_source() == "kinematics"
     before = ws._current_frames()
 
     ws._apply({"kind": "joint", "index": 2, "value": 0.6})
