@@ -2516,3 +2516,25 @@ UI 与相机修复」）以自己的分支为准重写了 `studio_gui.py`（4600
 ### 契约
 - 新增 `tests/test_uiux_panel_and_pair.py` 22 例；受影响 13 套件 297 passed。
 - 未决：面板说明文本的 wrap 宽度仍按构建时计算（可读性不受影响，未纳入）。
+
+## 视图页去重复 + Tracker 冻结条 + 全页签拉伸 + 面板层次（2026-12-18）
+
+用户截图反馈三项。归档 `results/verification/uiux_panel_round2/`。
+
+### ① 场景树是图层显隐唯一入口
+- 视图页「场景图层」区（12 复选框 + 组批量按钮）与左树逐行重复 → 删除；
+  保留树没有的能力（显示诊断 / Tracker 叠加 / 传感器预览）。
+- `_LAYER_LABELS` 死数据删除；`LAYER_GROUPS` + `layers:` 队列路径保留。
+- 契约迁移：t17 改断言 layer_chk_* 不得出现且 SCENE_TREE 覆盖全部图层；
+  t15 清单改 tree_chk_scene_*；t19 改断言视图页无 layer_chk_*。
+
+### ② Tracker 冻结条浮层
+- 覆盖开关移入 `freeze_bar` 浮层（画布顶部居中，`_sync_freeze_bar`），
+  脱离底部传输胶囊；开关语义不变（就地重渲染不退出）。
+
+### ③ 全页签拉伸 + 层次升级
+- `_PANEL_STRETCH_TAGS`（field/full/half/third/quarter）+ `_sync_panel_widths`
+  逐 re-flow 重适配：仿真/规划/视图/取图/运动学五页全部接入，
+  构建点移除硬编码 width。
+- `studio_theme_section`（抬升底色 + accent 文字）统一应用于 `_section`；
+  仿真页改为「回放控制 / 位姿得分热图」两区块。

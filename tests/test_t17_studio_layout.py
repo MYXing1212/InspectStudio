@@ -1023,17 +1023,22 @@ def test_hiding_props_is_a_no_op_without_a_scene_or_a_prefix():
     assert ws._hide_props("") == []
 
 
-def test_view_tab_exposes_every_scene_layer():
-    """The tab used to skip the scanner layer, so it was tree-only."""
+def test_view_tab_no_longer_duplicates_the_scene_tree():
+    """图层显隐的唯一入口是左侧场景树；视图页不再重复一份。
+
+    视图页曾与树逐行重复同一组图层复选框——两份状态只会互相矛盾。
+    现在视图页只保留树没有的能力（诊断着色、Tracker 叠加、预览布局）。
+    """
     ws = _workspace()
     ws._build_view_tab()
     tags = set(ws.dpg.callbacks)
-    for layer in studio_state._LAYER_NAMES:
-        assert f"layer_chk_{layer}" in tags, f"{layer} has no checkbox in the 视图 tab"
-    # Every registered layer is toggleable through the same state transition.
-    callback, user_data = ws.dpg.callbacks["layer_chk_heatmap"]
-    _invoke(callback, user_data, True)
-    assert ws.state.layers["heatmap"] is True
+    assert not any(tag.startswith("layer_chk_") for tag in tags)
+    assert not any(tag.startswith("btn_layer_group_") for tag in tags)
+    # 场景树仍然是每一层图层的开关入口（tree_chk_<节点>）。
+    tree_layers = {layer for _node, _label, layer in studio_state.SCENE_TREE if layer}
+    assert set(studio_state._LAYER_NAMES) == tree_layers
+    # 诊断着色开关保留在视图页。
+    assert "chk_scan_reason_colors" in tags
 
 
 def test_teach_pendant_sliders_and_ik_fields_are_legible():

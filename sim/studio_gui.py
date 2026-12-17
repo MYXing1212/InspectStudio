@@ -550,22 +550,43 @@ _LAYER_NODE: Dict[str, str] = {
     for node_id, _label, layer in studio_state.SCENE_TREE
     if layer
 }
-#: Layer id -> view-tab checkbox text.  Kept verbatim from the original flat
-#: list (order now lives in :data:`studio_ui.LAYER_GROUPS`); the tree's own
-#: labels are longer and would bloat the panel.
-_LAYER_LABELS: Dict[str, str] = {
-    "workpiece": "工件",
-    "scan_coverage": "可扫描区域高亮",
-    "heatmap": "覆盖率热图",
-    "arm": "机械臂",
-    "tracker": "Tracker",
-    "scanner": "末端 3D Scanner",
-    "turntable": "工件转台",
-    "markers": "标志点",
-    "obstacles": "障碍物",
-    "path": "轨迹",
-    "stations": "测量站点",
-    "grid": "地面网格",
+
+#: Tagged widgets that must stretch with the control column.  The build sites
+#: no longer hard-code their widths: ``_sync_panel_widths`` re-fits each one
+#: from the live panel width on every re-flow, so widening the panel widens
+#: the controls instead of leaving them hugging the left edge.
+#:   field   = the form control column (label stays beside the widget)
+#:   full    = the whole usable row (action buttons)
+#:   half/third/quarter = equal split of one horizontal button row
+_PANEL_STRETCH_TAGS: Dict[str, str] = {
+    # 仿真 tab: transport row + timeline + speed/view
+    "btn_sim_play": "third",
+    "btn_sim_next": "third",
+    "btn_sim_step": "third",
+    "btn_sim_prev": "third",
+    "btn_sim_step_back": "third",
+    "btn_sim_stop": "third",
+    "sim_timeline": "field",
+    "combo_sim_speed": "half",
+    "combo_sim_view": "half",
+    # 规划 tab: plan transport row
+    "btn_plan_play": "third",
+    "btn_plan_prev": "third",
+    "btn_plan_next": "third",
+    # 视图 tab: feed-group row + full-row helpers
+    "btn_views_tracker": "quarter",
+    "btn_views_scanner": "quarter",
+    "btn_views_all": "quarter",
+    "btn_views_none": "quarter",
+    "btn_arrange_previews": "full",
+    # 取图 tab: result / error action rows
+    "btn_capture_show": "quarter",
+    "btn_capture_save": "quarter",
+    "btn_capture_retry": "quarter",
+    "btn_capture_reselect": "quarter",
+    "btn_capture_log": "quarter",
+    # 运动学 tab: solve action
+    "btn_ik_solve": "full",
 }
 #: Scene-tree root id -> subsystem name the inspector reports as the node's
 #: *type*.  One walk of ``SCENE_TREE`` resolves a node to the root block it
@@ -1755,6 +1776,16 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                 palette["accent"],
             ),
             (
+                # Collapsible section header: a full-width band in the raised
+                # panel tone with accent text, so every module boundary in the
+                # control panel reads at arm's length instead of melting into
+                # the row list below it.
+                "studio_theme_section",
+                dpg.mvAll,
+                (palette["bg_panel_alt"], palette["bg_hover"], palette["bg_active"]),
+                palette["accent"],
+            ),
+            (
                 # Tree disclosure chevron: transparent at rest so it sits on
                 # the group band's own tint, raised only under the cursor.
                 "studio_theme_tree_chevron",
@@ -2356,23 +2387,32 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                             )
                             if dpg.configure_item is not None:
                                 dpg.configure_item(back, show=False)
-                            # Frozen tracker-pair chrome: the two overlay
-                            # toggles live in the same capsule.  Re-rendering
-                            # the pair in place means toggling can never throw
-                            # the operator out of the enlarged view.
-                            freeze_markers = dpg.add_button(
+                    # Frozen tracker-pair chrome floats at the *top centre* of
+                    # the canvas -- the first place the eye lands after a
+                    # double-click promotes the stereo pair.  Toggles re-render
+                    # the pair in place, so they can never exit the view.
+                    with dpg.child_window(
+                        tag="freeze_bar",
+                        width=352,
+                        height=40,
+                        border=False,
+                        no_scrollbar=True,
+                    ):
+                        self._apply_item_theme("freeze_bar", "studio_theme_capsule")
+                        with dpg.group(horizontal=True, tag="freeze_bar_row"):
+                            dpg.add_text("Tracker 双相机")
+                            dpg.add_button(
                                 label="标志点高亮 ● 开", tag="btn_freeze_markers",
                                 callback=lambda: self._queue_command("freeze_markers"),
                                 width=132,
                             )
-                            freeze_ids = dpg.add_button(
+                            dpg.add_button(
                                 label="编号 ● 开", tag="btn_freeze_ids",
                                 callback=lambda: self._queue_command("freeze_ids"),
                                 width=96,
                             )
-                            if dpg.configure_item is not None:
-                                dpg.configure_item(freeze_markers, show=False)
-                                dpg.configure_item(freeze_ids, show=False)
+                        if dpg.configure_item is not None:
+                            dpg.configure_item("freeze_bar", show=False)
                     # Pose-score HUD: floats over the canvas' top-left corner,
                     # opposite the navigation cube, and is the *first* widget in
                     # the viewport that answers "is this pose any good".  Always
@@ -3430,18 +3470,7 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                 back_shown = bool(config.get("show"))
             except Exception:  # pragma: no cover - depends on DPG build
                 back_shown = False
-        tracker_shown = False
-        for tag in ("btn_freeze_markers", "btn_freeze_ids"):
-            if exists is None or not exists(tag):
-                continue
-            try:
-                tracker_shown = (
-                    tracker_shown
-                    or bool(self.dpg.get_item_configuration(tag).get("show"))
-                )
-            except Exception:  # pragma: no cover - depends on DPG build
-                pass
-        capsule_w = 360 + (180 if back_shown else 0) + (244 if tracker_shown else 0)
+        capsule_w = 540 if back_shown else 360
         capsule_h = 44
         pos = (
             img_origin[0] + max(0, (image_w - capsule_w) // 2),
@@ -3454,6 +3483,40 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                 height=capsule_h,
                 pos=[int(pos[0]), int(pos[1])],
             )
+        except Exception:  # pragma: no cover - depends on DPG build
+            pass
+        self._sync_freeze_bar(geo, img_origin, image_w)
+
+    def _sync_freeze_bar(
+        self, geo: Any, img_origin: Tuple[int, int], image_w: int
+    ) -> None:
+        """Pins the frozen tracker-pair bar to the top centre of the image.
+
+        The bottom capsule already holds the transport controls and the
+        return button; the marker toggles read as *properties of the picture
+        itself*, so they float where the eye lands first -- opposite corner
+        from the pose HUD, clear of the transport row.
+        """
+        configure = getattr(self.dpg, "configure_item", None)
+        exists = getattr(self.dpg, "does_item_exist", None)
+        if configure is None or (exists is not None and not exists("freeze_bar")):
+            return
+        shown = False
+        try:
+            shown = bool(
+                self.dpg.get_item_configuration("freeze_bar").get("show")
+            )
+        except Exception:  # pragma: no cover - depends on DPG build
+            shown = False
+        if not shown:
+            return
+        bar_w, bar_h = 352, 40
+        pos = (
+            img_origin[0] + max(0, (int(image_w) - bar_w) // 2),
+            img_origin[1] + 10,
+        )
+        try:
+            configure("freeze_bar", pos=[int(pos[0]), int(pos[1])])
         except Exception:  # pragma: no cover - depends on DPG build
             pass
 
@@ -5038,9 +5101,27 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         available = max(240, int(self._geometry().panel_w) - 56)
         switch_label = max(120, label_w - 40)
         switch_w = max(96, available - switch_label)
-        for item, kind in list(getattr(self, "_panel_stretch", []) or []):
+        # Equal-split rows: the gaps between DPG group items cost ~7 px each.
+        half_w = max(88, (available - 7) // 2)
+        third_w = max(88, (available - 14) // 3)
+        quarter_w = max(72, (available - 21) // 4)
+        widths = {
+            "field": field_w,
+            "switch": switch_w,
+            "half": half_w,
+            "third": third_w,
+            "quarter": quarter_w,
+            "full": available,
+        }
+        targets = list(getattr(self, "_panel_stretch", []) or [])
+        exists = getattr(self.dpg, "does_item_exist", None)
+        for tag, kind in _PANEL_STRETCH_TAGS.items():
+            if exists is not None and not exists(tag):
+                continue
+            targets.append((tag, kind))
+        for item, kind in targets:
             try:
-                configure(item, width=switch_w if kind == "switch" else field_w)
+                configure(item, width=widths.get(kind, field_w))
             except Exception:  # pragma: no cover - stale/deleted item
                 pass
 
@@ -5144,7 +5225,12 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         )
 
     def _section(self, label: str, tag: str, *, open_it: bool = True) -> Any:
-        """One accordion section: a collapsing header holding its own rows."""
+        """One accordion section: a themed header holding its own rows.
+
+        The header carries the raised panel tone with accent text -- the same
+        band-then-body rhythm industrial HMIs use -- so a panel of twelve
+        sections still reads as modules, not as one wall of rows.
+        """
         # DPG exposes containers twice: ``add_collapsing_header`` returns an ID,
         # ``collapsing_header`` is the context manager.  With a ``with`` block
         # only the latter is usable -- the former raises "'str' object does not
@@ -5152,7 +5238,9 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         maker = getattr(self.dpg, "collapsing_header", None)
         if maker is None:  # pragma: no cover - very old DPG build / test double
             return self.dpg.group()
-        return maker(label=label, tag=tag, default_open=bool(open_it))
+        item = maker(label=label, tag=tag, default_open=bool(open_it))
+        self._apply_item_theme(tag, "studio_theme_section")
+        return item
 
     def _build_planning_tab(self) -> None:
         """Three folding modules: objects, parameters, plan.
@@ -5305,17 +5393,16 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                         label="» 播放 / ‖",
                         tag="btn_plan_play",
                         callback=self._toggle_playback,
-                        width=140,
                     )
                     dpg.add_button(
                         label="« 上一站",
+                        tag="btn_plan_prev",
                         callback=lambda: self._apply({"kind": "station", "value": -1}),
-                        width=110,
                     )
                     dpg.add_button(
                         label="下一站 »",
+                        tag="btn_plan_next",
                         callback=lambda: self._apply({"kind": "station", "value": 1}),
-                        width=110,
                     )
 
 
@@ -7120,47 +7207,18 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         self._refresh_labels()
 
     def _build_view_tab(self) -> None:
-        """Layer and feed visibility, grouped instead of listed.
+        """What is *on screen*: tracker overlay, diagnostics, feed layout.
 
-        Twelve checkboxes in one flat column made the tab look like a config
-        dump.  Two folding sections -- what is *in the scene* and what is *in
-        the dock* -- keep the same controls with an order the eye can follow.
+        The scene-layer checkboxes used to duplicate the left scene tree
+        row-for-row -- two lists of the same twelve toggles two columns apart
+        is not redundancy a operator can trust, it is two states waiting to
+        disagree.  The tree is now the single place layer visibility is set
+        (it has per-node checkboxes bound to the same ``layer`` action); this
+        tab keeps only what the tree does not offer.
         """
         dpg = self.dpg
         with dpg.tab(label="视图", tag="tab_view"):
-            with self._section("场景图层", "sect_layers", open_it=True):
-                # Grouped the way an industrial model tree groups: three
-                # labelled blocks with one batch show/hide pair each.  The
-                # checkboxes keep their original ``layer_chk_<name>`` tags,
-                # defaults and callbacks -- only the *arrangement* changed,
-                # so the state sync and the scene side effects are identical.
-                for idx, (group_label, names) in enumerate(studio_ui.LAYER_GROUPS):
-                    with dpg.group(horizontal=True, tag=f"layer_group_{idx}"):
-                        head = dpg.add_text(group_label)
-                        self._caption_font(head)
-                        for value, glyph, tip in (
-                            (True, "开", f"显示整组图层：{group_label}"),
-                            (False, "关", f"隐藏整组图层：{group_label}"),
-                        ):
-                            btn = dpg.add_button(
-                                label=glyph,
-                                tag=f"btn_layer_group_{idx}_{int(bool(value))}",
-                                width=34,
-                                callback=lambda _s, _v, i=idx, v=value: (
-                                    self._queue_command(f"layers:{i}:{int(bool(v))}")
-                                ),
-                            )
-                            self._add_tip(btn, tip)
-                    for name in names:
-                        dpg.add_checkbox(
-                            label=_LAYER_LABELS.get(name, name),
-                            tag=f"layer_chk_{name}",
-                            default_value=self.state.layers[name],
-                            callback=lambda _s, v, layer: self._apply(
-                                {"kind": "layer", "name": layer, "value": v}
-                            ),
-                            user_data=name,
-                        )
+            with self._section("显示诊断", "sect_view_diag", open_it=True):
                 dpg.add_checkbox(
                     label="不可测原因着色（诊断）",
                     tag="chk_scan_reason_colors",
@@ -7173,7 +7231,7 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                     "默认只高亮当前位姿可测区域；开启诊断后按拒绝原因给整件着色"
                     "（灰=出视场，紫=出景深，黄=入射角，红=遮挡）。"
                 )
-                self._hint_line("标志点编号开关在顶部工具栏。")
+                self._hint_line("场景图层显隐在左侧「场景对象」树；标志点编号开关在顶部工具栏。")
             with self._section("Tracker 叠加", "sect_tracker", open_it=False):
                 # This one is a switch: it is a mode, not a layer.
                 self._toggle_row(
@@ -7191,19 +7249,19 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                 # matters for the current task (audit UI-005).
                 with dpg.group(horizontal=True, tag="preview_group_row"):
                     dpg.add_button(
-                        label="Tracker 双目", tag="btn_views_tracker", width=112,
+                        label="Tracker 双目", tag="btn_views_tracker",
                         callback=lambda: self._queue_command("views:tracker"),
                     )
                     dpg.add_button(
-                        label="Scanner", tag="btn_views_scanner", width=88,
+                        label="Scanner", tag="btn_views_scanner",
                         callback=lambda: self._queue_command("views:scanner"),
                     )
                     dpg.add_button(
-                        label="全部", tag="btn_views_all", width=64,
+                        label="全部", tag="btn_views_all",
                         callback=lambda: self._queue_command("views:all"),
                     )
                     dpg.add_button(
-                        label="收起全部", tag="btn_views_none", width=88,
+                        label="收起全部", tag="btn_views_none",
                         callback=lambda: self._queue_command("views:none"),
                     )
                 for name, text in (
@@ -7223,7 +7281,7 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                     )
                 dpg.add_button(
                     label="重排预览停靠条", tag="btn_arrange_previews",
-                    callback=self._on_arrange_previews, width=220,
+                    callback=self._on_arrange_previews,
                 )
                 self._hint_line("关闭全部后停靠条自动收起，画布取回高度。")
 
@@ -7391,11 +7449,11 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                 dpg.add_text("", tag="cap_result_detail", wrap=self._wrap())
                 with dpg.group(horizontal=True):
                     dpg.add_button(
-                        label="查看结果", tag="btn_capture_show", width=104,
+                        label="查看结果", tag="btn_capture_show",
                         callback=lambda: self._queue_command("capture_show"),
                     )
                     dpg.add_button(
-                        label="导出 PNG…", tag="btn_capture_save", width=112,
+                        label="导出 PNG…", tag="btn_capture_save",
                         callback=lambda: self._show_dialog("capture_save_dialog"),
                     )
             with self._card_container("cap_error_card"):
@@ -7406,15 +7464,15 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                 dpg.add_text("", tag="cap_error_code", wrap=self._wrap())
                 with dpg.group(horizontal=True):
                     dpg.add_button(
-                        label="重试", tag="btn_capture_retry", width=88,
+                        label="重试", tag="btn_capture_retry",
                         callback=lambda: self._queue_command("capture"),
                     )
                     dpg.add_button(
-                        label="重选来源", tag="btn_capture_reselect", width=104,
+                        label="重选来源", tag="btn_capture_reselect",
                         callback=self._on_capture_retry_source,
                     )
                     dpg.add_button(
-                        label="打开日志", tag="btn_capture_log", width=104,
+                        label="打开日志", tag="btn_capture_log",
                         callback=lambda: self._queue_command("console"),
                     )
             dpg.add_separator()
@@ -8102,12 +8160,11 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         configure = getattr(self.dpg, "configure_item", None)
         if configure is not None and self._has_item("btn_capture_back"):
             configure("btn_capture_back", show=False)
-        for tag in ("btn_freeze_markers", "btn_freeze_ids"):
-            if self._has_item(tag):
-                try:
-                    configure(tag, show=False)
-                except Exception:  # pragma: no cover - depends on DPG build
-                    pass
+        if self._has_item("freeze_bar"):
+            try:
+                configure("freeze_bar", show=False)
+            except Exception:  # pragma: no cover - depends on DPG build
+                pass
         self.dpg.set_value(
             "scene_hint",
             "工件 / 标志点 / Tracker / 末端 Scanner / 轨迹 / URDF 机械臂"
@@ -8548,7 +8605,9 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                         step_fast=step * 10.0,
                     ),
                 )
-            dpg.add_button(label="IK 求解并应用", callback=self._on_ik_solve, width=220)
+            dpg.add_button(
+                label="IK 求解并应用", tag="btn_ik_solve", callback=self._on_ik_solve
+            )
             dpg.add_text("提示：先加载 URDF，再拖动关节滑块观察 3D 实时联动。", wrap=self._wrap())
 
     def _build_gizmo_rows(self) -> None:
@@ -13623,20 +13682,23 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         self._refresh_labels()
 
     def _refresh_freeze_overlay_buttons(self) -> None:
-        """Shows the marker toggles only while a tracker pair is frozen."""
+        """Shows the floating pair bar only while a tracker pair is frozen."""
         configure = getattr(self.dpg, "configure_item", None)
         if configure is None:
             return
         freeze = getattr(self, "_canvas_freeze", None) or {}
         if not bool(freeze.get("pair")):
-            # Hidden everywhere else; the labels only matter on a tracker pair.
-            for tag in ("btn_freeze_markers", "btn_freeze_ids"):
-                if self._has_item(tag):
-                    try:
-                        configure(tag, show=False)
-                    except Exception:  # pragma: no cover - depends on build
-                        pass
+            if self._has_item("freeze_bar"):
+                try:
+                    configure("freeze_bar", show=False)
+                except Exception:  # pragma: no cover - depends on build
+                    pass
             return
+        if self._has_item("freeze_bar"):
+            try:
+                configure("freeze_bar", show=True)
+            except Exception:  # pragma: no cover - depends on build
+                pass
         labels = {
             "btn_freeze_markers": (
                 f"标志点高亮 {'● 开' if self.state.show_detections else '○ 关'}"
@@ -13649,7 +13711,7 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             if not self._has_item(tag):
                 continue
             try:
-                configure(tag, show=True, label=label)
+                configure(tag, label=label)
             except Exception:  # pragma: no cover - depends on DPG build
                 pass
 

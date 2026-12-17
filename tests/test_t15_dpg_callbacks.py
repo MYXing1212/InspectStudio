@@ -158,7 +158,7 @@ def test_every_loop_callback_carries_explicit_non_none_user_data():
         "tree_chk_arm_base", "tree_chk_sensor_scanner",
         "tree_sel_arm_tool", "tree_sel_scene_workpiece",
         "tree_filter", "btn_tree_expand_all", "btn_tree_collapse_all",
-        "layer_chk_markers", "layer_chk_workpiece",
+        "tree_chk_scene_markers", "tree_chk_scene_workpiece",
         "chk_tracker_left", "chk_scanner_camera",
         "kin_joint_0", "kin_joint_2",
         "mode_tracker_left", "mode_scanner_pointcloud",
@@ -181,7 +181,7 @@ def test_tree_and_layer_and_view_checkboxes_receive_the_right_target():
     dpg_invoke(ws.dpg.callbacks["tree_chk_sensor_scanner"], False)
     assert ws.state.layers["scanner"] is False
 
-    dpg_invoke(ws.dpg.callbacks["layer_chk_markers"], False)
+    dpg_invoke(ws.dpg.callbacks["tree_chk_scene_markers"], False)
     assert ws.state.layers["markers"] is False
 
     dpg_invoke(ws.dpg.callbacks["chk_tracker_left"], True)

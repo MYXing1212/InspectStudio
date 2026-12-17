@@ -169,102 +169,109 @@ class StudioViewMixin:
         """§8.3 playback panel.  Every control only queues an action."""
         dpg = self.dpg
         with dpg.tab(label="仿真", tag="tab_simulation"):
-            dpg.add_text(
-                "回放只用于观察：播放不会把规划标为「仿真通过」，导出仍由门禁决定。",
-                wrap=self._wrap(),
-            )
-            dpg.add_text("时间基准：—", tag="sim_time_basis")
-            with dpg.group(horizontal=True):
-                dpg.add_button(label="» / ‖", tag="btn_sim_play", callback=self._on_sim_play)
-                dpg.add_button(
-                    label="»| 下一站", tag="btn_sim_next", callback=self._on_sim_next
+            with self._section("回放控制", "sect_sim_playback", open_it=True):
+                self._hint_line(
+                    "回放只用于观察：播放不会把规划标为「仿真通过」，导出仍由门禁决定。"
                 )
-                dpg.add_button(
-                    label="单帧 »", tag="btn_sim_step", callback=self._on_sim_step
+                dpg.add_text("时间基准：—", tag="sim_time_basis")
+                with dpg.group(horizontal=True):
+                    dpg.add_button(
+                        label="» / ‖", tag="btn_sim_play", callback=self._on_sim_play
+                    )
+                    dpg.add_button(
+                        label="»| 下一站", tag="btn_sim_next", callback=self._on_sim_next
+                    )
+                    dpg.add_button(
+                        label="单帧 »", tag="btn_sim_step", callback=self._on_sim_step
+                    )
+                with dpg.group(horizontal=True):
+                    dpg.add_button(
+                        label="|« 上一站", tag="btn_sim_prev", callback=self._on_sim_prev
+                    )
+                    dpg.add_button(
+                        label="单帧 «",
+                        tag="btn_sim_step_back",
+                        callback=self._on_sim_step_back,
+                    )
+                    dpg.add_button(
+                        label="■ 停止", tag="btn_sim_stop", callback=self._on_sim_stop
+                    )
+                dpg.add_slider_float(
+                    label="时间轴",
+                    tag="sim_timeline",
+                    default_value=0.0,
+                    min_value=0.0,
+                    max_value=1.0,
+                    format="%.3f",
+                    callback=self._on_sim_seek,
                 )
-            with dpg.group(horizontal=True):
-                dpg.add_button(
-                    label="|« 上一站", tag="btn_sim_prev", callback=self._on_sim_prev
+                dpg.add_combo(
+                    label="倍速",
+                    tag="combo_sim_speed",
+                    items=["0.25×", "0.5×", "1×", "2×", "4×"],
+                    default_value="1×",
+                    callback=self._on_sim_speed,
                 )
-                dpg.add_button(
-                    label="单帧 «", tag="btn_sim_step_back", callback=self._on_sim_step_back
+                dpg.add_combo(
+                    label="视角",
+                    tag="combo_sim_view",
+                    items=["自由", "跟随 Scanner", "顶视", "正视"],
+                    default_value="自由",
+                    callback=self._on_sim_view,
                 )
-                dpg.add_button(label="■ 停止", tag="btn_sim_stop", callback=self._on_sim_stop)
-            dpg.add_slider_float(
-                label="时间轴",
-                tag="sim_timeline",
-                default_value=0.0,
-                min_value=0.0,
-                max_value=1.0,
-                format="%.3f",
-                width=self._wrap(),
-                callback=self._on_sim_seek,
-            )
-            dpg.add_combo(
-                label="倍速",
-                tag="combo_sim_speed",
-                items=["0.25×", "0.5×", "1×", "2×", "4×"],
-                default_value="1×",
-                width=140,
-                callback=self._on_sim_speed,
-            )
-            dpg.add_combo(
-                label="视角",
-                tag="combo_sim_view",
-                items=["自由", "跟随 Scanner", "顶视", "正视"],
-                default_value="自由",
-                width=140,
-                callback=self._on_sim_view,
-            )
-            dpg.add_checkbox(
-                label="循环播放", tag="chk_sim_loop", callback=self._on_sim_loop
-            )
-            dpg.add_text("", tag="sim_readout")
-            dpg.add_text("", tag="sim_gate_reasons", wrap=self._wrap())
+                dpg.add_checkbox(
+                    label="循环播放", tag="chk_sim_loop", callback=self._on_sim_loop
+                )
+                dpg.add_text("", tag="sim_readout")
+                dpg.add_text("", tag="sim_gate_reasons", wrap=self._wrap())
+                self._hint_line("时间轴不可用时表示当前视图中没有测量站点。")
             # Per-station score heat map.  One column per station, four sub-rows
             # plus the total band; a click jumps to that station.  The picture is
             # built by ``score_heatmap`` and only uploaded here, so the strip and
             # the HUD quote the same numbers.
-            caption = getattr(self, "_caption_font", None) or (lambda _item: None)
-            caption(dpg.add_text("位姿得分热力图（点色块跳转）"))
-            strip_w, strip_h = score_heatmap.strip_size(studio_ui.SCORE_STRIP_SLOTS)
-            # ``add_image_button`` exists from DPG 2.3; on an older build the
-            # strip still renders as a plain image (the jump is then only
-            # available from the alert rows).  A widget double that has neither
-            # simply gets no strip, instead of aborting the whole tab.
-            button_maker = getattr(dpg, "add_image_button", None)
-            image_maker = getattr(dpg, "add_image", None)
-            if button_maker is not None:
-                button_maker(
-                    "score_strip_tex",
-                    tag="score_strip_image",
-                    width=strip_w,
-                    height=strip_h,
-                    callback=self._on_score_strip_click,
+            with self._section("位姿得分热图", "sect_sim_score", open_it=True):
+                caption = getattr(self, "_caption_font", None) or (lambda _item: None)
+                caption(dpg.add_text("按站点跳转（点色块）"))
+                strip_w, strip_h = score_heatmap.strip_size(
+                    studio_ui.SCORE_STRIP_SLOTS
                 )
-            elif image_maker is not None:  # pragma: no cover - depends on DPG build
-                image_maker(
-                    "score_strip_tex",
-                    tag="score_strip_image",
-                    width=strip_w,
-                    height=strip_h,
-                )
-            caption(dpg.add_text("", tag="score_strip_readout", wrap=self._wrap()))
-            # Legend: colour alone is not a message, so each tone carries its
-            # glyph too -- the same four marks the HUD rows use.
-            with dpg.group(horizontal=True):
-                for tone, word in (
-                    ("ok", "合格"),
-                    ("warn", "警告"),
-                    ("error", "不合格"),
-                    ("idle", "未评分"),
-                ):
-                    caption(
-                        dpg.add_text(
-                            f"{studio_ui.SCORE_GLYPHS[tone]} {word}",
-                            tag=f"score_legend_{tone}",
-                        )
+                # ``add_image_button`` exists from DPG 2.3; on an older build the
+                # strip still renders as a plain image (the jump is then only
+                # available from the alert rows).  A widget double that has neither
+                # simply gets no strip, instead of aborting the whole tab.
+                button_maker = getattr(dpg, "add_image_button", None)
+                image_maker = getattr(dpg, "add_image", None)
+                if button_maker is not None:
+                    button_maker(
+                        "score_strip_tex",
+                        tag="score_strip_image",
+                        width=strip_w,
+                        height=strip_h,
+                        callback=self._on_score_strip_click,
                     )
+                elif image_maker is not None:  # pragma: no cover - DPG build
+                    image_maker(
+                        "score_strip_tex",
+                        tag="score_strip_image",
+                        width=strip_w,
+                        height=strip_h,
+                    )
+                caption(dpg.add_text("", tag="score_strip_readout", wrap=self._wrap()))
+                # Legend: colour alone is not a message, so each tone carries its
+                # glyph too -- the same four marks the HUD rows use.
+                with dpg.group(horizontal=True):
+                    for tone, word in (
+                        ("ok", "合格"),
+                        ("warn", "警告"),
+                        ("error", "不合格"),
+                        ("idle", "未评分"),
+                    ):
+                        caption(
+                            dpg.add_text(
+                                f"{studio_ui.SCORE_GLYPHS[tone]} {word}",
+                                tag=f"score_legend_{tone}",
+                            )
+                        )
 
     # -- callbacks (queue only) -------------------------------------------
     def _vm_queue(self, *actions: Tuple[str, Dict[str, Any]]) -> None:

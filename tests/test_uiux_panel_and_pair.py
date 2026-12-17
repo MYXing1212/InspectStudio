@@ -22,6 +22,7 @@ import numpy as np
 
 import sim.studio_gui as studio_gui
 import sim.studio_state as studio_state
+import sim.studio_view as studio_view_module
 
 
 # ---------------------------------------------------------------------------
@@ -271,22 +272,34 @@ def test_pump_commands_route_freeze_toggles():
     assert '_toggle_freeze_overlay("marker_ids")' in source
 
 
-def test_transport_capsule_hosts_freeze_toggles():
+def test_freeze_bar_floats_over_the_canvas():
+    """Tracker 覆盖层开关浮在显示区顶部（freeze_bar），不在底部胶囊里。"""
     source = inspect.getsource(studio_gui._StudioWorkspace._build_ui)
+    assert '"freeze_bar"' in source
     assert '"btn_freeze_markers"' in source
     assert '"btn_freeze_ids"' in source
     assert 'self._queue_command("freeze_markers")' in source
+    # 不再塞进底部传输胶囊（那里只有站点播放与返回按钮）。
+    capsule_start = source.index("transport_capsule")
+    capsule_end = source.index("freeze_bar", capsule_start)
+    assert "btn_freeze_markers" not in source[capsule_start:capsule_end]
 
 
-def test_transport_width_accounts_for_tracker_toggles():
+def test_freeze_bar_positioning_pins_top_centre():
+    source = inspect.getsource(studio_gui._StudioWorkspace._sync_freeze_bar)
+    assert "img_origin" in source
+    assert "+ 10" in source  # 顶部 10 px
+    assert "image_w" in source
+
+
+def test_sync_transport_delegates_freeze_bar():
     source = inspect.getsource(studio_gui._StudioWorkspace._sync_transport)
-    assert "tracker_shown" in source
+    assert "_sync_freeze_bar(" in source
 
 
-def test_return_to_3d_hides_freeze_toggles():
+def test_return_to_3d_hides_freeze_bar():
     source = inspect.getsource(studio_gui._StudioWorkspace._return_to_3d_scene)
-    assert '"btn_freeze_markers"' in source
-    assert '"btn_freeze_ids"' in source
+    assert '"freeze_bar"' in source
 
 
 def test_capture_result_hides_freeze_toggles():
@@ -302,3 +315,88 @@ def test_overlay_toggle_uses_state_actions():
     assert state.show_detections is False
     studio_state.apply_action(state, {"kind": "marker_ids", "value": False})
     assert state.show_marker_ids is False
+
+
+# ---------------------------------------------------------------------------
+# 视图页去重复：场景树是图层显隐唯一入口
+# ---------------------------------------------------------------------------
+def test_view_tab_keeps_only_tree_unique_controls():
+    """视图页不再有场景图层区；保留诊断着色 / Tracker 叠加 / 传感器预览。"""
+    source = inspect.getsource(studio_gui._StudioWorkspace._build_view_tab)
+    assert "sect_layers" not in source
+    assert "layer_chk_" not in source
+    assert "btn_layer_group_" not in source
+    assert "sect_view_diag" in source
+    assert "chk_scan_reason_colors" in source
+    assert "sect_tracker" in source
+    assert "sect_feeds" in source
+
+
+def test_stretch_tag_map_covers_all_tabs():
+    """每个页签都有进入拉伸登记的控件（规划/仿真/视图/取图/运动学）。"""
+    kinds = set(studio_gui._PANEL_STRETCH_TAGS.values())
+    assert {"field", "full", "half", "third", "quarter"} <= kinds
+    source = inspect.getsource(studio_gui._StudioWorkspace._sync_panel_widths)
+    assert "_PANEL_STRETCH_TAGS" in source
+
+
+def test_sync_panel_widths_applies_tag_map():
+    ws = _ws()
+    configured = {}
+
+    def configure(item, **kwargs):
+        configured[item] = kwargs
+
+    exists_fn = lambda tag: tag in ("sim_timeline", "btn_plan_play", "combo_sim_speed")
+    ws.dpg = SimpleNamespace(
+        configure_item=configure, set_value=None, does_item_exist=exists_fn
+    )
+    ws._sync_panel_widths()
+    label_w, field_w = ws._row_widths()
+    available = 800 - 56
+    assert configured["sim_timeline"]["width"] == field_w
+    assert configured["btn_plan_play"]["width"] == max(88, (available - 14) // 3)
+    assert configured["combo_sim_speed"]["width"] == max(88, (available - 7) // 2)
+
+
+def test_sync_panel_widths_tag_map_skips_missing_items():
+    ws = _ws()
+
+    def configure(item, **kwargs):
+        raise RuntimeError("missing")
+
+    ws.dpg = SimpleNamespace(
+        configure_item=configure, set_value=None, does_item_exist=lambda tag: False
+    )
+    ws._sync_panel_widths()  # must not raise
+
+
+# ---------------------------------------------------------------------------
+# 层次感升级：分区标题带主题、仿真页分区块
+# ---------------------------------------------------------------------------
+def test_section_headers_carry_the_section_theme():
+    source = inspect.getsource(studio_gui._StudioWorkspace._section)
+    assert "studio_theme_section" in source
+
+
+def test_section_theme_registered():
+    source = inspect.getsource(studio_gui._StudioWorkspace._bind_state_themes)
+    assert '"studio_theme_section"' in source
+
+
+def test_simulation_tab_is_structured_into_sections():
+    """仿真页从平铺列表改为「回放控制 / 位姿得分热图」两区块。"""
+    source = inspect.getsource(studio_view_module.StudioViewMixin._build_simulation_tab)
+    assert 'self._section("回放控制"' in source
+    assert 'self._section("位姿得分热图"' in source
+    assert "_hint_line" in source
+
+
+def test_simulation_widgets_keep_their_tags():
+    source = inspect.getsource(studio_view_module.StudioViewMixin._build_simulation_tab)
+    for tag in (
+        "btn_sim_play", "btn_sim_stop", "sim_timeline",
+        "combo_sim_speed", "combo_sim_view", "chk_sim_loop",
+        "score_strip_image",
+    ):
+        assert f'tag="{tag}"' in source, tag

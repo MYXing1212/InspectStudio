@@ -42,11 +42,12 @@ def test_layer_groups_have_three_functional_blocks():
     assert all(len(names) > 0 for _label, names in studio_ui.LAYER_GROUPS)
 
 
-def test_layer_labels_cover_every_grouped_layer():
-    """视图页复选框文本字典必须覆盖全部分组图层，否则按钮写出原始键名。"""
+def test_layer_groups_stay_covered_by_the_scene_tree():
+    """分组数据仍须被场景树覆盖——树是图层显隐唯一入口，组批量仅作状态操作。"""
+    tree_layers = {layer for _node, _label, layer in studio_state.SCENE_TREE if layer}
     for _label, names in studio_ui.LAYER_GROUPS:
         for name in names:
-            assert name in studio_gui._LAYER_LABELS
+            assert name in tree_layers
 
 
 def test_layer_batch_helper_applies_the_same_layer_action():

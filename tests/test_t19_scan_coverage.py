@@ -477,4 +477,8 @@ def test_the_scan_layer_is_registered_in_the_tree_and_the_view_tab():
     )
     ws = _workspace()
     ws._build_view_tab()
-    assert "layer_chk_scan_coverage" in ws.dpg.callbacks
+    # 场景树是图层开关唯一入口：视图页构建后不得出现任何 layer_chk_*；
+    # 树内 tree_chk_* 的注册契约由 test_t15 的回调清单钉住。
+    assert not any(
+        str(tag).startswith("layer_chk_") for tag in ws.dpg.callbacks
+    )
