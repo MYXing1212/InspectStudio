@@ -88,12 +88,61 @@ def _matrix_origin(matrix: Any) -> Optional[np.ndarray]:
     try:
         arr = np.asarray(matrix, dtype=float)
         if arr.shape == (4, 4):
-            return arr[:3, 3]
-        if arr.size == 16:
-            return arr.reshape(4, 4)[:3, 3]
+            origin = arr[:3, 3]
+        elif arr.size == 16:
+            origin = arr.reshape(4, 4)[:3, 3]
+        else:
+            return None
+        if not np.all(np.isfinite(origin)):
+            return None
+        return origin
     except Exception:  # pragma: no cover - malformed frame
         return None
-    return None
+
+
+def _append_points(collected: List[np.ndarray], values: Any) -> None:
+    """Adds finite ``(n, 3)`` points; malformed coordinates are skipped.
+
+    Tampered or partially synthesised payloads may carry strings, ragged
+    lists or NaN; rendering must stay total and never escape as exit 5.
+    """
+    try:
+        arr = np.asarray(values, dtype=float)
+    except (TypeError, ValueError):
+        return
+    if arr.ndim == 1 and arr.size and arr.size % 3 == 0:
+        arr = arr.reshape(-1, 3)
+    if arr.ndim != 2 or arr.shape[1] != 3 or arr.size == 0:
+        return
+    if not np.all(np.isfinite(arr)):
+        return
+    collected.append(arr)
+
+
+def _scene_section(payload: Mapping[str, Any]) -> Tuple[Mapping[str, Any], List[Mapping[str, Any]]]:
+    dataset = payload.get("scene_dataset")
+    if not isinstance(dataset, Mapping):
+        return {}, []
+    workpiece = dataset.get("workpiece")
+    obstacles = dataset.get("obstacles")
+    obstacle_list = [
+        item for item in (obstacles if isinstance(obstacles, (list, tuple)) else [])
+        if isinstance(item, Mapping)
+    ]
+    return (workpiece if isinstance(workpiece, Mapping) else {}), obstacle_list
+
+
+def _point3(value: Any) -> Optional[List[float]]:
+    """Coerces ``[x, y, z]`` to finite floats, or ``None`` when malformed."""
+    if isinstance(value, (str, bytes, bytearray, Mapping)):
+        return None
+    try:
+        coords = [float(v) for v in value]
+    except (TypeError, ValueError):
+        return None
+    if len(coords) != 3 or not all(math.isfinite(v) for v in coords):
+        return None
+    return coords
 
 
 class _Projector:
@@ -149,32 +198,39 @@ class _Projector:
 
 def _collect_points(payload: Mapping[str, Any]) -> np.ndarray:
     collected: List[np.ndarray] = []
-    dataset = payload.get("scene_dataset") or {}
-    workpiece = dataset.get("workpiece") or {}
+    workpiece, obstacles = _scene_section(payload)
     if workpiece.get("vertices"):
-        collected.append(np.asarray(workpiece["vertices"], dtype=float).reshape(-1, 3))
-    for obstacle in dataset.get("obstacles") or []:
+        _append_points(collected, workpiece["vertices"])
+    for obstacle in obstacles:
         if obstacle.get("vertices"):
-            collected.append(np.asarray(obstacle["vertices"], dtype=float).reshape(-1, 3))
-    trajectory = payload.get("trajectory_payload") or {}
-    for waypoint in trajectory.get("waypoints") or []:
+            _append_points(collected, obstacle["vertices"])
+    trajectory = payload.get("trajectory_payload")
+    trajectory = trajectory if isinstance(trajectory, Mapping) else {}
+    waypoints = trajectory.get("waypoints")
+    for waypoint in waypoints if isinstance(waypoints, (list, tuple)) else []:
+        if not isinstance(waypoint, Mapping):
+            continue
         pose = waypoint.get("sensor_pose") or {}
-        pos = pose.get("position_mm")
+        pos = pose.get("position_mm") if isinstance(pose, Mapping) else None
         if pos:
-            collected.append(np.asarray([pos], dtype=float))
-    timeline = payload.get("simulation_timeline") or {}
+            _append_points(collected, [pos])
+    timeline = payload.get("simulation_timeline")
     frames = timeline.get("frames") if isinstance(timeline, Mapping) else None
-    for frame in frames or []:
-        for matrix in frame.get("link_frames") or []:
+    for frame in frames if isinstance(frames, (list, tuple)) else []:
+        if not isinstance(frame, Mapping):
+            continue
+        link_frames = frame.get("link_frames")
+        for matrix in link_frames if isinstance(link_frames, (list, tuple)) else []:
             origin = _matrix_origin(matrix)
             if origin is not None:
                 collected.append(origin.reshape(1, 3))
         pose = frame.get("sensor_pose") or {}
         pos = pose.get("position_mm") if isinstance(pose, Mapping) else None
         if pos:
-            collected.append(np.asarray([pos], dtype=float))
-    for station in payload.get("station_link_frames") or []:
-        if not station:
+            _append_points(collected, [pos])
+    stations = payload.get("station_link_frames")
+    for station in stations if isinstance(stations, (list, tuple)) else []:
+        if not isinstance(station, (list, tuple)) or not station:
             continue
         origin = _matrix_origin(station[-1])
         if origin is not None:
@@ -192,10 +248,24 @@ def _draw_mesh(
     fill: Tuple[int, int, int],
     max_triangles: int = 4000,
 ) -> None:
+    if not isinstance(vertices, (list, tuple)) or not isinstance(triangles, (list, tuple)):
+        return
     if not vertices or not triangles:
         return
-    verts = np.asarray(vertices, dtype=float).reshape(-1, 3)
-    tris = [list(t) for t in triangles if len(t) == 3]
+    try:
+        verts = np.asarray(vertices, dtype=float).reshape(-1, 3)
+    except (TypeError, ValueError):
+        return
+    if not np.all(np.isfinite(verts)):
+        return
+    tris = []
+    for candidate in triangles:
+        try:
+            item = list(candidate)
+        except TypeError:
+            continue
+        if len(item) == 3:
+            tris.append(item)
     if not tris:
         return
     if len(tris) > max_triangles:
@@ -207,7 +277,7 @@ def _draw_mesh(
     for tri in tris:
         try:
             a, b, c = verts[tri[0]], verts[tri[1]], verts[tri[2]]
-        except (IndexError, ValueError):
+        except (IndexError, ValueError, TypeError):
             continue
         normal = np.cross(b - a, c - a)
         norm = np.linalg.norm(normal)
@@ -227,21 +297,26 @@ def _draw_mesh(
 
 
 def _path_and_stations(payload: Mapping[str, Any]) -> Tuple[List[List[float]], List[List[float]]]:
-    trajectory = payload.get("trajectory_payload") or {}
     path: List[List[float]] = []
     stations: List[List[float]] = []
-    for waypoint in trajectory.get("waypoints") or []:
+    trajectory = payload.get("trajectory_payload")
+    trajectory = trajectory if isinstance(trajectory, Mapping) else {}
+    waypoints = trajectory.get("waypoints")
+    for waypoint in waypoints if isinstance(waypoints, (list, tuple)) else []:
+        if not isinstance(waypoint, Mapping):
+            continue
         pose = waypoint.get("sensor_pose") or {}
         pos = pose.get("position_mm") if isinstance(pose, Mapping) else None
-        if not pos:
+        point = _point3(pos) if pos else None
+        if point is None:
             continue
-        point = [float(v) for v in pos]
         path.append(point)
         if waypoint.get("is_measurement"):
             stations.append(point)
     if not path:
-        for station in payload.get("station_link_frames") or []:
-            if station:
+        raw_stations = payload.get("station_link_frames")
+        for station in raw_stations if isinstance(raw_stations, (list, tuple)) else []:
+            if isinstance(station, (list, tuple)) and station:
                 origin = _matrix_origin(station[-1])
                 if origin is not None:
                     point = [float(v) for v in origin]
@@ -263,8 +338,8 @@ def _render_background(
             ((-400.0, i * 100.0 - 200.0, 0.0), (800.0, i * 100.0 - 200.0, 0.0)),
         ):
             draw.line([projector.project(a), projector.project(b)], fill=grid_color, width=1)
-    dataset = payload.get("scene_dataset") or {}
-    for obstacle in dataset.get("obstacles") or []:
+    workpiece, obstacles = _scene_section(payload)
+    for obstacle in obstacles:
         _draw_mesh(
             draw,
             projector,
@@ -272,7 +347,6 @@ def _render_background(
             obstacle.get("triangles") or [],
             _OBSTACLE,
         )
-    workpiece = dataset.get("workpiece") or {}
     _draw_mesh(
         draw,
         projector,
@@ -299,27 +373,48 @@ def _render_background(
 def _synthesize_frames(payload: Mapping[str, Any]) -> List[Dict[str, Any]]:
     timeline = payload.get("simulation_timeline")
     if isinstance(timeline, Mapping):
-        frames = list(timeline.get("frames") or [])
-        if frames:
-            return frames
+        raw_frames = timeline.get("frames")
+        if isinstance(raw_frames, (list, tuple)):
+            frames = [frame for frame in raw_frames if isinstance(frame, Mapping)]
+            if frames:
+                return frames
     # Older payloads may only carry station frames; interpolate linearly between
     # consecutive link-frame matrices so playback still shows arm motion.
+    station_items = payload.get("station_link_frames")
     stations = [
         list(item)
-        for item in (payload.get("station_link_frames") or [])
-        if item
+        for item in (station_items if isinstance(station_items, (list, tuple)) else [])
+        if isinstance(item, (list, tuple)) and item
     ]
-    times = list(payload.get("station_times_s") or [])
-    trajectory = payload.get("trajectory_payload") or {}
-    waypoints = list(trajectory.get("waypoints") or [])
-    coverage_values = [
-        float(wp.get("cumulative_coverage") or 0.0) for wp in waypoints
+    raw_times = payload.get("station_times_s")
+    times = list(raw_times) if isinstance(raw_times, (list, tuple)) else []
+    trajectory = payload.get("trajectory_payload")
+    trajectory = trajectory if isinstance(trajectory, Mapping) else {}
+    raw_waypoints = trajectory.get("waypoints")
+    waypoints = [
+        wp for wp in (raw_waypoints if isinstance(raw_waypoints, (list, tuple)) else [])
+        if isinstance(wp, Mapping)
     ]
+    coverage_values: List[float] = []
+    for wp in waypoints:
+        try:
+            coverage_values.append(float(wp.get("cumulative_coverage") or 0.0))
+        except (TypeError, ValueError):
+            coverage_values.append(0.0)
     frames: List[Dict[str, Any]] = []
     for index, station in enumerate(stations):
+        if index < len(times):
+            try:
+                time_s = float(times[index])
+            except (TypeError, ValueError):
+                time_s = float(index)
+            if not math.isfinite(time_s):
+                time_s = float(index)
+        else:
+            time_s = float(index)
         frames.append(
             {
-                "time_s": float(times[index]) if index < len(times) else float(index),
+                "time_s": time_s,
                 "link_frames": station,
                 "sensor_pose": {
                     "position_mm": _matrix_origin(station[-1]).tolist()
@@ -350,9 +445,9 @@ def _draw_overlay(
     progress: float,
 ) -> None:
     draw = ImageDraw.Draw(image)
-    frames = frame.get("link_frames") or []
+    frames = frame.get("link_frames")
     points = []
-    for matrix in frames:
+    for matrix in frames if isinstance(frames, (list, tuple)) else []:
         origin = _matrix_origin(matrix)
         if origin is not None:
             points.append(projector.project(origin))
@@ -367,17 +462,25 @@ def _draw_overlay(
         draw.ellipse([x - 5, y - 5, x + 5, y + 5], fill=_ACCENT, outline=_TEXT)
     pose = frame.get("sensor_pose") or {}
     pos = pose.get("position_mm") if isinstance(pose, Mapping) else None
-    if pos:
-        x, y = projector.project(pos)
+    mark = _point3(pos) if pos else None
+    if mark is not None:
+        x, y = projector.project(mark)
         active = bool(frame.get("measurement_active"))
         color = _OK if active else _WARN
         draw.ellipse([x - 4, y - 4, x + 4, y + 4], fill=color)
         if active:
             # Simple measurement FOV cone pointing towards the workpiece centre.
-            workpiece = (payload.get("scene_dataset") or {}).get("workpiece") or {}
-            vertices = workpiece.get("vertices") or []
+            workpiece, _obstacles = _scene_section(payload)
+            vertices = workpiece.get("vertices")
+            target = None
             if vertices:
-                target = np.mean(np.asarray(vertices, dtype=float).reshape(-1, 3), axis=0)
+                try:
+                    mean = np.mean(np.asarray(vertices, dtype=float).reshape(-1, 3), axis=0)
+                except (TypeError, ValueError):
+                    mean = None
+                if mean is not None and np.all(np.isfinite(mean)):
+                    target = mean
+            if target is not None:
                 tx, ty = projector.project(target)
                 dx, dy = tx - x, ty - y
                 length = max(1.0, math.hypot(dx, dy))
@@ -493,6 +596,8 @@ def render_plan_video(
         try:
             timestamp = float(frame.get("time_s", index / fps))
         except (TypeError, ValueError):
+            timestamp = index / fps
+        if not math.isfinite(timestamp):
             timestamp = index / fps
         times.append(timestamp)
         _draw_overlay(

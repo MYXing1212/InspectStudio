@@ -247,7 +247,10 @@ def load_plan_bundle(path: str | Path) -> Dict[str, Any]:
             field="path",
         )
     try:
-        raw = source.read_text(encoding="utf-8")
+        # ``utf-8-sig`` accepts bundles saved by Notepad / PowerShell with a
+        # UTF-8 BOM (the same convention as the config and sample readers);
+        # plain UTF-8 input is unaffected.
+        raw = source.read_text(encoding="utf-8-sig")
         document = json.loads(raw)
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise PlanBundleError(
@@ -305,6 +308,32 @@ def load_plan_bundle(path: str | Path) -> Dict[str, Any]:
     return dict(document)
 
 
+def _require_strict_int(value: Any, field: str, label: str) -> int:
+    """Counts must be JSON integers; ``28.9``/``True``/``"28"`` are corruption."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise PlanBundleError(
+            "PLAN_BUNDLE_INVALID",
+            f"{label} must be an integer, got {value!r}",
+            field=field,
+        )
+    return value
+
+
+def _require_sequence(value: Any, field: str, label: str) -> list:
+    """Optional list fields accept ``None`` (absent), never scalars or mappings."""
+    if value is None:
+        return []
+    if isinstance(value, (str, bytes, bytearray, Mapping)) or not isinstance(
+        value, (list, tuple)
+    ):
+        raise PlanBundleError(
+            "PLAN_BUNDLE_INVALID",
+            f"{label} must be a list, got {type(value).__name__}",
+            field=field,
+        )
+    return list(value)
+
+
 def reproduce_plan_bundle(bundle: Mapping[str, Any]) -> Tuple[Dict[str, Any], Dict[str, Any]]:
     """Validates internal consistency and returns ``(payload, replay_summary)``.
 
@@ -315,21 +344,68 @@ def reproduce_plan_bundle(bundle: Mapping[str, Any]) -> Tuple[Dict[str, Any], Di
     payload = jsonable(dict(bundle.get("payload") or {}))
     trajectory = dict(payload.get("trajectory_payload") or {})
     coverage = dict(payload.get("coverage_payload") or {})
-    stations = list(payload.get("station_link_frames") or [])
-    station_angles = list(payload.get("station_joint_angles") or [])
+    stations = _require_sequence(
+        payload.get("station_link_frames"),
+        "payload.station_link_frames",
+        "station_link_frames",
+    )
+    station_angles = _require_sequence(
+        payload.get("station_joint_angles"),
+        "payload.station_joint_angles",
+        "station_joint_angles",
+    )
+    for index, frame in enumerate(stations):
+        if not isinstance(frame, (list, tuple)):
+            raise PlanBundleError(
+                "PLAN_BUNDLE_INVALID",
+                f"station_link_frames[{index}] must be a list of link matrices, "
+                f"got {type(frame).__name__}",
+                field=f"payload.station_link_frames[{index}]",
+            )
+    for index, angles in enumerate(station_angles):
+        if not isinstance(angles, (list, tuple)):
+            raise PlanBundleError(
+                "PLAN_BUNDLE_INVALID",
+                f"station_joint_angles[{index}] must be a list of joint values, "
+                f"got {type(angles).__name__}",
+                field=f"payload.station_joint_angles[{index}]",
+            )
     timeline = payload.get("simulation_timeline")
     frames = []
     timeline_digest = ""
+    if timeline is not None and not isinstance(timeline, Mapping):
+        raise PlanBundleError(
+            "PLAN_BUNDLE_INVALID",
+            f"payload simulation_timeline must be an object, got {type(timeline).__name__}",
+            field="payload.simulation_timeline",
+        )
     if isinstance(timeline, Mapping):
-        frames = list(timeline.get("frames") or [])
+        frames = _require_sequence(
+            timeline.get("frames"),
+            "payload.simulation_timeline.frames",
+            "timeline frames",
+        )
         timeline_digest = str(timeline.get("timeline_digest") or "")
         declared = timeline.get("frame_count")
-        if declared is not None and int(declared) != len(frames):
-            raise PlanBundleError(
-                "PLAN_BUNDLE_INVALID",
-                f"timeline frame_count {declared} != {len(frames)} frames",
-                field="payload.simulation_timeline.frame_count",
+        if declared is not None:
+            declared_frames = _require_strict_int(
+                declared,
+                "payload.simulation_timeline.frame_count",
+                "timeline frame_count",
             )
+            if declared_frames != len(frames):
+                raise PlanBundleError(
+                    "PLAN_BUNDLE_INVALID",
+                    f"timeline frame_count {declared} != {len(frames)} frames",
+                    field="payload.simulation_timeline.frame_count",
+                )
+        for index, frame in enumerate(frames):
+            if not isinstance(frame, Mapping):
+                raise PlanBundleError(
+                    "PLAN_BUNDLE_INVALID",
+                    f"timeline frame {index} must be an object, got {type(frame).__name__}",
+                    field=f"payload.simulation_timeline.frames[{index}]",
+                )
         declared_timeline_digest = str(bundle.get("timeline_digest") or "")
         if declared_timeline_digest and timeline_digest and (
             declared_timeline_digest != timeline_digest
@@ -340,14 +416,16 @@ def reproduce_plan_bundle(bundle: Mapping[str, Any]) -> Tuple[Dict[str, Any], Di
                 field="timeline_digest",
             )
     declared_stations = bundle.get("station_count")
-    if declared_stations is not None and stations and (
-        int(declared_stations) != len(stations)
-    ):
-        raise PlanBundleError(
-            "PLAN_BUNDLE_INVALID",
-            f"bundle station_count {declared_stations} != {len(stations)} station frames",
-            field="station_count",
+    if declared_stations is not None:
+        declared_station_count = _require_strict_int(
+            declared_stations, "station_count", "bundle station_count"
         )
+        if stations and declared_station_count != len(stations):
+            raise PlanBundleError(
+                "PLAN_BUNDLE_INVALID",
+                f"bundle station_count {declared_stations} != {len(stations)} station frames",
+                field="station_count",
+            )
     if station_angles and stations and len(station_angles) != len(stations):
         raise PlanBundleError(
             "PLAN_BUNDLE_INVALID",
@@ -355,17 +433,19 @@ def reproduce_plan_bundle(bundle: Mapping[str, Any]) -> Tuple[Dict[str, Any], Di
             field="payload.station_joint_angles",
         )
     trajectory_stations = trajectory.get("measurement_station_count")
-    if (
-        trajectory_stations is not None
-        and stations
-        and int(trajectory_stations) != len(stations)
-    ):
-        raise PlanBundleError(
-            "PLAN_BUNDLE_INVALID",
-            f"trajectory reports {trajectory_stations} stations but payload carries "
-            f"{len(stations)} station frames",
-            field="payload.station_link_frames",
+    if trajectory_stations is not None:
+        trajectory_station_count = _require_strict_int(
+            trajectory_stations,
+            "payload.trajectory_payload.measurement_station_count",
+            "trajectory measurement_station_count",
         )
+        if stations and trajectory_station_count != len(stations):
+            raise PlanBundleError(
+                "PLAN_BUNDLE_INVALID",
+                f"trajectory reports {trajectory_stations} stations but payload carries "
+                f"{len(stations)} station frames",
+                field="payload.station_link_frames",
+            )
     report = bundle.get("report")
     if isinstance(report, Mapping):
         report_trajectory = report.get("trajectory")

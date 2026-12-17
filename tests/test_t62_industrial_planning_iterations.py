@@ -2487,3 +2487,145 @@ def test_cli_run_plan_video_records_status_and_calibrate_quality_errors(tmp_path
         with pytest.raises(ValueError):
             measurement_quality.MeasurementSample.from_payload(
                 {**kwargs, "valid": bad_verdict})
+
+
+# ---------------------------------------------------------------------------
+# Iteration 16 -- shock_tower_front (.stp): plan_bundle tamper / corruption matrix
+# ---------------------------------------------------------------------------
+
+
+def _case16_bundle() -> dict:
+    from test_t61_plan_export_replay_video import _payload
+
+    return plan_bundle.build_plan_bundle(_payload())
+
+
+def _case16_reseal(bundle: dict) -> dict:
+    bundle["digest"] = plan_bundle._digest(bundle)
+    return bundle
+
+
+def test_reproduce_plan_bundle_rejects_malformed_counts_and_containers() -> None:
+    """Re-sealed bundles with wrong count types or container shapes used to
+    crash ``int()``/``list()`` (exit 5 INTERNAL) or pass silently (28.9 -> 28)."""
+    base = _case16_bundle()
+
+    def mutated(mutator):
+        doc = json.loads(json.dumps(base))
+        mutator(doc)
+        return doc
+
+    cases = [
+        (lambda d: d.__setitem__("station_count", "abc"),
+         "station_count", "must be an integer"),
+        (lambda d: d.__setitem__("station_count", True),
+         "station_count", "must be an integer"),
+        (lambda d: d["payload"]["simulation_timeline"].__setitem__("frame_count", "abc"),
+         "payload.simulation_timeline.frame_count", "must be an integer"),
+        (lambda d: d["payload"]["simulation_timeline"].__setitem__("frame_count", 2.9),
+         "payload.simulation_timeline.frame_count", "must be an integer"),
+        (lambda d: d["payload"]["simulation_timeline"].__setitem__("frames", 5),
+         "payload.simulation_timeline.frames", "must be a list"),
+        (lambda d: d["payload"]["simulation_timeline"].__setitem__("frames", "abc"),
+         "payload.simulation_timeline.frames", "must be a list"),
+        (lambda d: d["payload"]["simulation_timeline"]["frames"].__setitem__(0, "oops"),
+         "payload.simulation_timeline.frames[0]", "must be an object"),
+        (lambda d: d["payload"]["simulation_timeline"]["frames"].__setitem__(0, None),
+         "payload.simulation_timeline.frames[0]", "must be an object"),
+        (lambda d: d["payload"].__setitem__("simulation_timeline", []),
+         "payload.simulation_timeline", "must be an object"),
+        (lambda d: d["payload"].__setitem__("station_link_frames", 7),
+         "payload.station_link_frames", "must be a list"),
+        (lambda d: d["payload"].__setitem__("station_joint_angles", 7),
+         "payload.station_joint_angles", "must be a list"),
+        (lambda d: d["payload"]["station_link_frames"].__setitem__(0, None),
+         "payload.station_link_frames[0]", "must be a list"),
+        (lambda d: d["payload"]["trajectory_payload"].__setitem__("measurement_station_count", "abc"),
+         "payload.trajectory_payload.measurement_station_count", "must be an integer"),
+        (lambda d: d["payload"]["trajectory_payload"].__setitem__("measurement_station_count", 2.9),
+         "payload.trajectory_payload.measurement_station_count", "must be an integer"),
+    ]
+    for mutate, field, fragment in cases:
+        with pytest.raises(plan_bundle.PlanBundleError) as info:
+            plan_bundle.reproduce_plan_bundle(mutated(mutate))
+        assert info.value.code == "PLAN_BUNDLE_INVALID"
+        assert info.value.field == field
+        assert fragment in info.value.message
+
+
+def test_load_plan_bundle_accepts_utf8_bom_and_replay_cli_rejects_tampered_frames(
+    tmp_path: Path,
+) -> None:
+    base = _case16_bundle()
+    text = plan_bundle.dumps(base)
+    bom_path = tmp_path / "bom_bundle.json"
+    bom_path.write_bytes(b"\xef\xbb\xbf" + text.encode("utf-8"))
+    loaded = plan_bundle.load_plan_bundle(bom_path)
+    _, summary = plan_bundle.reproduce_plan_bundle(loaded)
+    assert summary["reproduced"] is True and summary["station_count"] == 2
+
+    code, document = _run_cli("replay", "--input", str(bom_path))
+    assert code == 0 and document["reproduced"] is True
+    assert document["summary"]["frame_count"] == 3
+
+    out_dir = tmp_path / "nested" / "deeper" / "replay_out"
+    code, document = _run_cli(
+        "replay", "--input", str(bom_path), "--out", str(out_dir)
+    )
+    assert code == 0 and (out_dir / "replay_summary.json").is_file()
+
+    scalar = json.loads(json.dumps(base))
+    scalar["payload"]["simulation_timeline"]["frames"][0] = "oops"
+    _case16_reseal(scalar)
+    scalar_path = tmp_path / "scalar_frame.json"
+    scalar_path.write_text(plan_bundle.dumps(scalar), encoding="utf-8")
+    video_path = tmp_path / "should_not_render.gif"
+    code, document = _run_cli(
+        "replay", "--input", str(scalar_path), "--video", str(video_path)
+    )
+    assert code == 2 and document["code"] == "CONFIG_INVALID"
+    assert document["details"]["code"] == "PLAN_BUNDLE_INVALID"
+    assert document["details"]["field"] == "payload.simulation_timeline.frames[0]"
+    assert not video_path.exists()
+
+
+def test_plan_video_render_tolerates_malformed_payload_sections(tmp_path: Path) -> None:
+    """Video rendering must stay total on tampered payloads instead of exit 5."""
+    from inspect_studio import plan_video
+    from test_t61_plan_export_replay_video import _payload
+
+    payload = _payload()
+    payload["scene_dataset"] = "oops"
+    payload["trajectory_payload"]["waypoints"] = 5
+    payload["simulation_timeline"]["frames"][0]["link_frames"] = 5
+    payload["simulation_timeline"]["frames"][0]["sensor_pose"] = {
+        "position_mm": ["x", 0.0, 0.0]
+    }
+    output = tmp_path / "robust.gif"
+    info = plan_video.render_plan_video(
+        payload, output, width=320, height=240, fps=2.0, max_frames=2
+    )
+    assert info["format"] == "gif" and info["frame_count"] == 2
+    assert output.is_file() and info["bytes"] > 0
+
+    mesh = _payload()
+    mesh["scene_dataset"]["workpiece"]["vertices"] = "oops"
+    mesh["scene_dataset"]["workpiece"]["triangles"] = [["a", 0, 0], [0, 1, 2]]
+    mesh["scene_dataset"]["obstacles"] = 5
+    mesh["simulation_timeline"]["frames"][0]["cumulative_coverage"] = "oops"
+    mesh["simulation_timeline"]["frames"][0]["time_s"] = "oops"
+    output_mesh = tmp_path / "robust_mesh.gif"
+    info_mesh = plan_video.render_plan_video(
+        mesh, output_mesh, width=320, height=240, fps=2.0, max_frames=2
+    )
+    assert info_mesh["frame_count"] == 2 and output_mesh.is_file()
+
+    fallback = _payload()
+    fallback["simulation_timeline"] = None
+    fallback["station_times_s"] = "oops"
+    output_fallback = tmp_path / "fallback.gif"
+    info_fallback = plan_video.render_plan_video(
+        fallback, output_fallback, width=320, height=240, fps=2.0, max_frames=2
+    )
+    assert info_fallback["source_frame_count"] == 2
+    assert info_fallback["frame_count"] == 2 and output_fallback.is_file()
