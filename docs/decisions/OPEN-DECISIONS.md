@@ -2491,3 +2491,28 @@ UI 与相机修复」）以自己的分支为准重写了 `studio_gui.py`（4600
 （原 tooltip 承诺「双击画面同效」但从未接线）；新增 `mvKey_Escape` →
 `escape_frozen_view`（仅冻结画布时返回 3D）。新增
 `tests/test_uiux_startup_fix.py` 17 例。
+
+## 右面板宽度自适应 + Tracker 双相机放大显示（2026-12-18）
+
+用户报告：① 面板拉宽后控件仍紧靠左侧；② Tracker 双击放大只显示一半、
+取消标志点突出/编号会退出放大。归档 `results/verification/uiux_panel_pair/`。
+
+### ① 控件随面板宽度拉伸
+- 根因：`_form_row`/`_toggle_row`/Inspector 控件宽度只在构建时算一次。
+- 修复：`_panel_stretch` 登记表（field/switch 两类）+ `_sync_panel_widths()`
+  在 `_apply_geometry` 的 panel 分支末尾重适配；失效 item 异常吞掉。
+  开关宽度 = 可用宽 - 标签列，字段 = `_row_widths` field 列。
+
+### ② Tracker 双相机同屏放大
+- `_focus_preview` 对 tracker 提升为左右双图：`_tracker_pair_image()`（各自
+  显示模式 + 标志点叠加，等高对齐、6 px 暗缝拼接）+ `_fit_image_to_canvas()`
+  等比 letterbox 居中（取代单图的强制拉伸）。
+- 传输胶囊新增 `btn_freeze_markers` / `btn_freeze_ids`（仅 Tracker 对冻结时
+  显示）；`_sync_transport` 胶囊宽度按状态加宽。
+- `_toggle_freeze_overlay` 走既有 `detections`/`marker_ids` action（与工具栏
+  同源），就地重渲染不退出放大；退出仅限再次双击 / Esc / 返回按钮。
+- 捕获结果与 Tracker 放大互斥：`_show_capture_result` 收起开关。
+
+### 契约
+- 新增 `tests/test_uiux_panel_and_pair.py` 22 例；受影响 13 套件 297 passed。
+- 未决：面板说明文本的 wrap 宽度仍按构建时计算（可读性不受影响，未纳入）。

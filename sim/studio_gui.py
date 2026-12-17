@@ -66,6 +66,16 @@ __all__ = ["run_studio", "studio_available"]
 #: reads as a blurry viewport. The texture upload cost stays manageable
 #: (5.2 M floats per repaint) because the scene only repaints on user actions.
 _SCENE_W, _SCENE_H = 1440, 900
+
+
+def _resize_image(image: np.ndarray, width: int, height: int) -> np.ndarray:
+    """PIL resize for numpy frames; LANCZOS keeps fine marker numbers legible."""
+    from PIL import Image
+
+    resample = getattr(getattr(Image, "Resampling", Image), "LANCZOS", 3)
+    return np.asarray(
+        Image.fromarray(image).resize((int(width), int(height)), resample)
+    ).astype(np.uint8)
 #: Vertical field of view handed to ``Renderer.setup_camera``. The gizmo's
 #: pinhole model reads the same constant, so a handle can never be drawn at a
 #: different scale than the geometry behind it.
@@ -1330,6 +1340,11 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         #: bar; ``_pump_chrome_drift`` re-flows when live measurement drifts.
         self._dock_panel_chrome_used = None
         self._action_bar_chrome_used = None
+        #: Control widgets that must stretch with the panel column.  Every
+        #: form field / switch was sized once at build time from
+        #: ``_row_widths()``, so widening the panel left them hugging the
+        #: left edge.  ``_sync_panel_widths`` re-fits them on every re-flow.
+        self._panel_stretch: List[Tuple[Any, str]] = []
         #: Narrow layouts collapse the scene tree / control panel. ``"auto"``
         #: keeps the default set for the width; ``"tree"`` / ``"panel"`` pins
         #: one side column open via the toolbar toggle.
@@ -2341,6 +2356,23 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                             )
                             if dpg.configure_item is not None:
                                 dpg.configure_item(back, show=False)
+                            # Frozen tracker-pair chrome: the two overlay
+                            # toggles live in the same capsule.  Re-rendering
+                            # the pair in place means toggling can never throw
+                            # the operator out of the enlarged view.
+                            freeze_markers = dpg.add_button(
+                                label="标志点高亮 ● 开", tag="btn_freeze_markers",
+                                callback=lambda: self._queue_command("freeze_markers"),
+                                width=132,
+                            )
+                            freeze_ids = dpg.add_button(
+                                label="编号 ● 开", tag="btn_freeze_ids",
+                                callback=lambda: self._queue_command("freeze_ids"),
+                                width=96,
+                            )
+                            if dpg.configure_item is not None:
+                                dpg.configure_item(freeze_markers, show=False)
+                                dpg.configure_item(freeze_ids, show=False)
                     # Pose-score HUD: floats over the canvas' top-left corner,
                     # opposite the navigation cube, and is the *first* widget in
                     # the viewport that answers "is this pose any good".  Always
@@ -3398,7 +3430,18 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                 back_shown = bool(config.get("show"))
             except Exception:  # pragma: no cover - depends on DPG build
                 back_shown = False
-        capsule_w = 540 if back_shown else 360
+        tracker_shown = False
+        for tag in ("btn_freeze_markers", "btn_freeze_ids"):
+            if exists is None or not exists(tag):
+                continue
+            try:
+                tracker_shown = (
+                    tracker_shown
+                    or bool(self.dpg.get_item_configuration(tag).get("show"))
+                )
+            except Exception:  # pragma: no cover - depends on DPG build
+                pass
+        capsule_w = 360 + (180 if back_shown else 0) + (244 if tracker_shown else 0)
         capsule_h = 44
         pos = (
             img_origin[0] + max(0, (image_w - capsule_w) // 2),
@@ -3969,6 +4012,9 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                         configure(tag, width=bar_w)
                     except Exception:  # pragma: no cover - depends on DPG build
                         pass
+            # Form fields and switches keep hugging their build-time widths
+            # unless re-fitted here: widening the panel must widen them too.
+            self._sync_panel_widths()
         if exists is None or exists("scene_image"):
             # uv crops the render to the canvas aspect instead of stretching the
             # scene; a failure here is cosmetic only, so never abort the layout.
@@ -4739,11 +4785,22 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                     # but nothing actually wired up.
                     self._focus_preview(preview)
                 elif self._in_scene(pos[0], pos[1]):
-                    self._ensure_3d_scene()
-                    # Double-click on an object frames it; empty space resets
-                    # the whole cell -- the industrial-viewer convention.
-                    if not self._focus_at(pos[0], pos[1]):
-                        self._on_reset_view()
+                    frozen = (
+                        getattr(self, "_capture_view_active", False)
+                        or getattr(self, "_canvas_freeze", None) is not None
+                    )
+                    if frozen:
+                        # A second double-click dismisses the enlarged view --
+                        # the only gesture that exits it besides Esc and the
+                        # return button (overlay toggles never exit).
+                        self._return_to_3d_scene()
+                    else:
+                        self._ensure_3d_scene()
+                        # Double-click on an object frames it; empty space
+                        # resets the whole cell -- the industrial-viewer
+                        # convention.
+                        if not self._focus_at(pos[0], pos[1]):
+                            self._on_reset_view()
             elif action == "play":
                 self._toggle_playback()
             elif action == "escape_frozen_view":
@@ -4893,6 +4950,12 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                 self._show_capture_result()
             elif command == "capture_back":
                 self._return_to_3d_scene()
+            elif command == "freeze_markers":
+                # Frozen tracker-pair overlay toggles: re-render in place,
+                # never dismiss the enlarged view.
+                self._toggle_freeze_overlay("detections")
+            elif command == "freeze_ids":
+                self._toggle_freeze_overlay("marker_ids")
             elif command in ("gizmo_translate", "gizmo_rotate", "gizmo_hide"):
                 target = getattr(self, "_context_target", "") or self.state.gizmo_target
                 if target in studio_state.GIZMO_TARGETS:
@@ -4960,6 +5023,27 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         field = max(120, available - label - 14)
         return label, field
 
+    def _sync_panel_widths(self) -> None:
+        """Re-fits every registered panel control to the current column.
+
+        ``_form_row`` / ``_toggle_row`` size their widgets once at build time;
+        widening the panel afterwards used to leave them hugging the left
+        edge with dead space on the right.  Each re-flow re-runs this, so the
+        control column always ends at the same x as the panel's right edge.
+        """
+        configure = getattr(self.dpg, "configure_item", None)
+        if configure is None:
+            return
+        label_w, field_w = self._row_widths()
+        available = max(240, int(self._geometry().panel_w) - 56)
+        switch_label = max(120, label_w - 40)
+        switch_w = max(96, available - switch_label)
+        for item, kind in list(getattr(self, "_panel_stretch", []) or []):
+            try:
+                configure(item, width=switch_w if kind == "switch" else field_w)
+            except Exception:  # pragma: no cover - stale/deleted item
+                pass
+
     def _form_row(
         self, label: str, adder: Callable[[int], Any], *, mono: bool = False
     ) -> Any:
@@ -4982,6 +5066,11 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             item = adder(field_w)
         if mono:
             self._mono_font(item)
+        # The field was fitted to the panel width *at build time*; register it
+        # so _sync_panel_widths can re-fit it whenever the column re-flows.
+        stretch = getattr(self, "_panel_stretch", None)
+        if stretch is not None:
+            stretch.append((item, "field"))
         return item
 
     # -- switch rows ------------------------------------------------------
@@ -5018,6 +5107,9 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                 item, "studio_theme_switch_on" if on else "studio_theme_switch_off"
             )
         self._add_tip(item, tip)
+        stretch = getattr(self, "_panel_stretch", None)
+        if stretch is not None:
+            stretch.append((item, "switch"))
         return item
 
     @staticmethod
@@ -5103,6 +5195,9 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                         callback=lambda: self._on_inspector_visibility_toggle(),
                     )
                     self._apply_item_theme(switch, "studio_theme_switch_on")
+                    stretch = getattr(self, "_panel_stretch", None)
+                    if stretch is not None:
+                        stretch.append((switch, "switch"))
                 self._add_tip(
                     switch, "切换当前选中对象所在图层的可见性（与场景树复选框同步）"
                 )
@@ -5115,6 +5210,9 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                     width=140,
                     callback=lambda: self._queue_command("rail:focus_selection"),
                 )
+                stretch = getattr(self, "_panel_stretch", None)
+                if stretch is not None:
+                    stretch.append((focus_btn, "field"))
                 self._add_tip(
                     focus_btn, "把 3D 视口对准当前选中的对象（F3 同效）"
                 )
@@ -7988,6 +8086,7 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         configure = getattr(self.dpg, "configure_item", None)
         if configure is not None and self._has_item("btn_capture_back"):
             configure("btn_capture_back", show=True)
+        self._refresh_freeze_overlay_buttons()
         self.dpg.set_value(
             "scene_hint",
             result["caption"] + " · 旋转 / 平移 / 缩放 / 点「返回 3D 场景」继续调姿态"
@@ -8003,6 +8102,12 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         configure = getattr(self.dpg, "configure_item", None)
         if configure is not None and self._has_item("btn_capture_back"):
             configure("btn_capture_back", show=False)
+        for tag in ("btn_freeze_markers", "btn_freeze_ids"):
+            if self._has_item(tag):
+                try:
+                    configure(tag, show=False)
+                except Exception:  # pragma: no cover - depends on DPG build
+                    pass
         self.dpg.set_value(
             "scene_hint",
             "工件 / 标志点 / Tracker / 末端 Scanner / 轨迹 / URDF 机械臂"
@@ -13371,6 +13476,66 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             return detail
         return ""
 
+    def _tracker_pair_image(self) -> Optional[np.ndarray]:
+        """The tracker's left and right feeds side by side on one image.
+
+        The tracker is one physical sensor with two cameras: promoting only
+        the clicked half hid the other half the operator needs for stereo
+        judgement.  Both halves are rendered with their own display mode and
+        the current marker overlay, joined by a 6 px dark seam.
+        """
+        parts: List[Tuple[str, str, np.ndarray]] = []
+        for name in ("tracker_left", "tracker_right"):
+            frame = self.frames.get(name)
+            if frame is None:
+                continue
+            mode = self.state.view_modes.get(name, "rgb")
+            image = np.asarray(self._image_for_frame(name, frame, mode, transform=False))
+            parts.append((name, mode, image))
+        if not parts:
+            return None
+        target_h = max(int(img.shape[0]) for _, _, img in parts)
+        aligned: List[np.ndarray] = []
+        for _name, _mode, img in parts:
+            if int(img.shape[0]) != target_h:
+                scale = target_h / max(1, int(img.shape[0]))
+                aligned.append(
+                    _resize_image(img, max(1, int(img.shape[1] * scale)), target_h)
+                )
+            else:
+                aligned.append(img)
+        gap = 6
+        width = sum(int(img.shape[1]) for img in aligned) + gap * (len(aligned) - 1)
+        canvas = np.zeros((target_h, width, 3), dtype=np.uint8)
+        x = 0
+        for img in aligned:
+            canvas[:, x : x + int(img.shape[1])] = img
+            x += int(img.shape[1]) + gap
+        return canvas
+
+    def _fit_image_to_canvas(self, image: np.ndarray) -> np.ndarray:
+        """Letterboxes an image onto the canvas texture, aspect preserved.
+
+        A stereo pair is roughly twice as wide as one feed; stretching it to
+        the canvas would flatten both halves.  Fitting with a centred, black
+        letterbox keeps every pixel square at any canvas size.
+        """
+        from PIL import Image
+
+        resample = getattr(getattr(Image, "Resampling", Image), "LANCZOS", 3)
+        height, width = int(image.shape[0]), int(image.shape[1])
+        scale = min(_SCENE_W / max(1, width), _SCENE_H / max(1, height))
+        new_w = max(1, int(width * scale))
+        new_h = max(1, int(height * scale))
+        fitted = np.asarray(
+            Image.fromarray(image).resize((new_w, new_h), resample)
+        ).astype(np.uint8)
+        canvas = np.zeros((_SCENE_H, _SCENE_W, 3), dtype=np.uint8)
+        ox = max(0, (_SCENE_W - new_w) // 2)
+        oy = max(0, (_SCENE_H - new_h) // 2)
+        canvas[oy : oy + new_h, ox : ox + new_w] = fitted
+        return canvas
+
     def _focus_preview(self, name: str) -> None:
         """Promotes one feed to the main canvas; the rest stay in the strip.
 
@@ -13378,6 +13543,11 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         canvas holds exactly one frozen image, and whichever the operator
         asked for last wins. Both are dismissed by the same「返回 3D 场景」
         button, so there is one way back instead of two.
+
+        A tracker feed is promoted as the stereo *pair*: left and right are
+        shown side by side regardless of which half was double-clicked, with
+        the marker-overlay toggles on the transport capsule. The pair is only
+        dismissed by a second double-click, Esc, or the return button.
         """
         if name not in studio_state.VIEW_NAMES:
             return
@@ -13398,18 +13568,28 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             self._refresh_labels()
             return
         mode = self.state.view_modes.get(name, "rgb")
-        image = self._image_for_frame(name, frame, mode)
+        pair = name.startswith("tracker")
         from PIL import Image
 
         resample = getattr(getattr(Image, "Resampling", Image), "LANCZOS", 3)
-        texture = np.asarray(
-            Image.fromarray(image).resize((_SCENE_W, _SCENE_H), resample)
-        ).astype(np.uint8)
+        if pair:
+            image = self._tracker_pair_image()
+            if image is None:
+                # The clicked half exists but the pair composer found nothing
+                # (defensive): fall back to the single feed, never to a crash.
+                image = self._image_for_frame(name, frame, mode)
+            texture = self._fit_image_to_canvas(image)
+        else:
+            image = self._image_for_frame(name, frame, mode)
+            texture = np.asarray(
+                Image.fromarray(image).resize((_SCENE_W, _SCENE_H), resample)
+            ).astype(np.uint8)
         self._canvas_freeze = {
             "texture": texture,
             "image": image,
             "source": name,
             "mode": mode,
+            "pair": pair,
         }
         self._preview_focus = name
         self._capture_view_active = False
@@ -13422,13 +13602,83 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         configure = getattr(self.dpg, "configure_item", None)
         if configure is not None and self._has_item("btn_capture_back"):
             configure("btn_capture_back", show=True)
-        self.dpg.set_value(
-            "scene_hint",
-            f"聚焦预览：{_PREVIEW_TITLES[name]}（{_display_label(_VIEW_MODE_LABELS, mode)}）"
-            " · 拖动 / 滚轮 / Esc 或点「返回 3D 场景」回到三维视图",
+        self._refresh_freeze_overlay_buttons()
+        if pair:
+            self.dpg.set_value(
+                "scene_hint",
+                f"聚焦 Tracker 双相机（{_display_label(_VIEW_MODE_LABELS, mode)}）"
+                " · 胶囊按钮切换标志点高亮 / 编号 · 再次双击画面、Esc 或"
+                "「返回 3D 场景」退出放大",
+            )
+        else:
+            self.dpg.set_value(
+                "scene_hint",
+                f"聚焦预览：{_PREVIEW_TITLES[name]}（{_display_label(_VIEW_MODE_LABELS, mode)}）"
+                " · 拖动 / 滚轮 / Esc 或点「返回 3D 场景」回到三维视图",
+            )
+        self._status_hint = (
+            "已聚焦 Tracker 双相机" if pair else f"已聚焦 {_PREVIEW_TITLES[name]}"
         )
-        self._status_hint = f"已聚焦 {_PREVIEW_TITLES[name]}"
         self._log_event("INFO", self._status_hint, source="preview")
+        self._refresh_labels()
+
+    def _refresh_freeze_overlay_buttons(self) -> None:
+        """Shows the marker toggles only while a tracker pair is frozen."""
+        configure = getattr(self.dpg, "configure_item", None)
+        if configure is None:
+            return
+        freeze = getattr(self, "_canvas_freeze", None) or {}
+        if not bool(freeze.get("pair")):
+            # Hidden everywhere else; the labels only matter on a tracker pair.
+            for tag in ("btn_freeze_markers", "btn_freeze_ids"):
+                if self._has_item(tag):
+                    try:
+                        configure(tag, show=False)
+                    except Exception:  # pragma: no cover - depends on build
+                        pass
+            return
+        labels = {
+            "btn_freeze_markers": (
+                f"标志点高亮 {'● 开' if self.state.show_detections else '○ 关'}"
+            ),
+            "btn_freeze_ids": (
+                f"编号 {'● 开' if self.state.show_marker_ids else '○ 关'}"
+            ),
+        }
+        for tag, label in labels.items():
+            if not self._has_item(tag):
+                continue
+            try:
+                configure(tag, show=True, label=label)
+            except Exception:  # pragma: no cover - depends on DPG build
+                pass
+
+    def _toggle_freeze_overlay(self, kind: str) -> None:
+        """Marker highlight / id toggle for the frozen tracker pair.
+
+        Toggling re-renders the pair *in place*: the enlarged view stays up --
+        exiting is deliberately reserved for a second double-click, Esc or
+        the return button, so a mis-click on a toggle cannot throw the
+        operator out of the view they are inspecting.
+        """
+        freeze = getattr(self, "_canvas_freeze", None)
+        if freeze is None or not freeze.get("pair"):
+            return
+        attr = {"detections": "show_detections", "marker_ids": "show_marker_ids"}.get(
+            kind
+        )
+        if attr is None:
+            return
+        self._apply({"kind": kind, "value": not bool(getattr(self.state, attr))})
+        image = self._tracker_pair_image()
+        if image is None:
+            return
+        freeze["image"] = image
+        freeze["texture"] = self._fit_image_to_canvas(image)
+        self._canvas_scale = 1.0
+        self._canvas_fast = False
+        self._upload_canvas(freeze["texture"])
+        self._refresh_freeze_overlay_buttons()
         self._refresh_labels()
 
     def _apply_preview_group(self, group: str) -> None:
