@@ -2538,3 +2538,32 @@ UI 与相机修复」）以自己的分支为准重写了 `studio_gui.py`（4600
   构建点移除硬编码 width。
 - `studio_theme_section`（抬升底色 + accent 文字）统一应用于 `_section`；
   仿真页改为「回放控制 / 位姿得分热图」两区块。
+
+## 自定义工件导入对话框（2026-12-18）
+
+用户截图反馈原生文件对话框样式与深色 HMI 脱节：亮蓝标题栏、灰色方按钮、
+列表被 `.git` / `.venv` 等点目录占满。归档
+`results/verification/import_dialog/`（含三版实机截图与测试记录）。
+
+### 替换方案
+- 删除 `_build_tree_panel` 内的 `dpg.file_dialog`；改由 `_build_ui` 在视口
+  作用域创建 `part_dialog` 自绘 modal 窗口，所有原入口（F7 / 工具栏 /
+  对象树 / 空状态卡）仍调 `_on_import_part()`，tag 与回调契约不变。
+- 结构上分四区：标题说明 / 路径导航（转到、上一级、项目目录）/ 搜索与
+  格式筛选（含隐藏项开关）/ 四列表格（名称、类型、大小、修改时间）+ 底部
+  文件名与「导入工件」「取消」。
+- `_import_dialog_rows` 默认排除点开头目录，只列 `_PART_EXTENSIONS`；
+  `_import_dialog_filter` 支持名称与 STL/OBJ/PLY/STEP·IGES 分组筛选，
+  筛选时保留文件夹以便继续导航。
+- 主题：`studio_theme_import_dialog`（深色标题栏/边框/紧凑间距）与
+  `studio_theme_import_row`（中性行底、accent 选中）；文件夹标签用中性色，
+  蓝色只留给扩展名与主按钮。
+- 交互：单击选中、450 ms 内二次点击激活（文件夹进入 / 文件导入）；Enter
+  仅在窗口打开时确认，Esc 优先关闭窗口而不是退出冻结画布。
+- 验收钩子 `INSPECT_STUDIO_IMPORT_DIALOG=1`：启动即打开对话框供截图核对。
+
+### 契约与结果
+- 新增 `tests/test_uiux_import_dialog.py` 12 例；全量 `2131 passed,
+  2 skipped`。
+- 列宽必须用 `init_width_or_weight` + `width_fixed`，`width` 对 table
+  column 无效——首版截图出现列头挤在左侧、右侧大片空白。

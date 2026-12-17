@@ -441,6 +441,102 @@ def _dialog_path(app_data: Any) -> str:
     return str(name) if name else ""
 
 
+def _import_size_label(size: int) -> str:
+    """Compact, right-aligned file size for the import browser."""
+    value = int(size or 0)
+    if value < 1024:
+        return f"{value} B"
+    if value < 1024 * 1024:
+        return f"{value / 1024:.1f} KB"
+    return f"{value / (1024 * 1024):.1f} MB"
+
+
+def _import_time_label(timestamp: float) -> str:
+    """Stable ``YYYY/MM/DD HH:MM`` label; never locale-dependent."""
+    try:
+        return time.strftime("%Y/%m/%d %H:%M", time.localtime(float(timestamp)))
+    except (TypeError, ValueError, OSError):
+        return "—"
+
+
+def _import_dialog_rows(
+    directory: str,
+    extensions: Sequence[str] = _PART_EXTENSIONS,
+    include_hidden: bool = False,
+) -> List[Dict[str, Any]]:
+    """Lists one directory as display rows for the custom import browser.
+
+    Directories come first, files follow; both are sorted case-insensitively.
+    Hidden entries (dot-prefixed) are excluded by default because the native
+    dialog in the screenshot wasted six rows on ``.venv``/``.git`` instead of
+    showing the model files.  Only *supported* file extensions appear -- the
+    old dialog offered every file in ``E:\\Hexagon\\InspectStudio`` and made the
+    operator hunt for ``.stl``.
+    """
+    rows: List[Dict[str, Any]] = []
+    try:
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                name = entry.name
+                if not include_hidden and name.startswith("."):
+                    continue
+                try:
+                    is_dir = entry.is_dir()
+                except OSError:  # pragma: no cover - broken symlink
+                    continue
+                suffix = "" if is_dir else os.path.splitext(name)[1].lower()
+                if not is_dir and suffix not in tuple(e.lower() for e in extensions):
+                    continue
+                try:
+                    stat = entry.stat()
+                    size, mtime = int(stat.st_size), float(stat.st_mtime)
+                except OSError:  # pragma: no cover - race with deletion
+                    size, mtime = 0, 0.0
+                rows.append(
+                    {
+                        "name": name,
+                        "path": entry.path,
+                        "is_dir": is_dir,
+                        "ext": suffix,
+                        "size": size,
+                        "mtime": mtime,
+                    }
+                )
+    except OSError:
+        return rows
+    rows.sort(key=lambda r: (not r["is_dir"], str(r["name"]).lower()))
+    return rows
+
+
+def _import_dialog_filter(
+    rows: Sequence[Mapping[str, Any]],
+    query: str = "",
+    extension: str = "",
+) -> List[Dict[str, Any]]:
+    """Filters browser rows by name and by the format dropdown."""
+    text = str(query or "").strip().lower()
+    # The combo label reads "STEP / IGES"; normalise its spacing before
+    # comparing so the grouped filter actually matches .step/.igs files.
+    ext = str(extension or "").strip().lower().replace(" ", "")
+    result: List[Dict[str, Any]] = []
+    for row in rows:
+        name = str(row.get("name", "")).lower()
+        if text and text not in name:
+            continue
+        if ext and ext != "全部" and not row.get("is_dir"):
+            row_ext = str(row.get("ext", "")).lower()
+            if ext.startswith("."):
+                if row_ext != ext:
+                    continue
+            elif ext == "step/iges":
+                if row_ext not in (".step", ".stp", ".iges", ".igs"):
+                    continue
+            elif row_ext != f".{ext}":
+                continue
+        result.append(dict(row))
+    return result
+
+
 #: Console filter: label -> minimum level.  A combo of level names alone reads
 #: like a developer switch; the operator thinks "show me the problems".
 _CONSOLE_LEVELS: Dict[str, str] = {
@@ -1836,6 +1932,23 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                 palette["text"],
             ),
             (
+                # Custom workpiece import window: same background ramp as the
+                # workbench, with a dark title bar instead of DPG's default
+                # bright blue strip.  The browser reads as an instrument panel,
+                # not as an untouched native file picker.
+                "studio_theme_import_dialog",
+                dpg.mvAll,
+                (palette["bg_panel"], palette["bg_panel_alt"], palette["bg_panel_alt"]),
+                palette["text"],
+            ),
+            (
+                # Tight file-list rows: neutral band, accent-selected state.
+                "studio_theme_import_row",
+                dpg.mvAll,
+                (palette["bg_panel"], palette["bg_hover"], palette["accent_soft"]),
+                palette["text"],
+            ),
+            (
                 _DISABLED_THEME,
                 dpg.mvButton,
                 (palette["bg_panel"], palette["bg_panel"], palette["bg_panel"]),
@@ -1976,6 +2089,49 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                             spacing = getattr(dpg, "mvStyleVar_ItemSpacing", None)
                             if spacing is not None:
                                 dpg.add_theme_style(spacing, 4, 2)
+                        elif tag == "studio_theme_import_dialog":
+                            for role, colour in (
+                                ("mvThemeCol_WindowBg", palette["bg_app"]),
+                                ("mvThemeCol_ChildBg", palette["bg_panel"]),
+                                ("mvThemeCol_Border", palette["border_strong"]),
+                                ("mvThemeCol_TitleBg", palette["bg_panel_alt"]),
+                                ("mvThemeCol_TitleBgActive", palette["bg_panel_alt"]),
+                                ("mvThemeCol_TitleBgCollapsed", palette["bg_panel_alt"]),
+                                ("mvThemeCol_FrameBg", palette["bg_input"]),
+                                ("mvThemeCol_Header", palette["bg_panel_alt"]),
+                                ("mvThemeCol_HeaderHovered", palette["bg_hover"]),
+                                ("mvThemeCol_HeaderActive", palette["accent_soft"]),
+                            ):
+                                enum = getattr(dpg, role, None)
+                                if enum is not None:
+                                    dpg.add_theme_color(enum, colour)
+                            for style_name, style_value in (
+                                ("mvStyleVar_WindowPadding", (14, 10)),
+                                ("mvStyleVar_ItemSpacing", (8, 4)),
+                                ("mvStyleVar_FramePadding", (7, 4)),
+                                ("mvStyleVar_WindowRounding", 6),
+                                ("mvStyleVar_ChildRounding", 3),
+                                ("mvStyleVar_FrameRounding", 3),
+                            ):
+                                enum = getattr(dpg, style_name, None)
+                                if enum is not None:
+                                    if isinstance(style_value, tuple):
+                                        dpg.add_theme_style(enum, *style_value)
+                                    else:
+                                        dpg.add_theme_style(enum, style_value)
+                        elif tag == "studio_theme_import_row":
+                            for role, colour in (
+                                ("mvThemeCol_Header", palette["bg_panel"]),
+                                ("mvThemeCol_HeaderHovered", palette["bg_hover"]),
+                                ("mvThemeCol_HeaderActive", palette["accent_soft"]),
+                                ("mvThemeCol_Text", palette["text"]),
+                            ):
+                                enum = getattr(dpg, role, None)
+                                if enum is not None:
+                                    dpg.add_theme_color(enum, colour)
+                            pad = getattr(dpg, "mvStyleVar_FramePadding", None)
+                            if pad is not None:
+                                dpg.add_theme_style(pad, 3, 2)
                         rounding = getattr(dpg, "mvStyleVar_FrameRounding", None)
                         if rounding is not None:
                             dpg.add_theme_style(rounding, 2)
@@ -2253,6 +2409,9 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                 ("mvKey_F8", "reset_view"),
                 ("mvKey_F9", "play"),
                 ("mvKey_W", "gizmo_frame_toggle"),
+                # Enter is inert everywhere except the custom import window:
+                # pump() checks whether that window is open before acting.
+                ("mvKey_Return", "import_dialog_enter"),
                 # Esc leaves a frozen canvas (capture result / focused feed):
                 # the same "one way back" the 返回 3D 场景 button takes.
                 ("mvKey_Escape", "escape_frozen_view"),
@@ -2268,6 +2427,9 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         # while a handler_registry is the current DPG parent is rejected.
         # Menu items only queue commands, never touch the renderer.
         self._build_gizmo_popup()
+        # Workpiece picker: viewport-scope window so it can use the workbench
+        # theme instead of DearPyGui's unstyled native file dialog.
+        self._build_part_import_dialog()
 
         geo = self._geometry()
         with dpg.window(**self._main_window_kwargs()):
@@ -4832,6 +4994,9 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                 self._toggle_side("panel")
             elif action == "import_part":
                 self._on_import_part()
+            elif action == "import_dialog_enter":
+                if getattr(self, "_import_dialog_open", False):
+                    self._on_import_confirm()
             elif action == "reset_view":
                 self._ensure_3d_scene()
                 self._on_reset_view()
@@ -4867,6 +5032,11 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             elif action == "play":
                 self._toggle_playback()
             elif action == "escape_frozen_view":
+                # The custom import window owns Esc while it is open: closing
+                # the picker takes priority over leaving a frozen canvas.
+                if getattr(self, "_import_dialog_open", False):
+                    self._on_import_cancel()
+                    continue
                 # Esc: dismiss the frozen canvas only; never closes anything
                 # else, so a dialog's own Esc handling is untouched.
                 frozen = (
@@ -5703,20 +5873,9 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                 )
                 self._caption_font(hint)
 
-        with dpg.file_dialog(
-            directory_selector=False,
-            show=False,
-            callback=self._on_part_selected,
-            tag="part_dialog",
-            width=760,
-            height=480,
-        ):
-            if hasattr(dpg, "add_file_extension"):
-                for extension in _PART_EXTENSIONS:
-                    dpg.add_file_extension(extension, color=(120, 200, 255, 255))
-                    dpg.add_file_extension(
-                        extension.upper(), color=(120, 200, 255, 255)
-                    )
+        # The workpiece picker is a custom, themed window created at viewport
+        # scope in _build_ui() (see _build_part_import_dialog).  Keeping it out
+        # of the scene tree avoids DPG's stock blue file-picker chrome.
 
     # ------------------------------------------------------------------
     # Expandable 轨迹点 branch: rows, right-click edits, double-click jump
@@ -16222,12 +16381,412 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         except Exception:  # pragma: no cover - depends on DPG build
             pass
 
+    # ------------------------------------------------------------------
+    # Custom workpiece import browser
+    # ------------------------------------------------------------------
+    def _build_part_import_dialog(self) -> None:
+        """Creates a themed, viewport-scope replacement for DPG's file dialog.
+
+        The stock dialog ignored the workbench theme: bright blue title bar,
+        grey square buttons, one row per dot-directory.  This browser uses the
+        same palette, filters to supported model formats, hides dotfiles and
+        gives the operator a real column layout.  It is built once, hidden,
+        and opened through the same ``part_dialog`` tag every caller uses.
+        """
+        dpg = self.dpg
+        window = getattr(dpg, "window", None)
+        exists = getattr(dpg, "does_item_exist", None)
+        if exists is not None and exists("part_dialog"):
+            return
+        if window is None:  # pragma: no cover - synthetic DPG in unit tests
+            return
+        palette = studio_ui.PALETTE
+        self._import_dialog_open = False
+        self._import_dialog_dir = _ROOT
+        self._import_dialog_selection = None
+        self._import_row_tags: List[str] = []
+        self._import_dialog_rows_cache: List[Dict[str, Any]] = []
+        self._import_last_click_tag: Optional[str] = None
+        self._import_last_click_t = 0.0
+        items = ("全部", "STL", "OBJ", "PLY", "STEP / IGES")
+        try:
+            with window(
+                label="导入工件 · 选择模型文件",
+                tag="part_dialog",
+                show=False,
+                modal=True,
+                width=1040,
+                height=620,
+                pos=[70, 60],
+                min_size=[860, 500],
+                no_collapse=True,
+                no_saved_settings=True,
+            ):
+                self._apply_item_theme("part_dialog", "studio_theme_import_dialog")
+                caption = dpg.add_text(
+                    "选择测量工件模型 · 支持 STL / OBJ / PLY / STEP / IGES",
+                    color=palette["accent"],
+                )
+                self._caption_font(caption)
+                self._caption_font(
+                    dpg.add_text(
+                        "单击选中，双击文件夹进入或双击模型直接导入；也可在下方输入完整路径。",
+                        color=palette["text_dim"],
+                    )
+                )
+                dpg.add_separator()
+                with dpg.group(horizontal=True):
+                    self._caption_font(dpg.add_text("路径", color=palette["text_dim"]))
+                    dpg.add_input_text(
+                        tag="import_path_input",
+                        default_value=_ROOT,
+                        width=700,
+                        callback=self._on_import_path_enter,
+                        on_enter=True,
+                        elide_left=True,
+                    )
+                    go = dpg.add_button(
+                        label="转到", width=64, callback=self._on_import_path_enter
+                    )
+                    up = dpg.add_button(
+                        label="上一级", width=78, callback=self._on_import_up
+                    )
+                    home = dpg.add_button(
+                        label="项目目录", width=90, callback=self._on_import_home
+                    )
+                    for button in (go, up, home):
+                        self._apply_item_theme(button, "studio_theme_ghost")
+                        self._caption_font(button)
+                with dpg.group(horizontal=True):
+                    self._caption_font(dpg.add_text("筛选", color=palette["text_dim"]))
+                    dpg.add_input_text(
+                        tag="import_search_input",
+                        hint="搜索文件名…",
+                        width=280,
+                        callback=self._on_import_filter_change,
+                    )
+                    dpg.add_combo(
+                        tag="import_format_combo",
+                        items=items,
+                        default_value="全部",
+                        width=160,
+                        callback=self._on_import_filter_change,
+                    )
+                    dpg.add_checkbox(
+                        label="显示隐藏项",
+                        tag="import_hidden_chk",
+                        default_value=False,
+                        callback=self._on_import_filter_change,
+                    )
+                table = getattr(dpg, "table", None)
+                if table is not None:
+                    table_kwargs: Dict[str, Any] = dict(
+                        tag="import_table",
+                        header_row=True,
+                        row_background=True,
+                        borders_innerH=True,
+                        borders_outerH=True,
+                        borders_innerV=False,
+                        scrollY=True,
+                        width=1000,
+                        height=330,
+                        no_saved_settings=True,
+                    )
+                    policy = getattr(dpg, "mvTable_SizingFixedFit", None)
+                    if policy is not None:
+                        table_kwargs["policy"] = policy
+                    with dpg.table(**table_kwargs):
+                        # ``width`` is the *item* width and does not set the
+                        # table column: DPG uses init_width_or_weight plus an
+                        # explicit FixedFit policy (otherwise the columns
+                        # collapse to their text width and leave a dead gap).
+                        dpg.add_table_column(
+                            label="名称", init_width_or_weight=430, width_fixed=True
+                        )
+                        dpg.add_table_column(
+                            label="类型", init_width_or_weight=100, width_fixed=True
+                        )
+                        dpg.add_table_column(
+                            label="大小", init_width_or_weight=110, width_fixed=True
+                        )
+                        dpg.add_table_column(
+                            label="修改时间", init_width_or_weight=200, width_fixed=True
+                        )
+                else:  # pragma: no cover - older DPG build
+                    dpg.add_child_window(
+                        tag="import_rows", width=840, height=320, border=True
+                    )
+                dpg.add_separator()
+                with dpg.group(horizontal=True):
+                    self._caption_font(dpg.add_text("文件", color=palette["text_dim"]))
+                    dpg.add_input_text(
+                        tag="import_filename_input",
+                        default_value="",
+                        hint="选择文件，或直接输入完整路径",
+                        width=620,
+                        elide_left=True,
+                    )
+                    confirm = dpg.add_button(
+                        label="导入工件",
+                        tag="btn_import_confirm",
+                        width=112,
+                        callback=self._on_import_confirm,
+                    )
+                    cancel = dpg.add_button(
+                        label="取消",
+                        tag="btn_import_cancel",
+                        width=84,
+                        callback=self._on_import_cancel,
+                    )
+                    self._apply_item_theme(confirm, "studio_theme_primary")
+                    self._apply_item_theme(cancel, "studio_theme_ghost")
+                hint = dpg.add_text(
+                    "准备就绪", tag="import_selection_hint", color=palette["text_dim"]
+                )
+                self._caption_font(hint)
+        except Exception:  # pragma: no cover - depends on DPG build
+            return
+
+    def _open_import_dialog(self) -> None:
+        """Shows the custom picker and rebuilds its file list from the last path."""
+        exists = getattr(self.dpg, "does_item_exist", None)
+        if exists is not None and not exists("part_dialog"):
+            # A synthetic DPG without window support still gets the old path:
+            # the caller only needs the deferred selection callback.
+            self._show_dialog("part_dialog")
+            return
+        self._import_dialog_open = True
+        self._show_dialog("part_dialog")
+        self._refresh_import_dialog()
+
+    def _refresh_import_dialog(self) -> None:
+        """Rebuilds the browser rows from the path/filter fields."""
+        dpg = self.dpg
+        exists = getattr(dpg, "does_item_exist", None)
+        if exists is not None and not exists("part_dialog"):
+            return
+        get_value = getattr(dpg, "get_value", None)
+        set_value = getattr(dpg, "set_value", None)
+        path = (
+            str(get_value("import_path_input") or "").strip()
+            if get_value is not None
+            else str(getattr(self, "_import_dialog_dir", _ROOT))
+        )
+        if path and os.path.isfile(path):
+            path = os.path.dirname(path)
+        if not path or not os.path.isdir(path):
+            path = str(getattr(self, "_import_dialog_dir", _ROOT) or _ROOT)
+        if not os.path.isdir(path):
+            path = _ROOT
+        self._import_dialog_dir = path
+        if set_value is not None:
+            set_value("import_path_input", path)
+        query = (
+            str(get_value("import_search_input") or "")
+            if get_value is not None
+            else ""
+        )
+        fmt = (
+            str(get_value("import_format_combo") or "全部")
+            if get_value is not None
+            else "全部"
+        )
+        hidden = (
+            bool(get_value("import_hidden_chk"))
+            if get_value is not None
+            else False
+        )
+        all_rows = _import_dialog_rows(path, include_hidden=hidden)
+        visible = _import_dialog_filter(all_rows, query, fmt)
+        self._import_dialog_rows_cache = visible
+        delete = getattr(dpg, "delete_item", None)
+        for tag in list(getattr(self, "_import_row_tags", [])):
+            if delete is not None and (exists is None or exists(tag)):
+                try:
+                    delete(tag)
+                except Exception:  # pragma: no cover - stale DPG id
+                    pass
+        self._import_row_tags = []
+        palette = studio_ui.PALETTE
+        use_table = (
+            getattr(dpg, "add_table_row", None) is not None
+            and (exists is None or exists("import_table"))
+        )
+        for index, row in enumerate(visible):
+            tag = f"import_row_{index}"
+            try:
+                if use_table:
+                    with dpg.table_row(parent="import_table", tag=tag, height=26):
+                        selectable = dpg.add_selectable(
+                            label=str(row["name"]),
+                            callback=self._on_import_row_click,
+                            user_data=row,
+                            height=22,
+                        )
+                        kind = (
+                            "文件夹"
+                            if row["is_dir"]
+                            else str(row.get("ext", "")).lstrip(".").upper() or "模型"
+                        )
+                        dpg.add_text(
+                            kind,
+                            color=palette["text_dim"] if row["is_dir"] else palette["accent"],
+                        )
+                        dpg.add_text(
+                            "—" if row["is_dir"] else _import_size_label(row["size"]),
+                            color=palette["text_dim"],
+                        )
+                        dpg.add_text(
+                            "—" if row["is_dir"] else _import_time_label(row["mtime"]),
+                            color=palette["text_dim"],
+                        )
+                else:
+                    prefix = "[目录] " if row["is_dir"] else ""
+                    selectable = dpg.add_selectable(
+                        label=prefix + str(row["name"]),
+                        tag=tag,
+                        parent="import_rows",
+                        callback=self._on_import_row_click,
+                        user_data=row,
+                    )
+                self._apply_item_theme(selectable, "studio_theme_import_row")
+                self._import_row_tags.append(tag)
+            except Exception:  # pragma: no cover - row vanished mid-refresh
+                continue
+        if set_value is not None and (exists is None or exists("import_selection_hint")):
+            total = len(visible)
+            set_value(
+                "import_selection_hint",
+                f"共 {total} 项 · 已筛选 STL / OBJ / PLY / STEP / IGES · 双击文件夹进入",
+            )
+
+    def _on_import_path_enter(self, *_args: Any) -> None:
+        get_value = getattr(self.dpg, "get_value", None)
+        raw = str(get_value("import_path_input") or "").strip() if get_value else ""
+        if raw and os.path.isfile(raw):
+            raw = os.path.dirname(raw)
+        if raw and os.path.isdir(raw):
+            self._import_dialog_dir = raw
+        self._refresh_import_dialog()
+
+    def _on_import_up(self, *_args: Any) -> None:
+        parent = os.path.dirname(str(getattr(self, "_import_dialog_dir", _ROOT) or _ROOT))
+        if parent and os.path.isdir(parent):
+            self._import_dialog_dir = parent
+        set_value = getattr(self.dpg, "set_value", None)
+        if set_value is not None:
+            set_value("import_path_input", self._import_dialog_dir)
+        self._refresh_import_dialog()
+
+    def _on_import_home(self, *_args: Any) -> None:
+        self._import_dialog_dir = _ROOT
+        set_value = getattr(self.dpg, "set_value", None)
+        if set_value is not None:
+            set_value("import_path_input", _ROOT)
+        self._refresh_import_dialog()
+
+    def _on_import_filter_change(self, *_args: Any) -> None:
+        self._refresh_import_dialog()
+
+    def _on_import_row_click(self, sender: Any, _selected: Any, row: Any) -> None:
+        """Single click selects; two clicks within 450 ms activate the row."""
+        if not isinstance(row, dict):
+            return
+        now = time.monotonic()
+        tag = str(sender or "")
+        if (
+            tag == getattr(self, "_import_last_click_tag", None)
+            and now - getattr(self, "_import_last_click_t", 0.0) < 0.45
+        ):
+            self._import_last_click_tag = None
+            self._on_import_row_activate(row)
+            return
+        self._import_last_click_tag = tag
+        self._import_last_click_t = now
+        self._import_dialog_selection = row
+        set_value = getattr(self.dpg, "set_value", None)
+        if set_value is not None:
+            set_value("import_filename_input", str(row.get("name", "")))
+
+    def _on_import_row_activate(self, row: Mapping[str, Any]) -> None:
+        if row.get("is_dir"):
+            path = str(row.get("path", "") or "")
+            if path and os.path.isdir(path):
+                self._import_dialog_dir = path
+                set_value = getattr(self.dpg, "set_value", None)
+                if set_value is not None:
+                    set_value("import_path_input", path)
+                    set_value("import_filename_input", "")
+                self._import_dialog_selection = None
+                self._refresh_import_dialog()
+            return
+        self._on_import_confirm()
+
+    def _on_import_confirm(self, *_args: Any) -> None:
+        """Validates the chosen model and defers the heavy load to pump()."""
+        dpg = self.dpg
+        get_value = getattr(dpg, "get_value", None)
+        typed = (
+            str(get_value("import_filename_input") or "").strip()
+            if get_value is not None
+            else ""
+        )
+        selection = getattr(self, "_import_dialog_selection", None)
+        directory = str(getattr(self, "_import_dialog_dir", _ROOT) or _ROOT)
+        path = ""
+        if typed:
+            if os.path.isabs(typed):
+                path = typed
+            else:
+                candidate = os.path.join(directory, typed)
+                path = candidate if os.path.exists(candidate) else typed
+        elif isinstance(selection, dict):
+            path = str(selection.get("path", "") or "")
+        if not path or not os.path.isfile(path):
+            self._status_hint = "请选择有效的工件模型文件（STL / OBJ / PLY / STEP / IGES）"
+            self._refresh_import_dialog_hint(self._status_hint)
+            return
+        if os.path.splitext(path)[1].lower() not in _PART_EXTENSIONS:
+            self._status_hint = "该文件格式不受支持：仅 STL / OBJ / PLY / STEP / IGES"
+            self._refresh_import_dialog_hint(self._status_hint)
+            return
+        self._on_import_cancel()
+        self._on_part_selected(
+            None,
+            {
+                "file_path": os.path.dirname(path),
+                "file_name": os.path.basename(path),
+                "file_path_name": path,
+            },
+        )
+
+    def _refresh_import_dialog_hint(self, message: str) -> None:
+        set_value = getattr(self.dpg, "set_value", None)
+        if set_value is None:
+            return
+        try:
+            set_value("import_selection_hint", message)
+        except Exception:  # pragma: no cover - synthetic DPG
+            pass
+        refresh = getattr(self, "_refresh_labels", None)
+        if refresh is not None:
+            refresh()
+
+    def _on_import_cancel(self, *_args: Any) -> None:
+        self._import_dialog_open = False
+        hide = getattr(self.dpg, "hide_item", None)
+        if hide is not None:
+            try:
+                hide("part_dialog")
+            except Exception:  # pragma: no cover - synthetic DPG
+                pass
+
     def _on_import_part(self) -> None:
         # The dialog is a widget command, not a query, so opening it from the
         # menu / hotkey callback is safe; the file itself is loaded in pump().
         self._status_hint = "选择工件文件（STL / OBJ / PLY / STEP / IGES）"
         self._refresh_labels()
-        self._show_dialog("part_dialog")
+        self._open_import_dialog()
 
     def _on_part_selected(self, _sender: Any, app_data: Any) -> None:
         # File dialogs run on DPG's callbacks: only stash the path, the actual
@@ -17283,6 +17842,14 @@ def run_studio(
             "1", "true", "yes", "on",
         ):
             workspace._queue_command("capture")
+        # Acceptance hook: open the themed workpiece picker on startup so a
+        # screenshot can verify the dialog chrome without synthesising input.
+        if os.environ.get("INSPECT_STUDIO_IMPORT_DIALOG", "").strip().lower() in (
+            "1", "true", "yes", "on",
+        ):
+            open_import = getattr(workspace, "_on_import_part", None)
+            if open_import is not None:
+                open_import()
         # Optional PNG dump of the actual 3D canvas, useful for headless CI
         # verification when the desktop framebuffer cannot be captured.
         #
