@@ -1260,3 +1260,481 @@ def test_cli_car_door_igs_alias_keeps_large_panel_reachability_baseline(
     assert plan_version.startswith("plan-")
     assert coverage["heatmap"]["plan_version"] == plan_version
     assert coverage["heatmap"]["heatmap_digest"].startswith("sha256:")
+
+
+# ---------------------------------------------------------------------------
+# Iteration 11 -- flange_housing + parametric_feature specs, strict spec keys
+# ---------------------------------------------------------------------------
+def _flange_parametric_spec(*, coverage_threshold: float = 0.25) -> dict:
+    tol = {"position_tol_mm": 0.5, "angular_tol_rad": 0.35, "coverage_threshold": coverage_threshold}
+    patch_tol = {"position_tol_mm": 0.1, "angular_tol_rad": 0.35, "coverage_threshold": coverage_threshold}
+    return {
+        "schema_version": "1.0",
+        "seed": 42,
+        "targets": [
+            {
+                "id": "flange_ring_patch",
+                "source_kind": "parametric_feature",
+                "shape": "PATCH",
+                "origin_mm": [245.0, -130.0, 52.0],
+                "axis": [0.0, 0.0, 1.0],
+                "u_direction": [1.0, 0.0, 0.0],
+                "extent_u_mm": 24.0,
+                "extent_v_mm": 28.0,
+                "tolerance": patch_tol,
+            },
+            {
+                "id": "flange_top_patch",
+                "source_kind": "parametric_feature",
+                "shape": "PATCH",
+                "origin_mm": [320.0, -177.5, 136.0],
+                "axis": [0.0, 0.0, 1.0],
+                "u_direction": [0.0, 1.0, 0.0],
+                "extent_u_mm": 30.0,
+                "extent_v_mm": 10.0,
+                "tolerance": patch_tol,
+            },
+            {
+                "id": "flange_top_circle",
+                "source_kind": "parametric_feature",
+                "shape": "CIRCLE",
+                "origin_mm": [320.0, -130.0, 136.0],
+                "axis": [0.0, 0.0, 1.0],
+                "radius_mm": 47.5,
+                "tolerance": tol,
+            },
+            {
+                "id": "flange_outer_cylinder",
+                "source_kind": "parametric_feature",
+                "shape": "CYLINDER",
+                "origin_mm": [320.0, -130.0, 88.0],
+                "axis": [0.0, 0.0, 1.0],
+                "u_direction": [1.0, 0.0, 0.0],
+                "radius_mm": 55.0,
+                "length_mm": 12.0,
+                "tolerance": tol,
+            },
+        ],
+    }
+
+
+def test_target_spec_rejects_unknown_keys_and_bad_schema_version() -> None:
+    """Typos such as ``tolerence`` / ``extentU_mm`` used to be dropped silently.
+
+    The docstring promised unknown keys are rejected, but before iteration 11
+    the adapter ignored them: a typo'd tolerance silently fell back to a 1.0
+    coverage threshold and typo'd extents rendered the 40x30 mm default patch.
+    """
+    import copy
+
+    from inspect_studio.config import ConfigError
+    from inspect_studio import target_spec
+
+    base = _flange_parametric_spec()
+
+    typo_tolerance = copy.deepcopy(base)
+    tol = typo_tolerance["targets"][0].pop("tolerance")
+    typo_tolerance["targets"][0]["tolerence"] = tol
+    with pytest.raises(ConfigError) as excinfo:
+        target_spec.build_targets_from_spec(typo_tolerance, 42)
+    assert excinfo.value.field == "target_spec.targets[0].tolerence"
+    assert "unknown key" in excinfo.value.message
+    assert "did you mean 'tolerance'?" in excinfo.value.message
+    assert "allowed keys:" in excinfo.value.message
+
+    typo_extent = copy.deepcopy(base)
+    typo_extent["targets"] = [typo_extent["targets"][1]]
+    entry = typo_extent["targets"][0]
+    entry.pop("extent_u_mm")
+    entry.pop("extent_v_mm")
+    entry["extentU_mm"] = 30.0
+    entry["extentV_mm"] = 10.0
+    with pytest.raises(ConfigError) as excinfo:
+        target_spec.build_targets_from_spec(typo_extent, 42)
+    assert excinfo.value.field == "target_spec.targets[0].extentU_mm"
+    assert "extentU_mm" in excinfo.value.message
+
+    typo_tol_key = copy.deepcopy(base)
+    typo_tol_key["targets"][0]["tolerance"]["tolerence"] = 0.3
+    with pytest.raises(ConfigError) as excinfo:
+        target_spec.build_targets_from_spec(typo_tol_key, 42)
+    assert excinfo.value.field.endswith(".tolerance.tolerence")
+    assert "unknown key" in excinfo.value.message
+    assert "coverage_threshold" in excinfo.value.message
+
+    unknown_top = copy.deepcopy(base)
+    unknown_top["seeed"] = 7
+    with pytest.raises(ConfigError) as excinfo:
+        target_spec.build_targets_from_spec(unknown_top, 42)
+    assert excinfo.value.field == "target_spec.seeed"
+    assert "did you mean 'seed'?" in excinfo.value.message
+
+    bad_schema = copy.deepcopy(base)
+    bad_schema["schema_version"] = "2.0"
+    with pytest.raises(ConfigError) as excinfo:
+        target_spec.build_targets_from_spec(bad_schema, 42)
+    assert excinfo.value.field == "target_spec.schema_version"
+    assert "unsupported target spec schema_version" in excinfo.value.message
+
+    bad_tolerance_shape = copy.deepcopy(base)
+    bad_tolerance_shape["targets"][0]["tolerance"] = []
+    with pytest.raises(ConfigError) as excinfo:
+        target_spec.build_targets_from_spec(bad_tolerance_shape, 42)
+    assert excinfo.value.field == "target_spec.targets[0].tolerance"
+
+    # Leading-underscore annotations (configs/*.json convention) stay allowed.
+    annotated = copy.deepcopy(base)
+    annotated["_note"] = "demo annotation"
+    annotated["targets"][0]["_hint"] = "patch on flange ring"
+    annotated["targets"][0]["tolerance"]["_unit"] = "mm"
+    annotated_targets, _ = target_spec.build_targets_from_spec(annotated, 42)
+    assert len(annotated_targets) == 4
+
+    # The clean document still normalizes to the expected parametric samples.
+    targets, datasets = target_spec.build_targets_from_spec(base, 42)
+    assert [len(t.samples.positions) for t in targets] == [9, 6, 24, 96]
+    assert [d["kind"] for d in datasets] == ["PARAMETRIC"] * 4
+    assert [d["source_kind"] for d in datasets] == ["parametric_feature"] * 4
+
+
+def test_cli_flange_housing_parametric_targets_measurable_baseline(tmp_path: Path) -> None:
+    """Iteration 11: real parametric PATCH/CIRCLE/CYLINDER targets on flange_housing."""
+    spec = tmp_path / "flange_param_spec.json"
+    spec.write_text(json.dumps(_flange_parametric_spec()), encoding="utf-8")
+    env = dict(os.environ)
+    paths = [str(ROOT), str(ROOT / "python")]
+    if env.get("PYTHONPATH"):
+        paths.append(env["PYTHONPATH"])
+    env["PYTHONPATH"] = os.pathsep.join(paths)
+    env["INSPECT_STUDIO_EXPORT_DIR"] = str(tmp_path / "exports")
+    out = tmp_path / "out"
+    completed = subprocess.run(
+        [
+            sys.executable, "-m", "inspect_studio.cli", "run",
+            "--part", str(DATA / "flange_housing.stl"),
+            "--part-offset", "320,-130,36",
+            "--target-spec", str(spec),
+            "--target-coverage", "0.25",
+            "--fidelity", "low", "--headless",
+            "--out", str(out),
+        ],
+        cwd=str(ROOT), env=env, capture_output=True, text=True,
+        encoding="utf-8", timeout=180,
+    )
+    assert completed.returncode == 0, completed.stderr
+    report = json.loads(completed.stdout)
+    assert report["status"] == "blocked"
+    targets = report["scene"]["targets"]
+    assert targets["count"] == 4
+    assert targets["point_count"] == 135
+    assert targets["ids"] == [
+        "flange_ring_patch", "flange_top_patch",
+        "flange_top_circle", "flange_outer_cylinder",
+    ]
+    assert report["trajectory"]["measurement_station_count"] == 28
+    coverage = report["coverage"]
+    assert coverage["global_coverage"] == pytest.approx(39 / 135)
+    assert coverage["per_target_coverage"] == [
+        pytest.approx(1.0), pytest.approx(1.0), pytest.approx(1.0), pytest.approx(0.0)
+    ]
+    assert coverage["classification"]["class_counts"] == {
+        "best_measurable": 27,
+        "degraded_measurable": 12,
+        "unmeasurable": 96,
+    }
+    assert coverage["classification"]["reason_counts"] == {
+        "below_min_scan_distance": 59,
+        "incidence_exceeded": 96,
+        "ok": 39,
+        "out_of_fov": 96,
+    }
+    assert report["plan_version"].startswith("plan-")
+    bundle = json.loads((out / "plan_bundle.json").read_text(encoding="utf-8"))
+    dataset_targets = bundle["payload"]["scene_dataset"]["targets"]
+    assert [t["source_kind"] for t in dataset_targets] == ["parametric_feature"] * 4
+    assert [t["kind"] for t in dataset_targets] == ["PARAMETRIC"] * 4
+
+
+# ---------------------------------------------------------------------------
+# Iteration 12 -- structural_bracket + cad_face CAD_FACE/CAD_POINT/CAD_HOLE
+# ---------------------------------------------------------------------------
+def _bracket_cad_spec(*, coverage_threshold: float = 0.15) -> dict:
+    face_tol = {"position_tol_mm": 0.1, "angular_tol_rad": 0.35, "coverage_threshold": coverage_threshold}
+    point_tol = {"position_tol_mm": 0.5, "angular_tol_rad": 0.35, "coverage_threshold": coverage_threshold}
+    return {
+        "schema_version": "1.0",
+        "seed": 42,
+        "_note": "iteration 12 cad_face CAD_FACE/CAD_POINT/CAD_HOLE spec",
+        "targets": [
+            {
+                "id": "bracket_base_face",
+                "source_kind": "cad_face",
+                "kind": "CAD_FACE",
+                "support_points_mm": [
+                    [300.0, -210.0, 48.02], [340.0, -210.0, 48.02],
+                    [340.0, -196.0, 48.02], [300.0, -196.0, 48.02],
+                ],
+                "normal_hint": [0.0, 0.0, 1.0],
+                "u_direction": [1.0, 0.0, 0.0],
+                "tolerance": face_tol,
+            },
+            {
+                "id": "bracket_top_face",
+                "source_kind": "cad_face",
+                "kind": "CAD_FACE",
+                "support_points_mm": [
+                    [276.0, -104.0, 114.02], [294.0, -104.0, 114.02],
+                    [294.0, -90.0, 114.02], [276.0, -90.0, 114.02],
+                ],
+                "normal_hint": [0.0, 0.0, 1.0],
+                "u_direction": [1.0, 0.0, 0.0],
+                "tolerance": face_tol,
+            },
+            {
+                "id": "bracket_point_samples",
+                "source_kind": "cad_face",
+                "kind": "CAD_POINT",
+                "support_points_mm": [
+                    [313.3519, -145.5951, 100.02],
+                    [340.8391, -79.5284, 114.02],
+                    [423.5334, -58.4624, 48.02],
+                ],
+                "normal_hint": [0.0, 0.0, 1.0],
+                "tolerance": point_tol,
+            },
+            {
+                "id": "bracket_bore_hole",
+                "source_kind": "cad_face",
+                "kind": "CAD_HOLE",
+                "support_points_mm": [
+                    [306.0, -130.0, 65.0], [334.0, -130.0, 65.0],
+                    [320.0, -144.0, 65.0], [320.0, -116.0, 65.0],
+                ],
+                "normal_hint": [0.0, 0.0, 1.0],
+                "radius_mm": 14.0,
+                "length_mm": 16.0,
+                "tolerance": point_tol,
+            },
+        ],
+    }
+
+
+def test_target_spec_cad_face_kind_routes_sampling_and_rejects_bad_kind() -> None:
+    """Iteration 12: ``cad_face`` + ``kind`` used to only relabel the target.
+
+    The adapter always sampled a CAD_FACE bounding-rectangle grid and then
+    overwrote ``target.kind``: a CAD_POINT request expanded from 3 support
+    points to 12 grid samples and a CAD_HOLE request collapsed to 4 flat face
+    samples instead of the 48-point bore wall (16 angles x 3 levels, inward
+    normals).
+    """
+    import copy
+    import math
+
+    from inspect_studio.config import ConfigError
+    from inspect_studio import target_spec
+
+    spec = _bracket_cad_spec()
+    targets, datasets = target_spec.build_targets_from_spec(spec, 42)
+    by_id = {t.id: t for t in targets}
+    assert [len(t.samples.positions) for t in targets] == [6, 4, 3, 48]
+    assert [t.kind.name for t in targets] == ["CAD_FACE", "CAD_FACE", "CAD_POINT", "CAD_HOLE"]
+    assert [d["kind"] for d in datasets] == ["CAD_FACE", "CAD_FACE", "CAD_POINT", "CAD_HOLE"]
+    assert [d["source_kind"] for d in datasets] == ["cad_face"] * 4
+    assert [len(d["point_ids"]) for d in datasets] == [6, 4, 3, 48]
+
+    point_target = by_id["bracket_point_samples"]
+    assert all(":CAD_POINT:" in str(sample_id) for sample_id in datasets[2]["point_ids"])
+    point_positions = [tuple(round(c, 4) for c in p) for p in point_target.samples.positions]
+    assert point_positions == [
+        (313.3519, -145.5951, 100.02),
+        (340.8391, -79.5284, 114.02),
+        (423.5334, -58.4624, 48.02),
+    ]
+    assert all(list(n) == [0.0, 0.0, 1.0] for n in point_target.samples.normals)
+
+    hole = by_id["bracket_bore_hole"]
+    assert all(":CAD_HOLE:" in str(sample_id) for sample_id in datasets[3]["point_ids"])
+    z_levels = sorted({round(float(p[2]), 6) for p in hole.samples.positions})
+    assert z_levels == [57.0, 65.0, 73.0]
+    for position, normal in zip(hole.samples.positions, hole.samples.normals):
+        dx = float(position[0]) - 320.0
+        dy = float(position[1]) + 130.0
+        assert math.hypot(dx, dy) == pytest.approx(14.0, abs=1e-6)
+        # Inward radial normals: dot(normal, radial) == -radius.
+        assert float(normal[0]) * dx + float(normal[1]) * dy == pytest.approx(-14.0, abs=1e-6)
+        assert float(normal[2]) == pytest.approx(0.0, abs=1e-9)
+
+    bad_kind = copy.deepcopy(spec)
+    bad_kind["targets"] = [bad_kind["targets"][2]]
+    bad_kind["targets"][0]["kind"] = "PARAMETRIC"
+    with pytest.raises(ConfigError) as excinfo:
+        target_spec.build_targets_from_spec(bad_kind, 42)
+    assert excinfo.value.field == "target_spec.targets[0].kind"
+    assert "must be one of" in excinfo.value.message
+    assert "CAD_FACE" in excinfo.value.message
+
+
+def test_target_spec_rejects_zero_direction_vectors() -> None:
+    """Iteration 12: a zero hint/axis silently fell back to +Z/+X in C++.
+
+    ``normal_hint [0,0,0]`` and ``axis [0,0,0]`` still produced a blocked plan
+    facing +Z and ``sensor_hint [0,0,0]`` was accepted with 0% coverage. All
+    direction fields now fail fast with the offending key named.
+    """
+    import copy
+
+    from inspect_studio.config import ConfigError
+    from inspect_studio import target_spec
+
+    cad = copy.deepcopy(_bracket_cad_spec())
+    cad["targets"] = [cad["targets"][0]]
+    cad["targets"][0]["normal_hint"] = [0.0, 0.0, 0.0]
+    with pytest.raises(ConfigError) as excinfo:
+        target_spec.build_targets_from_spec(cad, 42)
+    assert excinfo.value.field == "target_spec.targets[0].normal_hint"
+    assert "non-zero direction vector" in excinfo.value.message
+    assert excinfo.value.violations == [
+        {"field": "target_spec.targets[0].normal_hint", "message": "zero vector cannot define a direction"}
+    ]
+
+    cad_u = copy.deepcopy(_bracket_cad_spec())
+    cad_u["targets"] = [cad_u["targets"][0]]
+    cad_u["targets"][0]["u_direction"] = [0.0, 0.0, 0.0]
+    with pytest.raises(ConfigError) as excinfo:
+        target_spec.build_targets_from_spec(cad_u, 42)
+    assert excinfo.value.field == "target_spec.targets[0].u_direction"
+
+    parametric = {
+        "schema_version": "1.0",
+        "seed": 42,
+        "targets": [{
+            "id": "zero_axis_patch", "source_kind": "parametric_feature", "shape": "PATCH",
+            "origin_mm": [320.0, -202.0, 48.02], "axis": [0.0, 0.0, 0.0],
+            "extent_u_mm": 20.0, "extent_v_mm": 10.0,
+            "tolerance": {"position_tol_mm": 0.1, "angular_tol_rad": 0.35, "coverage_threshold": 0.15},
+        }],
+    }
+    with pytest.raises(ConfigError) as excinfo:
+        target_spec.build_targets_from_spec(parametric, 42)
+    assert excinfo.value.field == "target_spec.targets[0].axis"
+    assert "non-zero direction vector" in excinfo.value.message
+
+    parametric_u = copy.deepcopy(parametric)
+    parametric_u["targets"][0]["axis"] = [0.0, 0.0, 1.0]
+    parametric_u["targets"][0]["u_direction"] = [0.0, 0.0, 0.0]
+    with pytest.raises(ConfigError) as excinfo:
+        target_spec.build_targets_from_spec(parametric_u, 42)
+    assert excinfo.value.field == "target_spec.targets[0].u_direction"
+
+    pcd = {
+        "schema_version": "1.0",
+        "seed": 42,
+        "targets": [{
+            "id": "zero_hint_region", "source_kind": "point_cloud_region",
+            "points_mm": [[320.0, -202.0, 48.02], [324.0, -202.0, 48.02], [320.0, -198.0, 48.02]],
+            "sensor_hint": [0.0, 0.0, 0.0],
+            "tolerance": {"position_tol_mm": 0.5, "angular_tol_rad": 0.35, "coverage_threshold": 0.15},
+        }],
+    }
+    with pytest.raises(ConfigError) as excinfo:
+        target_spec.build_targets_from_spec(pcd, 42)
+    assert excinfo.value.field == "target_spec.targets[0].sensor_hint"
+    assert "non-zero direction vector" in excinfo.value.message
+
+
+def test_cli_structural_bracket_cad_face_targets_baseline(tmp_path: Path) -> None:
+    """Iteration 12: real cad_face CAD_FACE/CAD_POINT/CAD_HOLE targets on structural_bracket."""
+    spec = tmp_path / "bracket_cad_spec.json"
+    spec.write_text(json.dumps(_bracket_cad_spec()), encoding="utf-8")
+    env = dict(os.environ)
+    paths = [str(ROOT), str(ROOT / "python")]
+    if env.get("PYTHONPATH"):
+        paths.append(env["PYTHONPATH"])
+    env["PYTHONPATH"] = os.pathsep.join(paths)
+    env["INSPECT_STUDIO_EXPORT_DIR"] = str(tmp_path / "exports")
+    out = tmp_path / "out"
+    completed = subprocess.run(
+        [
+            sys.executable, "-m", "inspect_studio.cli", "run",
+            "--part", str(DATA / "structural_bracket.stl"),
+            "--part-offset", "320,-130,36",
+            "--target-spec", str(spec),
+            "--target-coverage", "0.15",
+            "--fidelity", "low", "--headless",
+            "--out", str(out),
+        ],
+        cwd=str(ROOT), env=env, capture_output=True, text=True,
+        encoding="utf-8", timeout=180,
+    )
+    assert completed.returncode == 0, completed.stderr
+    report = json.loads(completed.stdout)
+    assert report["status"] == "blocked"
+    targets = report["scene"]["targets"]
+    assert targets["count"] == 4
+    assert targets["point_count"] == 61
+    assert targets["ids"] == [
+        "bracket_base_face", "bracket_top_face",
+        "bracket_point_samples", "bracket_bore_hole",
+    ]
+    assert report["trajectory"]["measurement_station_count"] == 28
+    assert report["trajectory"]["total_travel_mm"] == pytest.approx(1134.7522182183397)
+    coverage = report["coverage"]
+    assert coverage["global_coverage"] == pytest.approx(10 / 61)
+    assert coverage["per_target_coverage"] == [
+        pytest.approx(0.5), pytest.approx(1.0), pytest.approx(1.0), pytest.approx(0.0)
+    ]
+    assert coverage["classification"]["class_counts"] == {
+        "best_measurable": 9,
+        "degraded_measurable": 1,
+        "unmeasurable": 51,
+    }
+    assert coverage["classification"]["reason_counts"] == {
+        "incidence_exceeded": 48,
+        "occluded": 2,
+        "ok": 10,
+        "out_of_fov": 51,
+        "projector_out_of_fov": 2,
+        "projector_shadowed": 3,
+    }
+    assert report["plan_version"].startswith("plan-")
+    assert report["export_gate"]["blocking_reasons"] == [
+        "simulation_passed_approximate",
+        "collision_proof_approximate",
+        "collision_scope_incomplete",
+        "scanner_capability_unverified",
+        "calibration_unverified",
+        "backend_parity_not_proven",
+    ]
+    bundle = json.loads((out / "plan_bundle.json").read_text(encoding="utf-8"))
+    dataset_targets = bundle["payload"]["scene_dataset"]["targets"]
+    assert [t["source_kind"] for t in dataset_targets] == ["cad_face"] * 4
+    assert [t["kind"] for t in dataset_targets] == ["CAD_FACE", "CAD_FACE", "CAD_POINT", "CAD_HOLE"]
+    assert [len(t["point_ids"]) for t in dataset_targets] == [6, 4, 3, 48]
+    assert [t["point_ids"][0].split(":")[1] for t in dataset_targets] == [
+        "CAD_FACE", "CAD_FACE", "CAD_POINT", "CAD_HOLE"
+    ]
+
+    # 0.25 threshold honestly reports COVERAGE_SHORTFALL once the bore wall's
+    # 48 inaccessible points are actually sampled.
+    spec25 = tmp_path / "bracket_cad_spec_cov25.json"
+    spec25.write_text(json.dumps(_bracket_cad_spec(coverage_threshold=0.25)), encoding="utf-8")
+    completed = subprocess.run(
+        [
+            sys.executable, "-m", "inspect_studio.cli", "run",
+            "--part", str(DATA / "structural_bracket.stl"),
+            "--part-offset", "320,-130,36",
+            "--target-spec", str(spec25),
+            "--target-coverage", "0.25",
+            "--fidelity", "low", "--headless",
+            "--out", str(tmp_path / "out25"),
+        ],
+        cwd=str(ROOT), env=env, capture_output=True, text=True,
+        encoding="utf-8", timeout=180,
+    )
+    assert completed.returncode == 3
+    shortfall = json.loads(completed.stdout)
+    assert shortfall["status"] == "error"
+    assert shortfall["code"] == "COVERAGE_SHORTFALL"
+    assert shortfall["details"]["global_coverage"] == pytest.approx(10 / 61)
+    assert shortfall["details"]["target_coverage"] == pytest.approx(0.25)

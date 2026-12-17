@@ -37,12 +37,16 @@ Spec format (one JSON object, UTF-8)::
 
 ``source_kind`` selects the C++ adapter; ``kind`` (optional) overrides the
 resulting ``DetectionTarget.kind`` when a caller needs CAD_HOLE/CAD_POINT rather
-than the adapter default. Unknown keys are rejected so a typo never degrades
-into a silently empty target.
+than the adapter default. Unknown keys (top level, per target, per tolerance)
+are rejected with a "did you mean" hint so a typo never degrades into a
+silently defaulted target (leading-underscore keys such as ``_note`` remain
+allowed as inert annotations), and ``schema_version`` must be ``"1.0"`` when
+present.
 """
 
 from __future__ import annotations
 
+import difflib
 import json
 import math
 from pathlib import Path
@@ -82,6 +86,87 @@ _DEFAULT_POSITION_TOL_MM = 0.05
 _DEFAULT_ANGULAR_TOL_RAD = 0.35
 _DEFAULT_COVERAGE_THRESHOLD = 1.0
 
+_TOP_LEVEL_KEYS = frozenset({"schema_version", "seed", "targets"})
+_TOLERANCE_KEYS = frozenset(
+    {"position_tol_mm", "angular_tol_rad", "coverage_threshold"}
+)
+_TARGET_COMMON_KEYS = frozenset({"id", "source_kind", "kind", "tolerance"})
+_CAD_KINDS = ("CAD_FACE", "CAD_HOLE", "CAD_POINT")
+_TARGET_KIND_KEYS = {
+    "cad_face": frozenset(
+        {"support_points_mm", "normal_hint", "u_direction", "radius_mm", "length_mm"}
+    ),
+    "point_cloud_region": frozenset({"points_mm", "normals", "sensor_hint"}),
+    "parametric_feature": frozenset(
+        {
+            "shape", "origin_mm", "axis", "u_direction", "radius_mm",
+            "length_mm", "extent_u_mm", "extent_v_mm",
+        }
+    ),
+}
+
+
+def _reject_unknown_keys(
+    mapping: Mapping[str, Any], allowed: frozenset[str], field: str
+) -> None:
+    """Rejects unknown keys with a typo hint instead of silently ignoring them.
+
+    The module docstring promises that a typo never degrades into a silently
+    defaulted target. Without this gate, ``tolerence`` dropped a requested
+    coverage threshold back to 1.0 and ``extentU_mm`` silently fell back to
+    the 40x30 mm default patch.
+    """
+    # Leading-underscore keys are inert annotations (``_note`` / ``_units``),
+    # matching the convention used by configs/*.json and demo_part_targets.json.
+    unknown = sorted(
+        str(key)
+        for key in mapping.keys()
+        if key not in allowed
+        and not (isinstance(key, str) and key.startswith("_"))
+    )
+    if not unknown:
+        return
+    allowed_sorted = sorted(allowed)
+    described: List[str] = []
+    for key in unknown:
+        match = difflib.get_close_matches(key, allowed_sorted, n=1, cutoff=0.6)
+        described.append(f"{key!r} (did you mean {match[0]!r}?)" if match else repr(key))
+    raise ConfigError(
+        f"{field} has unknown key(s): {', '.join(described)}; "
+        f"allowed keys: {', '.join(allowed_sorted)}",
+        field=f"{field}.{unknown[0]}",
+        violations=[
+            {"field": f"{field}.{key}", "message": "unknown key"} for key in unknown
+        ],
+    )
+
+
+def _validate_document(document: Mapping[str, Any]) -> None:
+    """Structural gate shared by :func:`load_target_spec` and the builder."""
+    if not isinstance(document, Mapping):
+        raise ConfigError("target spec must be a JSON object", field="target_spec")
+    _reject_unknown_keys(document, _TOP_LEVEL_KEYS, "target_spec")
+    if "schema_version" in document:
+        version = document["schema_version"]
+        if not isinstance(version, str) or version.strip() != TARGET_SPEC_SCHEMA_VERSION:
+            raise ConfigError(
+                f"unsupported target spec schema_version {version!r}; "
+                f"supported: {TARGET_SPEC_SCHEMA_VERSION!r}",
+                field="target_spec.schema_version",
+                violations=[
+                    {
+                        "field": "target_spec.schema_version",
+                        "message": f"expected {TARGET_SPEC_SCHEMA_VERSION!r}",
+                    }
+                ],
+            )
+    targets = document.get("targets")
+    if not isinstance(targets, list) or not targets:
+        raise ConfigError(
+            "target spec must contain a non-empty 'targets' array",
+            field="target_spec.targets",
+        )
+
 
 def _vec3(value: Any, field: str) -> List[float]:
     if not isinstance(value, (list, tuple)) or len(value) != 3:
@@ -106,6 +191,25 @@ def _vec3(value: Any, field: str) -> List[float]:
             violations=[{"field": field, "message": "finite components required"}],
         )
     return out
+
+
+def _direction(value: Any, field: str) -> List[float]:
+    """Validates a direction vector; a zero vector cannot name a direction.
+
+    The C++ normalizers silently replace a zero hint/axis with +Z (or +X for
+    the in-plane basis), which turned a typo such as ``[0, 0, 0]`` into a
+    plausible-looking target facing the wrong way. Reject it by name instead.
+    """
+    vector = _vec3(value, field)
+    if math.sqrt(sum(component * component for component in vector)) <= 1e-9:
+        raise ConfigError(
+            f"{field} must be a non-zero direction vector",
+            field=field,
+            violations=[
+                {"field": field, "message": "zero vector cannot define a direction"}
+            ],
+        )
+    return vector
 
 
 def _points(value: Any, field: str) -> List[List[float]]:
@@ -145,12 +249,15 @@ def _number(value: Any, field: str, *, positive: bool = False) -> float:
 
 
 def _tolerance(item: Mapping[str, Any], field: str) -> core.Tolerance:
-    raw = item.get("tolerance") or {}
+    raw = item.get("tolerance")
+    if raw is None:
+        raw = {}
     if not isinstance(raw, Mapping):
         raise ConfigError(
             f"{field}.tolerance must be an object",
             field=f"{field}.tolerance",
         )
+    _reject_unknown_keys(raw, _TOLERANCE_KEYS, f"{field}.tolerance")
     tolerance = core.Tolerance()
     tolerance.position_tol_mm = _number(
         raw.get("position_tol_mm", _DEFAULT_POSITION_TOL_MM),
@@ -200,14 +307,7 @@ def load_target_spec(path: str | Path) -> Dict[str, Any]:
             f"cannot parse target spec {spec_path}: {exc}",
             field="target_spec.json",
         ) from exc
-    if not isinstance(document, Mapping):
-        raise ConfigError("target spec must be a JSON object", field="target_spec")
-    targets = document.get("targets")
-    if not isinstance(targets, list) or not targets:
-        raise ConfigError(
-            "target spec must contain a non-empty 'targets' array",
-            field="target_spec.targets",
-        )
+    _validate_document(document)
     return document
 
 
@@ -227,6 +327,7 @@ def build_targets_from_spec(
     Raises:
         ConfigError: On any malformed or inconsistent target entry.
     """
+    _validate_document(document)
     normalizer = core.TargetNormalizer(int(seed))
     targets: List[core.DetectionTarget] = []
     datasets: List[Dict[str, Any]] = []
@@ -255,18 +356,46 @@ def build_targets_from_spec(
                 f"got {source_kind!r}",
                 field=f"{field}.source_kind",
             )
+        _reject_unknown_keys(
+            item,
+            _TARGET_COMMON_KEYS | _TARGET_KIND_KEYS[source_kind],
+            field,
+        )
+        requested_kind = None
+        requested_kind_name = ""
+        if "kind" in item:
+            kind_raw = str(item["kind"]).strip().upper()
+            if kind_raw not in _KINDS:
+                raise ConfigError(
+                    f"{field}.kind must be one of {tuple(_KINDS)}, got {kind_raw!r}",
+                    field=f"{field}.kind",
+                )
+            requested_kind = _KINDS[kind_raw]
+            requested_kind_name = kind_raw
 
         if source_kind == "cad_face":
+            # ``kind`` selects the CAD adapter branch (face grid / hole wall /
+            # explicit points). Before iteration 12 it only relabelled the
+            # target after a CAD_FACE grid had already been sampled, so a
+            # CAD_HOLE request silently produced a flat patch.
+            if requested_kind_name and requested_kind_name not in _CAD_KINDS:
+                raise ConfigError(
+                    f"{field}.kind for source_kind 'cad_face' must be one of "
+                    f"{_CAD_KINDS}, got {requested_kind_name!r}",
+                    field=f"{field}.kind",
+                )
             selection = core.CadFeatureSelection()
             selection.feature_id = target_id
-            selection.kind = core.TargetKind.CAD_FACE
+            selection.kind = (
+                requested_kind if requested_kind is not None else core.TargetKind.CAD_FACE
+            )
             selection.support_points = _points(
                 item.get("support_points_mm"), f"{field}.support_points_mm"
             )
             if "normal_hint" in item:
-                selection.normal_hint = _vec3(item["normal_hint"], f"{field}.normal_hint")
+                selection.normal_hint = _direction(item["normal_hint"], f"{field}.normal_hint")
             if "u_direction" in item:
-                selection.u_direction = _vec3(item["u_direction"], f"{field}.u_direction")
+                selection.u_direction = _direction(item["u_direction"], f"{field}.u_direction")
             if "radius_mm" in item:
                 selection.radius_mm = _number(item["radius_mm"], f"{field}.radius_mm", positive=True)
             if "length_mm" in item:
@@ -288,7 +417,7 @@ def build_targets_from_spec(
                     for i, normal in enumerate(normals)
                 ]
             if "sensor_hint" in item:
-                region.sensor_hint = _vec3(item["sensor_hint"], f"{field}.sensor_hint")
+                region.sensor_hint = _direction(item["sensor_hint"], f"{field}.sensor_hint")
             target = normalizer.from_point_cloud_region(region, tolerance)
         else:
             spec = core.ParametricFeatureSpec()
@@ -301,8 +430,8 @@ def build_targets_from_spec(
                 )
             spec.shape = _SHAPES[shape_raw]
             spec.origin = _vec3(item.get("origin_mm"), f"{field}.origin_mm")
-            spec.axis = _vec3(item.get("axis", [0.0, 0.0, 1.0]), f"{field}.axis")
-            spec.u_direction = _vec3(
+            spec.axis = _direction(item.get("axis", [0.0, 0.0, 1.0]), f"{field}.axis")
+            spec.u_direction = _direction(
                 item.get("u_direction", [1.0, 0.0, 0.0]), f"{field}.u_direction"
             )
             if "radius_mm" in item:
@@ -315,14 +444,8 @@ def build_targets_from_spec(
                 spec.extent_v_mm = _number(item["extent_v_mm"], f"{field}.extent_v_mm", positive=True)
             target = normalizer.from_parametric_feature(spec, tolerance)
 
-        if "kind" in item:
-            kind_raw = str(item["kind"]).strip().upper()
-            if kind_raw not in _KINDS:
-                raise ConfigError(
-                    f"{field}.kind must be one of {tuple(_KINDS)}, got {kind_raw!r}",
-                    field=f"{field}.kind",
-                )
-            target.kind = _KINDS[kind_raw]
+        if requested_kind is not None:
+            target.kind = requested_kind
 
         validation_error = str(target.validate_error() or "")
         if validation_error:

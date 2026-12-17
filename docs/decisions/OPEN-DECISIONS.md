@@ -2217,3 +2217,34 @@ UI 与相机修复」）以自己的分支为准重写了 `studio_gui.py`（4600
 ### 回归与验证
 - 新增 `tests/test_t65_trajectory_points.py`（35 例，含自包含记录型 fake DPG、`plan_edit` 纯函数与真实 bundle 往返、Studio 树/菜单/跳转/IK 编辑/筛选/几何/刷新标签/重建钩子，以及 Part A 中文叠加与字体策略守卫）；更新 `tests/test_t33_capture_wizard.py`、`tests/test_t35_preview_focus.py`、`tests/test_t40_perf_acceleration.py`、`tests/test_t59_ui_redesign.py` 断言。
 - 定向测试（t09/t11/t17/t30/t33/t35/t38/t40/t59/t63/t64/tracker_preview_convention/t65）**331 passed**；全量 pytest **1988 passed, 2 skipped**（约 73 s）。
+
+## 第三十八轮（2026-12-17）：工业零件规划测试迭代十一（flange_housing）
+
+### 实测
+- `flange_housing.stl`（2,498 面 / 3,983 点），`--part-offset 320,-130,36`（世界 x228…412/y-221.9…-38.1/z36…136）；`parametric_feature` 4 目标：PATCH 24×28→9 点、PATCH 30×10→6 点、CIRCLE r47.5→24 点、CYLINDER r55 长 12→96 点，合计 135 点。阈值 0.3 初始三档位均 exit3 COVERAGE_SHORTFALL（实测 0.288889=39/135）。整改后可达成基线 0.25：low/mid/high `plan-4bcad0964e26`/`plan-a93b42ece48d`/`plan-edd5463ab9b9`，均 exit0/top blocked(6 gate reasons)/valid/28 站/travel 1134.752，覆盖率 39/135、per_target [1,1,1,0]，class best_measurable=27/degraded_measurable=12/unmeasurable=96，reasons below_min_scan_distance=59/incidence_exceeded=96/ok=39/out_of_fov=96，heatmap_digest 三档均 `sha256:29505a7418f7331e2cdbb59eae279c5ff4aded9b223093e529559e430309f75c` 且=顶层 plan；0.3 阈值仍 exit3 COVERAGE_SHORTFALL（global 0.288889/target 0.3/uncovered 96）。det_a/b 除 timing.json 外 7 产物字节一致。raw 缺 offset → exit2 CONFIG_INVALID field target_spec、建议 `--part-offset 320,-130,36`。
+- 整改前畸形规格：`tolerence` 静默回退默认容差使 point_count=144、plan-e0715137067c、simulation_failed、覆盖率 0.3333；`extentU_mm`/`extentV_mm` 静默回退 40×30 patch 9 点、plan-5386210241e1、blocked、覆盖率 1.0；`schema_version="2.0"` 与顶层 `seeed` 均被静默接受（exit3 COVERAGE_SHORTFALL）。
+
+### 发现与整改
+- F11-1 目标规格未知键静默忽略：`target_spec.py` 新增 `_reject_unknown_keys`（顶层/按 source_kind 逐目标/`tolerance` 三层；`difflib.get_close_matches` did-you-mean + allowed keys；`ConfigError.field` 指向首个未知键、`violations` 列全部；`_` 前缀注释键豁免）。
+- F11-2 `schema_version` 未校验：新增 `_validate_document`（`load_target_spec` 与 `build_targets_from_spec` 均调用；仅接受字符串 `"1.0"`，缺省兼容；`targets` 必须为非空 list）。
+- D11-1 `tolerance` 仅缺省/`None` 回退默认，非 Mapping（如 `[]`）报 `ConfigError field=target_spec.targets[i].tolerance`。
+- 新增 t62 两例（未知键/schema 拒绝 + 参数化目标实件基线 39/135 等）。
+
+### 回归与验证
+- 定向 t41/t62/t12/t18 **69 passed**（22.79 s）；全量 pytest **1990 passed, 2 skipped**（78.48 s），日志 `results/verification/iteration11/full_pytest.log`；本轮产出在 `results/verification/iteration11/`（未跟踪）。
+
+## 第三十九轮（2026-12-17）：工业零件规划测试迭代十二（structural_bracket）
+
+### 实测
+- `structural_bracket.stl`，`--part-offset 320,-130,36`（世界 x205…435/y-215…-45/z36…114），`cad_face` 4 目标：CAD_FACE 6 点 + CAD_FACE 4 点 + CAD_POINT 3 点 + CAD_HOLE（r14/l16，16 角×3 层）48 点 = 61 点。
+- 整改前：总点数仅 26（CAD_POINT 被扩成 12 个 `cad:CAD_FACE:` 网格点、CAD_HOLE 仅 4 个平面点法向 [0,0,1]）；阈值 0.25 三档位 exit0 blocked `plan-195f3ef821c6`/`plan-3faa326a237b`/`plan-fee99ee0a342`，覆盖率 14/26=0.5385；零向量探测：normal_hint [0,0,0]→exit0 blocked plan-941a63e2abe0 法向回退 [0,0,1]，axis [0,0,0]→exit0 blocked plan-43355edcc7c2，sensor_hint [0,0,0]→exit3 COVERAGE_SHORTFALL 覆盖率 0 plan-8a9b3af13f4d。
+- 整改后基线（规格+CLI 阈值 0.15）：low/mid/high `plan-acc4b713a0ef`/`plan-bc237a616978`/`plan-3a740e6fecc4`，均 exit0/top blocked(6 gate reasons)/valid/28 站/travel 1134.752；point_count=61；覆盖率 10/61=0.163934、per_target [0.5,1,1,0]；class best_measurable=9/degraded_measurable=1/unmeasurable=51；reasons incidence_exceeded=48/occluded=2/ok=10/out_of_fov=51/projector_out_of_fov=2/projector_shadowed=3；三档 heatmap_digest 均 `sha256:700c5f1863746751af7037b6579e3a768f14320cccd245d4b718bc222c635604` 且=顶层 plan；warnings policy_stopped_early / coverage_certificate_stations_appended count=19 / collision_proof_partial。0.25 规格 exit3 COVERAGE_SHORTFALL（global 0.163934/target 0.25/uncovered 51）。零向量三例均 exit2 CONFIG_INVALID，field `target_spec.targets[0].normal_hint`/`.axis`/`.sensor_hint`，violations message `zero vector cannot define a direction`。det_a/b 除 timing.json 外 7 产物字节一致；raw 缺 offset → exit2 CONFIG_INVALID field target_spec、消息列 61 目标、建议 `--part-offset 320,-130,36`。
+- 样本几何：CAD_POINT 3 样本坐标=规格支撑点、法向 [0,0,1]、id `cad:CAD_POINT:`；CAD_HOLE 48 样本 z∈{{57,65,73}}、半径均 14.0、`dot(n,radial)=-14`、id `cad:CAD_HOLE:`。
+
+### 发现与整改
+- F12-1 `cad_face` 的 `kind` 覆盖只改标签不驱动采样：改为解析 `kind` 先校验（cad_face 仅允许 CAD_FACE/CAD_HOLE/CAD_POINT，否则 ConfigError field=target_spec.targets[i].kind 并列出允许值），在构造 `CadFeatureSelection` 时写入 `selection.kind`，C++ `FromCadFeature` 真正走 CAD_POINT/CAD_HOLE/CAD_FACE 分支；point_cloud/parametric 保留标签覆盖语义。
+- F12-2 零方向向量静默回退 +Z/+X：新增 `_direction(value, field)`（`_vec3` 类型校验 + 模长≤1e-9 报 ConfigError），用于 cad_face `normal_hint`/`u_direction`、point_cloud `sensor_hint`、parametric `axis`/`u_direction`；缺省默认向量不变。
+- D12-1 `--target-coverage` 仅引导规划器，仿真/导出闸门使用规格 `tolerance.coverage_threshold`（CLI 有提示）；本轮同步规格与 CLI 阈值（可达成 0.15，另留 0.25 规格验证真实 COVERAGE_SHORTFALL）。
+
+### 回归与验证
+- 新增 t62 三例：`test_target_spec_cad_face_kind_routes_sampling_and_rejects_bad_kind`、`test_target_spec_rejects_zero_direction_vectors`、`test_cli_structural_bracket_cad_face_targets_baseline`；定向 t62/t41/t12/t18/measurability_chain **95 passed**（26.26 s）；全量 pytest **1993 passed, 2 skipped in 82.87s**，日志 `results/verification/iteration12/full_pytest.log`；整改前读数留档 `results/verification/iteration12/before_fix_evidence.md`。
