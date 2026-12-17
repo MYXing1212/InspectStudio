@@ -2467,3 +2467,27 @@ UI 与相机修复」）以自己的分支为准重写了 `studio_gui.py`（4600
   放宽为 `contains`（时间戳前缀为有意变更，瞬态提示不丢弃的原意保留）。
 - 新增 `tests/test_uiux_abb_iterations.py` 19 例；全量见
   `results/verification/uiux_abb_upgrade/full_pytest.log`。
+
+## 启动裁剪修复 + 预览双击弹出主画布（2026-12-17）
+
+用户报告：启动时中央空状态卡 / 底部视图条 / 右侧面板控件显示不全；底部视图条
+「双击弹出主画布」不好用。无头实测（`INSPECT_STUDIO_LAYOUT_JSON`，归档
+`results/verification/uiux_startup_fix/`）复现三处裁剪：
+
+1. 空状态卡 needs=138 但按钮底边 141 —— 求和公式低估（文字按行高排版）。
+   修复：`_empty_card_height` 取 max(求和, 实测按钮底边 + 底部留白)。
+2. 停靠条 tracker HUD 两行底边 236 > 面板 226 —— `DOCK_PANEL_CHROME_H=92`
+   只算一行 HUD。修复：新增 `_measure_dock_panel_chrome`（实测 bar+HUD，
+   常量做下限），`_MAX_PREVIEW_DOCK_H` 260→300；实测后 226→266、dock→300。
+3. 右面板 chrome 公式只计 1 个间距、action bar 取常数 86 —— CJK 字体下
+   「开始规划」按钮底边溢出。修复：`_joint_dock_chrome` 计 2 个间距 +
+   实测 action bar。
+
+系统性兜底：`_pump_layout` 第 4 帧强制一次 re-flow（启动布局全是常数兜底）；
+新增 `_pump_chrome_drift`（2 Hz，实测 vs 已应用，漂移才 re-flow）——第一路
+传感器帧让 HUD 长出第二行时自动补齐，不再永久裁剪。
+
+预览双击弹出：视口双击 handler 先 `_preview_at` 命中预览 → `_focus_preview`
+（原 tooltip 承诺「双击画面同效」但从未接线）；新增 `mvKey_Escape` →
+`escape_frozen_view`（仅冻结画布时返回 3D）。新增
+`tests/test_uiux_startup_fix.py` 17 例。

@@ -71,6 +71,7 @@ __all__ = [
     "panel_split",
     "MIN_TASK_SCROLL_H",
     "DOCK_TAB_CHROME_H",
+    "DOCK_HUD_MIN_H",
     "DOCK_HEADER_H",
     "DOCK_PANEL_CHROME_H",
     "SCORE_TONES",
@@ -593,6 +594,10 @@ def joint_dock_height(
 #: height budget still describes the multi-view dock.
 DOCK_HEADER_H = 34
 DOCK_PANEL_CHROME_H = 92
+#: One HUD line's floor for the *measured* chrome: even an empty feed reserves
+#: one caption line under the picture, so the measured chrome never dips
+#: below the one-line budget (see ``_measure_dock_panel_chrome``).
+DOCK_HUD_MIN_H = 22
 DOCK_TAB_CHROME_H = DOCK_HEADER_H + DOCK_PANEL_CHROME_H
 
 

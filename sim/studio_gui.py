@@ -482,9 +482,12 @@ _MIN_SCENE_BODY_H = 240
 #: A dock shorter than this cannot show a readable thumbnail; hide the strip
 #: instead of painting a squashed sliver (the view tab can reopen a feed).
 _MIN_PREVIEW_DOCK_H = 220
-#: Tallest the feed dock may grow on its own (industrial 220-260 px drawer):
+#: Tallest the feed dock may grow on its own (industrial 220-300 px drawer):
 #: compact header band, unified panel title row, mono HUD strip and picture.
-_MAX_PREVIEW_DOCK_H = 260
+#: 260 clipped the two-line HUD of a live tracker feed by ~18 px -- the
+#: measured panel chrome (see :meth:`_measure_dock_panel_chrome`) needs the
+#: extra headroom, and the canvas still wins via ``max_dock_h``.
+_MAX_PREVIEW_DOCK_H = 300
 #: Height of the scene-tree panel's pinned header (title row, filter row,
 #: import / reveal buttons, workpiece readout, separator), measured on the live
 #: theme.  The scrolling tree body gets whatever the panel height leaves above
@@ -1321,6 +1324,12 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         self._preview_panel_w = 0
         self._layout_dirty = False   # a resize landed; re-flow on the next pump
         self._last_layout_tick = 0.0
+        self._layout_settle_frames = 0
+        self._last_chrome_check = 0.0
+        #: What the last applied layout charged for the dock chrome / action
+        #: bar; ``_pump_chrome_drift`` re-flows when live measurement drifts.
+        self._dock_panel_chrome_used = None
+        self._action_bar_chrome_used = None
         #: Narrow layouts collapse the scene tree / control panel. ``"auto"``
         #: keeps the default set for the width; ``"tree"`` / ``"panel"`` pins
         #: one side column open via the toolbar toggle.
@@ -2198,6 +2207,9 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                 ("mvKey_F8", "reset_view"),
                 ("mvKey_F9", "play"),
                 ("mvKey_W", "gizmo_frame_toggle"),
+                # Esc leaves a frozen canvas (capture result / focused feed):
+                # the same "one way back" the 返回 3D 场景 button takes.
+                ("mvKey_Escape", "escape_frozen_view"),
             ):
                 key = getattr(dpg, constant, None)
                 if key is None:
@@ -3172,7 +3184,16 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
 
 
     def _empty_card_height(self) -> int:
-        """Height the empty-state card needs for its three measured children."""
+        """Height the empty-state card needs for its three measured children.
+
+        Two measurements, the larger wins.  Summing the reported rect sizes
+        under-measures by ~11 px on a CJK font -- DearPyGui lays text out at
+        its *line height*, which is taller than the reported rect (the same
+        lesson ``_measure_top_chrome`` learned the hard way), and the button
+        ended up clipped at its bottom edge on every cold start.  Reading the
+        button's own bottom edge is exact once the card has been laid out, so
+        it is preferred whenever it is available.
+        """
         get_size = getattr(self.dpg, "get_item_rect_size", None)
         if get_size is None:
             return 0
@@ -3186,12 +3207,25 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                 return 0
             total += height
         rows = 3
-        return (
+        summed = (
             total
             + (rows - 1) * studio_layout.ITEM_SPACING_Y
             + 2 * studio_layout.WINDOW_PAD_Y
             + 4
         )
+        # Exact alternative: where the last child actually ends, plus the
+        # bottom padding.  A not-yet-laid-out child reports pos (0, 0), which
+        # yields a value far *below* the sum -- hence max(), never replace.
+        get_pos = getattr(self.dpg, "get_item_pos", None)
+        if get_pos is not None:
+            try:
+                bottom = int(list(get_pos("btn_empty_import"))[1]) + int(
+                    list(get_size("btn_empty_import"))[1]
+                )
+                summed = max(summed, bottom + studio_layout.WINDOW_PAD_Y + 2)
+            except Exception:  # pragma: no cover - depends on DPG build
+                pass
+        return summed
 
     def _sync_empty_state(self, geo: Any) -> None:
         """Shows/hides the card and centres it on the *image*, not the panel.
@@ -4138,6 +4172,17 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
 
     def _pump_layout(self) -> None:
         if not getattr(self, "_layout_dirty", False):
+            # Cold-start settle: the startup layout ran before any widget had
+            # been laid out, so every "measured" value was still a constant.
+            # One re-flow once DearPyGui has really laid the rows out (a few
+            # frames in) replaces those constants with live numbers -- the
+            # cold-start clip fix; afterwards only drift triggers a re-flow.
+            frames = int(getattr(self, "_layout_settle_frames", 0) or 0) + 1
+            self._layout_settle_frames = frames
+            if frames == 4:
+                self._layout_dirty = True
+            elif frames > 4:
+                self._pump_chrome_drift()
             return
         now = time.monotonic()
         if now - float(getattr(self, "_last_layout_tick", 0.0)) < 0.15:
@@ -4145,6 +4190,43 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         self._layout_dirty = False
         self._last_layout_tick = now
         self._layout_now()
+
+    def _pump_chrome_drift(self) -> None:
+        """A 2 Hz check that the measured chrome still matches the layout.
+
+        The feed dock's per-feed chrome and the pinned action bar depend on
+        live text (a HUD gains its second line when the first sensor frame
+        arrives; the action bar grows with the font).  The startup layout can
+        only guess at both, so the first live frame clipped its bottom row.
+        When the measurement drifts from what the layout applied, re-flow
+        through the same throttled path a resize takes.
+        """
+        now = time.monotonic()
+        if now - float(getattr(self, "_last_chrome_check", 0.0)) < 0.5:
+            return
+        self._last_chrome_check = now
+        get_size = getattr(self.dpg, "get_item_rect_size", None)
+        if get_size is None:
+            return
+        try:
+            dock_chrome = self._measure_dock_panel_chrome()
+            exists = getattr(self.dpg, "does_item_exist", None)
+            action_h = 0
+            if exists is None or exists("action_bar"):
+                action_h = int(list(get_size("action_bar"))[1])
+        except Exception:  # pragma: no cover - fake/legacy DPG
+            return
+        applied_dock = getattr(self, "_dock_panel_chrome_used", None)
+        if applied_dock is not None and dock_chrome != int(applied_dock):
+            self._layout_dirty = True
+            return
+        applied_action = getattr(self, "_action_bar_chrome_used", None)
+        if (
+            action_h > studio_ui.ACTION_BAR_H
+            and applied_action is not None
+            and action_h != int(applied_action)
+        ):
+            self._layout_dirty = True
 
     # ------------------------------------------------------------------
     # Draggable separators
@@ -4648,7 +4730,15 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                 # A double-click on a slider or the tree must not move the
                 # camera; the handler is viewport-wide, so test the pointer.
                 pos = self._pointer()
-                if pos is not None and self._in_scene(pos[0], pos[1]):
+                if pos is None:
+                    continue
+                preview = self._preview_at(pos[0], pos[1])
+                if preview is not None:
+                    # Double-click on a feed promotes it to the main canvas --
+                    # the contract the ⊕ button's tooltip has always promised
+                    # but nothing actually wired up.
+                    self._focus_preview(preview)
+                elif self._in_scene(pos[0], pos[1]):
                     self._ensure_3d_scene()
                     # Double-click on an object frames it; empty space resets
                     # the whole cell -- the industrial-viewer convention.
@@ -4656,6 +4746,15 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                         self._on_reset_view()
             elif action == "play":
                 self._toggle_playback()
+            elif action == "escape_frozen_view":
+                # Esc: dismiss the frozen canvas only; never closes anything
+                # else, so a dialog's own Esc handling is untouched.
+                frozen = (
+                    getattr(self, "_capture_view_active", False)
+                    or getattr(self, "_canvas_freeze", None) is not None
+                )
+                if frozen:
+                    self._return_to_3d_scene()
             elif action == "console":
                 self._toggle_console()
             elif action == "errors":
@@ -8108,11 +8207,31 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             self._joint_slider_rows_built = self._joint_dof()
 
     def _joint_dock_chrome(self) -> int:
-        """Everything the panel pins besides the pendant and the tab area."""
+        """Everything the panel pins besides the pendant and the tab area.
+
+        The flow is pad + tab-scroll + spacing + pendant + spacing + action
+        bar + pad: *two* item spacings, not one -- charging one left a ~7 px
+        deficit that clipped the pinned「开始规划」button's bottom edge on a
+        CJK font.  The action bar's height is measured when it has been laid
+        out (its rows are font-dependent); the constant stays the floor.
+        """
+        action_h = studio_ui.ACTION_BAR_H
+        get_size = getattr(self.dpg, "get_item_rect_size", None)
+        exists = getattr(self.dpg, "does_item_exist", None)
+        if get_size is not None and (exists is None or exists("action_bar")):
+            try:
+                measured = int(list(get_size("action_bar"))[1])
+            except Exception:  # pragma: no cover - not laid out yet
+                measured = 0
+            if measured > 0:
+                action_h = max(action_h, measured)
+        # Publish what the layout will actually charge, so the pump's drift
+        # check compares against the applied value, not a guess.
+        self._action_bar_chrome_used = action_h
         return (
             2 * studio_layout.WINDOW_PAD_Y
-            + studio_layout.ITEM_SPACING_Y
-            + studio_ui.ACTION_BAR_H
+            + 2 * studio_layout.ITEM_SPACING_Y
+            + action_h
         )
 
     def _joint_scroll_height(self, geometry: Any = None) -> int:
@@ -8756,7 +8875,7 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                             for label, tag_prefix, tip, action in (
                                 ("←", "reset", "适应 / 重置缩放与平移",
                                  lambda _s, _v, view=name: self._reset_preview(view)),
-                                ("⊕", "focus", "弹出到主画布（双击画面同效）",
+                                ("⊕", "focus", "弹出到主画布（双击画面同效 · Esc 返回）",
                                  lambda _s, _v, view=name: self._queue_command(
                                      f"focus_preview:{view}")),
                                 ("×", "close", "收起这一路预览",
@@ -9364,6 +9483,48 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             )
             dpg.add_button(label="关闭", callback=self._show_help, width=120)
 
+    def _measure_dock_panel_chrome(self) -> int:
+        """Per-feed chrome (everything but the picture), measured live.
+
+        ``studio_ui.DOCK_PANEL_CHROME_H`` assumed a one-line HUD; a live
+        tracker feed's HUD wraps to two lines and its bottom row was clipped
+        by ~18 px on every cold start (measured: hud ends at 236 inside a 226
+        panel).  The real chrome is pad + title bar + two spacings + the
+        tallest HUD on screen; the constant stays as the floor so the first
+        frame -- before any feed has been laid out -- keeps today's budget.
+        """
+        base = studio_ui.DOCK_PANEL_CHROME_H
+        get_size = getattr(self.dpg, "get_item_rect_size", None)
+        exists = getattr(self.dpg, "does_item_exist", None)
+        if get_size is None:
+            return base
+        bar_h = hud_h = 0
+        for name in studio_state.VIEW_NAMES:
+            if not getattr(self, "view_windows", {}).get(name):
+                continue
+            for prefix, store in ((f"bar_{name}", "bar"), (f"hud_{name}", "hud")):
+                if exists is not None and not exists(prefix):
+                    continue
+                try:
+                    height = int(list(get_size(prefix))[1])
+                except Exception:  # pragma: no cover - not laid out yet
+                    continue
+                if height <= 0:
+                    continue
+                if store == "bar":
+                    bar_h = max(bar_h, height)
+                else:
+                    hud_h = max(hud_h, height)
+        if bar_h <= 0:
+            return base
+        chrome = (
+            2 * studio_layout.WINDOW_PAD_Y
+            + bar_h
+            + 2 * studio_layout.ITEM_SPACING_Y
+            + max(hud_h, studio_ui.DOCK_HUD_MIN_H)
+        )
+        return max(base, chrome)
+
     def _arrange_previews(self) -> None:
         """Lays out the checkable feed combination inside the bottom dock.
 
@@ -9399,7 +9560,10 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         reserve = self._vertical_budget() + _MIN_SCENE_BODY_H
         max_dock_h = max(0, available_h - reserve)
         header_h = studio_ui.DOCK_HEADER_H
-        panel_chrome = studio_ui.DOCK_PANEL_CHROME_H
+        # Measured, not assumed: the HUD's line count is a property of the
+        # live text, and a stale constant clipped its bottom row.
+        panel_chrome = self._measure_dock_panel_chrome()
+        self._dock_panel_chrome_used = panel_chrome
         panel_w = image_w = image_h = dock_h = 0
         if names:
             budget = min(_MAX_PREVIEW_DOCK_H, max_dock_h)
@@ -13261,7 +13425,7 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         self.dpg.set_value(
             "scene_hint",
             f"聚焦预览：{_PREVIEW_TITLES[name]}（{_display_label(_VIEW_MODE_LABELS, mode)}）"
-            " · 旋转 / 平移 / 缩放 / 点「返回 3D 场景」回到三维视图",
+            " · 拖动 / 滚轮 / Esc 或点「返回 3D 场景」回到三维视图",
         )
         self._status_hint = f"已聚焦 {_PREVIEW_TITLES[name]}"
         self._log_event("INFO", self._status_hint, source="preview")
@@ -16525,6 +16689,49 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         report["collision_highlight"] = self._collision_highlight_state()
         return report
 
+    def _layout_report(self) -> Dict[str, Any]:
+        """Measured rects of every widget involved in vertical budgeting.
+
+        Startup clipping ("the card lost its button at first paint") can only
+        be diagnosed with real numbers: the constants are fallbacks, the
+        measured rects are what the operator actually sees.  Dumped through
+        ``INSPECT_STUDIO_LAYOUT_JSON`` next to the acceptance snapshot.
+        """
+        dpg = self.dpg
+        get_pos = getattr(dpg, "get_item_pos", None)
+        get_size = getattr(dpg, "get_item_rect_size", None)
+        exists = getattr(dpg, "does_item_exist", None)
+        out: Dict[str, Any] = {
+            "viewport_client": list(self._viewport_client()),
+            "preview_dock_h": int(getattr(self, "_preview_dock_h", 0) or 0),
+            "empty_card_needs_h": int(self._empty_card_height()),
+        }
+        if get_pos is None or get_size is None:
+            out["status"] = "no-dpg-queries"
+            return out
+        tags = [
+            "body_row", "status_bar", "status_row",
+            "scene_panel", "scene_image", "scene_hint", "scene_telemetry",
+            "empty_state_card", "empty_title", "empty_body", "btn_empty_import",
+            "preview_dock", "preview_dock_bar", "preview_row",
+            "control_panel", "control_scroll", "joint_dock",
+            "kin_sliders_container",
+        ]
+        for name in studio_state.VIEW_NAMES:
+            tags += [f"view_panel_{name}", f"bar_{name}", f"img_{name}",
+                     f"hud_{name}"]
+        for tag in tags:
+            if exists is not None and not exists(tag):
+                continue
+            try:
+                out[tag] = {
+                    "pos": [int(v) for v in get_pos(tag)],
+                    "size": [int(v) for v in get_size(tag)],
+                }
+            except Exception:  # pragma: no cover - depends on DPG build
+                continue
+        return out
+
     def _score_hud_metrics(self) -> Dict[str, Any]:
         """Measured rects of the card: the only trustworthy vertical budget.
 
@@ -16788,6 +16995,11 @@ def run_studio(
         score_json = os.environ.get("INSPECT_STUDIO_SCORE_JSON", "").strip()
         score_pending = bool(score_json)
         score_due = time.perf_counter() + snapshot_delay
+        # Measured widget rects for the vertical-budget audit: proves (or
+        # refutes) "controls are clipped at startup" with real numbers.
+        layout_json = os.environ.get("INSPECT_STUDIO_LAYOUT_JSON", "").strip()
+        layout_pending = bool(layout_json)
+        layout_due = time.perf_counter() + snapshot_delay
         # Frame counter for the acceptance report: the HUD can only refresh on a
         # frame, so "10 Hz" is a property of the loop rate and has to be
         # measured next to the snapshot instead of assumed.
@@ -16838,6 +17050,22 @@ def run_studio(
                 except Exception as exc:  # pragma: no cover - path problems
                     print(
                         f"[studio] score report failed: {type(exc).__name__}: {exc}",
+                        file=sys.stderr,
+                    )
+            if layout_pending and time.perf_counter() >= layout_due:
+                layout_pending = False
+                try:
+                    with open(layout_json, "w", encoding="utf-8") as handle:
+                        json.dump(
+                            workspace._layout_report(),
+                            handle,
+                            ensure_ascii=False,
+                            indent=2,
+                        )
+                    print(f"[studio] layout report written: {layout_json}", file=sys.stderr)
+                except Exception as exc:  # pragma: no cover - path problems
+                    print(
+                        f"[studio] layout report failed: {type(exc).__name__}: {exc}",
                         file=sys.stderr,
                     )
             if snapshot_pending and time.perf_counter() >= snapshot_due:

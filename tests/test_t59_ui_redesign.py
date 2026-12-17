@@ -95,16 +95,18 @@ def test_wide_three_column_proportions_are_pinned(width: int, height: int):
     assert geo.scene_w > 0
 
 
-def test_preview_drawer_height_is_220_to_260():
+def test_preview_drawer_height_is_220_to_300():
+    # 260 clipped a two-line tracker HUD by ~18 px (measured: panel chrome
+    # needs 110 for bar + two HUD lines); the cap follows the measured chrome.
     assert studio_gui._MIN_PREVIEW_DOCK_H == 220
-    assert studio_gui._MAX_PREVIEW_DOCK_H == 260
+    assert studio_gui._MAX_PREVIEW_DOCK_H == 300
     assert (
         studio_layout.clamp_dock_height(
             999,
             studio_gui._MAX_PREVIEW_DOCK_H,
             studio_gui._MIN_PREVIEW_DOCK_H,
         )
-        == 260
+        == 300
     )
 
 
