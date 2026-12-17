@@ -2691,10 +2691,12 @@ def _command_run(args: argparse.Namespace) -> int:
         report["plan_video"] = video_record
 
     extra_files: Dict[str, bytes] = {}
-    if getattr(args, "record_transitions", False):
-        transitions = collect_transitions(planned.get("policies", []))
-        if transitions is not None:
-            extra_files["transitions.json"] = dumps(transitions).encode("utf-8")
+    # A weights file may set ``record_transitions: true`` without the CLI flag;
+    # export whenever the policy recorded transitions instead of gating the
+    # export on the flag alone (rule policies have no transitions to collect).
+    policy_transitions = collect_transitions(planned.get("policies", []))
+    if policy_transitions is not None:
+        extra_files["transitions.json"] = dumps(policy_transitions).encode("utf-8")
 
     # Every planning execution auto-exports a portable, digest-sealed bundle.
     if not exported_before_gui:

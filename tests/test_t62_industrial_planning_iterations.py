@@ -2629,3 +2629,213 @@ def test_plan_video_render_tolerates_malformed_payload_sections(tmp_path: Path) 
     )
     assert info_fallback["source_frame_count"] == 2
     assert info_fallback["frame_count"] == 2 and output_fallback.is_file()
+
+
+# ---------------------------------------------------------------------------
+# Iteration 17 -- servo_futaba_s3003 (.iges): RL policy weights / transitions
+# ---------------------------------------------------------------------------
+
+
+def _case17_policy(weights_path, **overrides):
+    from inspect_studio import policies
+
+    attrs = {
+        "policy": "rl",
+        "policy_weights": str(weights_path),
+        "record_transitions": False,
+    }
+    attrs.update(overrides)
+    return policies.make_policy(SimpleNamespace(**attrs))
+
+
+def _case17_weights(tmp_path: Path, text, name: str = "weights.json") -> Path:
+    path = tmp_path / name
+    if isinstance(text, bytes):
+        path.write_bytes(text)
+    else:
+        path.write_text(text, encoding="utf-8")
+    return path
+
+
+def test_make_policy_validates_rl_weight_fields_strictly(tmp_path: Path) -> None:
+    """Unknown keys, NaN/Infinity, wrong types and seed overflow used to be
+    ignored, silently wrapped (uint32) or mislabelled 'not valid JSON'."""
+    from inspect_studio.config import ConfigError
+
+    good = _case17_weights(
+        tmp_path,
+        '{"_note": "ok", "gain": 0, "travel": 0, "coverageDelta": 0.5, "stepCost": 0.2,'
+        ' "bias": -0.1, "epsilon": 1, "gamma": 1e-6, "seed": 4294967295, "shaping": true}',
+        "good.json",
+    )
+    weights = json.loads(_case17_policy(good).weights_json())
+    assert weights["gain"] == 0.0 and weights["seed"] == 4294967295
+    assert weights["shaping"] is True and weights["epsilon"] == 1.0
+
+    for raw, key, suggestion in (
+        ('{"gains": 1.0}', "gains", "gain"),
+        ('{"recordTransitions": true}', "recordTransitions", "record_transitions"),
+        ('{"coverage_delta": 0.5}', "coverage_delta", "coverageDelta"),
+        ('{"step_cost": 0.1}', "step_cost", "stepCost"),
+    ):
+        path = _case17_weights(tmp_path, raw, f"unknown_{key}.json")
+        with pytest.raises(ConfigError) as info:
+            _case17_policy(path)
+        assert info.value.field == "--policy-weights"
+        assert "unknown key" in info.value.message
+        assert f"did you mean {suggestion!r}" in info.value.message
+        assert info.value.violations == [{"field": key, "message": "unknown key"}]
+
+    for raw, key in (
+        ('{"gain": NaN}', "gain"),
+        ('{"gamma": Infinity}', "gamma"),
+        ('{"bias": -Infinity}', "bias"),
+        ('{"travel": NaN}', "travel"),
+        ('{"gain": ' + "1" + "0" * 400 + '}', "gain"),
+    ):
+        path = _case17_weights(tmp_path, raw, f"nonfinite_{key}.json")
+        with pytest.raises(ConfigError) as info:
+            _case17_policy(path)
+        assert info.value.field == "--policy-weights"
+        assert info.value.violations[0]["field"] == key
+        assert "finite" in info.value.violations[0]["message"]
+
+    value_cases = (
+        ('{"gain": "1.5"}', "gain", "must be a number"),
+        ('{"gain": true}', "gain", "must be a number"),
+        ('{"gain": null}', "gain", "must be a number"),
+        ('{"travel": -0.5}', "travel", "must be >= 0"),
+        ('{"epsilon": 1.5}', "epsilon", "within [0, 1]"),
+        ('{"epsilon": -0.1}', "epsilon", "within [0, 1]"),
+        ('{"gamma": 0}', "gamma", "must be > 0"),
+        ('{"gamma": -0.3}', "gamma", "must be > 0"),
+        ('{"seed": -1}', "seed", "[0, 4294967295]"),
+        ('{"seed": 4294967297}', "seed", "[0, 4294967295]"),
+        ('{"seed": 1.5}', "seed", "must be an integer"),
+        ('{"seed": 42.0}', "seed", "must be an integer"),
+        ('{"seed": "42"}', "seed", "must be an integer"),
+        ('{"seed": true}', "seed", "must be an integer"),
+        ('{"record_transitions": "yes"}', "record_transitions", "true or false"),
+        ('{"shaping": 0}', "shaping", "true or false"),
+    )
+    for index, (raw, key, fragment) in enumerate(value_cases):
+        path = _case17_weights(tmp_path, raw, f"value_{index}_{key}.json")
+        with pytest.raises(ConfigError) as info:
+            _case17_policy(path)
+        assert info.value.field == "--policy-weights"
+        assert [item["field"] for item in info.value.violations] == [key]
+        assert fragment in info.value.violations[0]["message"]
+
+    multi = _case17_weights(
+        tmp_path,
+        '{"gain": "x", "travel": -1, "seed": -5, "record_transitions": 1, "epsilon": 2}',
+        "multi.json",
+    )
+    with pytest.raises(ConfigError) as info:
+        _case17_policy(multi)
+    assert [item["field"] for item in info.value.violations] == [
+        "epsilon", "gain", "record_transitions", "seed", "travel",
+    ]
+    assert "5 invalid value(s)" in info.value.message
+
+    duplicate = _case17_weights(tmp_path, '{"gain": 1.0, "gain": 2.0}', "dup.json")
+    with pytest.raises(ConfigError) as info:
+        _case17_policy(duplicate)
+    assert info.value.field == "--policy-weights"
+    assert "duplicate key 'gain'" in info.value.message
+
+    binary = _case17_weights(tmp_path, b"\xff\xfe\x00\x01\x80gain", "binary.json")
+    with pytest.raises(ConfigError) as info:
+        _case17_policy(binary)
+    assert info.value.field == "--policy-weights"
+    assert "not UTF-8" in info.value.message
+
+    # A malformed record_transitions is still reported when the CLI flag is
+    # set; the flag only overrides a valid value.
+    bad_flag = _case17_weights(tmp_path, '{"record_transitions": "yes"}', "bad_flag.json")
+    with pytest.raises(ConfigError) as info:
+        _case17_policy(bad_flag, record_transitions=True)
+    assert info.value.violations[0]["field"] == "record_transitions"
+    good_flag = _case17_weights(tmp_path, '{"record_transitions": false}', "good_flag.json")
+    forced = json.loads(_case17_policy(good_flag, record_transitions=True).weights_json())
+    assert forced["record_transitions"] is True
+
+
+def test_make_policy_rule_rejects_rl_only_options(tmp_path: Path) -> None:
+    """--policy-weights/--record-transitions were silently ignored on rule."""
+    from inspect_studio import policies
+    from inspect_studio.config import ConfigError
+
+    weights = _case17_weights(tmp_path, '{"gain": 1.0}', "rule_weights.json")
+    with pytest.raises(ConfigError) as info:
+        policies.make_policy(
+            SimpleNamespace(policy="rule", policy_weights=str(weights), record_transitions=False)
+        )
+    assert info.value.field == "--policy-weights"
+    assert "requires --policy rl" in info.value.message
+
+    with pytest.raises(ConfigError) as info:
+        policies.make_policy(
+            SimpleNamespace(policy="rule", policy_weights=None, record_transitions=True)
+        )
+    assert info.value.field == "--record-transitions"
+    assert "requires --policy rl" in info.value.message
+
+    with pytest.raises(ConfigError) as info:
+        policies.make_policy(
+            SimpleNamespace(policy="rule", policy_weights=str(weights), record_transitions=True)
+        )
+    assert {item["field"] for item in info.value.violations} == {
+        "--policy-weights", "--record-transitions",
+    }
+
+    with pytest.raises(ConfigError) as info:
+        policies.make_policy(SimpleNamespace(policy="meta"))
+    assert info.value.field == "--policy"
+
+    assert policies.make_policy(SimpleNamespace(policy="rule")).__class__.__name__ == "RuleBasedPolicy"
+
+
+def test_cli_rl_weight_errors_and_weights_driven_transition_export(tmp_path: Path) -> None:
+    """CLI envelope for bad weights and export of weights-file-recorded
+    transitions without the --record-transitions flag."""
+    bad = _case17_weights(tmp_path, '{"gains": 1.0}', "cli_bad_weights.json")
+    out = tmp_path / "bad_out"
+    code, document = _run_cli(
+        "run", "--headless", "--policy", "rl", "--policy-weights", str(bad),
+        "--out", str(out),
+    )
+    assert code == 2 and document["code"] == "CONFIG_INVALID"
+    assert document["details"]["field"] == "--policy-weights"
+    assert "did you mean 'gain'" in document["message"]
+    assert not out.exists()
+
+    nan = _case17_weights(tmp_path, '{"gain": NaN}', "cli_nan_weights.json")
+    code, document = _run_cli(
+        "run", "--headless", "--policy", "rl", "--policy-weights", str(nan)
+    )
+    assert code == 2 and document["details"]["field"] == "--policy-weights"
+    assert document["details"]["violations"][0]["field"] == "gain"
+    assert "finite" in document["details"]["violations"][0]["message"]
+
+    code, document = _run_cli("run", "--headless", "--policy", "rule", "--record-transitions")
+    assert code == 2 and document["code"] == "CONFIG_INVALID"
+    assert document["details"]["field"] == "--record-transitions"
+
+    recorded = _case17_weights(
+        tmp_path,
+        '{"gain": 1.0, "travel": 0.01, "record_transitions": true}',
+        "cli_recorded.json",
+    )
+    rec_out = tmp_path / "recorded_out"
+    code, document = _run_cli(
+        "run", "--headless", "--policy", "rl", "--policy-weights", str(recorded),
+        "--sensors", str(ROOT / "configs" / "sensors.json"), "--target-coverage", "0.85",
+        "--out", str(rec_out),
+    )
+    assert code == 0 and document.get("plan_version"), document.get("message")
+    exported = rec_out / "transitions.json"
+    assert exported.is_file()
+    records = json.loads(exported.read_text(encoding="utf-8"))
+    assert records and set(records[0]) == {"state", "action", "reward", "next_state"}
+    assert len(records) == document["trajectory"]["measurement_station_count"]
