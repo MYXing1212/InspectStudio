@@ -2399,3 +2399,34 @@ UI 与相机修复」）以自己的分支为准重写了 `studio_gui.py`（4600
 - `tests/test_scan_highlight_iterations.py` 新增 14 例（内部分轮注释）。
 - 定向：新文件 + t19+t23+t54+t22+t40+t17 **209 passed**；全量 pytest **2029 passed, 2 skipped in 164.71s**，日志 `results/verification/scan_highlight/full_pytest.log`。
 - 各轮日志 `results/verification/scan_highlight/iterN/pytest.log`；总述 `README.md`、`snapshot_stats.*`；前 4 轮快照沿用同 pose 基线 `iter0_partial.png`/`iter1/after.png`，最终 `iter5/final.png`。
+
+## UI/UX 三轮迭代升级（2026-12-17）
+
+参考：用户提供的微信文章链接内容不可访问；方案按工业级三维测量软件
+（Hexagon / Vi3D / Verisurf 类）通用惯例自拟，三轮均「实现 → 回归 → 归档」，
+归档在 `results/verification/uiux_upgrade/`。
+
+### 第 1 轮 — 操作效率
+- 视图页「场景图层」12 个平铺复选框 → 3 组（测量对象 / 机器人系统 / 标注与辅助），
+  组表固化在 `studio_ui.LAYER_GROUPS`（纯数据，测试钉住覆盖唯一性）；
+  每组「开/关」批量按钮经 `layers:<组>:<0|1>` 队列由 pump 调
+  `_apply_layer_group`，与单个复选框走同一 `layer` action。
+- 新增 F3（聚焦选中，复用 `rail:focus_selection`）与 F4（切换右侧面板，
+  复用 `_toggle_side("panel")`）；帮助窗口同步。
+
+### 第 2 轮 — 反馈质量
+- 诊断页 14 行平铺 → 三段折叠（规划与覆盖 / 扫描证据 / 界面状态），
+  `diag_*` 标签全保留，t11/t65 钉住的整行值不变。
+- Inspector 增加「类型」行（`_scene_subsystem` 按场景树根块解析子系统）
+  与「⊕ 聚焦选中」按钮（同 F3 命令路径）。
+
+### 第 3 轮 — 视觉统一 + 状态反馈
+- 工具轨激活态：Gizmo 开启时对应按钮用 `studio_theme_rail_active`
+  （accent_soft 底 + accent 字，不新增色相）；判定纯函数
+  `studio_ui.rail_active_commands`，刷新走 `_sync_rail_modes`。
+- 面板说明文字统一走 `_hint_line()`（caption 字体 + dim 主题）。
+- 状态栏 6 个胶囊各配 tooltip（`_STATUS_CAPSULE_TIPS`）。
+
+### 回归与验证
+- `tests/test_uiux_iterations.py` 23 例；全量 `results/verification/uiux_upgrade/full_pytest.log`。
+- 未决：参考文章不可访问，若用户后续给出原文再对齐其具体风格。

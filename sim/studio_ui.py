@@ -29,6 +29,7 @@ __all__ = [
     "FONT_UI",
     "FONT_MONO",
     "TOOL_RAIL",
+    "LAYER_GROUPS",
     "TREE_ICONS",
     "TREE_GUIDE",
     "TREE_CHEVRON_OPEN",
@@ -85,6 +86,7 @@ __all__ = [
     "SCORE_STRIP_SLOTS",
     "score_row_caption",
     "score_tone",
+    "rail_active_commands",
     "region_of",
     "clamp_region",
 ]
@@ -175,10 +177,22 @@ TOOL_RAIL: Tuple[Tuple[str, str, str, str], ...] = (
     ("next", "›", "下一测量站点", "next_station"),
 )
 
+#: View-tab layer checkboxes, grouped the way an industrial metrology shell
+#: groups its model tree: *what is measured*, *what moves*, and *what only
+#: annotates the scene*.  The union must cover every ``state.layers`` key
+#: exactly once (pinned by tests/test_uiux_iterations.py) so a batch
+#: show/hide can never miss a layer the flat list used to carry.  Order inside
+#: a group follows the original flat order, so the ``layer_chk_<name>`` tags
+#: and their default values are unchanged.
+LAYER_GROUPS: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
+    ("测量对象", ("workpiece", "scan_coverage", "heatmap")),
+    ("机器人系统", ("arm", "tracker", "scanner", "turntable")),
+    ("标注与辅助", ("markers", "obstacles", "path", "stations", "grid")),
+)
+
 #: Minimal line-art badges for the scene tree.  A tree made only of words asks
 #: the operator to read every row before he knows which subsystem it is.
-TREE_ICONS: Dict[str, str] = {
-    "root_arm": "◆", "root_scene": "□", "root_external": "→",
+TREE_ICONS: Dict[str, str] = {    "root_arm": "◆", "root_scene": "□", "root_external": "→",
     "root_sensors": "◎", "root_path": "◇", "root_ref": "⊕",
     "arm": "◆", "workpiece": "□", "scan_coverage": "◇", "markers": "◎",
     "heatmap": "■", "obstacles": "■", "turntable": "◌", "stations": "□",
@@ -604,6 +618,25 @@ def score_tone(score: Any, blocked: bool = False) -> str:
 def rail_commands() -> List[str]:
     """Command ids of the tool rail, in display order."""
     return [entry[3] for entry in TOOL_RAIL]
+
+
+def rail_active_commands(state: Any) -> Tuple[str, ...]:
+    """Rail commands whose button should read as the *active* tool.
+
+    Only the two gizmo modes are toggles with a visible on/off state, so only
+    they get the active fill; selection is the ambient mode and never lights
+    up (a permanently highlighted button tells the operator nothing).  Pure
+    state -> data, so the builder, the refresh path and the tests share one
+    definition of "which tool is on".
+    """
+    try:
+        enabled = bool(getattr(state, "gizmo_enabled", False))
+        mode = str(getattr(state, "gizmo_mode", "") or "")
+    except Exception:  # pragma: no cover - defensive: state is duck-typed
+        return ()
+    if not enabled or mode not in ("translate", "rotate"):
+        return ()
+    return (f"gizmo_{mode}",)
 
 
 def face_glyphs() -> Sequence[Tuple[str, str]]:

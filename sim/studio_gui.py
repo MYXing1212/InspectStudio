@@ -537,6 +537,48 @@ _LAYER_NODE: Dict[str, str] = {
     for node_id, _label, layer in studio_state.SCENE_TREE
     if layer
 }
+#: Layer id -> view-tab checkbox text.  Kept verbatim from the original flat
+#: list (order now lives in :data:`studio_ui.LAYER_GROUPS`); the tree's own
+#: labels are longer and would bloat the panel.
+_LAYER_LABELS: Dict[str, str] = {
+    "workpiece": "工件",
+    "scan_coverage": "可扫描区域高亮",
+    "heatmap": "覆盖率热图",
+    "arm": "机械臂",
+    "tracker": "Tracker",
+    "scanner": "末端 3D Scanner",
+    "turntable": "工件转台",
+    "markers": "标志点",
+    "obstacles": "障碍物",
+    "path": "轨迹",
+    "stations": "测量站点",
+    "grid": "地面网格",
+}
+#: Scene-tree root id -> subsystem name the inspector reports as the node's
+#: *type*.  One walk of ``SCENE_TREE`` resolves a node to the root block it
+#: belongs to, so the panel answers "机械臂 / 检测场景 / 外部轴 / …" without a
+#: second lookup table to keep in sync.
+_SCENE_SUBSYSTEMS: Dict[str, str] = {
+    "root_arm": "机械臂",
+    "root_scene": "检测场景",
+    "root_external": "外部轴",
+    "root_sensors": "传感器",
+    "root_path": "轨迹",
+    "root_ref": "参考系",
+}
+
+
+def _scene_subsystem(node: str) -> str:
+    """Subsystem name for a scene-tree node, or ``"—"`` when unselected."""
+    current = "—"
+    if not node:
+        return current
+    for item_id, _label, _layer in studio_state.SCENE_TREE:
+        if item_id in _SCENE_SUBSYSTEMS:
+            current = _SCENE_SUBSYSTEMS[item_id]
+        elif item_id == str(node):
+            return current
+    return "—"
 #: Width the persistent error chip reserves on the hint row. It has to fit a
 #: headline plus a code ("未预期的内部错误 · CAPTURE-RENDER-UNKNOWN").
 _ERROR_CHIP_W = 300
@@ -554,6 +596,17 @@ _STATUS_CAPSULES = (
     ("sync", "参数", 118),
     ("scan", "可扫面", 92),
 )
+#: Status capsule -> what the value means.  A three-character caption cannot
+#: carry the semantics; the tooltip is where an operator who is new to the
+#: shell learns which capsule answers which question.
+_STATUS_CAPSULE_TIPS: Dict[str, str] = {
+    "plan": "当前规划状态：未规划 / 规划中 / 已应用 / 被拒绝",
+    "coverage": "最近一次已应用规划的全局覆盖率",
+    "fidelity": "当前仿真保真度档位（低 / 中 / 高）",
+    "station": "回放位置：当前测量站点 / 站点总数",
+    "sync": "面板参数与已应用规划是否一致；不一致表示下一次规划才会生效",
+    "scan": "工件表面可扫描面积占比（当前传感器与遮挡判据下）",
+}
 #: Below this client width the status row drops the long-form hint: the state
 #: readout matters more than the hotkey crib, which the tooltips already carry.
 _STATUS_ROW_COMPACT_W = 2200
@@ -1659,6 +1712,16 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                 palette["text"],
             ),
             (
+                # The active tool on the rail: the same accent-tinted fill the
+                # pressed state uses, held while the mode is on, with the
+                # accent itself on the glyph.  One tool is active at a time
+                # (see studio_ui.rail_active_commands).
+                "studio_theme_rail_active",
+                dpg.mvButton,
+                (palette["accent_soft"], palette["accent_soft"], palette["accent_soft"]),
+                palette["accent"],
+            ),
+            (
                 # Tree disclosure chevron: transparent at rest so it sits on
                 # the group band's own tint, raised only under the cursor.
                 "studio_theme_tree_chevron",
@@ -2118,6 +2181,8 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             for constant, action in (
                 ("mvKey_F1", "help"),
                 ("mvKey_F2", "console"),
+                ("mvKey_F3", "focus_selection"),
+                ("mvKey_F4", "toggle_side_panel"),
                 ("mvKey_F5", "replan"),
                 ("mvKey_F6", "capture_tab"),
                 ("mvKey_F7", "import_part"),
@@ -2583,6 +2648,32 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             )
         self._refresh_labels()
 
+    def _sync_rail_modes(self) -> None:
+        """Lights up the rail button of the active tool (gizmo mode).
+
+        A tool button that never changes when its mode changes forces the
+        operator to watch the canvas to know which tool is armed.  The active
+        fill is decided by :func:`studio_ui.rail_active_commands` (pure data),
+        so builder and refresh path cannot drift apart.
+        """
+        binder = getattr(self.dpg, "bind_item_theme", None)
+        if binder is None:
+            return
+        try:
+            active = set(studio_ui.rail_active_commands(self.state))
+        except Exception:  # pragma: no cover - state not ready yet
+            return
+        for ident, _glyph, _tip, command in studio_ui.TOOL_RAIL:
+            theme = (
+                "studio_theme_rail_active"
+                if command in active
+                else "studio_theme_rail"
+            )
+            try:
+                binder(f"rail_{ident}", theme)
+            except Exception:  # pragma: no cover - rail not built
+                pass
+
     def _build_action_bar(self, geo: Any) -> None:
         """Pinned primary action: progress strip + the one accent button.
 
@@ -2678,6 +2769,10 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                             # them as "?", so this label stays on the CJK
                             # caption font.
                             self._caption_font(val)
+                        self._add_tip(
+                            f"status_cap_{key}",
+                            _STATUS_CAPSULE_TIPS.get(key, label),
+                        )
                 add_spacer = getattr(dpg, "add_spacer", None)
                 if add_spacer is not None:
                     add_spacer(tag="status_gap", width=0)
@@ -3482,6 +3577,26 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         explanation lines fill the panel they live in.
         """
         return max(240, int(self._geometry().panel_w) - 96)
+
+    def _hint_line(self, text: str, tag: Any = None) -> Any:
+        """One muted caption explanation line -- the standard panel hint.
+
+        Explanation lines used to be plain ``add_text`` rows: body font, full
+        brightness, competing with the values they explain.  The type scale
+        says hints are caption tier and dim; this helper is the one way to
+        print one, so the panels cannot drift back to competing fonts.
+        (Named ``_hint_line`` because the no-argument :meth:`_hint_text`
+        already builds the status bar's hotkey crib string.)
+        """
+        maker = getattr(self.dpg, "add_text", None)
+        if maker is None:  # pragma: no cover - fake DPG without add_text
+            return None
+        item = maker(text, tag=tag, wrap=self._wrap()) if tag else maker(
+            text, wrap=self._wrap()
+        )
+        self._caption_font(item)
+        self._apply_item_theme(item, "studio_theme_status_dim")
+        return item
 
     def _preview_size(self) -> Tuple[int, int]:
         geo = getattr(self, "_geo", None)
@@ -4305,6 +4420,20 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                 self._focus_preview(str(action).split(":", 1)[1])
             elif str(action).startswith("views:"):
                 self._apply_preview_group(str(action).split(":", 1)[1])
+            elif str(action).startswith("layers:"):
+                # View-tab batch show/hide of one whole layer group.
+                try:
+                    index_text, value_text = str(action).split(":", 1)[1].split(":", 1)
+                    index, value = int(index_text), bool(int(value_text))
+                except (IndexError, ValueError):
+                    continue
+                self._apply_layer_group(index, value)
+            elif action == "focus_selection":
+                # F3: same path as the tool rail's focus button.
+                self._run_rail_command("focus_selection")
+            elif action == "toggle_side_panel":
+                # F4: same path as the toolbar's pinned-column button.
+                self._toggle_side("panel")
             elif action == "import_part":
                 self._on_import_part()
             elif action == "reset_view":
@@ -4643,6 +4772,7 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                 )
                 dpg.add_text("当前选中", tag="inspector_title")
                 dpg.add_text("名称：—", tag="inspector_name", wrap=self._wrap())
+                dpg.add_text("类型：—", tag="inspector_type", wrap=self._wrap())
                 dpg.add_text("图层：—", tag="inspector_layer", wrap=self._wrap())
                 dpg.add_text("可见：—", tag="inspector_visible", wrap=self._wrap())
                 dpg.add_text("包围盒：—", tag="inspector_box", wrap=self._wrap())
@@ -4662,6 +4792,18 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                     self._apply_item_theme(switch, "studio_theme_switch_on")
                 self._add_tip(
                     switch, "切换当前选中对象所在图层的可见性（与场景树复选框同步）"
+                )
+                # Own row: the visibility row already uses the full panel
+                # width (fixed label + 96 px switch), a third button would
+                # clip on a 354 px column.
+                focus_btn = dpg.add_button(
+                    label="⊕ 聚焦选中",
+                    tag="btn_inspector_focus",
+                    width=140,
+                    callback=lambda: self._queue_command("rail:focus_selection"),
+                )
+                self._add_tip(
+                    focus_btn, "把 3D 视口对准当前选中的对象（F3 同效）"
                 )
 
             # -- ② parameters ----------------------------------------------
@@ -6529,6 +6671,7 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         boxes = getattr(self, "_prop_boxes", None) or {}
         members = [name for name in boxes if layer and _layer_group(name) == layer]
         visible = bool(self.state.layers.get(layer, True)) if layer else False
+        type_text = _scene_subsystem(node)
         box_text = "—"
         centre_text = "—"
         if members:
@@ -6540,6 +6683,7 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             centre_text = f"({centre[0]:.1f}, {centre[1]:.1f}, {centre[2]:.1f}) mm"
         for tag, text in (
             ("inspector_name", f"名称：{label or '未选择'}"),
+            ("inspector_type", f"类型：{type_text}"),
             ("inspector_layer", f"图层：{layer or '—'}（{len(members)} 个对象）"),
             ("inspector_visible", f"可见：{'是' if visible else '否'}"),
             ("inspector_box", f"包围盒：{box_text}"),
@@ -6574,29 +6718,38 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         dpg = self.dpg
         with dpg.tab(label="视图", tag="tab_view"):
             with self._section("场景图层", "sect_layers", open_it=True):
-                for name, text in (
-                    ("workpiece", "工件"),
-                    ("scan_coverage", "可扫描区域高亮"),
-                    ("obstacles", "障碍物"),
-                    ("arm", "机械臂"),
-                    ("tracker", "Tracker"),
-                    ("scanner", "末端 3D Scanner"),
-                    ("markers", "标志点"),
-                    ("heatmap", "覆盖率热图"),
-                    ("path", "轨迹"),
-                    ("stations", "测量站点"),
-                    ("grid", "地面网格"),
-                    ("turntable", "工件转台"),
-                ):
-                    dpg.add_checkbox(
-                        label=text,
-                        tag=f"layer_chk_{name}",
-                        default_value=self.state.layers[name],
-                        callback=lambda _s, v, layer: self._apply(
-                            {"kind": "layer", "name": layer, "value": v}
-                        ),
-                        user_data=name,
-                    )
+                # Grouped the way an industrial model tree groups: three
+                # labelled blocks with one batch show/hide pair each.  The
+                # checkboxes keep their original ``layer_chk_<name>`` tags,
+                # defaults and callbacks -- only the *arrangement* changed,
+                # so the state sync and the scene side effects are identical.
+                for idx, (group_label, names) in enumerate(studio_ui.LAYER_GROUPS):
+                    with dpg.group(horizontal=True, tag=f"layer_group_{idx}"):
+                        head = dpg.add_text(group_label)
+                        self._caption_font(head)
+                        for value, glyph, tip in (
+                            (True, "开", f"显示整组图层：{group_label}"),
+                            (False, "关", f"隐藏整组图层：{group_label}"),
+                        ):
+                            btn = dpg.add_button(
+                                label=glyph,
+                                tag=f"btn_layer_group_{idx}_{int(bool(value))}",
+                                width=34,
+                                callback=lambda _s, _v, i=idx, v=value: (
+                                    self._queue_command(f"layers:{i}:{int(bool(v))}")
+                                ),
+                            )
+                            self._add_tip(btn, tip)
+                    for name in names:
+                        dpg.add_checkbox(
+                            label=_LAYER_LABELS.get(name, name),
+                            tag=f"layer_chk_{name}",
+                            default_value=self.state.layers[name],
+                            callback=lambda _s, v, layer: self._apply(
+                                {"kind": "layer", "name": layer, "value": v}
+                            ),
+                            user_data=name,
+                        )
                 dpg.add_checkbox(
                     label="不可测原因着色（诊断）",
                     tag="chk_scan_reason_colors",
@@ -6605,14 +6758,11 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                         {"kind": "scan_reason_colors", "value": bool(v)}
                     ),
                 )
-                dpg.add_text(
+                self._hint_line(
                     "默认只高亮当前位姿可测区域；开启诊断后按拒绝原因给整件着色"
-                    "（灰=出视场，紫=出景深，黄=入射角，红=遮挡）。",
-                    wrap=self._wrap(),
+                    "（灰=出视场，紫=出景深，黄=入射角，红=遮挡）。"
                 )
-                dpg.add_text(
-                    "标志点编号开关在顶部工具栏。", wrap=self._wrap()
-                )
+                self._hint_line("标志点编号开关在顶部工具栏。")
             with self._section("Tracker 叠加", "sect_tracker", open_it=False):
                 # This one is a switch: it is a mode, not a layer.
                 self._toggle_row(
@@ -6622,9 +6772,8 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                     "在 Tracker 双目图上叠加检测框与匹配连线",
                 )
             with self._section("传感器预览", "sect_feeds", open_it=True):
-                dpg.add_text(
-                    "顶部停靠条可勾选任意组合（1–4 路并排）· 滚轮缩放 · 双击聚焦到主画布",
-                    wrap=self._wrap(),
+                self._hint_line(
+                    "顶部停靠条可勾选任意组合（1–4 路并排）· 滚轮缩放 · 双击聚焦到主画布"
                 )
                 # One click per task group: four equal-weight feeds made the main
                 # canvas small and forced the operator to hunt for the pair that
@@ -6665,9 +6814,7 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                     label="重排预览停靠条", tag="btn_arrange_previews",
                     callback=self._on_arrange_previews, width=220,
                 )
-                dpg.add_text(
-                    "关闭全部后停靠条自动收起，画布取回高度。", wrap=self._wrap()
-                )
+                self._hint_line("关闭全部后停靠条自动收起，画布取回高度。")
 
     def _card_container(self, tag: str, *, show: bool = False) -> Any:
         """A bordered card that collapses completely when hidden.
@@ -8232,32 +8379,48 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                 self._set_disabled_look(tag, not enabled)
 
     def _build_diagnostic_tab(self) -> None:
+        """Three folding evidence blocks, in the order an operator triages.
+
+        The tab used to be one flat column of fourteen readouts with no
+        hierarchy, so the three numbers that answer "is the plan good" sat at
+        the same visual weight as the window-size telemetry.  Every ``diag_*``
+        tag is unchanged -- the refresh path writes the same whole-line values;
+        only the arrangement changed.
+        """
         dpg = self.dpg
         coverage = (self.payload.get("coverage_payload") or {}).get("global_coverage", "—")
         trajectory = self.payload.get("trajectory_payload") or {}
         with dpg.tab(label="诊断", tag="tab_diagnostic"):
-            dpg.add_text(f"覆盖率：{coverage}", tag="diag_coverage", wrap=self._wrap())
-            dpg.add_text(
-                f"测量站点：{trajectory.get('measurement_station_count', '—')}",
-                tag="diag_stations",
-            )
-            dpg.add_text(
-                f"轨迹有效：{trajectory.get('valid', '—')}", tag="diag_trajectory"
-            )
-            dpg.add_text("重规划次数：0", tag="diag_replans")
-            dpg.add_text("最近操作：—", tag="diag_action")
-            dpg.add_text("可扫描区域：—", tag="diag_scan", wrap=self._wrap())
-            dpg.add_text("遮挡判定：—", tag="diag_scan_reason", wrap=self._wrap())
-            dpg.add_text("Scanner：—", tag="diag_scanner", wrap=self._wrap())
-            dpg.add_text("热图证据：—", tag="diag_heatmap", wrap=self._wrap())
-            dpg.add_text("仿真门禁：—", tag="diag_simulation", wrap=self._wrap())
-            dpg.add_text("当前帧证据：—", tag="diag_frame_evidence", wrap=self._wrap())
-            dpg.add_separator()
-            dpg.add_text("界面", tag="diag_ui_header")
-            dpg.add_text("窗口：—", tag="diag_window")
-            dpg.add_text("3D 画布：—", tag="diag_canvas")
-            dpg.add_text("读回：—", tag="diag_render", wrap=self._wrap())
-            dpg.add_text("预置位：—", tag="diag_views")
+            with self._section("规划与覆盖", "sect_diag_plan", open_it=True):
+                self._hint_line(
+                    "覆盖率、站点与轨迹有效性：判断这一次规划能不能用。"
+                )
+                dpg.add_text(f"覆盖率：{coverage}", tag="diag_coverage", wrap=self._wrap())
+                dpg.add_text(
+                    f"测量站点：{trajectory.get('measurement_station_count', '—')}",
+                    tag="diag_stations",
+                )
+                dpg.add_text(
+                    f"轨迹有效：{trajectory.get('valid', '—')}", tag="diag_trajectory"
+                )
+                dpg.add_text("重规划次数：0", tag="diag_replans")
+                dpg.add_text("最近操作：—", tag="diag_action")
+            with self._section("扫描证据", "sect_diag_scan", open_it=True):
+                self._hint_line(
+                    "可扫描区域、遮挡判定与仿真门禁：定位为什么表面没有被测到。"
+                )
+                dpg.add_text("可扫描区域：—", tag="diag_scan", wrap=self._wrap())
+                dpg.add_text("遮挡判定：—", tag="diag_scan_reason", wrap=self._wrap())
+                dpg.add_text("Scanner：—", tag="diag_scanner", wrap=self._wrap())
+                dpg.add_text("热图证据：—", tag="diag_heatmap", wrap=self._wrap())
+                dpg.add_text("仿真门禁：—", tag="diag_simulation", wrap=self._wrap())
+                dpg.add_text("当前帧证据：—", tag="diag_frame_evidence", wrap=self._wrap())
+            with self._section("界面状态", "sect_diag_ui", open_it=False):
+                dpg.add_text("界面", tag="diag_ui_header")
+                dpg.add_text("窗口：—", tag="diag_window")
+                dpg.add_text("3D 画布：—", tag="diag_canvas")
+                dpg.add_text("读回：—", tag="diag_render", wrap=self._wrap())
+                dpg.add_text("预置位：—", tag="diag_views")
 
     def _build_preview_windows(self) -> None:
         """Builds the bottom feed dock: a checkable header plus four panels.
@@ -8917,6 +9080,8 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             for line in (
                 "F1  打开 / 关闭本帮助",
                 "F2  打开 / 关闭 Console 运行日志",
+                "F3  聚焦当前选中的对象（场景树或画布点选后生效）",
+                "F4  切换右侧控制面板（紧凑/窄布局下与工具栏「控制面板」同效）",
                 "F5  按当前参数重新规划并应用",
                 "F6  打开「取图」工作台（位姿 / 站点 / 轨迹点 → 图像 / 点云）",
                 "F7  导入工件（STL / OBJ / PLY / STEP / IGES）",
@@ -12892,6 +13057,28 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         }.get(str(group), "预览分组已切换")
         self._refresh_labels()
 
+    def _apply_layer_group(self, group_index: int, value: bool) -> None:
+        """Shows or hides one whole layer group (view-tab batch buttons).
+
+        Driven from pump() through the ``layers:`` queue, exactly like the
+        preview-group verbs: every member goes through the same layer action
+        the individual checkbox uses, so state, the scene tree's eye boxes and
+        the 3D scene all stay in sync.
+        """
+        try:
+            index = int(group_index)
+        except (TypeError, ValueError):
+            return
+        # Explicit range guard: a plain ``LAYER_GROUPS[-1]`` would silently
+        # wrap around to the last group instead of being rejected.
+        if not 0 <= index < len(studio_ui.LAYER_GROUPS):
+            return
+        label, names = studio_ui.LAYER_GROUPS[index]
+        for name in names:
+            self._apply({"kind": "layer", "name": name, "value": bool(value)})
+        self._status_hint = f"{'显示' if value else '隐藏'}整组图层：{label}"
+        self._refresh_labels()
+
     def _on_view_mode(self, name: str, mode: str) -> None:
         # The combo holds the Chinese label; the state stores the wire value.
         mode = _wire_value(_VIEW_MODE_LABELS, mode)
@@ -13389,6 +13576,7 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
 
     def _refresh_labels(self) -> None:
         dpg = self.dpg
+        self._sync_rail_modes()
         coverage = (self.payload.get("coverage_payload") or {}).get("global_coverage", "—")
         trajectory = self.payload.get("trajectory_payload") or {}
         # A-13: no measurement stations yet -> show an em dash, not "0/0".
