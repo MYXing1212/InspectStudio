@@ -713,6 +713,11 @@ def build_parser() -> argparse.ArgumentParser:
     scanner_save.add_argument("--source", required=True, metavar="PATH")
     scanner_save.add_argument("--directory", required=True, metavar="PATH")
     scanner_save.add_argument("--overwrite", action="store_true")
+    scanner_save.add_argument(
+        "--force", action="store_true",
+        help="with --overwrite, also accept a template edited from a different source file "
+             "(re-baselines the stale-source guard; validation is never skipped)",
+    )
 
     return parser
 
@@ -2966,6 +2971,29 @@ def _command_quality(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _read_scanner_patch(path: Path) -> Any:
+    """Reads a scanner-template edit patch with CLI error envelopes.
+
+    Missing/unreadable files and malformed JSON used to escape as
+    ``FileNotFoundError``/``JSONDecodeError`` and surface as exit 5
+    ``INTERNAL``; they are caller input errors and must be ``CONFIG_INVALID``
+    naming the offending file, matching ``scanner-template import``.
+    """
+    details = {"stage": "scanner-template.edit", "field": path.name, "path": str(path)}
+    try:
+        text = path.read_text(encoding="utf-8-sig")
+    except FileNotFoundError as exc:
+        raise CliError("CONFIG_INVALID", f"patch file not found: {path.name}", details) from exc
+    except UnicodeDecodeError as exc:
+        raise CliError("CONFIG_INVALID", f"{path.name}: not UTF-8 text ({exc})", details) from exc
+    except OSError as exc:
+        raise CliError("CONFIG_INVALID", f"cannot read patch file {path.name}: {exc}", details) from exc
+    try:
+        return json.loads(text)
+    except ValueError as exc:
+        raise CliError("CONFIG_INVALID", f"{path.name}: invalid JSON ({exc})", details) from exc
+
+
 def _command_scanner_template(args: argparse.Namespace) -> int:
     """Manage the audited schema-2 Scanner template library."""
     action = str(args.scanner_action)
@@ -2994,7 +3022,7 @@ def _command_scanner_template(args: argparse.Namespace) -> int:
 
     if action == "edit":
         template = scanner_templates.import_template(args.source)
-        patch = json.loads(Path(args.patch).read_text(encoding="utf-8"))
+        patch = _read_scanner_patch(Path(args.patch))
         updated, change_set = scanner_templates.edit_template(template, patch, actor=args.actor)
         path = scanner_templates.export_template(updated, args.out)
         _emit({"status": "ok", "action": action, "path": str(path), "change_set": change_set})
@@ -3019,6 +3047,8 @@ def _command_scanner_template(args: argparse.Namespace) -> int:
 
     if action == "save":
         template = scanner_templates.import_template(args.source)
+        if getattr(args, "force", False):
+            template = scanner_templates.rebase_source_digest(template, args.directory)
         path = scanner_templates.save_template(template, args.directory, overwrite=args.overwrite)
         _emit({"status": "ok", "action": action, "path": str(path), "template_id": template.get("template_id")})
         return EXIT_OK

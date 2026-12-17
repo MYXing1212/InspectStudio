@@ -1738,3 +1738,229 @@ def test_cli_structural_bracket_cad_face_targets_baseline(tmp_path: Path) -> Non
     assert shortfall["code"] == "COVERAGE_SHORTFALL"
     assert shortfall["details"]["global_coverage"] == pytest.approx(10 / 61)
     assert shortfall["details"]["target_coverage"] == pytest.approx(0.25)
+
+
+# ---------------------------------------------------------------------------
+# Iteration 13 -- bearing_608zz + scanner-template lifecycle
+# ---------------------------------------------------------------------------
+def _bearing_spec() -> dict:
+    points = [
+        [324.7285, -130.8501, 43.02],
+        [309.8268, -129.0296, 43.02],
+        [317.9159, -120.0005, 43.02],
+        [316.0643, -139.4224, 43.02],
+        [326.9319, -122.4916, 43.02],
+        [324.2991, -138.7157, 43.02],
+        [316.4496, -126.7522, 43.02],
+        [315.3810, -133.2274, 43.02],
+    ]
+    return {
+        "schema_version": "1.0",
+        "seed": 42,
+        "targets": [{
+            "id": "bearing_upward_faces",
+            "source_kind": "point_cloud_region",
+            "points_mm": points,
+            "normals": [[0.0, 0.0, 1.0]] * len(points),
+            "tolerance": {"position_tol_mm": 0.5, "angular_tol_rad": 0.35, "coverage_threshold": 0.6},
+        }],
+    }
+
+
+def test_cli_scanner_template_edit_patch_errors_and_force_overwrite(tmp_path: Path) -> None:
+    """Iteration 13: scanner-template edit/save CLI error envelopes and overwrite flow.
+
+    Before the fix a missing or malformed patch file escaped as
+    FileNotFoundError/JSONDecodeError (exit 5 INTERNAL, stage cli.main), and
+    ``save --overwrite`` could never overwrite a template that had been edited
+    from a separate source file because the stale-source guard compared
+    ``audit.source_digest`` against the library file.
+    """
+    src = tmp_path / "src"
+    lib = tmp_path / "lib"
+
+    code, doc = _run_cli(
+        "scanner-template", "new", "--template-id", "it13_draft",
+        "--sensor-type", "area_structured_light", "--out", str(src / "draft.json"),
+    )
+    assert code == 0 and doc["status"] == "ok" and doc["template_id"] == "it13_draft"
+
+    code, doc = _run_cli(
+        "scanner-template", "edit", "--source", str(src / "draft.json"),
+        "--patch", str(tmp_path / "no_such_patch.json"), "--out", str(src / "bad1.json"),
+    )
+    assert code == 2
+    assert doc["code"] == "CONFIG_INVALID"
+    assert doc["message"] == "patch file not found: no_such_patch.json"
+    assert doc["details"]["stage"] == "scanner-template.edit"
+    assert doc["details"]["field"] == "no_such_patch.json"
+
+    broken = tmp_path / "broken.json"
+    broken.write_text('{"model_name": "unterminated"', encoding="utf-8")
+    code, doc = _run_cli(
+        "scanner-template", "edit", "--source", str(src / "draft.json"),
+        "--patch", str(broken), "--out", str(src / "bad2.json"),
+    )
+    assert code == 2
+    assert doc["code"] == "CONFIG_INVALID"
+    assert "broken.json: invalid JSON" in doc["message"]
+    assert doc["details"]["field"] == "broken.json"
+    assert doc["details"]["stage"] == "scanner-template.edit"
+
+    array_patch = tmp_path / "array.json"
+    array_patch.write_text("[1, 2, 3]", encoding="utf-8")
+    code, doc = _run_cli(
+        "scanner-template", "edit", "--source", str(src / "draft.json"),
+        "--patch", str(array_patch), "--out", str(src / "bad3.json"),
+    )
+    assert code == 2
+    assert doc["code"] == "CONFIG_INVALID"
+    assert "patch must be a JSON object" in doc["message"]
+    assert doc["details"]["field"] == "patch"
+
+    # Patch files with a UTF-8 BOM must load like template files do.
+    bom_patch = tmp_path / "bom_patch.json"
+    bom_patch.write_text('{"model_name": "BOM edit"}', encoding="utf-8-sig")
+    code, doc = _run_cli(
+        "scanner-template", "edit", "--source", str(src / "draft.json"),
+        "--patch", str(bom_patch), "--actor", "tester", "--out", str(src / "bom_edited.json"),
+    )
+    assert code == 0
+    assert doc["change_set"] == [{
+        "pointer": "/model_name", "op": "replace", "before": "TODO_CONFIRM", "after": "BOM edit",
+    }]
+    assert json.loads((src / "bom_edited.json").read_text(encoding="utf-8"))["model_name"] == "BOM edit"
+
+    # Full lifecycle with a semantic overwrite onto an existing library file.
+    good_patch = tmp_path / "good.json"
+    good_patch.write_text(json.dumps({"model_name": "608ZZ bench scan"}), encoding="utf-8")
+    conflict_patch = tmp_path / "conflict.json"
+    conflict_patch.write_text(json.dumps({"model_name": "608ZZ bench scan v2"}), encoding="utf-8")
+    code, doc = _run_cli(
+        "scanner-template", "new", "--base-preset", "area_structured_light",
+        "--template-id", "it13_preset", "--out", str(src / "preset.json"),
+    )
+    assert code == 0
+    code, doc = _run_cli(
+        "scanner-template", "copy", "--source", str(src / "preset.json"),
+        "--new-id", "it13_copy", "--out", str(src / "copy.json"),
+    )
+    assert code == 0 and doc["template_id"] == "it13_copy"
+    code, doc = _run_cli(
+        "scanner-template", "edit", "--source", str(src / "copy.json"),
+        "--patch", str(good_patch), "--actor", "tester", "--out", str(src / "edited.json"),
+    )
+    assert code == 0
+    code, doc = _run_cli(
+        "scanner-template", "import", "--source", str(src / "edited.json"),
+        "--out", str(src / "imported.json"),
+    )
+    assert code == 0 and doc["template_id"] == "it13_copy" and doc["compatibility_mode"] is False
+    code, doc = _run_cli(
+        "scanner-template", "save", "--source", str(src / "imported.json"),
+        "--directory", str(lib),
+    )
+    assert code == 0
+    code, doc = _run_cli(
+        "scanner-template", "edit", "--source", str(src / "copy.json"),
+        "--patch", str(conflict_patch), "--actor", "tester", "--out", str(src / "conflict.json"),
+    )
+    assert code == 0
+    code, doc = _run_cli(
+        "scanner-template", "save", "--source", str(src / "conflict.json"),
+        "--directory", str(lib),
+    )
+    assert code == 2 and doc["code"] == "TEMPLATE_CONFLICT"
+    assert "different semantics" in doc["message"]
+    code, doc = _run_cli(
+        "scanner-template", "save", "--source", str(src / "conflict.json"),
+        "--directory", str(lib), "--overwrite",
+    )
+    assert code == 2 and doc["code"] == "TEMPLATE_CONFLICT"
+    assert "changed on disk after this template was loaded from it" in doc["message"]
+    assert json.loads((lib / "it13_copy.json").read_text(encoding="utf-8"))["model_name"] == "608ZZ bench scan"
+
+    code, doc = _run_cli(
+        "scanner-template", "save", "--source", str(src / "conflict.json"),
+        "--directory", str(lib), "--overwrite", "--force",
+    )
+    assert code == 0 and doc["status"] == "ok"
+    code, doc = _run_cli("scanner-template", "list", "--directory", str(lib))
+    assert code == 0
+    assert [(t["template_id"], t["model_name"], t["config_version"]) for t in doc["templates"]] == [
+        ("it13_copy", "608ZZ bench scan v2", 2)
+    ]
+    stored = json.loads((lib / "it13_copy.json").read_text(encoding="utf-8"))
+    assert stored["model_name"] == "608ZZ bench scan v2"
+    assert stored["audit"]["modified_by"] == "tester"
+
+
+def test_cli_bearing_608zz_scanner_template_baseline(tmp_path: Path) -> None:
+    """Iteration 13: bearing_608zz 8/8 baseline plus --scanner-template integration."""
+    spec = tmp_path / "bearing_spec.json"
+    spec.write_text(json.dumps(_bearing_spec()), encoding="utf-8")
+    template = tmp_path / "bearing_preset.json"
+    code, doc = _run_cli(
+        "scanner-template", "new", "--base-preset", "area_structured_light",
+        "--template-id", "it13_runner", "--out", str(template),
+    )
+    assert code == 0 and doc["status"] == "ok"
+
+    env = dict(os.environ)
+    paths = [str(ROOT), str(ROOT / "python")]
+    if env.get("PYTHONPATH"):
+        paths.append(env["PYTHONPATH"])
+    env["PYTHONPATH"] = os.pathsep.join(paths)
+    env["INSPECT_STUDIO_EXPORT_DIR"] = str(tmp_path / "exports")
+
+    def run(extra=(), out_name="out"):
+        completed = subprocess.run(
+            [
+                sys.executable, "-m", "inspect_studio.cli", "run",
+                "--part", str(DATA / "bearing_608zz.stl"),
+                "--part-offset", "320,-130,36",
+                "--target-spec", str(spec),
+                "--target-coverage", "0.6",
+                "--fidelity", "mid", "--headless",
+                "--out", str(tmp_path / out_name),
+                *extra,
+            ],
+            cwd=str(ROOT), env=env, capture_output=True, text=True,
+            encoding="utf-8", timeout=180,
+        )
+        assert completed.returncode == 0, completed.stderr
+        return json.loads(completed.stdout)
+
+    default_report = run(out_name="default_out")
+    report = run(("--scanner-template", str(template)), out_name="template_out")
+    for payload in (default_report, report):
+        assert payload["status"] == "blocked"
+        assert payload["plan_version"] == "plan-6027f33716b7"
+        targets = payload["scene"]["targets"]
+        assert targets["count"] == 1 and targets["point_count"] == 8
+        assert targets["ids"] == ["bearing_upward_faces"]
+        assert payload["trajectory"]["measurement_station_count"] == 28
+        assert payload["trajectory"]["total_travel_mm"] == pytest.approx(1134.752218337393)
+        coverage = payload["coverage"]
+        assert coverage["global_coverage"] == pytest.approx(1.0)
+        assert coverage["per_target_coverage"] == [pytest.approx(1.0)]
+        assert coverage["classification"]["class_counts"] == {
+            "best_measurable": 8, "degraded_measurable": 0, "unmeasurable": 0,
+        }
+        assert coverage["classification"]["reason_counts"] == {"ok": 8}
+        assert payload["measurability"]["heatmap_digest"] == (
+            "sha256:71b7d08a490bd0fd327f3631599b60d83ced34b298fd52cd6e1ac2a7c3b322ae"
+        )
+        assert payload["trajectory"]["valid"] is True
+        assert payload["export_gate"]["blocking_reasons"] == [
+            "simulation_passed_approximate",
+            "collision_proof_approximate",
+            "collision_scope_incomplete",
+            "scanner_capability_unverified",
+            "calibration_unverified",
+            "backend_parity_not_proven",
+        ]
+    assert default_report["scanner_capability"]["source"] == "scanner_preset"
+    assert report["scanner_capability"]["source"] == "scanner_template"
+    assert report["scanner_capability"]["id"] == "it13_runner"
+    assert report["scanner_capability"]["status"] == "simulation_assumption"

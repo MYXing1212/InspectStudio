@@ -61,6 +61,7 @@ __all__ = [
     "kernel_readiness",
     "list_presets",
     "new_template",
+    "rebase_source_digest",
     "save_template",
     "semantic_change_set",
     "semantic_digest",
@@ -1070,6 +1071,37 @@ def _read_disk_template(path: Path) -> Dict[str, Any]:
     if not isinstance(document, Mapping):
         raise _invalid(f"{path.name}: top-level value must be a JSON object", field_name=path.name)
     return {key: copy.deepcopy(value) for key, value in document.items() if key not in DIGEST_KEYS}
+
+
+def rebase_source_digest(
+    template: Mapping[str, Any],
+    directory: Optional[PathLike] = None,
+) -> Dict[str, Any]:
+    """Returns a copy of *template* re-baselined to the library file on disk.
+
+    ``save_template(..., overwrite=True)`` refuses to clobber a library file
+    when ``audit.source_digest`` no longer matches the file on disk.  A CLI
+    edit necessarily loads a *different* source file (the exported draft), so
+    every edited template trips that stale-source guard even though the user
+    explicitly asked to overwrite.  This helper exists for that explicit
+    confirmation path only: it stamps ``audit.source_digest`` with the current
+    library file digest (when the file exists) without touching semantics,
+    validation or digests.  Callers that did not explicitly confirm an
+    overwrite must never call it.
+    """
+    if not isinstance(template, Mapping):
+        raise _invalid("template must be a JSON object", field_name="template")
+    template_id = template.get("template_id")
+    if isinstance(template_id, str):
+        _check_template_id(template_id)
+    path = _template_path(_resolve_dir(directory), template_id)
+    updated = copy.deepcopy(dict(template))
+    audit = updated.get("audit") if isinstance(updated.get("audit"), Mapping) else {}
+    audit = dict(audit)
+    audit["source_digest"] = source_digest(_read_text(path)) if path.is_file() else None
+    audit["source_path"] = str(path)
+    updated["audit"] = audit
+    return updated
 
 
 def save_template(

@@ -2248,3 +2248,18 @@ UI 与相机修复」）以自己的分支为准重写了 `studio_gui.py`（4600
 
 ### 回归与验证
 - 新增 t62 三例：`test_target_spec_cad_face_kind_routes_sampling_and_rejects_bad_kind`、`test_target_spec_rejects_zero_direction_vectors`、`test_cli_structural_bracket_cad_face_targets_baseline`；定向 t62/t41/t12/t18/measurability_chain **95 passed**（26.26 s）；全量 pytest **1993 passed, 2 skipped in 82.87s**，日志 `results/verification/iteration12/full_pytest.log`；整改前读数留档 `results/verification/iteration12/before_fix_evidence.md`。
+
+## 第四十轮（2026-12-17）：工业零件规划测试迭代十三（bearing_608zz）
+
+### 实测
+- `bearing_608zz.stl`，`--part-offset 320,-130,36`（世界 x309…331/y-141…-119/z36…43）；`point_cloud_region` 8 点朝上 ROI（0.5 mm/0.35 rad/阈值 0.6）。三档基线均 exit0/top blocked(6 gate)/valid/28 站/travel 1134.752218337393，覆盖率 1.0（8/8）、per-target [1.0]、class best_measurable=8、reasons ok=8，heatmap_digest 三档均 `sha256:71b7d08a490bd0fd327f3631599b60d83ced34b298fd52cd6e1ac2a7c3b322ae` 且=顶层 plan；plan low `plan-74bc556c689c`/mid `plan-6027f33716b7`/high `plan-ed7d424e2032`；scanner_capability id area_structured_light/source scanner_preset/status simulation_assumption/calibration simulation_ideal；det_a/b 除 timing.json 外 7 产物字节一致。
+- scanner-template 生命周期：list 空库；new 空白草稿 bearing_draft 与 preset 副本 bearing_preset；copy→bearing_copy；edit 补丁 /model_name TODO_CONFIRM→608ZZ bench scan；import/export/save/list 均 exit0；冲突编辑 v2 后 save → exit2 TEMPLATE_CONFLICT（different semantics，diff /model_name）；仅 --overwrite → exit2 TEMPLATE_CONFLICT（changed on disk after this template was loaded from it，stale-source 守卫）；--overwrite --force → exit0，库文件 model 608ZZ bench scan v2、config_version 2、modified_by tester。
+- 整改前 edit 补丁错误：缺失补丁 → exit5 INTERNAL `FileNotFoundError: … no_such_patch.json` details.stage=cli.main；截断 JSON → exit5 INTERNAL `JSONDecodeError: Expecting ',' delimiter: line 1 column 30`；数组补丁 → exit2 CONFIG_INVALID field patch。整改后缺失/截断 → exit2 CONFIG_INVALID（message `patch file not found: no_such_patch.json` / `edit_patch_broken.json: invalid JSON (...)`，details stage=scanner-template.edit、field=文件名、path）；BOM 补丁 utf-8-sig 可编辑成功。
+- run --scanner-template：preset 克隆 bearing_preset 跑 mid → exit0 blocked plan-6027f33716b7（与默认预设相同）、1.0（8/8）、28 站、heat 摘要一致，scanner_capability id bearing_preset/source scanner_template；sensor_type 不匹配（multi_line）→ exit2 CONFIG_INVALID field scanner_template.sensor_type expected area_structured_light/actual multi_line_structured_light；空白草稿 → exit2 CONFIG_INCOMPLETE missing 10 项（fov.horizontal_deg/vertical_deg/working_distance.min/max/best/min_scan_distance/dof.near/far/incidence.max_deg/resolution.point_spacing_mm）scanner_id bearing_copy；缺失模板 → exit2 CONFIG_INVALID field no_such_template.json + path。
+
+### 发现与整改
+- F13-1 `cli.py` 新增 `_read_scanner_patch(path)`：utf-8-sig 读取，捕获 FileNotFoundError/UnicodeDecodeError/OSError/ValueError → CliError CONFIG_INVALID（details stage=scanner-template.edit、field=文件名、path），数组补丁仍由 edit_template 报 CONFIG_INVALID field=patch。
+- D13-1 `scanner_templates.py` 新增公开 `rebase_source_digest(template, directory=None)`（仅将 audit.source_digest 重新基准化为库文件当前摘要，不改语义/校验/摘要）；CLI `scanner-template save` 新增 `--force`（配合 --overwrite 接受来自其他源文件的编辑结果；不跳过校验）；stale-source 守卫默认不变。
+
+### 回归与验证
+- 新增 t62 两例（`test_cli_scanner_template_edit_patch_errors_and_force_overwrite`、`test_cli_bearing_608zz_scanner_template_baseline`）；定向 t62+test_scanner_templates+t05_cli+t14_rl_policy **158 passed**（52.71 s）；全量 pytest **1995 passed, 2 skipped in 87.45s**，日志 `results/verification/iteration13/full_pytest.log`；整改前矩阵留档 `results/verification/iteration13/before_fix/`。
