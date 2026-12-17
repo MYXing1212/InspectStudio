@@ -430,7 +430,17 @@ def fingerprint_from_run(
     """
     core = _kernel()
     dataset = dict(getattr(scenario, "dataset", {}) or {})
-    config_dict = dict(config.to_dict()) if hasattr(config, "to_dict") else {}
+    # ``LoadedConfig.to_dict()`` is the *provenance* block (file names/digests),
+    # not the four resolved documents.  Reading robot/tracker from it silently
+    # yielded empty dicts, so robot kinematics, tool, tracker and external-axis
+    # changes never entered the plan fingerprint or plan_version.  Use the
+    # resolved documents themselves and keep to_dict only as a last-resort
+    # fallback for foreign config adapters.
+    documents = getattr(config, "documents", None)
+    if isinstance(documents, Mapping) and documents:
+        config_dict = dict(documents)
+    else:
+        config_dict = dict(config.to_dict()) if hasattr(config, "to_dict") else {}
     robot = dict(config_dict.get("robot") or {})
     tracker = dict(config_dict.get("tracker") or {})
     targets = dataset.get("targets", []) or []

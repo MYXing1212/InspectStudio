@@ -195,12 +195,20 @@ def _merged_marker_visibility(
 def plan_object_axes(ctx: Mapping[str, Any]) -> Dict[str, Any]:
     """Runs the sliced plan; ctx carries args/config/scenario/backend."""
     # Local import: cli.py imports this module at module scope.
-    from .cli import _FIDELITY_COLLISION_MODE, CliError, _evaluator_for, _sensor_for
+    from .cli import (
+        _FIDELITY_COLLISION_MODE,
+        CliError,
+        _evaluator_for,
+        _native_coverage_report,
+        _sensor_for,
+        _transformed_target_rows,
+    )
 
     args = ctx["args"]
     config = ctx["config"]
     scenario = ctx["scenario"]
     backend = str(ctx.get("backend") or "cpu")
+    capability = ctx.get("capability")
     deadline = ctx.get("deadline")
     if deadline is None:
         # Direct callers retain the historical unlimited behaviour.
@@ -244,9 +252,28 @@ def plan_object_axes(ctx: Mapping[str, Any]) -> Dict[str, Any]:
             if index not in rejected
         ]
         visible_poses = [scenario.candidate_poses[index] for index in visible_indices]
-        coverage_k = evaluator.evaluate(
-            targets_k, visible_poses, sensor, scene_k, scenario.profile
-        )
+        # Scanner-capable runs must use the same native measurability chain as
+        # the unsliced path: the legacy evaluator fed with the capability
+        # adapter reported 0 coverage for every slice (and therefore 0
+        # stations), turning each workpiece-axis plan into an infeasible run.
+        native_k = None
+        if capability is not None:
+            native_k = _native_coverage_report(
+                scenario,
+                capability,
+                visible_poses,
+                [scenario.candidate_joint_angles[index] for index in visible_indices],
+                backend=backend,
+                target_rows=_transformed_target_rows(scenario, targets_k),
+                scene=scene_k,
+                digest_rows=list(scenario.dataset.get("targets", [])),
+            )
+        if native_k is not None:
+            coverage_k = native_k
+        else:
+            coverage_k = evaluator.evaluate(
+                targets_k, visible_poses, sensor, scene_k, scenario.profile
+            )
         deadline.check("object_axis_coverage_complete")
         planner = core.Planner(scene_k)
         planner.set_kinematics(scenario.chain)

@@ -1240,21 +1240,22 @@ def test_cli_car_door_igs_alias_keeps_large_panel_reachability_baseline(
     )
     assert report["scene"]["workpiece"]["triangle_count"] == 10378
     assert report["scene"]["workpiece"]["vertex_count"] == 7498
-    assert report["trajectory"]["measurement_station_count"] == 28
+    # Greedy set-cover over the native verdicts certifies the same 4/16 targets
+    # with 3 stations; the old certificate listed all 28 candidates.
+    assert report["trajectory"]["measurement_station_count"] == 3
     coverage = report["coverage"]
     assert coverage["global_coverage"] == pytest.approx(0.25)
     assert coverage["per_target_coverage"] == [pytest.approx(0.25)]
     assert coverage["classification"]["class_counts"] == {
-        "best_measurable": 3,
-        "degraded_measurable": 1,
+        "best_measurable": 2,
+        "degraded_measurable": 2,
         "unmeasurable": 12,
     }
     assert coverage["classification"]["reason_counts"] == {
-        "below_min_scan_distance": 11,
-        "incidence_exceeded": 5,
+        "incidence_exceeded": 2,
         "ok": 4,
-        "out_of_dof": 11,
-        "out_of_fov": 12,
+        "out_of_dof": 5,
+        "out_of_fov": 10,
     }
     plan_version = report["plan_version"]
     assert plan_version.startswith("plan-")
@@ -1431,22 +1432,21 @@ def test_cli_flange_housing_parametric_targets_measurable_baseline(tmp_path: Pat
         "flange_ring_patch", "flange_top_patch",
         "flange_top_circle", "flange_outer_cylinder",
     ]
-    assert report["trajectory"]["measurement_station_count"] == 28
+    assert report["trajectory"]["measurement_station_count"] == 3
     coverage = report["coverage"]
     assert coverage["global_coverage"] == pytest.approx(39 / 135)
     assert coverage["per_target_coverage"] == [
         pytest.approx(1.0), pytest.approx(1.0), pytest.approx(1.0), pytest.approx(0.0)
     ]
     assert coverage["classification"]["class_counts"] == {
-        "best_measurable": 27,
-        "degraded_measurable": 12,
+        "best_measurable": 23,
+        "degraded_measurable": 16,
         "unmeasurable": 96,
     }
     assert coverage["classification"]["reason_counts"] == {
-        "below_min_scan_distance": 59,
         "incidence_exceeded": 96,
         "ok": 39,
-        "out_of_fov": 96,
+        "out_of_fov": 72,
     }
     assert report["plan_version"].startswith("plan-")
     bundle = json.loads((out / "plan_bundle.json").read_text(encoding="utf-8"))
@@ -1677,8 +1677,8 @@ def test_cli_structural_bracket_cad_face_targets_baseline(tmp_path: Path) -> Non
         "bracket_base_face", "bracket_top_face",
         "bracket_point_samples", "bracket_bore_hole",
     ]
-    assert report["trajectory"]["measurement_station_count"] == 28
-    assert report["trajectory"]["total_travel_mm"] == pytest.approx(1134.7522182183397)
+    assert report["trajectory"]["measurement_station_count"] == 2
+    assert report["trajectory"]["total_travel_mm"] == pytest.approx(111.35755277334415)
     coverage = report["coverage"]
     assert coverage["global_coverage"] == pytest.approx(10 / 61)
     assert coverage["per_target_coverage"] == [
@@ -1691,10 +1691,8 @@ def test_cli_structural_bracket_cad_face_targets_baseline(tmp_path: Path) -> Non
     }
     assert coverage["classification"]["reason_counts"] == {
         "incidence_exceeded": 48,
-        "occluded": 2,
         "ok": 10,
         "out_of_fov": 51,
-        "projector_out_of_fov": 2,
         "projector_shadowed": 3,
     }
     assert report["plan_version"].startswith("plan-")
@@ -1935,12 +1933,12 @@ def test_cli_bearing_608zz_scanner_template_baseline(tmp_path: Path) -> None:
     report = run(("--scanner-template", str(template)), out_name="template_out")
     for payload in (default_report, report):
         assert payload["status"] == "blocked"
-        assert payload["plan_version"] == "plan-6027f33716b7"
+        assert payload["plan_version"] == "plan-169eafc910f5"
         targets = payload["scene"]["targets"]
         assert targets["count"] == 1 and targets["point_count"] == 8
         assert targets["ids"] == ["bearing_upward_faces"]
-        assert payload["trajectory"]["measurement_station_count"] == 28
-        assert payload["trajectory"]["total_travel_mm"] == pytest.approx(1134.752218337393)
+        assert payload["trajectory"]["measurement_station_count"] == 1
+        assert payload["trajectory"]["total_travel_mm"] == pytest.approx(0.0)
         coverage = payload["coverage"]
         assert coverage["global_coverage"] == pytest.approx(1.0)
         assert coverage["per_target_coverage"] == [pytest.approx(1.0)]
@@ -1949,7 +1947,7 @@ def test_cli_bearing_608zz_scanner_template_baseline(tmp_path: Path) -> None:
         }
         assert coverage["classification"]["reason_counts"] == {"ok": 8}
         assert payload["measurability"]["heatmap_digest"] == (
-            "sha256:71b7d08a490bd0fd327f3631599b60d83ced34b298fd52cd6e1ac2a7c3b322ae"
+            "sha256:8cd8e4b34c121c58e07c2e5615dc130ee65d98928907907fbaebc6ed233219ab"
         )
         assert payload["trajectory"]["valid"] is True
         assert payload["export_gate"]["blocking_reasons"] == [
@@ -2140,18 +2138,18 @@ def test_cli_validate_set_errors_and_battery_tray_require_exportable(tmp_path: P
     assert code == 3 and doc["code"] == "EXPORT_BLOCKED"
     assert doc["details"]["blocking_reasons"] == gate_reasons
     assert doc["details"]["gate_code"] == "SIMULATION_FAILED"
-    assert doc["details"]["plan_version"] == "plan-c6649af301ef"
+    assert doc["details"]["plan_version"] == "plan-83fcd3b3d367"
     assert doc["details"]["artifacts"]["report"] == str(req_dir / "report.json")
     saved = json.loads((req_dir / "report.json").read_text(encoding="utf-8"))
     assert saved["status"] == "blocked"
-    assert saved["plan_version"] == "plan-c6649af301ef"
+    assert saved["plan_version"] == "plan-83fcd3b3d367"
     assert saved["scene"]["targets"]["point_count"] == 16
-    assert saved["trajectory"]["measurement_station_count"] == 28
+    assert saved["trajectory"]["measurement_station_count"] == 4
     assert saved["trajectory"]["valid"] is True
     assert saved["coverage"]["global_coverage"] == pytest.approx(0.3125)
     assert saved["coverage"]["per_target_coverage"] == [pytest.approx(0.3125)]
     assert saved["measurability"]["heatmap_digest"] == (
-        "sha256:d0553f7da9111e11f89a003f5cb033121c5f98c4c4f70386fc0749c5ca8501bc"
+        "sha256:c6b1392ba7af1467e0f8487408a3bbc429a2cb0fbdd2a7102762c5d2e62b7967"
     )
     assert saved["export_gate"]["allowed"] is False
     assert saved["export_gate"]["blocking_reasons"] == gate_reasons
@@ -3162,3 +3160,463 @@ def test_cli_gantry_plate_spec_boundary_errors_and_seed_plan_version(tmp_path: P
     assert len(target7["point_ids"]) == len(target42["point_ids"]) == 16
     assert target7["positions"] == target42["positions"]
     assert target7["normals"] == target42["normals"]
+
+
+# ---------------------------------------------------------------------------
+# Iteration 19 -- fanuc_crx10ia_base_link_mm + workpiece-side axis chain
+# ---------------------------------------------------------------------------
+_FANUC_BASE_POINTS = [
+    [322.3765, -144.4881, 121.0],
+    [347.4803, -102.7851, 121.0],
+    [262.5512, -143.4035, 121.0],
+    [259.455, -144.618, 121.0],
+    [335.1383, -108.0992, 121.0],
+    [369.2791, -151.5203, 121.0],
+    [376.7207, -111.5784, 121.0],
+    [286.0664, -148.6972, 121.0],
+    [323.9448, -177.4682, 121.0],
+    [323.1101, -59.8954, 121.0],
+    [275.5658, -155.0609, 121.0],
+    [243.0329, -125.8442, 119.6859],
+    [242.8341, -144.2686, 119.1974],
+    [261.3772, -77.0566, 118.6063],
+    [242.6333, -150.8358, 118.547],
+    [229.13, -118.6796, 111.6077],
+]
+
+_ITER19_AXIS_SETTING = (
+    'robot.external_axes=[{"id":"table_rotary","kind":"rotational",'
+    '"limit_min":0.0,"limit_max":6.283185307179586,"enabled":true,'
+    '"carried_object":true,"mount_pose":{"position_mm":[0,0,0],'
+    '"orientation_wxyz":[1,0,0,0]},"grid_step":3.141592653589793,'
+    '"grid_max":4}]'
+)
+
+
+def _iter19_spec() -> dict:
+    return {
+        "schema_version": "1.0",
+        "seed": 42,
+        "targets": [
+            {
+                "id": "fanuc_base_upward_faces",
+                "source_kind": "point_cloud_region",
+                "points_mm": _FANUC_BASE_POINTS,
+                "normals": [[0.0, 0.0, 1.0]] * len(_FANUC_BASE_POINTS),
+                "tolerance": {
+                    "position_tol_mm": 0.5,
+                    "angular_tol_rad": 0.35,
+                    "coverage_threshold": 0.6,
+                },
+            }
+        ],
+    }
+
+
+def _iter19_env() -> dict:
+    env = dict(os.environ)
+    paths = [str(ROOT), str(ROOT / "python")]
+    if env.get("PYTHONPATH"):
+        paths.append(env["PYTHONPATH"])
+    env["PYTHONPATH"] = os.pathsep.join(paths)
+    return env
+
+
+def test_cli_fanuc_base_link_workpiece_axis_native_measurability(
+    tmp_path: Path,
+) -> None:
+    """Iteration 19: workpiece-side axis rotates targets, not the arm chain.
+
+    The native measurability chain must evaluate each axis slice against the
+    rotated targets/scene, skip the theta=pi orientation that has no measurable
+    sample without poisoning the merged validity, and the C++ simulation frames
+    must apply the same workpiece transform so the ``simulation_failed /
+    COVERAGE_SHORTFALL / 0.0`` contradiction cannot come back.
+    """
+    spec = tmp_path / "fanuc_spec.json"
+    spec.write_text(json.dumps(_iter19_spec()), encoding="utf-8")
+    env = _iter19_env()
+    env["INSPECT_STUDIO_EXPORT_DIR"] = str(tmp_path / "exports")
+    out = tmp_path / "out"
+    completed = subprocess.run(
+        [
+            sys.executable, "-m", "inspect_studio.cli", "run",
+            "--part", str(DATA / "fanuc_crx10ia_base_link_mm.stl"),
+            "--part-offset", "320,-130,36",
+            "--target-spec", str(spec),
+            "--target-coverage", "0.6",
+            "--fidelity", "low", "--headless",
+            "--set", _ITER19_AXIS_SETTING,
+            "--out", str(out),
+        ],
+        cwd=str(ROOT), env=env, capture_output=True, text=True,
+        encoding="utf-8", timeout=240,
+    )
+    assert completed.returncode == 0, completed.stderr
+    report = json.loads(completed.stdout)
+    assert report["status"] == "blocked"
+    assert report["plan_version"] == "plan-af793df26473"
+    trajectory = report["trajectory"]
+    assert trajectory["valid"] is True
+    assert trajectory["measurement_station_count"] == 4
+    assert trajectory["total_travel_mm"] == pytest.approx(114.48488281261416)
+    warnings = trajectory["warnings"]
+    assert any(item.startswith("collision_proof_partial") for item in warnings)
+    assert any(
+        item.startswith("axis_slice_skipped") and "3.141592653589793" in item
+        for item in warnings
+    )
+    assert not any(item.startswith("no_station_selected") for item in warnings)
+    coverage = report["coverage"]
+    assert coverage["authority"] == "native_measurability"
+    assert coverage["global_coverage"] == pytest.approx(1.0)
+    assert coverage["per_target_coverage"] == [pytest.approx(1.0)]
+    assert coverage["classification"]["class_counts"] == {"best_measurable": 16}
+    assert coverage["classification"]["reason_counts"] == {"ok": 16}
+    assert coverage["selected_pose_indices"] == [17, 22]
+    assert coverage["per_pose_gain"] == pytest.approx([2.0, 14.0])
+    assert coverage["dispatch"] == {"measurability_sample": 1344}
+    assert report["measurability"]["heatmap_digest"] == (
+        "sha256:ad5dec6de5c07617f603229e3abd0db2bd2c86810ceedf251e9337d79ad8718a"
+    )
+    assert report["measurability"]["target_spec_digest"] == (
+        "sha256:560b54f748e2a85954a623e773974ff4cf9c27ddfb29262c5491507c94acc8cc"
+    )
+    assert report["measurability"]["sampling_digest"] == (
+        "sha256:88d4ed6a07ea9169bb9b717d399e635f54182b711924b90318f9f09b4261c14e"
+    )
+    simulation = report["simulation"]
+    assert simulation["status"] == "passed_approximate"
+    assert simulation["code"] == "ok"
+    assert simulation["coverage"] == pytest.approx(1.0)
+    assert simulation["frame_count"] == 240
+    frames = simulation["timeline"]["frames"]
+    assert frames[-1]["evidence"]["measurability"]["status"] == "evaluated"
+    assert frames[-1]["cumulative_coverage"] == pytest.approx(1.0)
+    assert frames[0]["cumulative_coverage"] < frames[-1]["cumulative_coverage"]
+    sampled_axis = {round(float(frame["external_axis_values"][0]), 6) for frame in frames}
+    assert 0.0 in sampled_axis and round(2 * 3.141592653589793, 6) in sampled_axis
+    loaded = json.loads((out / "trajectory.json").read_text(encoding="utf-8"))
+    axis_values = [waypoint["external_axis_values"] for waypoint in loaded["waypoints"]]
+    assert axis_values == [[0.0], [0.0], [6.283185307179586], [6.283185307179586]]
+    assert report["export_gate"]["allowed"] is False
+    assert report["export_gate"]["blocking_reasons"] == [
+        "simulation_passed_approximate",
+        "collision_proof_approximate",
+        "collision_scope_incomplete",
+        "scanner_capability_unverified",
+        "calibration_unverified",
+        "backend_parity_not_proven",
+    ]
+
+
+def test_fanuc_axis_legacy_sensors_and_require_exportable_envelope(
+    tmp_path: Path,
+) -> None:
+    """Iteration 19: --sensors keeps legacy evaluation; gate still refuses export."""
+    spec = tmp_path / "fanuc_spec.json"
+    spec.write_text(json.dumps(_iter19_spec()), encoding="utf-8")
+    env = _iter19_env()
+    env["INSPECT_STUDIO_EXPORT_DIR"] = str(tmp_path / "exports")
+
+    def run(name: str, *extra: str):
+        completed = subprocess.run(
+            [
+                sys.executable, "-m", "inspect_studio.cli", "run",
+                "--part", str(DATA / "fanuc_crx10ia_base_link_mm.stl"),
+                "--part-offset", "320,-130,36",
+                "--target-spec", str(spec),
+                "--target-coverage", "0.6",
+                "--fidelity", "low", "--headless",
+                "--set", _ITER19_AXIS_SETTING,
+                *extra,
+                "--out", str(tmp_path / name),
+            ],
+            cwd=str(ROOT), env=env, capture_output=True, text=True,
+            encoding="utf-8", timeout=240,
+        )
+        return completed.returncode, json.loads(completed.stdout)
+
+    code, compat = run("compat", "--sensors", str(ROOT / "configs" / "sensors.json"))
+    assert code == 0, compat
+    assert compat["status"] == "blocked"
+    capability = compat["scanner_capability"]
+    assert capability["source"] == "legacy_sensors"
+    assert capability["compatibility_mode"] is True
+    assert compat["trajectory"]["valid"] is True
+    assert compat["trajectory"]["measurement_station_count"] == 2
+    assert compat["coverage"]["global_coverage"] == pytest.approx(1.0)
+    assert compat["coverage"]["classification"]["available"] is False
+    assert any(
+        item.startswith("axis_slice_skipped")
+        for item in compat["trajectory"]["warnings"]
+    )
+
+    code, blocked = run("required", "--require-exportable")
+    assert code == 3 and blocked["code"] == "EXPORT_BLOCKED"
+    details = blocked["details"]
+    assert details["plan_version"] == "plan-af793df26473"
+    assert details["gate_code"] == "SIMULATION_FAILED"
+    assert details["blocking_reasons"] == [
+        "simulation_passed_approximate",
+        "collision_proof_approximate",
+        "collision_scope_incomplete",
+        "scanner_capability_unverified",
+        "calibration_unverified",
+        "backend_parity_not_proven",
+    ]
+
+
+def test_native_greedy_stations_prefers_best_quality_and_skips_zero_gain() -> None:
+    """Only poses adding newly measurable samples enter the certificate."""
+    classes = cli.core.MeasurabilityClass
+
+    def verdict(kind):
+        return SimpleNamespace(
+            measurable=kind != classes.UNMEASURABLE, classification=kind
+        )
+
+    verdicts = [
+        [verdict(classes.DEGRADED_MEASURABLE),
+         verdict(classes.BEST_MEASURABLE),
+         verdict(classes.UNMEASURABLE)],
+        [verdict(classes.UNMEASURABLE),
+         verdict(classes.UNMEASURABLE),
+         verdict(classes.BEST_MEASURABLE)],
+    ]
+    result = SimpleNamespace(all_pose_verdicts=verdicts)
+    selected, gains = cli._native_greedy_stations(result, 3)
+    # pose0 covers sample0 only as degraded; pose1/2 tie on gain=1 with a best
+    # verdict, so the deterministic tie-break picks pose1 then pose2.  pose0 is
+    # never appended as a zero-gain certificate station.
+    assert selected == [1, 2]
+    assert gains == [1.0, 1.0]
+    assert cli._native_greedy_stations(result, 3) == (selected, gains)
+
+    empty = SimpleNamespace(
+        all_pose_verdicts=[
+            [verdict(classes.UNMEASURABLE)] * 3,
+            [verdict(classes.UNMEASURABLE)] * 3,
+        ]
+    )
+    assert cli._native_greedy_stations(empty, 3) == ([], [])
+
+
+def test_axis_flag_and_single_station_native_collision_flags(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    axis = SimpleNamespace(carried_object=True, limit_min=-1.0, limit_max=1.0)
+    scene = SimpleNamespace(axes=[axis])
+
+    def waypoint(values):
+        return SimpleNamespace(external_axis_values=values)
+
+    assert cli._axis_flag_for_waypoint(scene, waypoint([])) == 1
+    assert cli._axis_flag_for_waypoint(scene, waypoint([0.5])) == 1
+    assert cli._axis_flag_for_waypoint(scene, waypoint([-1.0])) == 1
+    assert cli._axis_flag_for_waypoint(scene, waypoint([1.0001])) == 0
+    assert cli._axis_flag_for_waypoint(scene, waypoint([float("nan")])) == 0
+    assert cli._axis_flag_for_waypoint(scene, waypoint(["bad"])) == 0
+    assert cli._axis_flag_for_waypoint(scene, waypoint([0.0, 0.0])) == -1
+
+    captured: dict = {}
+
+    def fake_for_poses(scenario, capability, poses, pose_ids, joints, **kwargs):
+        captured.update(kwargs)
+        return None
+
+    monkeypatch.setattr(cli, "_native_measurability_for_poses", fake_for_poses)
+    scenario = SimpleNamespace(scene=scene, chain=None)
+    single = SimpleNamespace(
+        waypoints=[
+            SimpleNamespace(
+                is_measurement=True, q=[0.0] * 6,
+                sensor_pose=object(), external_axis_values=[0.5],
+            )
+        ],
+        segments=[],
+    )
+    assert cli._native_measurability(scenario, single, object(), backend="cpu") is None
+    assert captured["collision_flags"] == [1]
+    assert captured["axis_flags"] == [1]
+
+    def fake_segment(collision_free: bool):
+        return SimpleNamespace(
+            start_waypoint=0, end_waypoint=1, collision_free=collision_free
+        )
+
+    double = SimpleNamespace(
+        waypoints=[
+            SimpleNamespace(
+                is_measurement=True, q=[0.0] * 6,
+                sensor_pose=object(), external_axis_values=[0.5],
+            ),
+            SimpleNamespace(
+                is_measurement=True, q=[0.0] * 6,
+                sensor_pose=object(), external_axis_values=[2.0],
+            ),
+        ],
+        segments=[fake_segment(True)],
+    )
+    cli._native_measurability(scenario, double, object(), backend="cpu")
+    assert captured["collision_flags"] == [1, 1]
+    assert captured["axis_flags"] == [1, 0]
+    double.segments = [fake_segment(False)]
+    cli._native_measurability(scenario, double, object(), backend="cpu")
+    assert captured["collision_flags"] == [0, 0]
+
+
+def _axis_slice_payload(
+    *, covered, quality, selected_pose_indices, selected_poses, gains, dispatch
+):
+    return {
+        "per_point_covered": covered,
+        "per_point_best_quality": quality,
+        "per_point_best_sigma_mm": [0.0] * len(covered),
+        "per_point_worst_failure": [0] * len(covered),
+        "selected_pose_indices": selected_pose_indices,
+        "selected_poses": selected_poses,
+        "per_pose_gain": gains,
+        "sweep_phases_used": [],
+        "dispatch": dispatch,
+        "imagingDiagnostic": "geometric_proxy",
+        "footprintBasis": "kNominalPlane",
+        "standoffDeviationMm": 0.0,
+        "backend": "cpu-ref-v1",
+        "diagnostic": "ok",
+        "global_coverage": sum(1 for item in covered if item) / len(covered),
+    }
+
+
+def test_merge_coverage_maps_slice_local_selection_and_skips_empty_slice() -> None:
+    """Slice-local selected indices map through visible_indices; empty slices skip."""
+    from inspect_studio.object_axis_merge import merge_coverage, merge_trajectories
+
+    target = cli.core.DetectionTarget()
+    target.samples.positions = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]]
+    target.samples.normals = [[0.0, 0.0, 1.0], [0.0, 0.0, 1.0]]
+    target.samples.weights = [1.0, 1.0]
+    target.samples.ids = ["p0", "p1"]
+    pose = [cli.core.Pose() for _ in range(2)]
+    first = {
+        "visible_indices": [3, 7, 9],
+        "coverage": _axis_slice_payload(
+            covered=[1, 0], quality=[0.8, 0.0],
+            selected_pose_indices=[0, 2], selected_poses=pose,
+            gains=[1.0, 2.0], dispatch={"coverage_sample": 4},
+        ),
+    }
+    second = {
+        "visible_indices": [3, 7, 9],
+        "coverage": _axis_slice_payload(
+            covered=[0, 1], quality=[0.0, 0.6],
+            selected_pose_indices=[1], selected_poses=pose[:1],
+            gains=[0.8], dispatch={"coverage_sample": 3},
+        ),
+    }
+    merged = merge_coverage([first, second], [target])
+    assert merged.selected_pose_indices == [3, 7, 9]
+    assert merged.per_pose_gain == [1.0, 0.8, 2.0]
+    assert list(merged.per_point_covered) == [1, 1]
+    assert json.loads(merged.dispatch_log_json) == {"coverage_sample": 7}
+
+    active = cli.core.Trajectory()
+    waypoint = cli.core.Waypoint()
+    waypoint.q = [0.0] * 6
+    waypoint.is_measurement = True
+    waypoint.coverage_gain = 1.0
+    active.waypoints = [waypoint]
+    active.valid = True
+    active.measurement_station_count = 1
+    active.collision_proof_status = "approximate"
+    active.warnings = []
+
+    empty = cli.core.Trajectory()
+    empty.valid = False
+    empty.measurement_station_count = 0
+    empty.collision_proof_status = "complete"
+    empty.warnings = [
+        "no_station_selected: the policy selected no measurement station",
+        "coverage_shortfall: global_coverage=0.000000 target=0.600000",
+    ]
+    empty_coverage = cli.core.CoverageReport()
+    empty_coverage.per_point_covered = [0, 0]
+    empty_coverage.global_coverage = 0.0
+    coverage = cli.core.CoverageReport()
+    coverage.per_point_covered = [1, 1]
+    coverage.global_coverage = 1.0
+    merged_trajectory = merge_trajectories(
+        [
+            {"theta": [0.0], "trajectory": active, "coverage": merged},
+            {
+                "theta": [3.141592653589793],
+                "trajectory": empty,
+                "coverage": empty_coverage,
+            },
+        ],
+        coverage,
+    )
+    assert merged_trajectory.valid is True
+    assert merged_trajectory.measurement_station_count == 1
+    assert merged_trajectory.collision_proof_status == "approximate"
+    assert not any(
+        item.startswith("no_station_selected")
+        for item in merged_trajectory.warnings
+    )
+    skipped = [
+        item
+        for item in merged_trajectory.warnings
+        if item.startswith("axis_slice_skipped")
+    ]
+    assert skipped == [
+        "axis_slice_skipped: orientations with no measurable target: "
+        "[[3.141592653589793]]"
+    ]
+
+
+def test_fingerprint_from_run_reads_resolved_documents_not_provenance() -> None:
+    """Robot/axis/tracker changes must change digests and plan_version."""
+    from inspect_studio.fingerprint import fingerprint_from_run, plan_version_for
+
+    class _Config:
+        def __init__(self, documents):
+            self.documents = documents
+
+        def seed(self):
+            return 42
+
+        def to_dict(self):
+            raise AssertionError("provenance block must not be used when documents exist")
+
+    scenario = SimpleNamespace(
+        dataset={"targets": [], "workpiece": {}, "obstacles": [], "markers": {}},
+        candidate_joint_angles=[[0.0] * 6],
+        profile_payload={},
+        sensor_type="area_structured_light",
+    )
+
+    def docs(*, axis=None, tool=None, tracker_n=4):
+        robot = {"base": {"position_mm": [0.0, 0.0, 0.0]}}
+        if axis is not None:
+            robot["external_axes"] = axis
+        if tool is not None:
+            robot["tool"] = tool
+        return {"robot": robot, "tracker": {"tracker_n_min": tracker_n}}
+
+    base = fingerprint_from_run(scenario, _Config(docs()))
+    with_axis = fingerprint_from_run(
+        scenario,
+        _Config(docs(axis=[{"id": "table_rotary", "kind": "rotational"}])),
+    )
+    with_tool = fingerprint_from_run(
+        scenario, _Config(docs(tool={"length_mm": 120.0}))
+    )
+    with_tracker = fingerprint_from_run(scenario, _Config(docs(tracker_n=6)))
+
+    assert base.cell_environment_digest != with_axis.cell_environment_digest
+    assert with_axis.robot_tool_digest == base.robot_tool_digest
+    assert with_tool.robot_tool_digest != base.robot_tool_digest
+    assert with_tracker.tracker_digest != base.tracker_digest
+    assert plan_version_for(with_axis) != plan_version_for(base)
+    assert plan_version_for(with_tool) != plan_version_for(base)
+    assert plan_version_for(with_tracker) != plan_version_for(base)

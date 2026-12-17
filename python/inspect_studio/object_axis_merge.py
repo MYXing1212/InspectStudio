@@ -42,11 +42,16 @@ def _as_payload(report: Any) -> Dict[str, Any]:
         if "coverage" in report:
             payload = _as_payload(report["coverage"])
             visible = report.get("visible_indices")
-            payload["__visible_indices"] = list(
-                visible
-                if visible is not None
-                else range(len(payload["selected_pose_indices"]))
-            )
+            if visible is None:
+                # A raw report without the slice's visible-index map can only
+                # be interpreted on its own index basis; cover the largest
+                # selected index so a sparse selection never raises.
+                span = max(
+                    len(payload["selected_pose_indices"]),
+                    max(payload["selected_pose_indices"], default=-1) + 1,
+                )
+                visible = range(span)
+            payload["__visible_indices"] = list(visible)
             return payload
         return dict(report)
     raise TypeError("coverage report must be a CoverageReport or a JSON mapping")
@@ -129,8 +134,12 @@ def merge_coverage(reports: Sequence[Any], targets: Sequence[Any]) -> Any:
             range(len(payload["selected_pose_indices"]))
         )
         poses = payload.get("selected_poses", [])
-        for local, global_index in enumerate(payload["selected_pose_indices"]):
-            key = int(visible[int(local)])
+        for local, pose_index in enumerate(payload["selected_pose_indices"]):
+            # ``visible`` maps a slice-local pose index (index into the slice's
+            # visible_poses) back to the shared candidate list.  Using the
+            # enumeration position (``local``) instead of the selected pose
+            # index silently rewrote every selection to 0..n-1.
+            key = int(visible[int(pose_index)])
             if key not in selected:
                 selected[key] = (
                     poses[int(local)] if int(local) < len(poses) else None
@@ -194,11 +203,48 @@ def _trajectory(item: Any) -> Any:
     return item["trajectory"] if isinstance(item, Mapping) else item
 
 
+def _slice_is_empty(item: Any) -> bool:
+    """True for an axis orientation where no target is measurable at all.
+
+    The planner deliberately reports an empty trajectory as invalid
+    (``measurementStationCount > 0`` gate), but an axis orientation whose
+    coverage report proves zero measurable samples is not a failure: it simply
+    contributes no station.  Treating it as ``valid=False`` used to poison the
+    merged ``valid = AND_k valid`` and inject the slice's own
+    ``coverage_shortfall`` warning, so a plan with complete coverage from the
+    remaining orientations exited 3 as a coverage shortfall.
+    """
+    trajectory = _trajectory(item)
+    if int(getattr(trajectory, "measurement_station_count", 0)) != 0:
+        return False
+    if any(
+        bool(getattr(waypoint, "is_measurement", False))
+        for waypoint in trajectory.waypoints
+    ):
+        return False
+    if not isinstance(item, Mapping):
+        return True
+    coverage = item.get("coverage")
+    if coverage is None:
+        return True
+    try:
+        payload = (
+            coverage
+            if isinstance(coverage, Mapping)
+            else json.loads(coverage.to_json())
+        )
+    except Exception:  # noqa: BLE001 - unreadable report must not look empty
+        return False
+    return not any(bool(flag) for flag in payload.get("per_point_covered", []))
+
+
 def merge_trajectories(segments: Sequence[Any], coverage: Any) -> Any:
     """Concatenate waypoints/remap segments; recompute travel and coverage curve."""
     if not segments:
         raise ConfigError("no trajectory segments to merge", field="robot.external_axes")
     merged = core.Trajectory()
+    empty_flags = [_slice_is_empty(item) for item in segments]
+    active = [item for item, empty in zip(segments, empty_flags) if not empty]
     # def_readwrite exposes std::vector as a Python list copy: mutate local
     # lists and assign once, otherwise every append is silently discarded.
     waypoints: List[Any] = []
@@ -273,12 +319,26 @@ def merge_trajectories(segments: Sequence[Any], coverage: Any) -> Any:
     merged.coverage = coverage
     merged.total_travel_mm = total_travel
     merged.global_coverage = float(coverage.global_coverage)
-    merged.valid = all(_trajectory(item).valid for item in segments)
+    merged.valid = bool(active) and all(_trajectory(item).valid for item in active)
     warnings: List[str] = []
-    for item in segments:
+    # An empty orientation contributes its warnings only when every orientation
+    # is empty (then the plan really is a coverage shortfall); otherwise its
+    # "no station selected"/"coverage_shortfall" lines describe a skipped slice.
+    warning_segments = active if active else list(segments)
+    for item in warning_segments:
         for warning in _trajectory(item).warnings:
             if warning not in warnings:
                 warnings.append(warning)
+    if active and len(active) != len(segments):
+        skipped = [
+            list(item.get("theta", ()))
+            for item in segments
+            if isinstance(item, Mapping) and _slice_is_empty(item)
+        ]
+        warnings.append(
+            "axis_slice_skipped: orientations with no measurable target: "
+            + json.dumps(skipped, separators=(",", ":"))
+        )
     merged.warnings = warnings
     merged.rng_seed = first.rng_seed
     merged.planner_name = first.planner_name
@@ -295,11 +355,11 @@ def merge_trajectories(segments: Sequence[Any], coverage: Any) -> Any:
     # merged trajectory is the report boundary, so dropping these fields would
     # make an approximate or partial slice look like an unannotated result.
     proof_rank = {"complete": 0, "approximate": 1, "partial": 2}
-    proof_status = "complete"
+    proof_status = "complete" if active else "partial"
     collision_sources: List[str] = []
     collision_scope: List[str] = []
     unmodeled_entities: List[str] = []
-    for item in segments:
+    for item in (active if active else segments):
         trajectory = _trajectory(item)
         status = str(getattr(trajectory, "collision_proof_status", "partial"))
         if proof_rank.get(status, proof_rank["partial"]) > proof_rank[proof_status]:

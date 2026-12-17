@@ -8,6 +8,7 @@
 
 #include "inspect/Sha256.h"
 #include "inspect/Trajectory.h"
+#include "inspect/WorkpieceAxisTransform.h"
 
 #include <algorithm>
 #include <cmath>
@@ -268,6 +269,14 @@ SimulationTimeline BuildSimulationTimeline(const Trajectory& trajectory,
 
   std::vector<std::uint8_t> scannerCovered(
       context.hasScannerSamples ? context.scannerSamples.Size() : 0U, 0U);
+  // Workpiece-side axes move the workpiece/targets, never the sensor.  The
+  // simulation frame must evaluate the same rotated geometry the planner
+  // certified: rotating the scanner pose (robot-side convention) or marking
+  // every axis-bearing frame "not evaluated" both reported 0 coverage for a
+  // valid workpiece-axis trajectory.
+  const bool hasWorkpieceAxes = std::any_of(
+      context.scene.axes.begin(), context.scene.axes.end(),
+      [](const ExternalAxisSpec& axis) { return CarriesWorkpiece(axis); });
   double previousCoverage = 0.0;
   for (std::size_t index = 0; index < count; ++index) {
     const double timeS = timeline.sampleTimesS[index];
@@ -349,25 +358,71 @@ SimulationTimeline BuildSimulationTimeline(const Trajectory& trajectory,
         frame.sensorPoseStatus != "unknown") {
       const EffectiveFov frameFov = MakeEffectiveFov(context.scanner);
       std::int8_t collisionFlag = -1;
-      if (frame.segmentIndex >= 0 &&
-          static_cast<std::size_t>(frame.segmentIndex) < trajectory.segments.size()) {
+      if (trajectory.segments.empty()) {
+        // A one-waypoint trajectory is stationary: there is no motion segment
+        // to prove, and the planner's stationConfigurationFree check is folded
+        // into trajectory.valid.  Marking the single frame's samples
+        // "collision_proof_incomplete" made a valid single-station plan fail
+        // the simulation gate with COVERAGE_SHORTFALL (0 coverage).
+        collisionFlag = 1;
+      } else if (frame.segmentIndex >= 0 &&
+                 static_cast<std::size_t>(frame.segmentIndex) < trajectory.segments.size()) {
         collisionFlag = trajectory.segments[static_cast<std::size_t>(frame.segmentIndex)].collisionFree ? 1 : 0;
       }
-      const std::int8_t axisFlag = frame.externalAxisValues.empty() ? 1 : -1;
+      std::int8_t axisFlag = frame.externalAxisValues.empty() ? 1 : -1;
+      Isometry3d workpieceTransform = Isometry3d::Identity();
+      bool haveWorkpieceTransform = false;
+      if (hasWorkpieceAxes) {
+        bool axisValuesValid =
+            frame.externalAxisValues.size() == context.scene.axes.size();
+        if (axisValuesValid) {
+          for (std::size_t axisIndex = 0;
+               axisIndex < context.scene.axes.size(); ++axisIndex) {
+            const ExternalAxisSpec& axis = context.scene.axes[axisIndex];
+            const double value = frame.externalAxisValues[axisIndex];
+            if (!std::isfinite(value) ||
+                (axis.enabled && (value < axis.limitMin - 1e-9 ||
+                                  value > axis.limitMax + 1e-9))) {
+              axisValuesValid = false;
+              break;
+            }
+          }
+        }
+        axisFlag = axisValuesValid ? 1 : 0;
+        if (axisValuesValid) {
+          workpieceTransform = WorkpieceObjectTransform(
+              context.scene.axes, frame.externalAxisValues);
+          haveWorkpieceTransform = true;
+        }
+      }
+      Scene frameScene;
+      const Scene* scenePointer =
+          context.hasScene ? &context.scene : nullptr;
+      if (context.hasScene && haveWorkpieceTransform) {
+        frameScene = TransformSceneWorkpiece(context.scene, workpieceTransform);
+        scenePointer = &frameScene;
+      }
       std::size_t best = 0;
       std::size_t degraded = 0;
       std::size_t unmeasurable = 0;
       double worstIncidence = 0.0;
       std::string worstSample;
       for (std::size_t sample = 0; sample < context.scannerSamples.Size(); ++sample) {
+        Vec3 samplePosition = context.scannerSamples.positionsWorldMm[sample];
+        Vec3 sampleNormal = context.scannerSamples.normalsWorld[sample];
+        if (haveWorkpieceTransform) {
+          samplePosition = workpieceTransform * samplePosition;
+          const Vec3 rotated = workpieceTransform.linear() * sampleNormal;
+          sampleNormal = rotated.squaredNorm() > 0.0 ? rotated.normalized()
+                                                     : Vec3::Zero();
+        }
         const MeasurabilityVerdict verdict = EvaluateMeasurability(
-            context.scannerSamples.positionsWorldMm[sample],
-            context.scannerSamples.normalsWorld[sample],
+            samplePosition, sampleNormal,
             // §6.2 evaluates in the robot-base frame: the chain takes an
             // Isometry3d so occlusion rays share the samples' frame.  A Pose
             // is only the serialisable form of that transform.
             frame.sensorPose.ToIsometry(), context.scanner, frameFov,
-            context.hasScene ? &context.scene : nullptr, context.scannerPolicy,
+            scenePointer, context.scannerPolicy,
             context.hasRobot ? (frame.reachabilityState == 1 ? 0 : 1) : -1,
             axisFlag, collisionFlag,
             context.scannerSamples.ids[sample]);

@@ -977,6 +977,40 @@ def _bounds_distance_to_origin_xy(bounds: Mapping[str, Sequence[float]]) -> floa
     return math.hypot(dx, dy)
 
 
+def _workpiece_bounds(scenario: Any) -> Dict[str, List[float]]:
+    """AABB of the placed workpiece mesh, or ``{}`` when unavailable."""
+    dataset = getattr(scenario, "dataset", None) or {}
+    workpiece = dataset.get("workpiece") if isinstance(dataset, Mapping) else None
+    vertices = workpiece.get("vertices") if isinstance(workpiece, Mapping) else None
+    if not isinstance(vertices, list) or not vertices:
+        return {}
+    axes = list(zip(*vertices))
+    try:
+        return {
+            "min": [round(min(float(v) for v in axis), 4) for axis in axes[:3]],
+            "max": [round(max(float(v) for v in axis), 4) for axis in axes[:3]],
+        }
+    except (TypeError, ValueError):
+        return {}
+
+
+def _workpiece_base_clearance(config: LoadedConfig) -> float:
+    radii = config.link_radii_mm()
+    return max(0.0, (radii[0] if radii else 0.0) + config.safety_margin_mm())
+
+
+def _workpiece_overlaps_base_keepout(config: LoadedConfig, scenario: Any) -> bool:
+    """True when the placed workpiece bounds enter the base keep-out circle."""
+    try:
+        bounds = _workpiece_bounds(scenario)
+        clearance = _workpiece_base_clearance(config)
+    except (ConfigError, TypeError, ValueError):
+        return False
+    if not bounds:
+        return False
+    return _bounds_distance_to_origin_xy(bounds) < clearance - 1e-9
+
+
 def _workpiece_placement_hint(
     config: LoadedConfig,
     scenario: Any,
@@ -1001,29 +1035,15 @@ def _workpiece_placement_hint(
     try:
         mesh_path = config.workpiece_mesh_path()
         translation = [float(value) for value in config.workpiece_translation_mm()]
-        radii = config.link_radii_mm()
-        safety_margin = config.safety_margin_mm()
+        clearance = _workpiece_base_clearance(config)
     except (ConfigError, TypeError, ValueError):
         return None
     if not mesh_path or len(translation) < 3 or not blocked_segment_indices:
         return None
     translated = any(abs(value) > 1e-12 for value in translation)
 
-    bounds: Dict[str, List[float]] = {}
-    dataset = getattr(scenario, "dataset", None) or {}
-    workpiece = dataset.get("workpiece") if isinstance(dataset, Mapping) else None
-    vertices = workpiece.get("vertices") if isinstance(workpiece, Mapping) else None
-    if isinstance(vertices, list) and vertices:
-        axes = list(zip(*vertices))
-        try:
-            bounds = {
-                "min": [round(min(float(v) for v in axis), 4) for axis in axes[:3]],
-                "max": [round(max(float(v) for v in axis), 4) for axis in axes[:3]],
-            }
-        except (TypeError, ValueError):
-            bounds = {}
+    bounds = _workpiece_bounds(scenario)
 
-    clearance = max(0.0, (radii[0] if radii else 0.0) + safety_margin)
     if translated:
         if not bounds:
             return None
@@ -1547,6 +1567,9 @@ def _native_measurability_for_poses(
     collision_flags: Optional[Sequence[int]] = None,
     axis_flags: Optional[Sequence[int]] = None,
     scope: str = "trajectory",
+    target_rows: Optional[Sequence[Any]] = None,
+    scene: Any = None,
+    digest_rows: Optional[Sequence[Any]] = None,
 ) -> Optional[Dict[str, Any]]:
     """Evaluate one immutable native sample/pose batch.
 
@@ -1554,14 +1577,24 @@ def _native_measurability_for_poses(
     planner uses the scanner geometry before station selection; the final pass
     supplies the incident collision and external-axis flags that are only known
     after a trajectory exists.
+
+    ``target_rows``/``scene`` let the workpiece-axis slicer evaluate a rotated
+    copy of the targets against the rotated scene while ``digest_rows`` keeps
+    the target/sampling digests anchored to the unrotated spec document (the
+    plan identity must not change shape with the axis angle).
     """
     if capability is None or not pose_objects:
         return None
-    target_rows = list(scenario.dataset.get("targets", []))
+    eval_rows = list(
+        target_rows if target_rows is not None
+        else scenario.dataset.get("targets", [])
+    )
+    proof_rows = list(eval_rows if digest_rows is None else digest_rows)
+    eval_scene = scene if scene is not None else scenario.scene
     sample_ids: List[str] = []
     positions: List[Any] = []
     normals: List[Any] = []
-    for target in target_rows:
+    for target in eval_rows:
         sample_ids.extend(str(item) for item in target.get("point_ids", []))
         positions.extend(target.get("positions", []))
         normals.extend(target.get("normals", []))
@@ -1593,24 +1626,32 @@ def _native_measurability_for_poses(
     poses.validate()
     policy = core.MeasurabilityPolicy()
     result = core.evaluate_measurability_batch(
-        samples, poses, capability, scenario.scene, policy
+        samples, poses, capability, eval_scene, policy
     )
     heatmap = core.HeatmapDataset.from_batch(samples, result)
     from .fingerprint import canonical_digest
-    target_digest = canonical_digest(target_rows)
+
+    proof_ids: List[str] = []
+    proof_positions: List[Any] = []
+    proof_normals: List[Any] = []
+    for target in proof_rows:
+        proof_ids.extend(str(item) for item in target.get("point_ids", []))
+        proof_positions.extend(target.get("positions", []))
+        proof_normals.extend(target.get("normals", []))
+    target_digest = canonical_digest(proof_rows)
     sampling_payload = {
-        "source": [target.get("sampling_density_source", "") for target in target_rows],
+        "source": [target.get("sampling_density_source", "") for target in proof_rows],
         "version": "scenario-sampling-v1",
-        "sample_ids": sample_ids,
-        "positions": positions,
-        "normals": normals,
-        "tolerances": [dict(target.get("tolerance") or {}) for target in target_rows],
+        "sample_ids": proof_ids,
+        "positions": proof_positions,
+        "normals": proof_normals,
+        "tolerances": [dict(target.get("tolerance") or {}) for target in proof_rows],
     }
     sampling_digest = canonical_digest(sampling_payload)
     heatmap.target_spec_digest = target_digest
     heatmap.sampling_source = (
-        str(target_rows[0].get("source_kind") or target_rows[0].get("kind") or "reference_only")
-        if target_rows else "reference_only"
+        str(proof_rows[0].get("source_kind") or proof_rows[0].get("kind") or "reference_only")
+        if proof_rows else "reference_only"
     )
     heatmap.sampling_version = "scenario-sampling-v1"
     heatmap.backend_requested = backend
@@ -1624,9 +1665,9 @@ def _native_measurability_for_poses(
         "heatmap_digest": str(heatmap.digest()),
         "target_spec_digest": target_digest,
         "sampling_digest": sampling_digest,
-        "target_tolerances": [dict(target.get("tolerance") or {}) for target in target_rows],
+        "target_tolerances": [dict(target.get("tolerance") or {}) for target in proof_rows],
         "sampling_provenance": {
-            "source": [target.get("sampling_density_source", "") for target in target_rows],
+            "source": [target.get("sampling_density_source", "") for target in proof_rows],
             "version": "scenario-sampling-v1",
         },
         "classification_counts": json.loads(result.classification_counts),
@@ -1650,24 +1691,33 @@ def _native_coverage_report(
     joint_vectors: Sequence[Sequence[float]],
     *,
     backend: str,
+    target_rows: Optional[Sequence[Any]] = None,
+    scene: Any = None,
+    digest_rows: Optional[Sequence[Any]] = None,
 ) -> Optional[Any]:
     """Adapt the native scanner aggregate to the planner's frozen report API."""
     native = _native_measurability_for_poses(
         scenario, capability, pose_objects,
         [f"candidate-{index:04d}" for index in range(len(pose_objects))],
         joint_vectors, backend=backend, scope="planner_preview",
+        target_rows=target_rows, scene=scene, digest_rows=digest_rows,
     )
     if native is None:
         return None
     result = native["result"]
     heatmap = native["heatmap"]
+    # The report's selected stations are the planner's certificate: only poses
+    # that add at least one newly measurable sample may enter it.  Listing all
+    # candidates with zero gains (what this adapter used to do) made the
+    # planner replay every candidate as a zero-gain certificate station -- 28
+    # stations where the legacy evaluator certified the same coverage with 1.
+    selected_indices, selected_gains = _native_greedy_stations(
+        result, len(pose_objects)
+    )
     report = core.CoverageReport()
-    report.selected_pose_indices = list(range(len(pose_objects)))
-    report.selected_poses = list(pose_objects)
-    report.per_pose_gain = [
-        float(sum(1.0 for row in result.all_pose_verdicts if index < len(row) and row[index].measurable))
-        for index in range(len(pose_objects))
-    ]
+    report.selected_pose_indices = selected_indices
+    report.selected_poses = [pose_objects[index] for index in selected_indices]
+    report.per_pose_gain = selected_gains
     covered = [int(value) > 0 for value in heatmap.get("coverage_count", [])]
     report.per_point_covered = covered
     report.per_point_best_quality = [float(value) for value in heatmap.get("quality_score", [])]
@@ -1685,7 +1735,11 @@ def _native_coverage_report(
     # report while the summary table asked for it.
     per_target_coverage: List[float] = []
     offset = 0
-    for target in scenario.dataset.get("targets", []):
+    coverage_rows = (
+        target_rows if target_rows is not None
+        else scenario.dataset.get("targets", [])
+    )
+    for target in coverage_rows:
         count = len(target.get("point_ids", []))
         values = covered[offset:offset + count]
         per_target_coverage.append(
@@ -1694,9 +1748,106 @@ def _native_coverage_report(
         offset += count
     report.per_target_coverage = per_target_coverage
     report.backend_name = str(result.backend_name)
-    report.dispatch_log_json = str(getattr(result, "dispatch_json", "{}"))
+    # ``CoverageReport.dispatch_log_json`` is the per-kernel *count* map that
+    # ``merge_coverage`` sums across axis slices (design 07 §4.2).  The native
+    # ``MeasurabilityBatchResult.dispatch`` is a StageDispatch record (strings:
+    # stage/backend/fallback), so copying it here crashed the merge with
+    # ``int('cpu-ref-v1')``.  Report the native kernel evaluations instead.
+    report.dispatch_log_json = json.dumps(
+        {"measurability_sample": len(covered) * len(pose_objects)},
+        sort_keys=True, separators=(",", ":"),
+    )
     report.diagnostic = "native_measurability_authoritative:collision_pending"
     return report
+
+
+def _native_greedy_stations(result: Any, pose_count: int) -> tuple[List[int], List[float]]:
+    """Greedy set-cover over the native verdict matrix, deterministic ties.
+
+    Returns ``(selected_pose_indices, gains)`` where each gain is the number of
+    samples newly certified by that pose.  Equal-gain poses prefer the one
+    whose newly covered samples are graded ``BEST_MEASURABLE`` over
+    ``DEGRADED_MEASURABLE``; remaining ties break to the lowest pose index so
+    the report never depends on evaluation order.
+    """
+    verdicts = list(getattr(result, "all_pose_verdicts", ()) or ())
+    best_class = core.MeasurabilityClass.BEST_MEASURABLE
+
+    def measurable(sample: int, pose: int) -> bool:
+        row = verdicts[sample]
+        return pose < len(row) and bool(row[pose].measurable)
+
+    def is_best(sample: int, pose: int) -> bool:
+        row = verdicts[sample]
+        return pose < len(row) and row[pose].classification == best_class
+
+    covered = [False] * len(verdicts)
+    used = [False] * pose_count
+    selected: List[int] = []
+    gains: List[float] = []
+    while True:
+        best_pose = -1
+        best_gain = 0
+        best_quality = 0
+        for pose in range(pose_count):
+            if used[pose]:
+                continue
+            gain = 0
+            quality = 0
+            for sample in range(len(verdicts)):
+                if covered[sample] or not measurable(sample, pose):
+                    continue
+                gain += 1
+                if is_best(sample, pose):
+                    quality += 1
+            if gain > best_gain or (
+                gain > 0 and gain == best_gain and quality > best_quality
+            ):
+                best_gain = gain
+                best_quality = quality
+                best_pose = pose
+        if best_pose < 0:
+            break
+        used[best_pose] = True
+        selected.append(best_pose)
+        gains.append(float(best_gain))
+        for sample in range(len(verdicts)):
+            if measurable(sample, best_pose):
+                covered[sample] = True
+    return selected, gains
+
+
+def _axis_flag_for_waypoint(scene: Any, waypoint: Any) -> int:
+    """Evaluates the workpiece-axis reachability flag for one waypoint.
+
+    ``external_axis_values`` are the carried-axis coordinates produced by
+    ``axis_grid``; a waypoint with a commanded value inside every carried
+    axis' declared limits is reachable (``1``), a value outside or non-finite
+    is unreachable (``0``), and a command that cannot be paired with the scene
+    axes stays "not evaluated" (``-1``) so the kernel fails closed.
+    """
+    raw_values = list(getattr(waypoint, "external_axis_values", ()) or ())
+    if not raw_values:
+        return 1
+    axes = [
+        axis for axis in (getattr(scene, "axes", ()) or ())
+        if bool(getattr(axis, "carried_object", False))
+    ]
+    if len(axes) != len(raw_values):
+        return -1
+    for axis, raw in zip(axes, raw_values):
+        try:
+            value = float(raw)
+        except (TypeError, ValueError):
+            return 0
+        if not math.isfinite(value):
+            return 0
+        if (
+            value < float(axis.limit_min) - 1e-9
+            or value > float(axis.limit_max) + 1e-9
+        ):
+            return 0
+    return 1
 
 
 def _native_measurability(
@@ -1723,10 +1874,17 @@ def _native_measurability(
             if int(getattr(segment, "start_waypoint", -1)) == original_index
             or int(getattr(segment, "end_waypoint", -1)) == original_index
         ]
-        axis_flags.append(1 if not list(getattr(waypoint, "external_axis_values", ())) else -1)
-        collision_flags.append(
-            -1 if not incident else (1 if all(bool(segment.collision_free) for segment in incident) else 0)
-        )
+        axis_flags.append(_axis_flag_for_waypoint(scenario.scene, waypoint))
+        # A single-station trajectory has zero segments: there is no motion
+        # that could collide, so its station verdict is not "proof incomplete".
+        # Marking it -1 made the native chain score 0/8 coverage for a valid
+        # one-station plan now that greedy selection emits minimal stations.
+        if not incident and not getattr(trajectory, "segments", ()):
+            collision_flags.append(1)
+        else:
+            collision_flags.append(
+                -1 if not incident else (1 if all(bool(segment.collision_free) for segment in incident) else 0)
+            )
         try:
             ik_flags.append(
                 1 if getattr(scenario, "chain", None) is not None and
@@ -1744,6 +1902,271 @@ def _native_measurability(
     return result
 
 
+_HEATMAP_CLASS_RANK = {
+    "unmeasurable": 0,
+    "degraded_measurable": 1,
+    "best_measurable": 2,
+}
+
+
+def _transformed_target_rows(scenario: Scenario, targets_k: Sequence[Any]) -> List[Dict[str, Any]]:
+    """Copies the scenario target rows with positions/normals from ``targets_k``.
+
+    The native chain reads its sample batch from row dictionaries; a workpiece
+    axis slice moves the samples, so the rows must follow
+    :func:`inspect_core.transform_detection_targets` exactly (ids and order
+    unchanged).
+    """
+    rows: List[Dict[str, Any]] = []
+    for base, target in zip(scenario.dataset.get("targets", []), targets_k):
+        row = dict(base)
+        row["positions"] = [
+            [float(value) for value in point] for point in target.samples.positions
+        ]
+        row["normals"] = [
+            [float(value) for value in normal] for normal in target.samples.normals
+        ]
+        rows.append(row)
+    return rows
+
+
+def _heatmap_canonical_digest(heatmap: Mapping[str, Any]) -> str:
+    """Recomputes ``HeatmapDataset::Digest`` in Python (sorted-key JSON)."""
+    import hashlib
+
+    canonical = {
+        key: value
+        for key, value in heatmap.items()
+        if key not in ("heatmap_digest", "plan_version")
+    }
+    text = json.dumps(
+        canonical, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+    )
+    return "sha256:" + hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _merge_axis_heatmaps(
+    slices: Sequence[Dict[str, Any]], base_rows: Sequence[Mapping[str, Any]]
+) -> Optional[Dict[str, Any]]:
+    """Unions per-slice native evidence on the shared, unrotated sample set.
+
+    Each slice evaluated the same stable sample ids at a different axis angle.
+    The merged heat map keeps the spec-frame positions/normals, picks per point
+    the best slice verdict (class rank, then quality), and lists every station
+    id that measured the point, so ``coverage_count == len(selected_pose_ids)``
+    and ``primary_reason`` still agrees with ``reason_mask_u64``.
+    """
+    if not slices:
+        return None
+    heatmaps = [dict(item["heatmap"]) for item in slices]
+    base_ids = [str(item) for item in heatmaps[0].get("sample_ids", [])]
+    if not base_ids:
+        return None
+    index_maps: List[List[int]] = []
+    for heat in heatmaps:
+        ids = [str(item) for item in heat.get("sample_ids", [])]
+        if ids == base_ids:
+            index_maps.append(list(range(len(base_ids))))
+            continue
+        if len(ids) != len(base_ids) or set(ids) != set(base_ids):
+            raise ValueError("workpiece-axis slices disagree on the sample set")
+        lookup = {sample_id: index for index, sample_id in enumerate(ids)}
+        index_maps.append([lookup[sample_id] for sample_id in base_ids])
+
+    count = len(base_ids)
+    classification: List[str] = []
+    quality: List[float] = []
+    primary_reason: List[str] = []
+    reason_mask: List[int] = []
+    evidence_index: List[int] = []
+    coverage_count: List[int] = []
+    selected_ids: List[List[str]] = []
+    verdicts: List[Any] = []
+    verdict_lists = [list(item.get("verdicts") or []) for item in slices]
+
+    for j in range(count):
+        best_key = None
+        best_meta: Optional[tuple] = None
+        covering: List[str] = []
+        for si, heat in enumerate(heatmaps):
+            index = index_maps[si][j]
+            klass = str(heat["classification"][index])
+            score = float(heat["quality_score"][index])
+            key = (_HEATMAP_CLASS_RANK.get(klass, 0), score)
+            if best_key is None or key > best_key:
+                best_key = key
+                best_meta = (
+                    si,
+                    index,
+                    klass,
+                    score,
+                    str(heat["primary_reason"][index]),
+                    int(heat["reason_mask_u64"][index]),
+                    int(heat["best_worst_evidence_index"][index]),
+                )
+            for pose_id in heat["selected_pose_ids"][index]:
+                text = str(pose_id)
+                if text not in covering:
+                    covering.append(text)
+        assert best_meta is not None
+        si, index, klass, score, reason, mask, evidence = best_meta
+        covering.sort()
+        classification.append(klass)
+        quality.append(score)
+        primary_reason.append(reason)
+        reason_mask.append(mask)
+        evidence_index.append(evidence)
+        coverage_count.append(len(covering))
+        selected_ids.append(covering)
+        chosen_verdicts = verdict_lists[si]
+        verdicts.append(
+            chosen_verdicts[index] if index < len(chosen_verdicts) else None
+        )
+
+    merged = dict(heatmaps[0])
+    merged.pop("plan_version", None)
+    merged.pop("heatmap_digest", None)
+    base_normals: List[List[float]] = []
+    for row in base_rows:
+        for normal in row.get("normals", []):
+            vector = np.asarray(normal, dtype=float)
+            length = float(np.linalg.norm(vector))
+            base_normals.append(
+                (vector / length).tolist() if length > 1e-12 else [0.0, 0.0, 1.0]
+            )
+    base_positions = [
+        [float(value) for value in point]
+        for row in base_rows
+        for point in row.get("positions", [])
+    ]
+    if len(base_positions) != count or len(base_normals) != count:
+        raise ValueError("base target rows do not match the native sample set")
+    merged.update(
+        {
+            "schema_version": "1.0",
+            "sample_ids": base_ids,
+            "positions_mm": base_positions,
+            "normals": base_normals,
+            "classification": classification,
+            "quality_score": quality,
+            "reason_mask_u64": reason_mask,
+            "primary_reason": primary_reason,
+            "best_worst_evidence_index": evidence_index,
+            "coverage_count": coverage_count,
+            "selected_pose_ids": selected_ids,
+            "plan_version": "",
+        }
+    )
+    merged["heatmap_digest"] = _heatmap_canonical_digest(merged)
+    class_counts: Dict[str, int] = {}
+    for klass in classification:
+        class_counts[klass] = class_counts.get(klass, 0) + 1
+    reason_counts: Dict[str, int] = {}
+    for reason in primary_reason:
+        reason_counts[reason] = reason_counts.get(reason, 0) + 1
+    first = slices[0]
+    return {
+        "result": first.get("result"),
+        "heatmap": merged,
+        "sample_ids": base_ids,
+        "heatmap_digest": merged["heatmap_digest"],
+        "target_spec_digest": first["target_spec_digest"],
+        "sampling_digest": first["sampling_digest"],
+        "target_tolerances": first.get("target_tolerances") or [],
+        "sampling_provenance": first.get("sampling_provenance") or {},
+        "classification_counts": class_counts,
+        "reason_counts": reason_counts,
+        "effective_thresholds": first.get("effective_thresholds") or {},
+        "verdicts": verdicts,
+        "backend": first.get("backend") or {},
+        "authority": first.get("authority") or "native_measurability",
+        "scope": "trajectory",
+        "axis_slices": [
+            {"theta": list(item.get("theta") or []), "heatmap_digest": item["heatmap_digest"]}
+            for item in slices
+        ],
+    }
+
+
+def _native_measurability_axis(
+    scenario: Scenario,
+    trajectory: Any,
+    capability: Any,
+    *,
+    backend: str,
+) -> Optional[Dict[str, Any]]:
+    """Native verdict chain for a merged workpiece-axis trajectory.
+
+    A sliced plan has measurement stations at several axis angles; one batch
+    cannot represent them because the workpiece (and its target samples) move
+    with the axis.  Each angle is evaluated on its rotated targets/scene and
+    the per-point results are unioned on the shared spec-frame sample set.
+    """
+    if capability is None:
+        return None
+    waypoints = [
+        (index, item) for index, item in enumerate(trajectory.waypoints)
+        if getattr(item, "is_measurement", True)
+    ]
+    if not waypoints:
+        return None
+    groups: Dict[tuple, List[tuple]] = {}
+    for index, waypoint in waypoints:
+        key = tuple(
+            round(float(value), 12)
+            for value in (getattr(waypoint, "external_axis_values", ()) or ())
+        )
+        groups.setdefault(key, []).append((index, waypoint))
+    base_rows = list(scenario.dataset.get("targets", []))
+    slices: List[Dict[str, Any]] = []
+    for key, group in groups.items():
+        theta = list(key)
+        if theta and list(getattr(scenario.scene, "axes", ()) or ()):
+            transform = core.workpiece_object_transform(scenario.scene.axes, theta)
+            targets_k = core.transform_detection_targets(scenario.targets, transform)
+            scene_k = core.transform_scene_workpiece(scenario.scene, transform)
+            rows_k = _transformed_target_rows(scenario, targets_k)
+        else:
+            scene_k = scenario.scene
+            rows_k = None
+        pose_ids = [f"station-{index:04d}" for index, _ in group]
+        collision_flags: List[int] = []
+        axis_flags: List[int] = []
+        for original_index, waypoint in group:
+            incident = [
+                segment for segment in trajectory.segments
+                if int(getattr(segment, "start_waypoint", -1)) == original_index
+                or int(getattr(segment, "end_waypoint", -1)) == original_index
+            ]
+            axis_flags.append(_axis_flag_for_waypoint(scenario.scene, waypoint))
+            if not incident and not getattr(trajectory, "segments", ()):
+                collision_flags.append(1)
+            else:
+                collision_flags.append(
+                    -1 if not incident
+                    else (1 if all(bool(segment.collision_free) for segment in incident) else 0)
+                )
+        native = _native_measurability_for_poses(
+            scenario,
+            capability,
+            [item.sensor_pose for _, item in group],
+            pose_ids,
+            [item.q for _, item in group],
+            backend=backend,
+            collision_flags=collision_flags,
+            axis_flags=axis_flags,
+            scope="trajectory",
+            target_rows=rows_k,
+            scene=scene_k,
+            digest_rows=base_rows,
+        )
+        if native is None:
+            return None
+        native["theta"] = theta
+        slices.append(native)
+    return _merge_axis_heatmaps(slices, base_rows)
+
+
 def _enrich_plan_with_scanner(
     args: argparse.Namespace, config: LoadedConfig, planned: Dict[str, Any], backend: str
 ) -> Dict[str, Any]:
@@ -1754,9 +2177,14 @@ def _enrich_plan_with_scanner(
         adapted = _sensor_from_capability(scenario, capability)
         if adapted is not None:
             scenario._sensor_instance = adapted
-    native = _native_measurability(
-        scenario, planned["trajectory"], capability, backend=backend
-    )
+    if has_object_axes(scenario.scene):
+        native = _native_measurability_axis(
+            scenario, planned["trajectory"], capability, backend=backend
+        )
+    else:
+        native = _native_measurability(
+            scenario, planned["trajectory"], capability, backend=backend
+        )
     if native is not None:
         # Once the native chain has run, its aggregate is the report/gate
         # authority.  Keep legacy CoverageReport keys, but replace their
@@ -1877,6 +2305,7 @@ def _plan_core(
                 "scenario": scenario,
                 "backend": backend,
                 "deadline": deadline,
+                "capability": scanner_contract.get("capability"),
             }
         )
         planned["scanner_contract"] = scanner_contract
@@ -2820,9 +3249,18 @@ def _command_run(args: argparse.Namespace) -> int:
         details["artifacts"] = _artifact_refs(out_dir, written)
     if video_record is not None:
         details["plan_video"] = video_record
-    placement_hint = _workpiece_placement_hint(
-        config, scenario, report["collision"]["blocked_segment_indices"]
-    )
+    blocked_indices = report["collision"]["blocked_segment_indices"]
+    placement_hint = _workpiece_placement_hint(config, scenario, blocked_indices)
+    if (
+        placement_hint is None
+        and not blocked_indices
+        and not list(getattr(trajectory, "waypoints", ()) or ())
+        and _workpiece_overlaps_base_keepout(config, scenario)
+    ):
+        # A zero-station infeasible trajectory has no segment that could be
+        # blocked, so the collision-driven hint cannot fire; the placement is
+        # still the actionable cause when its bounds enter the base keep-out.
+        placement_hint = _workpiece_placement_hint(config, scenario, [0])
     if placement_hint is not None:
         details["placement_hint"] = placement_hint
     _log(f"{code}: {message}")
