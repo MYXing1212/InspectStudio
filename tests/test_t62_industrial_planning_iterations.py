@@ -1964,3 +1964,219 @@ def test_cli_bearing_608zz_scanner_template_baseline(tmp_path: Path) -> None:
     assert report["scanner_capability"]["source"] == "scanner_template"
     assert report["scanner_capability"]["id"] == "it13_runner"
     assert report["scanner_capability"]["status"] == "simulation_assumption"
+
+
+# ---------------------------------------------------------------------------
+# Iteration 14 -- battery_tray + strict --set overrides / --require-exportable
+# ---------------------------------------------------------------------------
+def _tray_spec() -> dict:
+    points = [
+        [395.6667, -343.3333, 92.02],
+        [88.165, -92.6519, 133.02],
+        [701.835, -92.6519, 133.02],
+        [88.165, -547.3481, 133.02],
+        [701.835, -547.3481, 133.02],
+        [405.9271, -80.0228, 133.02],
+        [621.6667, -296.6667, 40.02],
+        [168.3333, -343.3333, 40.02],
+        [341.0, -560.0, 133.02],
+        [521.0, -492.0, 40.02],
+        [269.0, -148.0, 40.02],
+        [82.636, -276.1536, 133.02],
+        [707.364, -363.8464, 133.02],
+        [269.0, -443.0, 40.02],
+        [521.0, -197.0, 40.02],
+        [568.5938, -82.7037, 133.02],
+    ]
+    return {
+        "schema_version": "1.0",
+        "seed": 42,
+        "targets": [{
+            "id": "battery_tray_upward_faces",
+            "source_kind": "point_cloud_region",
+            "points_mm": points,
+            "normals": [[0.0, 0.0, 1.0]] * len(points),
+            "tolerance": {"position_tol_mm": 0.5, "angular_tol_rad": 0.35, "coverage_threshold": 0.3},
+        }],
+    }
+
+
+def test_apply_overrides_rejects_unknown_readonly_and_conflicting_paths() -> None:
+    """Iteration 14: --set may only touch real config keys and resolves once.
+
+    Before the fix an unknown key such as ``cell.scene.tolerence_mm=0.1`` was
+    written into the document and reported in ``applied_overrides`` while no
+    planner code ever read it; a second override on the same path silently
+    replaced the first (``--part-offset`` could mask an explicit ``--set``).
+    """
+    from inspect_studio import config as config_module
+
+    with pytest.raises(config_module.ConfigError) as excinfo:
+        config_module.load_config(overrides=["cell.scene.tolerence_mm=0.1"])
+    error = excinfo.value
+    assert error.code == "CONFIG_INVALID"
+    assert error.field == "overrides[0]"
+    assert error.violations[0]["path"] == "cell.scene.tolerence_mm"
+
+    with pytest.raises(config_module.ConfigError) as excinfo:
+        config_module.load_config(overrides=["cell.scene.candidate_pose_cnt=8"])
+    error = excinfo.value
+    assert error.field == "overrides[0]"
+    assert "did you mean 'cell.scene.candidate_pose_count'?" in error.message
+    assert error.violations[0]["suggestions"] == ["cell.scene.candidate_pose_count"]
+
+    with pytest.raises(config_module.ConfigError) as excinfo:
+        config_module.load_config(overrides=["cell. scene.candidate_pose_count=8"])
+    assert excinfo.value.field == "overrides[0].path"
+    assert "whitespace" in excinfo.value.message
+
+    for text in ("cell._note=hello", "cell.schema_version=9.9"):
+        with pytest.raises(config_module.ConfigError) as excinfo:
+            config_module.load_config(overrides=[text])
+        assert excinfo.value.field == "overrides[0]"
+        assert "read-only" in excinfo.value.message
+
+    with pytest.raises(config_module.ConfigError) as excinfo:
+        config_module.load_config(overrides=["cell.scene=oops"])
+    assert excinfo.value.field == "cell.scene"
+    assert "object" in excinfo.value.message
+
+    with pytest.raises(config_module.ConfigError) as excinfo:
+        config_module.load_config(overrides=["robot.collision.link_radii_mm.0=70"])
+    assert excinfo.value.field == "robot.collision.link_radii_mm"
+    assert "list" in excinfo.value.message
+
+    with pytest.raises(config_module.ConfigError) as excinfo:
+        config_module.load_config(overrides=[
+            "cell.scene.candidate_pose_count=8",
+            "cell.scene.candidate_pose_count=6",
+        ])
+    error = excinfo.value
+    assert error.field == "overrides[1]"
+    assert error.violations[0]["path"] == "cell.scene.candidate_pose_count"
+    assert error.violations[0]["first_override"] == "cell.scene.candidate_pose_count=8"
+    assert error.violations[0]["second_override"] == "cell.scene.candidate_pose_count=6"
+
+    # Descending through an existing scalar keeps the scalar's field name.
+    with pytest.raises(config_module.ConfigError) as excinfo:
+        config_module.load_config(overrides=["cell.seed.value=1"])
+    assert excinfo.value.field == "cell.seed"
+
+    identical = config_module.load_config(overrides=[
+        "cell.scene.candidate_pose_count=8",
+        "cell.scene.candidate_pose_count=8",
+    ])
+    assert identical.candidate_pose_count() == 8
+
+    placed = config_module.load_config(
+        overrides=["cell.scene.workpiece_translation_mm=[395,-320,36]"]
+    )
+    assert placed.workpiece_translation_mm() == [395.0, -320.0, 36.0]
+
+
+def test_cli_validate_set_errors_and_battery_tray_require_exportable(tmp_path: Path) -> None:
+    """Iteration 14: battery_tray baseline with --require-exportable and --set."""
+    code, doc = _run_cli("validate", "--set", "cell.scene.tolerence_mm=0.1")
+    assert code == 2 and doc["code"] == "CONFIG_INVALID"
+    assert doc["details"]["field"] == "overrides[0]"
+    assert doc["details"]["violations"][0]["path"] == "cell.scene.tolerence_mm"
+
+    code, doc = _run_cli("validate", "--set", "cell.scene.candidate_pose_cnt=8")
+    assert code == 2 and doc["code"] == "CONFIG_INVALID"
+    assert "did you mean 'cell.scene.candidate_pose_count'?" in doc["message"]
+
+    code, doc = _run_cli("validate", "--set", "cell. scene.candidate_pose_count=8")
+    assert code == 2 and doc["details"]["field"] == "overrides[0].path"
+
+    code, doc = _run_cli(
+        "validate",
+        "--set", "cell.scene.candidate_pose_count=8",
+        "--set", "cell.scene.candidate_pose_count=6",
+    )
+    assert code == 2 and doc["code"] == "CONFIG_INVALID"
+    assert doc["details"]["field"] == "overrides[1]"
+
+    code, doc = _run_cli(
+        "validate", "--set", "cell.scene.workpiece_translation_mm=[395,-320,36]"
+    )
+    assert code == 0 and doc["workpiece"]["translation_mm"] == [395.0, -320.0, 36.0]
+
+    spec = tmp_path / "tray_spec_30.json"
+    spec.write_text(json.dumps(_tray_spec()), encoding="utf-8")
+    env = dict(os.environ)
+    paths = [str(ROOT), str(ROOT / "python")]
+    if env.get("PYTHONPATH"):
+        paths.append(env["PYTHONPATH"])
+    env["PYTHONPATH"] = os.pathsep.join(paths)
+    env["INSPECT_STUDIO_EXPORT_DIR"] = str(tmp_path / "exports")
+
+    def run(extra=(), out_name="out"):
+        completed = subprocess.run(
+            [
+                sys.executable, "-m", "inspect_studio.cli", "run",
+                "--part", str(DATA / "battery_tray.stl"),
+                "--part-offset", "395,-320,36",
+                "--target-spec", str(spec),
+                "--target-coverage", "0.3",
+                "--fidelity", "mid", "--headless",
+                "--out", str(tmp_path / out_name),
+                *extra,
+            ],
+            cwd=str(ROOT), env=env, capture_output=True, text=True,
+            encoding="utf-8", timeout=180,
+        )
+        return completed.returncode, json.loads(completed.stdout)
+
+    gate_reasons = [
+        "simulation_passed_approximate",
+        "collision_proof_approximate",
+        "collision_scope_incomplete",
+        "scanner_capability_unverified",
+        "calibration_unverified",
+        "backend_parity_not_proven",
+    ]
+    req_dir = tmp_path / "req_out"
+    code, doc = run(("--require-exportable",), out_name="req_out")
+    assert code == 3 and doc["code"] == "EXPORT_BLOCKED"
+    assert doc["details"]["blocking_reasons"] == gate_reasons
+    assert doc["details"]["gate_code"] == "SIMULATION_FAILED"
+    assert doc["details"]["plan_version"] == "plan-c6649af301ef"
+    assert doc["details"]["artifacts"]["report"] == str(req_dir / "report.json")
+    saved = json.loads((req_dir / "report.json").read_text(encoding="utf-8"))
+    assert saved["status"] == "blocked"
+    assert saved["plan_version"] == "plan-c6649af301ef"
+    assert saved["scene"]["targets"]["point_count"] == 16
+    assert saved["trajectory"]["measurement_station_count"] == 28
+    assert saved["trajectory"]["valid"] is True
+    assert saved["coverage"]["global_coverage"] == pytest.approx(0.3125)
+    assert saved["coverage"]["per_target_coverage"] == [pytest.approx(0.3125)]
+    assert saved["measurability"]["heatmap_digest"] == (
+        "sha256:d0553f7da9111e11f89a003f5cb033121c5f98c4c4f70386fc0749c5ca8501bc"
+    )
+    assert saved["export_gate"]["allowed"] is False
+    assert saved["export_gate"]["blocking_reasons"] == gate_reasons
+    for name in ("coverage.json", "plan_bundle.json", "report.json", "summary.md",
+                 "timing.json", "trajectory.json", "uncovered_points.json"):
+        assert (req_dir / name).is_file()
+
+    # --set and --part-offset naming the same key with different values conflict.
+    code, doc = run(
+        ("--set", "cell.scene.workpiece_translation_mm=[320,-130,36]"),
+        out_name="conflict_out",
+    )
+    assert code == 2 and doc["code"] == "CONFIG_INVALID"
+    assert doc["details"]["field"] == "overrides[1]"
+    assert doc["details"]["violations"][0]["path"] == "cell.scene.workpiece_translation_mm"
+    assert "conflicts with override #0" in doc["message"]
+
+    # A valid --set reaches planning: 8 candidates cover only 0.25 < 0.3.
+    code, doc = run(
+        ("--set", "cell.scene.candidate_pose_count=8"),
+        out_name="set_pose_out",
+    )
+    assert code == 3 and doc["code"] == "COVERAGE_SHORTFALL"
+    assert doc["details"]["candidate_count"] == 8
+    assert doc["details"]["global_coverage"] == pytest.approx(0.25)
+    assert doc["details"]["target_coverage"] == pytest.approx(0.3)
+    assert doc["details"]["infeasible"] is True
+    assert (tmp_path / "set_pose_out" / "plan_bundle.json").is_file()

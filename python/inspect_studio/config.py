@@ -33,6 +33,7 @@ contract:
 from __future__ import annotations
 
 import copy
+import difflib
 import hashlib
 import json
 import math
@@ -206,12 +207,24 @@ def parse_override(text: str, *, index: int = 0) -> Tuple[str, Tuple[str, ...], 
                 }
             ],
         )
-    path = tuple(segment for segment in segments[1:] if segment)
-    if not path or any(not segment for segment in segments[1:]):
+    path = tuple(segments[1:])
+    if not path or any(not segment for segment in path):
         raise ConfigError(
             f"override #{index} contains an empty path segment: {text!r}",
             field=f"overrides[{index}].path",
         )
+    for segment in path:
+        if any(character.isspace() for character in segment):
+            raise ConfigError(
+                f"override #{index} has a path segment with whitespace: {text!r}",
+                field=f"overrides[{index}].path",
+                violations=[
+                    {
+                        "field": f"overrides[{index}].path",
+                        "message": f"path segment {segment!r} must not contain whitespace",
+                    }
+                ],
+            )
     stripped = raw_value.strip()
     try:
         value: Any = json.loads(stripped)
@@ -220,15 +233,88 @@ def parse_override(text: str, *, index: int = 0) -> Tuple[str, Tuple[str, ...], 
     return root, path, value
 
 
+#: Optional configuration keys recognised by :class:`LoadedConfig` accessors
+#: even though the shipped documents omit them; ``--set`` may create them.
+_OPTIONAL_OVERRIDE_PATHS: Dict[str, Tuple[str, ...]] = {
+    "cell": ("scene.workpiece_translation_mm",),
+}
+
+_READ_ONLY_OVERRIDE_KEYS = frozenset({"schema_version"})
+
+
+def _collect_override_targets(node: Any, prefix: str = "") -> Tuple[set, set]:
+    """Collects the dotted paths of every data key below *node*.
+
+    Documentation keys (``_note`` / ``_notes`` and anything else starting with
+    an underscore) and root ``schema_version`` values are metadata, not data:
+    overrides may not touch them. The result is ``(known_paths,
+    container_paths)``, both using paths relative to the configuration root.
+    """
+    known: set = set()
+    containers: set = set()
+    if isinstance(node, Mapping):
+        for key, value in node.items():
+            name = str(key)
+            if name.startswith("_"):
+                continue
+            if not prefix and name in _READ_ONLY_OVERRIDE_KEYS:
+                continue
+            path = f"{prefix}.{name}" if prefix else name
+            known.add(path)
+            if isinstance(value, Mapping):
+                containers.add(path)
+                child_known, child_containers = _collect_override_targets(value, path)
+                known |= child_known
+                containers |= child_containers
+    return known, containers
+
+
+def _override_suggestions(relative: str, root: str, known: set) -> List[str]:
+    """Returns close known override paths for a mistyped key.
+
+    Leaf names under the same parent are compared first, so
+    ``cell.scene.candidate_pose_cnt`` suggests ``cell.scene.candidate_pose_count``
+    instead of a look-alike full path; a full-path pass is the fallback for
+    misspellings inside the parent path itself.
+    """
+    parent, _, leaf = relative.rpartition(".")
+    same_parent = [
+        item for item in known
+        if item.rpartition(".")[0] == parent and item != relative
+    ]
+    leaf_matches = difflib.get_close_matches(
+        leaf, [item.rpartition(".")[2] for item in same_parent], n=3, cutoff=0.6
+    )
+    suggestions: List[str] = []
+    for match in leaf_matches:
+        for item in same_parent:
+            if item.rpartition(".")[2] == match:
+                suggestions.append(f"{root}.{item}")
+                break
+    if suggestions:
+        return suggestions
+    return difflib.get_close_matches(
+        f"{root}.{relative}",
+        [f"{root}.{item}" for item in sorted(known)],
+        n=2,
+        cutoff=0.8,
+    )
+
+
 def apply_overrides(
     documents: MutableMapping[str, Dict[str, Any]],
     overrides: Iterable[str],
 ) -> Dict[str, Any]:
     """Applies dotted-path overrides in place.
 
-    ``--set a.b=c`` on a path whose parent object does not exist yet creates the
-    intermediate dictionaries, which is what makes "change one parameter without
-    touching code" work for fields the skeleton leaves out entirely.
+    Every override must name a key that actually exists in the loaded
+    documents (or a documented optional key such as
+    ``cell.scene.workpiece_translation_mm``). A typo like
+    ``cell.scene.tolerence_mm=0.1`` used to be written into the document and
+    reported as applied while no planner code ever read it. Two overrides that
+    resolve to the same path with different values are also rejected instead
+    of silently letting the last one win (for example ``--part-offset`` versus
+    ``--set cell.scene.workpiece_translation_mm=...``).
 
     Args:
         documents: Mapping ``{root: parsed_json}``; mutated.
@@ -238,12 +324,39 @@ def apply_overrides(
         A ``{override_text: resolved_dotted_path}`` mapping for the report.
 
     Raises:
-        ConfigError: On a malformed override or an override that would replace a
+        ConfigError: On a malformed override, an unknown or read-only key, a
+            conflicting duplicate path, or an override that would replace a
             non-container intermediate value.
     """
     applied: Dict[str, Any] = {}
+    known: Dict[str, set] = {}
+    containers: Dict[str, set] = {}
+    seen: Dict[str, Tuple[int, str, str]] = {}
     for index, text in enumerate(overrides):
         root, path, value = parse_override(text, index=index)
+        if root not in known:
+            paths, container_paths = _collect_override_targets(documents.get(root, {}))
+            for extra in _OPTIONAL_OVERRIDE_PATHS.get(root, ()):
+                paths.add(extra)
+            known[root] = paths
+            containers[root] = container_paths
+        dotted = f"{root}.{'.'.join(path)}"
+        if any(segment.startswith("_") for segment in path) or (
+            len(path) == 1 and path[0] in _READ_ONLY_OVERRIDE_KEYS
+        ):
+            raise ConfigError(
+                f"override #{index} targets read-only configuration key {dotted!r}",
+                field=f"overrides[{index}]",
+                violations=[
+                    {
+                        "field": f"overrides[{index}]",
+                        "message": f"{dotted} is documentation/metadata and cannot be overridden",
+                        "path": dotted,
+                    }
+                ],
+            )
+        # Non-mutating descent check first, so descending through an existing
+        # scalar keeps reporting that scalar's own field path.
         cursor: Any = documents[root]
         for position, segment in enumerate(path[:-1]):
             if not isinstance(cursor, dict):
@@ -254,22 +367,86 @@ def apply_overrides(
                 )
             existing = cursor.get(segment)
             if existing is None:
-                existing = {}
-                cursor[segment] = existing
-            elif not isinstance(existing, dict):
+                break
+            if not isinstance(existing, dict):
+                if isinstance(existing, list):
+                    raise ConfigError(
+                        f"override {text!r} cannot descend through the list "
+                        f"{root}.{'.'.join(path[:position + 1])}; replace the whole "
+                        f"list instead",
+                        field=f"{root}.{'.'.join(path[:position + 1])}",
+                    )
                 raise ConfigError(
                     f"override {text!r} cannot descend through the scalar "
                     f"{root}.{'.'.join(path[: position + 1])}",
                     field=f"{root}.{'.'.join(path[: position + 1])}",
                 )
             cursor = existing
-        if not isinstance(cursor, dict):
+        relative = ".".join(path)
+        if relative not in known[root]:
+            suggestions = _override_suggestions(relative, root, known[root])
+            message = f"override #{index} sets unknown configuration key {dotted!r}"
+            if suggestions:
+                message += f" (did you mean {suggestions[0]!r}?)"
             raise ConfigError(
-                f"override {text!r} targets a non-object parent",
-                field=f"{root}.{'.'.join(path[:-1])}",
+                message,
+                field=f"overrides[{index}]",
+                violations=[
+                    {
+                        "field": f"overrides[{index}]",
+                        "message": f"unknown configuration key {dotted!r}",
+                        "path": dotted,
+                        "suggestions": suggestions,
+                    }
+                ],
             )
+        if relative in containers[root] and not isinstance(value, Mapping):
+            raise ConfigError(
+                f"override #{index} replaces configuration object {dotted} with a "
+                f"non-object value ({json.dumps(value, ensure_ascii=False)})",
+                field=dotted,
+                violations=[
+                    {
+                        "field": dotted,
+                        "message": f"{dotted} is an object; override a key below it instead",
+                    }
+                ],
+            )
+        signature = json.dumps(
+            value, sort_keys=True, separators=(",", ":"), ensure_ascii=True
+        )
+        previous = seen.get(dotted)
+        if previous is not None:
+            if previous[2] != signature:
+                raise ConfigError(
+                    f"override #{index} conflicts with override #{previous[0]} on "
+                    f"{dotted}: {previous[1]!r} vs {text!r}",
+                    field=f"overrides[{index}]",
+                    violations=[
+                        {
+                            "field": f"overrides[{index}]",
+                            "message": (
+                                f"{dotted} is already set by override #{previous[0]} "
+                                f"({previous[1]}) with a different value"
+                            ),
+                            "path": dotted,
+                            "first_override": previous[1],
+                            "second_override": text,
+                        }
+                    ],
+                )
+            applied[text] = dotted
+            continue
+        cursor = documents[root]
+        for segment in path[:-1]:
+            existing = cursor.get(segment)
+            if not isinstance(existing, dict):
+                existing = {}
+                cursor[segment] = existing
+            cursor = existing
         cursor[path[-1]] = copy.deepcopy(value)
-        applied[text] = f"{root}.{'.'.join(path)}"
+        applied[text] = dotted
+        seen[dotted] = (index, text, signature)
     return applied
 
 
