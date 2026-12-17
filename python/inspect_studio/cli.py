@@ -2442,9 +2442,101 @@ def _run_studio_workbench(args: argparse.Namespace, config: LoadedConfig) -> int
     return 0 if result.get("status") != "degraded" else 2
 
 
+def _video_fps_option(value: Any, flag: str) -> float:
+    """Validates a video frame-rate option before planning or rendering.
+
+    ``argparse`` accepts ``nan``/``inf`` for ``type=float``; ``--fps 0`` used
+    to fall back to 8.0 through ``or 8.0`` and NaN was clamped to 1.0.
+    """
+    try:
+        fps = float(value)
+    except (TypeError, ValueError) as exc:
+        raise CliError(
+            "CONFIG_INVALID",
+            f"{flag} must be a finite number greater than 0, got {value!r}",
+            {"field": "video.fps", "flag": flag, "value": str(value)},
+        ) from exc
+    if not math.isfinite(fps) or fps <= 0.0:
+        raise CliError(
+            "CONFIG_INVALID",
+            f"{flag} must be a finite number greater than 0, got {value!r}",
+            {"field": "video.fps", "flag": flag, "value": str(value)},
+        )
+    return fps
+
+
+def _video_dimension_option(value: Any, flag: str) -> int:
+    """Validates ``--width``/``--height`` instead of silently clamping them."""
+    try:
+        dimension = int(value)
+    except (TypeError, ValueError) as exc:
+        raise CliError(
+            "CONFIG_INVALID",
+            f"{flag} must be a positive integer, got {value!r}",
+            {"field": f"video.{flag.lstrip('-')}", "flag": flag, "value": str(value)},
+        ) from exc
+    if dimension <= 0:
+        raise CliError(
+            "CONFIG_INVALID",
+            f"{flag} must be a positive integer, got {value!r}",
+            {"field": f"video.{flag.lstrip('-')}", "flag": flag, "value": str(value)},
+        )
+    return dimension
+
+
+def _render_run_plan_video(
+    payload: Mapping[str, Any], path: str, fps: float
+) -> Dict[str, Any]:
+    """Renders ``--plan-video`` and returns a JSON-safe status record.
+
+    A rendering failure is recorded (``status=failed`` with the error) instead
+    of being logged and dropped: the run report and stdout must state whether
+    the requested video exists.
+    """
+    from .plan_video import PlanVideoError, render_plan_video
+
+    try:
+        summary = render_plan_video(payload, path, fps=fps)
+    except (PlanVideoError, OSError) as exc:
+        _log(f"plan video failed: {type(exc).__name__}: {exc}")
+        return {
+            "status": "failed",
+            "requested_path": path,
+            "path": None,
+            "format": Path(path).suffix.lstrip(".").lower() or None,
+            "error": str(exc),
+            "error_type": type(exc).__name__,
+        }
+    _log(
+        "plan video written: "
+        f"{summary['path']} ({summary['frame_count']} frames, "
+        f"{summary['width']}x{summary['height']})"
+    )
+    return {"status": "rendered", "requested_path": path, **summary}
+
+
 def _command_run(args: argparse.Namespace) -> int:
     """``run``: the complete closed loop."""
     _apply_part_as_workpiece(args)
+    video_path_raw = getattr(args, "plan_video", None)
+    video_path: Optional[str] = None
+    video_fps: Optional[float] = None
+    if video_path_raw is not None:
+        video_path = str(video_path_raw)
+        if not video_path.strip():
+            raise CliError(
+                "CONFIG_INVALID",
+                "--plan-video needs a file path (for example plan_preview.gif)",
+                {"field": "video.path", "flag": "--plan-video"},
+            )
+        video_fps = _video_fps_option(getattr(args, "video_fps", 8.0), "--video-fps")
+        if Path(video_path).is_dir():
+            raise CliError(
+                "CONFIG_INVALID",
+                f"--plan-video points to a directory: {video_path!r}; "
+                "pass a file path such as plan_preview.gif",
+                {"field": "video.path", "flag": "--plan-video", "path": video_path},
+            )
     config = _load(args)
     backend = _resolve_backend(args.backend)
 
@@ -2567,6 +2659,11 @@ def _command_run(args: argparse.Namespace) -> int:
         gate_preview,
         plan_diagnostic,
     )
+    video_record: Optional[Dict[str, Any]] = None
+    if video_path is not None:
+        video_record = _render_run_plan_video(
+            export_payload, video_path, float(video_fps if video_fps is not None else 8.0)
+        )
     exported_before_gui = False
     if getattr(args, "studio", False) and not args.headless:
         _auto_export_quietly(export_payload)
@@ -2588,6 +2685,10 @@ def _command_run(args: argparse.Namespace) -> int:
     outcome.simulation_verdict = str(simulation_preview.get("status", "not_run"))
 
     report = build_report(outcome)
+    if video_record is not None:
+        # Recorded before the auto-export/bundle/artefact writes so report.json,
+        # plan_bundle.json and stdout all carry the same video status.
+        report["plan_video"] = video_record
 
     extra_files: Dict[str, bytes] = {}
     if getattr(args, "record_transitions", False):
@@ -2605,25 +2706,6 @@ def _command_run(args: argparse.Namespace) -> int:
             f"the simulation/export gate uses target-spec coverage_threshold "
             f"{target_tolerance:g}"
         )
-
-    video_summary: Optional[Dict[str, Any]] = None
-    video_path = getattr(args, "plan_video", None)
-    if video_path:
-        try:
-            from .plan_video import PlanVideoError, render_plan_video
-
-            video_summary = render_plan_video(
-                export_payload,
-                video_path,
-                fps=float(getattr(args, "video_fps", 8.0) or 8.0),
-            )
-            _log(
-                "plan video written: "
-                f"{video_summary['path']} ({video_summary['frame_count']} frames, "
-                f"{video_summary['width']}x{video_summary['height']})"
-            )
-        except Exception as exc:
-            _log(f"plan video skipped: {type(exc).__name__}: {exc}")
 
     if out_dir is not None:
         try:
@@ -2666,15 +2748,36 @@ def _command_run(args: argparse.Namespace) -> int:
         gate = report.get("export_gate") or {}
         if getattr(args, "require_exportable", False) and not bool(gate.get("allowed")):
             reasons = [str(item) for item in gate.get("blocking_reasons", [])]
+            gate_details: Dict[str, Any] = {
+                "blocking_reasons": reasons,
+                "gate_code": gate.get("code"),
+                "warnings": [str(item) for item in gate.get("warnings", [])],
+                "plan_version": report.get("plan_version"),
+                "artifacts": _artifact_refs(out_dir, written) if written else {},
+            }
+            if video_record is not None:
+                gate_details["plan_video"] = video_record
             raise CliError(
                 "EXPORT_BLOCKED",
                 "the export gate refused this result: "
                 + (", ".join(reasons) if reasons else "no reason reported"),
+                gate_details,
+            )
+        if video_record is not None and video_record.get("status") != "rendered":
+            # The plan itself is valid and its artefacts (including the report
+            # that records the failed video) are on disk, but the explicit
+            # --plan-video request was not fulfilled: never exit 0 for that.
+            raise CliError(
+                "CONFIG_INVALID",
+                f"plan video was not written: {video_record.get('error')}",
                 {
-                    "blocking_reasons": reasons,
-                    "gate_code": gate.get("code"),
-                    "warnings": [str(item) for item in gate.get("warnings", [])],
+                    "stage": "run.plan_video",
+                    "field": "video.path",
+                    "path": video_record.get("requested_path"),
+                    "error": video_record.get("error"),
+                    "error_type": video_record.get("error_type"),
                     "plan_version": report.get("plan_version"),
+                    "plan_video": video_record,
                     "artifacts": _artifact_refs(out_dir, written) if written else {},
                 },
             )
@@ -2713,6 +2816,8 @@ def _command_run(args: argparse.Namespace) -> int:
     }
     if written:
         details["artifacts"] = _artifact_refs(out_dir, written)
+    if video_record is not None:
+        details["plan_video"] = video_record
     placement_hint = _workpiece_placement_hint(
         config, scenario, report["collision"]["blocked_segment_indices"]
     )
@@ -2767,13 +2872,47 @@ def _command_replay(args: argparse.Namespace) -> int:
     out_dir = Path(args.out) if args.out else None
     written: Dict[str, str] = {}
     if out_dir is not None:
-        out_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            out_dir.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            # ``--out`` naming an existing file (or a path under one) used to
+            # escape as exit 5 INTERNAL from cli.main.
+            raise CliError(
+                "CONFIG_INVALID",
+                f"cannot create replay output directory {str(out_dir)!r}: {exc}",
+                {"stage": "replay.out", "field": "out", "path": str(out_dir)},
+            ) from exc
+
+    video_info: Optional[Dict[str, Any]] = None
+    video_path = getattr(args, "video", None)
+    should_play = bool(getattr(args, "play", False))
+    if should_play and not video_path:
+        bundle_dir = source if source.is_dir() else source.parent
+        video_path = str(bundle_dir / "plan_preview.gif")
+    if video_path:
+        fps = _video_fps_option(getattr(args, "fps", 8.0), "--fps")
+        width = _video_dimension_option(getattr(args, "width", 960), "--width")
+        height = _video_dimension_option(getattr(args, "height", 600), "--height")
+        try:
+            video_info = render_plan_video(
+                payload, video_path, width=width, height=height, fps=fps
+            )
+        except PlanVideoError as exc:
+            raise CliError(
+                "CONFIG_INVALID",
+                str(exc),
+                {"stage": "replay.video", "path": str(video_path)},
+            ) from exc
+
+    if out_dir is not None:
         trajectory = payload.get("trajectory_payload") or {}
         coverage = payload.get("coverage_payload") or {}
         timeline = payload.get("simulation_timeline") or {}
-        replay_summary = {"summary": summary, "reproduced": True}
+        replay_summary: Dict[str, Any] = {"summary": summary, "reproduced": True}
         if translation_override is not None:
             replay_summary["workpiece_translation_mm"] = list(translation_override)
+        if video_info is not None:
+            replay_summary["video"] = video_info
         files = {
             "replay_summary.json": bundle_dumps(replay_summary).encode("utf-8"),
             "trajectory.json": bundle_dumps(trajectory).encode("utf-8"),
@@ -2800,32 +2939,22 @@ def _command_replay(args: argparse.Namespace) -> int:
                 + ", ".join(f"{value:g}" for value in translation_override)
                 + " mm（仅用于回放/视频显示，不重新规划）"
             )
-        files["summary.md"] = "\n".join(lines).encode("utf-8")
-        for name, content in files.items():
-            target = out_dir / name
-            target.write_bytes(content)
-            written[name] = str(target)
-
-    video_info: Optional[Dict[str, Any]] = None
-    video_path = getattr(args, "video", None)
-    should_play = bool(getattr(args, "play", False))
-    if should_play and not video_path:
-        bundle_dir = source if source.is_dir() else source.parent
-        video_path = str(bundle_dir / "plan_preview.gif")
-    if video_path:
-        try:
-            video_info = render_plan_video(
-                payload,
-                video_path,
-                width=int(getattr(args, "width", 960) or 960),
-                height=int(getattr(args, "height", 600) or 600),
-                fps=float(getattr(args, "fps", 8.0) or 8.0),
+        if video_info is not None:
+            lines.append(
+                f"- 规划视频：`{video_info['path']}`（{video_info['frame_count']} 帧，"
+                f"{video_info['width']}x{video_info['height']}，{video_info['fps']:g} fps）"
             )
-        except PlanVideoError as exc:
+        files["summary.md"] = "\n".join(lines).encode("utf-8")
+        try:
+            for name, content in files.items():
+                target = out_dir / name
+                target.write_bytes(content)
+                written[name] = str(target)
+        except OSError as exc:
             raise CliError(
                 "CONFIG_INVALID",
-                str(exc),
-                {"stage": "replay.video", "path": str(video_path)},
+                f"cannot write replay artefacts to {str(out_dir)!r}: {exc}",
+                {"stage": "replay.out", "field": "out", "path": str(out_dir)},
             ) from exc
     played = bool(play_plan_video(video_info["path"])) if should_play and video_info else False
 
@@ -2886,36 +3015,60 @@ def _sensor_for(scenario: Scenario) -> Any:
 # ---------------------------------------------------------------------------
 # Calibration and measurement-quality tools
 # ---------------------------------------------------------------------------
-def _read_json_document(path: str, label: str) -> Dict[str, Any]:
+def _read_json_value(path: str, label: str) -> Any:
+    """Reads any JSON document (object, array, ...) with a CLI error envelope."""
     try:
-        document = json.loads(Path(path).read_text(encoding="utf-8-sig"))
+        return json.loads(Path(path).read_text(encoding="utf-8-sig"))
     except (OSError, ValueError) as exc:
         raise CliError(
             "CONFIG_INVALID", f"cannot read {label} {path!r}: {exc}",
             {"stage": label, "path": path},
         ) from exc
+
+
+def _read_json_document(path: str, label: str) -> Dict[str, Any]:
+    document = _read_json_value(path, label)
     if not isinstance(document, dict):
         raise CliError("CONFIG_INVALID", f"{label} must contain a JSON object",
                        {"stage": label, "path": path})
     return document
 
 
-def _write_result(path: Optional[str], payload: Mapping[str, Any]) -> None:
+def _write_result(
+    path: Optional[str], payload: Mapping[str, Any], *, stage: str = "cli.write_result"
+) -> None:
+    """Writes a tool result JSON, creating missing parent directories.
+
+    A missing parent directory or a directory passed as ``--out`` is a caller
+    path error; it used to escape as exit 5 INTERNAL from ``cli.write_result``.
+    """
     if not path:
         return
+    target = Path(path)
     try:
-        Path(path).write_text(
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(
             json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
             encoding="utf-8",
         )
     except OSError as exc:
-        raise CliError("INTERNAL", f"cannot write {path!r}: {exc}",
-                       {"stage": "cli.write_result"}) from exc
+        raise CliError(
+            "CONFIG_INVALID",
+            f"cannot write {stage} result {str(path)!r}: {exc}",
+            {"stage": stage, "field": "out", "path": str(path)},
+        ) from exc
 
 
 def _command_calibrate(args: argparse.Namespace) -> int:
     from sim import hand_eye
 
+    negative = [int(value) for value in (args.exclude or ()) if int(value) < 0]
+    if negative:
+        raise CliError(
+            "CONFIG_INVALID",
+            f"--exclude indices must be non-negative sample indices, got {negative[0]}",
+            {"stage": "calibrate", "field": "exclude", "values": negative},
+        )
     document = _read_json_document(args.samples, "calibration samples")
     convention = args.convention or document.get("convention", "eye_in_hand")
     try:
@@ -2930,7 +3083,7 @@ def _command_calibrate(args: argparse.Namespace) -> int:
         raise CliError("CONFIG_INVALID", str(exc),
                        {"stage": "calibrate", "path": args.samples}) from exc
     payload = hand_eye.calibration_payload(result)
-    _write_result(args.out, payload)
+    _write_result(args.out, payload, stage="calibrate")
     _emit(payload)
     return EXIT_OK
 
@@ -2938,7 +3091,10 @@ def _command_calibrate(args: argparse.Namespace) -> int:
 def _command_quality(args: argparse.Namespace) -> int:
     from sim import measurement_quality as quality_model
 
-    document = _read_json_document(args.samples, "measurement samples")
+    # ``samples_from_payload`` accepts a bare samples array as well as
+    # ``{"samples": [...]}``; reading through ``_read_json_document`` rejected
+    # the documented bare-list form before the model ever saw it.
+    document = _read_json_value(args.samples, "measurement samples")
     try:
         samples = quality_model.samples_from_payload(document)
         if args.no_fit:
@@ -2966,7 +3122,7 @@ def _command_quality(args: argparse.Namespace) -> int:
         raise CliError("CONFIG_INVALID", str(exc),
                        {"stage": "quality", "path": args.samples}) from exc
     payload = {"status": "ok", "fit": fit_payload, "coverage": coverage}
-    _write_result(args.out, payload)
+    _write_result(args.out, payload, stage="quality")
     _emit(payload)
     return EXIT_OK
 

@@ -2180,3 +2180,310 @@ def test_cli_validate_set_errors_and_battery_tray_require_exportable(tmp_path: P
     assert doc["details"]["target_coverage"] == pytest.approx(0.3)
     assert doc["details"]["infeasible"] is True
     assert (tmp_path / "set_pose_out" / "plan_bundle.json").is_file()
+
+
+# ---------------------------------------------------------------------------
+# Iteration 15 -- battery_case_tab5 (STEP): --plan-video status, strict video
+# options, replay/calibrate/quality error envelopes.
+# ---------------------------------------------------------------------------
+_CASE15_POINTS = [
+    [323.7987, -136.1419, 57.0166],
+    [257.2108, -92.1027, 57.0166],
+    [256.9948, -167.4876, 57.0166],
+    [382.5313, -91.7772, 57.0166],
+    [382.9975, -167.4876, 57.0166],
+    [303.2961, -96.2969, 39.2321],
+    [298.5304, -168.9308, 57.0166],
+    [339.9961, -91.2, 57.0166],
+    [284.5597, -128.427, 57.0166],
+    [344.3547, -168.4565, 57.0166],
+    [381.8528, -129.6381, 57.0166],
+    [351.7724, -120.5155, 57.0166],
+    [262.6223, -117.0, 46.5564],
+    [348.5073, -144.5311, 57.0166],
+    [307.3559, -119.0265, 55.5166],
+    [336.6961, -106.2031, 39.2321],
+]
+
+
+def _case15_spec(threshold: float = 0.6) -> dict:
+    return {
+        "schema_version": "1.0",
+        "seed": 42,
+        "targets": [{
+            "id": "battery_case_top_faces",
+            "source_kind": "point_cloud_region",
+            "points_mm": _CASE15_POINTS,
+            "normals": [[0.0, 0.0, 1.0]] * len(_CASE15_POINTS),
+            "tolerance": {
+                "position_tol_mm": 0.5,
+                "angular_tol_rad": 0.35,
+                "coverage_threshold": threshold,
+            },
+        }],
+    }
+
+
+def _case15_env(tmp_path: Path) -> dict:
+    env = dict(os.environ)
+    paths = [str(ROOT), str(ROOT / "python")]
+    if env.get("PYTHONPATH"):
+        paths.append(env["PYTHONPATH"])
+    env["PYTHONPATH"] = os.pathsep.join(paths)
+    env["INSPECT_STUDIO_EXPORT_DIR"] = str(tmp_path / "exports")
+    env["PYTHONUTF8"] = "1"
+    return env
+
+
+def _case15_run(env: dict, *args: str, timeout: int = 240) -> tuple[int, dict]:
+    completed = subprocess.run(
+        [sys.executable, "-m", "inspect_studio.cli", *args],
+        cwd=str(ROOT), env=env, capture_output=True, text=True,
+        encoding="utf-8", errors="replace", timeout=timeout,
+    )
+    return completed.returncode, json.loads(completed.stdout)
+
+
+def _case15_calibration(count: int = 10, seed: int = 20261217) -> dict:
+    from sim import hand_eye
+
+    def pose(rng: np.random.Generator, centre=None, spread: float = 200.0) -> np.ndarray:
+        matrix = np.eye(4)
+        axis = rng.normal(size=3)
+        axis /= np.linalg.norm(axis)
+        matrix[:3, :3] = hand_eye._exp_rotvec(axis * rng.uniform(0.2, 2.5))
+        if centre is None:
+            matrix[:3, 3] = rng.uniform(-spread, spread, size=3)
+        else:
+            matrix[:3, 3] = np.asarray(centre, dtype=float) + rng.normal(0.0, spread, 3)
+        return matrix
+
+    rng = np.random.default_rng(seed)
+    true_x = pose(rng, (40.0, 0.0, 120.0), 10.0)
+    target = pose(rng, (320.0, -130.0, 100.0), 5.0)
+    entries = []
+    for index in range(count):
+        robot = pose(rng)
+        camera = np.linalg.inv(true_x) @ np.linalg.inv(robot) @ target
+        entries.append({
+            "index": index,
+            "robot_pose": hand_eye.pose_from_matrix(robot),
+            "target_pose_in_camera": hand_eye.pose_from_matrix(camera),
+        })
+    return {"convention": "eye_in_hand", "samples": entries}
+
+
+def test_render_plan_video_validates_options_and_preflights_ffmpeg(tmp_path, monkeypatch):
+    from inspect_studio import plan_video
+
+    payload = {"simulation_timeline": {"frames": [{"time_s": 0.0}, {"time_s": 0.5}]}}
+    for index, bad_fps in enumerate((0.0, -4.0, float("nan"), float("inf"))):
+        output = tmp_path / f"bad_fps_{index}.gif"
+        with pytest.raises(plan_video.PlanVideoError, match="fps"):
+            plan_video.render_plan_video(payload, output, fps=bad_fps)
+        assert not output.exists()
+    for index, (bad_width, bad_height) in enumerate(((0, 240), (320, -1))):
+        output = tmp_path / f"bad_size_{index}.gif"
+        with pytest.raises(plan_video.PlanVideoError, match="width and height"):
+            plan_video.render_plan_video(
+                payload, output, width=bad_width, height=bad_height
+            )
+        assert not output.exists()
+
+    monkeypatch.setattr(plan_video.shutil, "which", lambda name: None)
+    mp4 = tmp_path / "clip.mp4"
+    with pytest.raises(plan_video.PlanVideoError, match="ffmpeg"):
+        plan_video.render_plan_video(
+            payload, mp4, width=320, height=240, fps=2.0, max_frames=2
+        )
+    assert not mp4.exists()
+
+    # An unknown container still falls back to GIF, but the report now carries
+    # the GIF's real frame delay and playback length instead of 1/fps.
+    info = plan_video.render_plan_video(
+        payload, tmp_path / "clip.mov", width=320, height=240, fps=30.0, max_frames=2
+    )
+    assert info["path"].endswith("clip.gif") and info["format"] == "gif"
+    assert Path(info["path"]).is_file()
+    assert info["frame_count"] == 2 and info["source_frame_count"] == 2
+    assert info["frame_delay_ms"] == 40
+    assert info["duration_s"] == pytest.approx(0.08)
+
+
+def test_cli_run_plan_video_records_status_and_calibrate_quality_errors(tmp_path):
+    from sim import measurement_quality
+
+    env = _case15_env(tmp_path)
+    spec = tmp_path / "case15_spec.json"
+    spec.write_text(json.dumps(_case15_spec()), encoding="utf-8")
+
+    # --plan-video success: the video status is recorded in stdout, report.json
+    # and the plan bundle instead of being logged and dropped.
+    out_dir = tmp_path / "video_out"
+    gif = out_dir / "plan_preview.gif"
+    code, doc = _case15_run(
+        env, "run", "--part", str(DATA / "battery_case_tab5.step"),
+        "--part-offset", "1582.4,-170,-296.86",
+        "--target-spec", str(spec), "--target-coverage", "0.6",
+        "--fidelity", "low", "--headless", "--out", str(out_dir),
+        "--plan-video", str(gif), "--video-fps", "4",
+    )
+    assert code == 0 and doc["status"] == "blocked"
+    assert doc["coverage"]["global_coverage"] == pytest.approx(0.875)
+    video = doc["plan_video"]
+    assert video["status"] == "rendered"
+    assert video["requested_path"] == str(gif)
+    assert video["path"] == str(gif) and gif.is_file()
+    assert video["format"] == "gif"
+    assert video["fps"] == pytest.approx(4.0)
+    assert (video["width"], video["height"]) == (960, 600)
+    assert video["frame_count"] > 0
+    assert video["source_frame_count"] >= video["frame_count"]
+    assert video["frame_delay_ms"] == 250
+    assert video["duration_s"] == pytest.approx(video["frame_count"] * 0.25)
+    saved = json.loads((out_dir / "report.json").read_text(encoding="utf-8"))
+    assert saved["plan_video"] == video
+    bundle = json.loads((out_dir / "plan_bundle.json").read_text(encoding="utf-8"))
+    assert bundle["report"]["plan_video"] == video
+
+    # --plan-video failure: the artefacts are written, the report records the
+    # failed request and the CLI exits CONFIG_INVALID instead of 0.
+    blocker = tmp_path / "blocker.txt"
+    blocker.write_text("occupied", encoding="utf-8")
+    fail_dir = tmp_path / "video_fail_out"
+    code, doc = _case15_run(
+        env, "run", "--part", str(DATA / "battery_case_tab5.step"),
+        "--part-offset", "1582.4,-170,-296.86",
+        "--target-spec", str(spec), "--target-coverage", "0.6",
+        "--fidelity", "low", "--headless", "--out", str(fail_dir),
+        "--plan-video", str(blocker / "preview.gif"),
+    )
+    assert code == 2 and doc["code"] == "CONFIG_INVALID"
+    details = doc["details"]
+    assert details["stage"] == "run.plan_video"
+    assert details["field"] == "video.path"
+    assert details["plan_version"] == saved["plan_version"]
+    assert details["plan_video"]["status"] == "failed"
+    assert details["plan_video"]["requested_path"] == str(blocker / "preview.gif")
+    assert details["plan_video"]["error"]
+    assert details["artifacts"]["report"] == str(fail_dir / "report.json")
+    failed = json.loads((fail_dir / "report.json").read_text(encoding="utf-8"))
+    assert failed["plan_video"] == details["plan_video"]
+
+    # Invalid --video-fps / empty --plan-video are rejected before planning.
+    for flag_value, expected_field, expected_message in (
+        ("0", "video.fps", "fps"),
+        ("nan", "video.fps", "fps"),
+    ):
+        code, doc = _case15_run(
+            env, "run", "--part", str(DATA / "battery_case_tab5.step"),
+            "--part-offset", "1582.4,-170,-296.86",
+            "--target-spec", str(spec), "--target-coverage", "0.6",
+            "--fidelity", "low", "--headless",
+            "--plan-video", str(tmp_path / "x.gif"), "--video-fps", flag_value,
+        )
+        assert code == 2 and doc["code"] == "CONFIG_INVALID"
+        assert doc["details"]["field"] == expected_field
+        assert expected_message in doc["message"]
+    code, doc = _case15_run(
+        env, "run", "--part", str(DATA / "battery_case_tab5.step"),
+        "--part-offset", "1582.4,-170,-296.86",
+        "--target-spec", str(spec), "--target-coverage", "0.6",
+        "--fidelity", "low", "--headless", "--plan-video", " ",
+    )
+    assert code == 2 and doc["code"] == "CONFIG_INVALID"
+    assert doc["details"]["field"] == "video.path"
+
+    # Replay: path/option errors are CONFIG_INVALID; success records the video.
+    code, doc = _case15_run(env, "replay", "--input", str(out_dir / "plan_bundle.json"),
+                            "--out", str(blocker))
+    assert code == 2 and doc["code"] == "CONFIG_INVALID"
+    assert doc["details"]["stage"] == "replay.out"
+    assert doc["details"]["field"] == "out"
+    code, doc = _case15_run(env, "replay", "--input", str(out_dir / "plan_bundle.json"),
+                            "--video", str(tmp_path / "r.gif"), "--fps", "0")
+    assert code == 2 and doc["details"]["field"] == "video.fps"
+    code, doc = _case15_run(env, "replay", "--input", str(out_dir / "plan_bundle.json"),
+                            "--video", str(tmp_path / "r.gif"), "--width", "-5")
+    assert code == 2 and doc["details"]["field"] == "video.width"
+    replay_out = tmp_path / "replay_out"
+    replay_gif = replay_out / "replay.gif"
+    code, doc = _case15_run(
+        env, "replay", "--input", str(out_dir / "plan_bundle.json"),
+        "--out", str(replay_out), "--video", str(replay_gif),
+        "--width", "320", "--height", "240", "--fps", "4",
+    )
+    assert code == 0 and doc["reproduced"] is True
+    assert doc["video"]["path"] == str(replay_gif) and replay_gif.is_file()
+    assert (doc["video"]["width"], doc["video"]["height"]) == (320, 240)
+    replay_summary = json.loads(
+        (replay_out / "replay_summary.json").read_text(encoding="utf-8")
+    )
+    assert replay_summary["video"] == doc["video"]
+    summary_md = (replay_out / "summary.md").read_text(encoding="utf-8")
+    assert "规划视频" in summary_md and str(replay_gif) in summary_md
+
+    # Calibrate: nested --out is created, a directory --out / negative
+    # --exclude / malformed pose are CONFIG_INVALID instead of exit 5.
+    calib = tmp_path / "calib.json"
+    calib.write_text(json.dumps(_case15_calibration()), encoding="utf-8")
+    calib_out = tmp_path / "nested" / "deeper" / "calib_result.json"
+    code, doc = _case15_run(env, "calibrate", "--samples", str(calib),
+                            "--out", str(calib_out))
+    assert code == 0 and doc["status"] == "ok" and calib_out.is_file()
+    code, doc = _case15_run(env, "calibrate", "--samples", str(calib),
+                            "--out", str(tmp_path))
+    assert code == 2 and doc["code"] == "CONFIG_INVALID"
+    assert doc["details"]["stage"] == "calibrate"
+    assert doc["details"]["field"] == "out"
+    code, doc = _case15_run(env, "calibrate", "--samples", str(calib),
+                            "--exclude", "-1")
+    assert code == 2 and doc["code"] == "CONFIG_INVALID"
+    assert doc["details"]["field"] == "exclude"
+    assert doc["details"]["values"] == [-1]
+    broken = _case15_calibration()
+    broken["samples"][0]["robot_pose"]["position_mm"] = [0.0, 1.0]
+    broken_path = tmp_path / "calib_broken.json"
+    broken_path.write_text(json.dumps(broken), encoding="utf-8")
+    code, doc = _case15_run(env, "calibrate", "--samples", str(broken_path))
+    assert code == 2 and doc["code"] == "CONFIG_INVALID"
+    assert "position_mm" in doc["message"]
+
+    # Quality: bare sample arrays are accepted, --out errors are
+    # CONFIG_INVALID, and string booleans are rejected instead of read as true.
+    samples = [{
+        "distance_mm": 400.0 + 20.0 * index,
+        "incidence_deg": -10.0 + 4.0 * index,
+        "intensity": round(0.2 + 0.05 * index, 3),
+        "valid": index % 3 != 0,
+        "area_mm2": 1.0 + index,
+    } for index in range(12)]
+    q_path = tmp_path / "quality.json"
+    q_path.write_text(json.dumps(samples), encoding="utf-8")
+    q_out = tmp_path / "q_nested" / "quality.json"
+    code, doc = _case15_run(env, "quality", "--samples", str(q_path),
+                            "--out", str(q_out))
+    assert code == 0 and doc["status"] == "ok" and q_out.is_file()
+    assert doc["fit"]["source"] == "fitted"
+    code, doc = _case15_run(env, "quality", "--samples", str(q_path),
+                            "--no-fit", "--out", str(tmp_path))
+    assert code == 2 and doc["code"] == "CONFIG_INVALID"
+    assert doc["details"]["stage"] == "quality"
+    assert doc["details"]["field"] == "out"
+    stringy = [{**item, "valid": "true" if index % 2 == 0 else "false"}
+               for index, item in enumerate(samples)]
+    str_path = tmp_path / "quality_strings.json"
+    str_path.write_text(json.dumps({"samples": stringy}), encoding="utf-8")
+    code, doc = _case15_run(env, "quality", "--samples", str(str_path), "--no-fit")
+    assert code == 2 and doc["code"] == "CONFIG_INVALID"
+    assert "boolean" in doc["message"]
+
+    kwargs = {"distance_mm": 480.0, "incidence_deg": 12.0, "intensity": 0.5}
+    assert measurement_quality.MeasurementSample.from_payload(
+        {**kwargs, "valid": 1}).valid is True
+    assert measurement_quality.MeasurementSample.from_payload(
+        {**kwargs, "has_depth": 0}).valid is False
+    for bad_verdict in ("false", "true", 2, None):
+        with pytest.raises(ValueError):
+            measurement_quality.MeasurementSample.from_payload(
+                {**kwargs, "valid": bad_verdict})

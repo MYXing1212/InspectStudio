@@ -67,7 +67,10 @@ class CalibrationError(ValueError):
 # Rigid-transform helpers
 # ---------------------------------------------------------------------------
 def _as_matrix(value: Any, label: str) -> np.ndarray:
-    matrix = np.asarray(value, dtype=float)
+    try:
+        matrix = np.asarray(value, dtype=float)
+    except (TypeError, ValueError) as exc:
+        raise CalibrationError(f"{label} must be a numeric 4x4 matrix") from exc
     if matrix.shape != (4, 4):
         raise CalibrationError(f"{label} must be a 4x4 matrix, got {matrix.shape}")
     if not np.all(np.isfinite(matrix)):
@@ -84,6 +87,24 @@ def _as_matrix(value: Any, label: str) -> np.ndarray:
     return matrix
 
 
+def _pose_vector(value: Any, size: int, label: str, name: str) -> np.ndarray:
+    """Converts ``value`` to a flat float vector, raising CalibrationError.
+
+    ``np.asarray(...).reshape(3)`` used to leak ``ValueError`` for wrong-length
+    or non-numeric pose payloads, turning a malformed sample file into an
+    exit-5 INTERNAL error instead of a CONFIG_INVALID envelope.
+    """
+    try:
+        array = np.asarray(value, dtype=float)
+    except (TypeError, ValueError) as exc:
+        raise CalibrationError(f"{label} {name} contains non-numeric values") from exc
+    if array.size != size:
+        raise CalibrationError(
+            f"{label} {name} must have {size} numbers, got {array.size}"
+        )
+    return array.reshape(size)
+
+
 def matrix_from_pose(payload: Any, label: str = "pose") -> np.ndarray:
     """Builds a 4x4 matrix from a nested matrix or a ``position_mm`` /
     ``quaternion_wxyz`` mapping (the format used throughout this project).
@@ -95,17 +116,24 @@ def matrix_from_pose(payload: Any, label: str = "pose") -> np.ndarray:
             return _as_matrix(payload["matrix"], label)
         pos = payload.get("position_mm", payload.get("translation_mm"))
         quat = payload.get("quaternion_wxyz", payload.get("rotation_quat_wxyz"))
-        if pos is None and quat is None and {"x", "y", "z", "qw"} <= set(payload):
+        if (
+            pos is None
+            and quat is None
+            and {"x", "y", "z", "qw", "qx", "qy", "qz"} <= set(payload)
+        ):
             pos = [payload["x"], payload["y"], payload["z"]]
             quat = [payload["qw"], payload["qx"], payload["qy"], payload["qz"]]
         if pos is None or quat is None:
             raise CalibrationError(
                 f"{label} needs matrix_4x4 or position_mm + quaternion_wxyz"
             )
-        position = np.asarray(pos, dtype=float).reshape(3)
-        quaternion = np.asarray(quat, dtype=float).reshape(4)
+        position = _pose_vector(pos, 3, label, "position_mm")
+        quaternion = _pose_vector(quat, 4, label, "quaternion_wxyz")
     else:
-        array = np.asarray(payload, dtype=float)
+        try:
+            array = np.asarray(payload, dtype=float)
+        except (TypeError, ValueError) as exc:
+            raise CalibrationError(f"{label} cannot be interpreted as a pose") from exc
         if array.shape == (4, 4):
             return _as_matrix(array, label)
         if array.shape == (7,):

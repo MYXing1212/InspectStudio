@@ -440,18 +440,46 @@ def render_plan_video(
     fps: float = 8.0,
     max_frames: int = 200,
 ) -> Dict[str, Any]:
-    """Renders ``payload`` into an animated GIF (or MP4 when ffmpeg exists)."""
-    width = max(320, int(width))
-    height = max(240, int(height))
-    fps = max(1.0, float(fps))
+    """Renders ``payload`` into an animated GIF (or MP4 when ffmpeg exists).
+
+    Options and the encoder are validated *before* any frame is composed:
+    ``nan``/``inf``/non-positive fps used to be clamped or defaulted silently,
+    and an ``.mp4`` target without ffmpeg drew every frame before failing.
+    """
+    output = Path(output_path)
+    try:
+        fps = float(fps)
+    except (TypeError, ValueError) as exc:
+        raise PlanVideoError(
+            f"fps must be a finite number greater than 0, got {fps!r}"
+        ) from exc
+    if not math.isfinite(fps) or fps <= 0.0:
+        raise PlanVideoError(f"fps must be a finite number greater than 0, got {fps!r}")
+    try:
+        requested_width, requested_height = int(width), int(height)
+    except (TypeError, ValueError) as exc:
+        raise PlanVideoError(
+            f"width and height must be positive integers, got {width!r}x{height!r}"
+        ) from exc
+    if requested_width <= 0 or requested_height <= 0:
+        raise PlanVideoError(
+            f"width and height must be positive integers, got {width!r}x{height!r}"
+        )
+    width = max(320, requested_width)
+    height = max(240, requested_height)
+    suffix = output.suffix.lower()
+    video_suffix = suffix in {".mp4", ".webm", ".avi"}
+    ffmpeg = shutil.which("ffmpeg") if video_suffix else None
+    if video_suffix and not ffmpeg:
+        raise PlanVideoError(
+            "ffmpeg is required for MP4/WebM output; use .gif or install ffmpeg"
+        )
     frames = _synthesize_frames(payload)
     if not frames:
         raise PlanVideoError("plan payload has no timeline frames to render")
     indices = _fit_frames(frames, int(max_frames))
     if not indices:
         raise PlanVideoError("plan payload has no timeline frames to render")
-    output = Path(output_path)
-    output.parent.mkdir(parents=True, exist_ok=True)
     points = _collect_points(payload)
     if points.size == 0:
         points = np.array([[0.0, 0.0, 0.0], [400.0, -300.0, 120.0]])
@@ -480,56 +508,60 @@ def render_plan_video(
         )
         images.append(image)
     duration_ms = max(40, int(round(1000.0 / fps)))
-    suffix = output.suffix.lower()
-    if suffix in {".mp4", ".webm", ".avi"}:
-        ffmpeg = shutil.which("ffmpeg")
-        if not ffmpeg:
-            raise PlanVideoError(
-                "ffmpeg is required for MP4/WebM output; use .gif or install ffmpeg"
+    frame_delay_ms: Optional[int] = None
+    try:
+        output.parent.mkdir(parents=True, exist_ok=True)
+        if ffmpeg is not None:
+            command = [
+                ffmpeg,
+                "-y",
+                "-f",
+                "rawvideo",
+                "-vcodec",
+                "rawvideo",
+                "-pix_fmt",
+                "rgb24",
+                "-s",
+                f"{width}x{height}",
+                "-r",
+                str(fps),
+                "-i",
+                "-",
+                "-an",
+                "-vcodec",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                str(output),
+            ]
+            process = subprocess.Popen(command, stdin=subprocess.PIPE)
+            assert process.stdin is not None
+            for image in images:
+                process.stdin.write(image.tobytes())
+            process.stdin.close()
+            code = process.wait()
+            if code != 0:
+                raise PlanVideoError(f"ffmpeg failed with exit code {code}")
+            duration_s = round(len(images) / fps, 3)
+        else:
+            if suffix != ".gif":
+                output = output.with_suffix(".gif")
+            palette_frames = [image.convert("P", palette=Image.ADAPTIVE, colors=128) for image in images]
+            palette_frames[0].save(
+                output,
+                save_all=True,
+                append_images=palette_frames[1:],
+                duration=duration_ms,
+                loop=0,
+                optimize=False,
+                disposal=2,
             )
-        command = [
-            ffmpeg,
-            "-y",
-            "-f",
-            "rawvideo",
-            "-vcodec",
-            "rawvideo",
-            "-pix_fmt",
-            "rgb24",
-            "-s",
-            f"{width}x{height}",
-            "-r",
-            str(fps),
-            "-i",
-            "-",
-            "-an",
-            "-vcodec",
-            "libx264",
-            "-pix_fmt",
-            "yuv420p",
-            str(output),
-        ]
-        process = subprocess.Popen(command, stdin=subprocess.PIPE)
-        assert process.stdin is not None
-        for image in images:
-            process.stdin.write(image.tobytes())
-        process.stdin.close()
-        code = process.wait()
-        if code != 0:
-            raise PlanVideoError(f"ffmpeg failed with exit code {code}")
-    else:
-        if suffix != ".gif":
-            output = output.with_suffix(".gif")
-        palette_frames = [image.convert("P", palette=Image.ADAPTIVE, colors=128) for image in images]
-        palette_frames[0].save(
-            output,
-            save_all=True,
-            append_images=palette_frames[1:],
-            duration=duration_ms,
-            loop=0,
-            optimize=False,
-            disposal=2,
-        )
+            frame_delay_ms = duration_ms
+            # GIF stores per-frame centisecond delays; report the real playback
+            # length so a high requested fps does not claim a shorter video.
+            duration_s = round(len(images) * duration_ms / 1000.0, 3)
+    except OSError as exc:
+        raise PlanVideoError(f"cannot write plan video to {output}: {exc}") from exc
     return {
         "path": str(output),
         "format": output.suffix.lstrip(".").lower(),
@@ -538,7 +570,8 @@ def render_plan_video(
         "width": width,
         "height": height,
         "fps": fps,
-        "duration_s": round(len(images) / fps, 3),
+        "duration_s": duration_s,
+        "frame_delay_ms": frame_delay_ms,
         "bytes": output.stat().st_size if output.is_file() else 0,
     }
 

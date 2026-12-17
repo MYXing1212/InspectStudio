@@ -80,7 +80,17 @@ class MeasurementSample:
         verdict = payload.get("valid", payload.get("has_depth"))
         if verdict is None:
             raise ValueError(f"sample {index} is missing valid / has_depth")
-        return cls(distance, incidence, intensity, bool(verdict), area)
+        if isinstance(verdict, bool):
+            valid = verdict
+        elif isinstance(verdict, int) and verdict in (0, 1):
+            valid = bool(verdict)
+        else:
+            # "false" is truthy in Python; silently reading it as valid flipped
+            # every failed observation to a valid one.
+            raise ValueError(
+                f"sample {index}.valid must be a boolean (true/false), got {verdict!r}"
+            )
+        return cls(distance, incidence, intensity, valid, area)
 
 
 def _features(
