@@ -214,7 +214,7 @@ def test_scanner_pointcloud_batched_rng_is_bit_identical_to_per_triangle_loop():
 def _legacy_render_pointcloud(points, colours, pose, width=640, height=400):
     image = sensor_views._blank_image(width, height)
     if len(points) == 0:
-        sensor_views._draw_text(image, "NO POINTS IN FOV", 12, 12, (255, 128, 128))
+        sensor_views._draw_text(image, "视场内无点云", 12, 12, (255, 128, 128))
         return image
     u, v, depth = sensor_views.project_points(
         points, pose["position_mm"], pose["quaternion_wxyz"], 60.0, width, height
@@ -235,7 +235,7 @@ def _legacy_render_pointcloud(points, colours, pose, width=640, height=400):
                         int(255 * float(np.clip(colour[1], 0.0, 1.0))),
                         int(255 * float(np.clip(colour[2], 0.0, 1.0))),
                     )
-    sensor_views._draw_text(image, f"SCANNER POINTS  {len(indices)}", 10, 10, (220, 232, 248))
+    sensor_views._draw_text(image, f"扫描点云  {len(indices)}", 10, 10, (220, 232, 248))
     return image
 
 

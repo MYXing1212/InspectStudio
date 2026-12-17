@@ -245,9 +245,9 @@ def format_preview_evidence(
     UI doctrine.
     """
     marker_text = (
-        f"marker {_count_text(visible_markers)}/{_count_text(total_markers)}"
+        f"标志点 {_count_text(visible_markers)}/{_count_text(total_markers)}"
         if total_markers is not None
-        else (f"marker {_count_text(visible_markers)}" if visible_markers is not None else "marker —")
+        else (f"标志点 {_count_text(visible_markers)}" if visible_markers is not None else "标志点 —")
     )
     distance_text = (
         f"工作距 {float(work_distance_mm):.0f} mm"

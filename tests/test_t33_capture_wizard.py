@@ -128,10 +128,10 @@ def test_preview_evidence_never_invents_missing_numbers():
         work_distance_mm=318.4,
         valid_points=48210,
     )
-    assert full == "站点 2/6 · marker 12/14 · 工作距 318 mm · 有效点 48210"
+    assert full == "站点 2/6 · 标志点 12/14 · 工作距 318 mm · 有效点 48210"
 
     empty = capture_workflow.format_preview_evidence(pose_label="当前位姿")
-    assert "marker —" in empty
+    assert "标志点 —" in empty
     assert "工作距 —" in empty
     assert "待捕获实测" in empty
 
@@ -314,7 +314,7 @@ def test_preview_evidence_counts_markers_for_the_resolved_station():
     )
     evidence = ws._capture_preview_evidence(ws._capture_resolved()[0])
     assert evidence.startswith("站点 2/2")
-    assert "marker 2/3" in evidence
+    assert "标志点 2/3" in evidence
     # A Tracker view has no stand-off, so the number must not be invented.
     assert "工作距 —" in evidence
     # The Scanner view does have one: the distance from the sensor to the part.

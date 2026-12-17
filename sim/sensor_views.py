@@ -184,12 +184,32 @@ def _blank_image(width: int, height: int) -> np.ndarray:
     return image
 
 
-def _draw_text(image: np.ndarray, text: str, x: int, y: int, color: Tuple[int, int, int]) -> None:
+def _draw_text(
+    image: np.ndarray,
+    text: str,
+    x: int,
+    y: int,
+    color: Tuple[int, int, int],
+    *,
+    size: int = 14,
+) -> None:
+    """Draws a HUD label with a CJK-capable font (labels are Chinese).
+
+    PIL's built-in bitmap font is ASCII-only (Pillow raises on CJK or paints
+    boxes), so the same font chain as the camera overlays is used here.
+    """
     try:
         from PIL import Image, ImageDraw
 
+        font = None
+        try:
+            from sim import camera_sim
+
+            font = camera_sim._font(size)
+        except Exception:  # pragma: no cover - fallback keeps ASCII usable
+            font = None
         pil = Image.fromarray(image)
-        ImageDraw.Draw(pil).text((x, y), text, fill=color)
+        ImageDraw.Draw(pil).text((x, y), text, fill=color, font=font)
         image[:] = np.asarray(pil)
     except ImportError:  # pragma: no cover - PIL is a declared dependency
         pass
@@ -207,7 +227,7 @@ def render_tracker_image(
     positions = list(markers.get("positions") or [])
     ids = list(markers.get("ids") or [])
     if not positions:
-        _draw_text(image, "NO MARKERS", 12, 12, (255, 128, 128))
+        _draw_text(image, "无标志点", 12, 12, (255, 128, 128))
         return image
     diameter = float(markers.get("diameter_mm") or 8.0)
     u, v, depth = project_points(
@@ -218,7 +238,7 @@ def render_tracker_image(
         width,
         height,
     )
-    visible = set(visible_ids or ids)
+    visible = set(ids if visible_ids is None else visible_ids)
     focal = _projection_intrinsics(
         float(camera.get("fov_deg") or 60.0), width, height
     )[1]
@@ -247,7 +267,7 @@ def render_tracker_image(
         except ImportError:  # pragma: no cover
             image[max(0, y - 1) : y + 1, max(0, x - 1) : x + 1] = colour
         drawn += 1
-    _draw_text(image, f"{camera.get('id', 'CAM')}  markers={drawn}/{len(ids)}", 10, 10, (220, 232, 248))
+    _draw_text(image, f"{camera.get('id', '相机')}  标志点 {drawn}/{len(ids)}", 10, 10, (220, 232, 248))
     return image
 
 
@@ -265,7 +285,7 @@ def render_scanner_image(
     vertices = np.asarray(workpiece.get("vertices") or [], dtype=float).reshape(-1, 3)
     triangles = np.asarray(workpiece.get("triangles") or [], dtype=int).reshape(-1, 3)
     if vertices.size == 0 or triangles.size == 0:
-        _draw_text(image, "NO WORKPIECE GEOMETRY", 12, 12, (255, 128, 128))
+        _draw_text(image, "无工件几何", 12, 12, (255, 128, 128))
         return image
     u, v, depth = project_points(
         vertices,
@@ -308,12 +328,16 @@ def render_scanner_image(
     if draw is not None:
         draw.line([(width // 2, 0), (width // 2, height)], fill=(90, 130, 180), width=1)
         draw.line([(0, height // 2), (width, height // 2)], fill=(90, 130, 180), width=1)
-        draw.text(
-            (10, 10),
-            f"SCANNER  triangles={len(ordered)}  fov={fov_deg:g}deg",
-            fill=(220, 232, 248),
-        )
         image[:] = np.asarray(pil)
+    # HUD labels are Chinese like the other three previews; drawn through the
+    # shared CJK font chain (PIL's default bitmap font renders CJK as boxes).
+    _draw_text(
+        image,
+        f"扫描相机  三角形 {len(ordered)}  视场 {float(fov_deg):g}°",
+        10,
+        10,
+        (220, 232, 248),
+    )
     return image
 
 
@@ -410,7 +434,7 @@ def render_pointcloud_image(
     """Renders the sampled points as a depth-coloured 2D preview image."""
     image = _blank_image(width, height)
     if len(points) == 0:
-        _draw_text(image, "NO POINTS IN FOV", 12, 12, (255, 128, 128))
+        _draw_text(image, "视场内无点云", 12, 12, (255, 128, 128))
         return image
     if pose is None:
         pose = {"position_mm": [0.0, 0.0, 0.0], "quaternion_wxyz": [1.0, 0.0, 0.0, 0.0]}
@@ -472,5 +496,5 @@ def render_pointcloud_image(
     near = order[depth[order] <= 500.0]
     _splat(far, 1)
     _splat(near, 2)
-    _draw_text(image, f"SCANNER POINTS  {len(indices)}", 10, 10, (220, 232, 248))
+    _draw_text(image, f"扫描点云  {len(indices)}", 10, 10, (220, 232, 248))
     return image

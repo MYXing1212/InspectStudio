@@ -2196,3 +2196,24 @@ UI 与相机修复」）以自己的分支为准重写了 `studio_gui.py`（4600
 ### 回归与验证
 - 新增 `tests/test_t64_studio_import_pose_sync.py`（21 例，见报告“后续修复”小节）；`tests/test_t09_studio_kinematics_ui.py` 更新 `test_manual_joint_takes_over_a_frozen_timeline_frame` 断言为新语义。
 - 定向 9 模块 **230 passed**（1.65 s）；全量 pytest **1936 passed, 2 skipped**（72.66 s）。变基到远端 `4c26026`（合入远端 `8196c04`、`60dd395`）后：定向 8 模块 **140 passed**（1.07 s），全量 **1953 passed, 2 skipped**（71.81 s）。结果与日志在 `results/verification/studio_import_fix/`（`verification.json`、`pytest_full.txt`、5 张快照，均不入版本库）。
+
+## 第三十七轮（2026-12-17）：底部预览统一中文 + 对象树轨迹点展开/右键增删改/双击跳转
+
+### 用户报告
+- 底部四路预览窗口（Tracker 左目/右目、Scanner 相机、Scanner 视场点云）出现大量“???”并夹带英文 `L CAM DET … MATCH …`，要求修复并统一显示中文。
+- 希望对象树中“轨迹点”可展开，看到每个具体轨迹点位置，并能右键进行增删改；双击可立即更新（跳转）到该轨迹点。
+
+### 根因与整改
+1. **P1 DPG 中文 “???”（字体策略）**：`sim/studio_gui.py` 对含中文的 `status_cap_val_*`、`score_val_*`、`preview_dock_summary`、`hud_*` 绑定了 Consolas 等宽字体（无中文字形）；删除这 4 类控件的 `_mono_font` 绑定，走 CJK 字体 `_caption_font`（仅纯数值行与关节数值框保留等宽）。`sim/camera_sim.py::_font` 字体链改为 `msyh.ttc → msyhbd.ttc → simhei.ttf → consola.ttf` 并缓存 `_FONT_CACHE`。`sim/capture_workflow.py::format_preview_evidence` 的 `marker` 改为“标志点”。
+2. **P2 位图叠加层英文/默认字体**：`camera_sim.overlay_detections` 改为 `左目/右目 检测 n/total 匹配 n` 与 `匹配: …/无`；`sim/sensor_views.py::_draw_text` 增加 `size` 并复用 `camera_sim._font`；`render_tracker_image` 标签“无标志点/标志点 drawn/total”，`visible_ids` 语义 `None`=全部可见、`[]`=全部不可见（红）；`render_scanner_image` 改为“无工件几何”“扫描相机 三角形 N 视场 F°”；`render_pointcloud_image` 改为“视场内无点云”“扫描点云 N”。
+3. **T1 轨迹点树分支**：`sim/studio_gui.py` 在场景树 `root_path` 分组后追加 `tree_tp_branch`（`tree_tp_parent_row` 含 `tree_tp_expand` 箭头按钮、`tree_tp_icon`、`tree_tp_title`；`tree_tp_rows` 容器）；`_rebuild_trajectory_tree` 逐行生成 `P01 (x, y, z)`（传感器位置 mm，`_displayed_trajectory` 在 URDF 下按 q 重投影）、肘线、箭头、选中主题与多行中文悬停提示；`_toggle_trajectory_tree`/`_set_all_tree_groups` 控制展开折叠；`_apply_tree_filter` 支持 `p03`/“轨迹点”匹配；`_apply_geometry` 同步行宽；`_apply_committed_replan`、`_apply_imported_plan`、`_load_urdf` 调用重建钩子。
+4. **T2 右键菜单/双击跳转/位置编辑**：每行绑定 handler registry（右键 `button=1` 打开 `tp_context_menu`，双击 `button=0` 入队 `tp_jump:<i>`）；菜单 6 项：跳转到此轨迹点 / 更新为当前位姿 / 编辑位置… / 在此点之前插入当前位姿 / 在此点之后插入当前位姿 / 删除此轨迹点；`pump()` 中 `_pump_commands` 分发 `tp_*` 命令，`_pump_trajectory_menu` 在指针处弹出。`tp_jump` 修正 `station_count`、写 `station_index`、URDF 同步关节角、`_sync_timeline_to_station` 定位游标、更新选中/预览与提示。`tp_update_current`/`tp_insert_*` 取 `_current_pose_snapshot()`（URDF 下按 FK+flange_to_sensor，回退当前帧/站关节角）；`tp_edit_position` 打开 `tp_edit_window`（X/Y/Z mm 输入，保持朝向），应用时以当前点 q 为种子求 IK、校验关节限位并复核 FK，失败保留窗口并显示中文原因；无 URDF 时拒绝位置编辑。
+5. **T3 本地编辑纯函数层与未校验语义**：新增 `sim/plan_edit.py`（无 DPG/Open3D 依赖）`replace_waypoint`/`insert_waypoint`/`remove_waypoint`，deepcopy 载荷、重算 `travel_from_prev_mm`/`total_travel_mm`、同步 `station_joint_angles`/`station_link_frames`/`coverage_payload`/`marker_visibility`；重建 8 帧/段（单点 2 帧）归一化时间轴（到达帧精确等于 waypoint 数据，`timeline_digest=sha256:…`），同步 `simulation` 块（`status=not_evaluated`、`code=local_edit`、`proof_status=local_edit`、清 `failures`）并关闭导出闸门（`allowed=false`＋`local_edit_unverified`），使 `motion_timing.waypoint_times_s` 失效，写 `trajectory_payload.local_edit{edited, revision, verified:false, last_operation, note}`；不自动导出 bundle。`_refresh_labels` 在 `diag_trajectory` 追加“（本地编辑 第 N 版 · 未校验）”、`diag_simulation` 显示 `not_evaluated` 与“阻断”。规划任务进行中、空载荷/空轨迹、删最后一点、非法参数等均 fail-closed 并给出中文提示。
+
+### 测试期间发现并修复的实现缺陷
+- **B1**：真实 DPG 下 `_rebuild_trajectory_tree` 动态创建的行组未指定 `parent="tree_tp_rows"`，会被挂到根窗口导致 `delete_item(children_only=True)`/折叠失效 → 显式指定父级。
+- **B2**：行默认选中 `int(station_index or -1)` 将合法站号 0 折叠为 -1 → 改为显式转换，`None`/非法才回退 -1。
+
+### 回归与验证
+- 新增 `tests/test_t65_trajectory_points.py`（35 例，含自包含记录型 fake DPG、`plan_edit` 纯函数与真实 bundle 往返、Studio 树/菜单/跳转/IK 编辑/筛选/几何/刷新标签/重建钩子，以及 Part A 中文叠加与字体策略守卫）；更新 `tests/test_t33_capture_wizard.py`、`tests/test_t35_preview_focus.py`、`tests/test_t40_perf_acceleration.py`、`tests/test_t59_ui_redesign.py` 断言。
+- 定向测试（t09/t11/t17/t30/t33/t35/t38/t40/t59/t63/t64/tracker_preview_convention/t65）**331 passed**；全量 pytest **1988 passed, 2 skipped**（约 73 s）。

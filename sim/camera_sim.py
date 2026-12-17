@@ -216,16 +216,40 @@ def stereo_detections(
     }
 
 
+_FONT_CACHE: Dict[int, Any] = {}
+
+
 def _font(size: int):
+    """Returns a PIL font able to draw the mixed Chinese/digit HUD labels.
+
+    The overlays are Chinese (左目 / 检测 / 匹配 …); Consolas contains no CJK
+    glyphs and PIL would draw empty boxes, so the CJK-capable font is tried
+    first and the Latin monospace face is only a fallback.  Fonts are cached
+    per size because loading a TTC from disk on every preview frame was a
+    measurable share of the HUD cost.
+    """
+    cached = _FONT_CACHE.get(int(size))
+    if cached is not None:
+        return cached
     try:
         from PIL import ImageFont
 
-        for candidate in ("C:/Windows/Fonts/consola.ttf", "C:/Windows/Fonts/msyh.ttc"):
+        font: Any = None
+        for candidate in (
+            "C:/Windows/Fonts/msyh.ttc",
+            "C:/Windows/Fonts/msyhbd.ttc",
+            "C:/Windows/Fonts/simhei.ttf",
+            "C:/Windows/Fonts/consola.ttf",
+        ):
             try:
-                return ImageFont.truetype(candidate, size)
+                font = ImageFont.truetype(candidate, size)
+                break
             except OSError:
                 continue
-        return ImageFont.load_default()
+        if font is None:
+            font = ImageFont.load_default()
+        _FONT_CACHE[int(size)] = font
+        return font
     except ImportError:  # pragma: no cover - Pillow is a declared dependency
         return None
 
@@ -285,13 +309,13 @@ def overlay_detections(
             draw.text((x + radius + 4, y - 11), label, fill=colour, font=font)
     draw.rectangle((0, 0, width, 30), fill=(6, 12, 22, 205))
     draw.rectangle((0, height - 26, width, height), fill=(6, 12, 22, 205))
-    side_name = "L" if str(side).lower() == "left" else "R"
+    side_name = "左目" if str(side).lower() == "left" else "右目"
     draw.text(
         (8, 6),
-        f"{side_name} CAM   DET {len(detections)}/{total_markers}   MATCH {len(matched_ids)}",
+        f"{side_name}   检测 {len(detections)}/{total_markers}   匹配 {len(matched_ids)}",
         fill=(225, 238, 252, 255), font=font,
     )
-    label = "MATCH: " + (",".join(short_id(value) for value in matched) if matched else "-")
+    label = "匹配: " + (",".join(short_id(value) for value in matched) if matched else "无")
     draw.text((8, height - 21), label[:100], fill=(92, 228, 196, 255), font=font)
     result[:] = np.asarray(pil.convert("RGB"))
     return result

@@ -304,12 +304,15 @@ def test_preview_lamp_flips_with_frame_presence():
     assert ws.dpg.config["empty_hint_left"]["show"] is False
 
 
-def test_preview_build_uses_short_toggles_lamps_and_mono_hud():
+def test_preview_build_uses_short_toggles_lamps_and_cjk_hud():
     src = _source_between("def _build_preview_windows", "def _on_dock_view_toggle")
     assert "lamp_{name}" in src or "f\"lamp_{name}\"" in src
     assert "empty_hint_{name}" in src
     assert "等待取图 / 覆盖率 0.0%" in src
-    assert "self._mono_font(hud)" in src
+    # The HUD carries Chinese labels: it must stay on the CJK caption font.
+    # Binding it to the Consolas mono font turned every CJK glyph into "?".
+    assert "self._caption_font(hud)" in src
+    assert "self._mono_font(hud)" not in src
     assert "_PREVIEW_SHORT_TITLES[name]" in src
     assert GUI_SRC.count("self._sync_preview_lamp(name)") >= 2
 
@@ -332,8 +335,10 @@ def test_empty_card_hit_test_and_compact_width():
     assert "_empty_card_at(x, y)" in pump
 
 
-def test_score_card_glass_alpha_and_mono_values():
+def test_score_card_glass_alpha_and_cjk_values():
     assert "(20, 24, 28, 217)" in GUI_SRC
     score_src = _source_between("def _build_score_hud", "def _score_hud_height")
-    assert "self._mono_font(val_text)" in score_src
+    # Values can read "不可用": CJK caption font only, never the mono font.
+    assert "self._caption_font(val_text)" in score_src
+    assert "self._mono_font(val_text)" not in score_src
     assert "studio_theme_glass" in score_src

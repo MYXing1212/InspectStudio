@@ -281,7 +281,7 @@ def test_tracker_hud_reports_sync_frame_markers_and_station():
     hud = ws.dpg.values["hud_tracker_left"]
     assert "同步帧 1" in hud
     assert "检测 1" in hud
-    assert "可见 marker 2" in hud
+    assert "可见标志点 2" in hud
     assert "站点 3/4" in hud
 
 
