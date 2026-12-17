@@ -38,8 +38,10 @@ one ray per pixel through Open3D's multi-threaded Embree scene (~3 ms on the
 same part), with the original NumPy edge-function rasteriser kept as the
 fallback for missing raycasting or near-plane geometry; it is still a second
 tier that only runs once the pose has settled -- see ``_SCAN_SETTLE_S`` in
-the GUI.  Above :data:`DEPTH_TRIANGLE_LIMIT` triangles it is skipped entirely
-and the result is labelled as an approximation.
+the GUI.  The raycast backend is fast enough for much larger meshes (see
+:data:`RAYCAST_TRIANGLE_LIMIT`); only when it is unavailable does
+:data:`DEPTH_TRIANGLE_LIMIT` apply and the result gets labelled as an
+approximation.
 """
 
 from __future__ import annotations
@@ -55,6 +57,7 @@ __all__ = [
     "COLOR_UNSCANNABLE",
     "DEPTH_TRIANGLE_LIMIT",
     "MAX_SAMPLES",
+    "RAYCAST_TRIANGLE_LIMIT",
     "REASON_COLORS",
     "REASON_CODES",
     "ProbeSet",
@@ -90,9 +93,11 @@ __all__ = [
 #: it is pinned at 1.0 because the tone map compresses ~0.45 units of red input
 #: to ~1 output level -- past 1.0 there is nothing left to spend.
 COLOR_SCANNABLE: Tuple[float, float, float] = (1.00, 0.14, 0.00)
-#: Slate for "not measurable from here": also tone-mapped (renders ~(96,105,122)),
-#: dark enough that the amber patch is unmistakable against it.
-COLOR_UNSCANNABLE: Tuple[float, float, float] = (0.10, 0.11, 0.14)
+#: Neutral surface tone for "not measurable from here".  It is the same
+#: light-grey the workpiece itself is drawn with (``visualizer.COLOR_WORKPIECE``)
+#: so unobserved surface does not read as a highlight at all: the scan layer
+#: may only make measurable regions stand out in amber.
+COLOR_UNSCANNABLE: Tuple[float, float, float] = (0.78, 0.78, 0.80)
 
 # ---------------------------------------------------------------------------
 # Reason-coded palette (score panel: "按原因着色")
@@ -824,30 +829,69 @@ def evaluate_coverage(
         covered=covered,
         total=total,
         reasons=dict(sorted(reasons.items(), key=lambda item: -item[1])),
-        reason_codes=_reason_map(probes, codes, len(verts)),
+        reason_codes=_reason_map(probes, codes, len(verts), tris, coverage),
     )
 
 
 def _reason_map(
-    probes: ProbeSet, codes: np.ndarray, vertex_count: int
+    probes: ProbeSet,
+    codes: np.ndarray,
+    vertex_count: int,
+    triangles: Optional[np.ndarray] = None,
+    coverage: Optional[np.ndarray] = None,
 ) -> Optional[np.ndarray]:
     """Projects per-sample buckets onto the display mesh, or ``None``.
 
     ``vertex`` and ``subdivided`` modes are 1:1 (the refined copy *is* what is
     drawn), so the array can be handed back unchanged.  A strided mesh only
-    probed a subset; the rest keeps :data:`UNSAMPLED_CODE` and is drawn in the
-    old slate, because inventing a reason for a vertex nobody tested would be
-    exactly the "advertise an unmeasured region" failure the overlay's
-    docstring is about.
+    probed a subset; restricting the rest to :data:`UNSAMPLED_CODE` painted a
+    checkerboard of dark "no data" holes across large CAD parts whose area
+    coverage (interpolated from the very same sampled corners) was 100%.  The
+    unsampled vertices now inherit the verdict of their nearest sampled
+    neighbours along incident triangle edges -- exactly the same propagation
+    ``_coverage_maps`` uses -- and a vertex whose interpolated coverage is
+    positive is marked :data:`COVERED_CODE` so the reason palette can never
+    contradict the coverage colour.  Only an isolated vertex with no sampled
+    neighbour up to the pass budget keeps :data:`UNSAMPLED_CODE`.
     """
     if probes.mode in ("vertex", "subdivided"):
         return codes
     if probes.mode != "strided" or vertex_count <= 0:
         return None
-    out = np.full(vertex_count, UNSAMPLED_CODE, dtype=np.uint8)
+    raw = np.full(vertex_count, -1, dtype=int)
     indices = probes.probe_indices
     if len(indices) == len(codes):
-        out[indices] = codes
+        raw[indices] = np.asarray(codes, dtype=int).reshape(-1)
+    known = raw >= 0
+    if triangles is not None and len(triangles) and not bool(np.all(known)):
+        tris = np.asarray(triangles, dtype=int).reshape(-1, 3)
+        valid = (tris >= 0).all(axis=1) & (tris < vertex_count).all(axis=1)
+        tris = tris[valid]
+        for _ in range(64):
+            unknown = raw < 0
+            if not bool(np.any(unknown)):
+                break
+            changed = False
+            for corner in range(3):
+                target_index = tris[:, corner]
+                need = unknown[target_index]
+                if not bool(np.any(need)):
+                    continue
+                target = target_index[need]
+                first = raw[tris[need, (corner + 1) % 3]]
+                second = raw[tris[need, (corner + 2) % 3]]
+                pick = np.where(first >= 0, first, second)
+                ok = pick >= 0
+                if bool(np.any(ok)):
+                    raw[target[ok]] = pick[ok]
+                    changed = True
+            if not changed:
+                break
+    out = np.where(raw >= 0, raw, UNSAMPLED_CODE).astype(np.uint8)
+    if coverage is not None and len(coverage) == vertex_count:
+        # A vertex the vertex-colour blend paints as covered must never keep
+        # a rejection bucket (the covered-green rule also enforces this).
+        out[np.asarray(coverage, dtype=float) > 0.0] = COVERED_CODE
     return out
 
 
@@ -925,7 +969,12 @@ def face_areas(vertices: np.ndarray, triangles: np.ndarray) -> np.ndarray:
 
 
 def vertex_colors(coverage: np.ndarray) -> np.ndarray:
-    """Blends slate -> amber by coverage; returns an ``(N, 3)`` colour array."""
+    """Blends the neutral workpiece tone -> amber by measurable coverage.
+
+    Vertices with zero coverage keep the neutral workpiece colour, so the
+    default overlay highlights only the region the scanner can actually
+    measure from the current pose.  Returns an ``(N, 3)`` colour array.
+    """
     values = np.clip(np.asarray(coverage, dtype=float).reshape(-1), 0.0, 1.0)
     base = np.asarray(COLOR_UNSCANNABLE, dtype=float)
     hot = np.asarray(COLOR_SCANNABLE, dtype=float)
@@ -961,9 +1010,14 @@ def vertex_colors_by_reason(
 # ---------------------------------------------------------------------------
 # Session-level helper
 # ---------------------------------------------------------------------------
-#: Above this triangle count the exact depth pass is skipped: at ~35 us per
-#: triangle the pass would freeze the viewport for over 200 ms.
+#: Above this triangle count the NumPy edge-function fallback depth pass is
+#: skipped: at ~35 us per triangle it would freeze the viewport for over
+#: 200 ms.  The Embree raycast path (``_raycast_depth``) is used up to
+#: :data:`RAYCAST_TRIANGLE_LIMIT` instead, so real CAD parts (e.g. a 10 k
+#: triangle door panel) still get exact self-occlusion instead of leaving
+#: hidden cavities highlighted for their whole session.
 DEPTH_TRIANGLE_LIMIT = 6000
+RAYCAST_TRIANGLE_LIMIT = 200_000
 
 
 class ScanOverlay:
@@ -1105,12 +1159,21 @@ class ScanOverlay:
         matrix = np.asarray(pose_matrix, dtype=float).reshape(4, 4)
         return tuple(round(float(value), 1) for value in matrix.reshape(-1))
 
+    @staticmethod
+    def _exact_limit() -> int:
+        """Largest triangle count the available depth backend can refine."""
+        return (
+            RAYCAST_TRIANGLE_LIMIT
+            if _import_raycast() is not None
+            else DEPTH_TRIANGLE_LIMIT
+        )
+
     @property
     def refine_useful(self) -> bool:
         """True when the exact occlusion pass is affordable for this part."""
         return (
             self._triangles is not None
-            and 0 < len(self._triangles) <= DEPTH_TRIANGLE_LIMIT
+            and 0 < len(self._triangles) <= self._exact_limit()
         )
 
     def update(
@@ -1128,7 +1191,8 @@ class ScanOverlay:
         matrix = np.asarray(pose_matrix, dtype=float).reshape(4, 4)
         if not np.all(np.isfinite(matrix)):
             return self.unavailable("位姿矩阵非有限")
-        refine = bool(depth_occlusion) and len(self._triangles) <= DEPTH_TRIANGLE_LIMIT
+        limit = self._exact_limit()
+        refine = bool(depth_occlusion) and len(self._triangles) <= limit
         key = (self.pose_key(matrix), refine, len(self._triangles))
         if not force and key == self._cache_key and self._cache is not None:
             return self._cache
@@ -1149,7 +1213,7 @@ class ScanOverlay:
             occlusion=True,
             depth_occlusion=refine,
         )
-        if not refine and len(self._triangles) > DEPTH_TRIANGLE_LIMIT:
+        if not refine and len(self._triangles) > limit:
             result.detail = "遮挡：背面剔除近似（网格过大，跳过精确遮挡）"
         self._cache_key = key
         self._cache = result

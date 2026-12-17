@@ -180,6 +180,11 @@ class StudioState:
     #: the status HUD follow ``show_detections``; labels have their own switch
     #: because 240 labels on one frame is noise.
     show_marker_ids: bool = True
+    #: Opt-in diagnostic overlay: paint every rejected surface vertex with its
+    #: rejection-reason palette colour.  Off by default -- the scan-coverage
+    #: layer only highlights the measurable region; the reason map used to be
+    #: unconditional and made never-observed faces look highlighted.
+    scan_reason_colors: bool = False
     selected: str = ""
     last_action: str = ""
     dirty_parameters: bool = False
@@ -241,6 +246,7 @@ class StudioState:
             "view_modes": dict(self.view_modes),
             "show_detections": self.show_detections,
             "show_marker_ids": self.show_marker_ids,
+            "scan_reason_colors": self.scan_reason_colors,
             "selected": self.selected,
             "last_action": self.last_action,
             "dirty_parameters": self.dirty_parameters,
@@ -446,6 +452,13 @@ def apply_action(state: StudioState, action: Mapping[str, Any]) -> str:
     elif kind == "marker_ids":
         state.show_marker_ids = bool(action.get("value", not state.show_marker_ids))
         description = f"marker_ids:{'on' if state.show_marker_ids else 'off'}"
+    elif kind == "scan_reason_colors":
+        state.scan_reason_colors = bool(
+            action.get("value", not state.scan_reason_colors)
+        )
+        description = (
+            f"scan_reason_colors:{'on' if state.scan_reason_colors else 'off'}"
+        )
     elif kind == "select":
         node = str(action.get("name", ""))
         valid = {item[0] for item in SCENE_TREE}

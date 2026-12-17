@@ -6597,6 +6597,19 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                         ),
                         user_data=name,
                     )
+                dpg.add_checkbox(
+                    label="不可测原因着色（诊断）",
+                    tag="chk_scan_reason_colors",
+                    default_value=bool(self.state.scan_reason_colors),
+                    callback=lambda _s, v: self._apply(
+                        {"kind": "scan_reason_colors", "value": bool(v)}
+                    ),
+                )
+                dpg.add_text(
+                    "默认只高亮当前位姿可测区域；开启诊断后按拒绝原因给整件着色"
+                    "（灰=出视场，紫=出景深，黄=入射角，红=遮挡）。",
+                    wrap=self._wrap(),
+                )
                 dpg.add_text(
                     "标志点编号开关在顶部工具栏。", wrap=self._wrap()
                 )
@@ -11726,24 +11739,27 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         else:
             # Same topology but a moved part (turntable / fixture pose): the
             # cached mesh must follow the new vertices or the coloured surface
-            # stays behind while the plain workpiece moves.
+            # stays behind while the plain workpiece moves.  Recompute the
+            # normals too: Open3D caches them at construction, so a rotated
+            # part kept the old lighting while the highlight moved to the new
+            # pose (iteration 5).
             try:
                 mesh.vertices = self.o3d.utility.Vector3dVector(
                     np.asarray(vertices, dtype=float).reshape(-1, 3)
                 )
+                compute_normals = getattr(mesh, "compute_vertex_normals", None)
+                if compute_normals is not None:
+                    compute_normals()
             except Exception:  # pragma: no cover - immutable fallback mesh
                 pass
-        # Reason-coloured overlay: green = measured, yellow/grey = incidence or
-        # out of field, purple = out of depth of field, red = occluded, near
-        # black = unsampled.  The bucket map lives in ``scan_coverage`` so the
-        # legend, the HUD and this paint can never disagree.  A mesh whose
-        # verdicts have no per-vertex codes falls back to the plain blend.
         codes = getattr(result, "reason_codes", None)
-        colors = (
-            scan_coverage.vertex_colors_by_reason(result.coverage, codes)
-            if codes is not None
-            else None
-        )
+        colors = None
+        if bool(getattr(self.state, "scan_reason_colors", False)) and codes is not None:
+            # Explicit diagnostic mode: colour every display vertex by its
+            # rejection reason.  Never the default (iteration 2) -- the scan
+            # highlight must only mark the measurable surface unless an
+            # operator asks for the "why not" map.
+            colors = scan_coverage.vertex_colors_by_reason(result.coverage, codes)
         if colors is None:
             colors = scan_coverage.vertex_colors(result.coverage)
         if len(colors) != key[0]:
@@ -13616,6 +13632,10 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         """Keeps the view-tab layer boxes, tree boxes and group rows in step."""
         dpg = self.dpg
         has_item = getattr(dpg, "does_item_exist", None)
+        if has_item is None or has_item("chk_scan_reason_colors"):
+            dpg.set_value(
+                "chk_scan_reason_colors", bool(self.state.scan_reason_colors)
+            )
         for layer_name, enabled in self.state.layers.items():
             for tag in (f"layer_chk_{layer_name}", f"obj_chk_{layer_name}"):
                 if has_item is None or has_item(tag):
@@ -13717,6 +13737,17 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             self._scene_dirty = True
             if kind in ("station", "station_index", "tree_visibility", "tree_group"):
                 self._queue_previews()
+        if kind == "scan_reason_colors":
+            # Repaint the already evaluated result immediately: the next pump
+            # sees an unchanged pose key and would otherwise keep the old
+            # colours until the arm moves.
+            self._scene_dirty = True
+            cached = getattr(self, "_scan_result", None)
+            if cached is not None and getattr(self, "_scan", None) is not None:
+                try:
+                    self._apply_scan_colors(cached)
+                except Exception:  # pragma: no cover - bare test workspaces
+                    pass
         if kind in kinematics_kinds:
             # A manual teach action owns the pose from now on. The frozen
             # timeline frame was selected by playback/seek, not by this edit:
@@ -14663,7 +14694,7 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                 return self._open_score_tab()
             self._focus_world_point(
                 np.asarray(frame, dtype=float)[:3, 3],
-                "覆盖定位：无效采样已在 3D 视口按原因着色（灰=未覆盖）",
+                "覆盖定位：可在「视图」页开启“不可测原因着色（诊断）”按原因着色"
             )
             return True
         if kind == "segment":

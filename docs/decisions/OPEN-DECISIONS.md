@@ -2380,3 +2380,22 @@ UI 与相机修复」）以自己的分支为准重写了 `studio_gui.py`（4600
 ### 回归与验证
 - `tests/test_t62_industrial_planning_iterations.py` 新增 6 例（48 → 54 测试）：`test_cli_fanuc_base_link_workpiece_axis_native_measurability`、`test_fanuc_axis_legacy_sensors_and_require_exportable_envelope`、`test_native_greedy_stations_prefers_best_quality_and_skips_zero_gain`、`test_axis_flag_and_single_station_native_collision_flags`、`test_merge_coverage_maps_slice_local_selection_and_skips_empty_slice`、`test_fingerprint_from_run_reads_resolved_documents_not_provenance`。
 - 全量 pytest：**2015 passed, 2 skipped in 126.47s**，日志 `results/verification/iteration19/full_pytest.log`；中途 9 failed 记录留档 `before_fix/full_pytest_intermediate.log`；整改前 `axis_low` 矛盾证据留档 `before_fix/axis_low_out/`，legacy 对照留档 `before_fix/axis_compat_out/`。
+
+## 扫描区域高亮异常修复（五轮迭代，2026-12-17）
+
+### 现象与复现
+- 用户截图反馈：末端 Scanner 在待测零件表面的扫描区域高亮异常，未观测区域也高亮。
+- 复现：`inspect_studio run --config configs/cell.json --studio --urdf configs/demo_arm.urdf`，`INSPECT_STUDIO_Q="140,72.5,-86,-91.3,10.6,-124.1"`（Scanner 在默认工件上方约 390 mm 斜向下，FOV 仅覆盖顶面中央）；启动默认位姿整件 `behind_sensor`。
+- 画面证据/量化：`results/verification/scan_highlight/`（`iter0_partial.png` 对比 `iter1/after.png`、`iter5/final.png`；`analyze.py`/`snapshot_stats.json`）：高饱和紫色/品红（旧原因色）5661 → 448 像素，琥珀色（有效高亮）1992 → 4436；`iter1/after.png` 与 `iter5/final.png` 逐像素一致（maxdiff=0）。
+
+### 五轮迭代
+1. **第 1 轮（默认高亮语义）**：根因 `_apply_scan_colors` 无条件用 `vertex_colors_by_reason`，把整件按拒绝原因着色（灰/紫/黄/红）；`COLOR_UNSCANNABLE` 为暗 slate。整改：`scan_coverage.COLOR_UNSCANNABLE` 与 `visualizer.COLOR_WORKPIECE` 对齐为 `(0.78,0.78,0.80)`，`vertex_colors` 仅对 coverage>0 渐层到琥珀；`studio_gui._apply_scan_colors` 默认改走 `vertex_colors(result.coverage)`。测试 `test_iter1_*`（3 例）。
+2. **第 2 轮（原因诊断显式化）**：`studio_state` 新增 `scan_reason_colors: bool=False` 与 action/序列化；`studio_gui` 视图页新增 `chk_scan_reason_colors`「不可测原因着色（诊断）」及说明，`_apply` 切换即时重涂缓存结果；`_apply_scan_colors` 仅在开关开启且存在 `reason_codes` 时用原因色板，否则默认覆盖色；覆盖定位提示同步。测试 `test_iter2_*`（4 例）。
+3. **第 3 轮（大网格精确自遮挡）**：根因 `ScanOverlay.refine_useful` 对 >`DEPTH_TRIANGLE_LIMIT(6000)` 三角面永久跳过精确遮挡（沿用 NumPy 光栅 35 µs/面预算），10k+ 面工业件（如 `car_door_inner_panel.igs` 10378 面）凹腔/背面在视场内保持高亮。整改：新增 `RAYCAST_TRIANGLE_LIMIT=200000` 与 `_exact_limit()`（Embree 可用时至 200k，否则回退 6000），`refine_useful`/`update` 统一；detail 仅在超限/无后端时标近似。测试 `test_iter3_*`（3 例：12,482 面地板+遮挡板精档遮挡生效且阴影内 coverage=0；无 Raycast 时回退快档带 detail；小网格阈值不变）。
+4. **第 4 轮（strided 未采样顶点传播）**：根因 `_reason_map` 对 >`MAX_SAMPLES(9000)` 顶点网格的未采样顶点一律填 `UNSAMPLED_CODE`（近黑），与 `_coverage_maps` 插值覆盖矛盾并形成暗洞。整改：`_reason_map(probes, codes, vertex_count, triangles, coverage)` 沿三角邻接边迭代（≤64 轮）传播已采样原因桶，并把插值 coverage>0 的顶点强制 `COVERED_CODE`；孤立无邻才保留未采样。测试 `test_iter4_*`（3 例：100×100 网格无暗洞/半面可测逐顶点一致；默认色左侧中性右侧琥珀；孤立顶点仍保留未采样）。
+5. **第 5 轮（位姿变化法线同步）**：根因 `_apply_scan_colors` 拓扑不变只改 `mesh.vertices`，未重算法线，转台/工件 Gizmo 旋转后光照仍按旧朝向。整改：更新顶点后调用 `mesh.compute_vertex_normals()`。测试 `test_iter5_moving_workpiece_recomputes_overlay_normals`（旋转 90° 后法线由 (0,0,1)/(0,-1,0) 正确跟随）。
+
+### 回归与验证
+- `tests/test_scan_highlight_iterations.py` 新增 14 例（内部分轮注释）。
+- 定向：新文件 + t19+t23+t54+t22+t40+t17 **209 passed**；全量 pytest **2029 passed, 2 skipped in 164.71s**，日志 `results/verification/scan_highlight/full_pytest.log`。
+- 各轮日志 `results/verification/scan_highlight/iterN/pytest.log`；总述 `README.md`、`snapshot_stats.*`；前 4 轮快照沿用同 pose 基线 `iter0_partial.png`/`iter1/after.png`，最终 `iter5/final.png`。
