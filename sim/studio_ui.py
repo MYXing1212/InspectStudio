@@ -29,6 +29,10 @@ __all__ = [
     "FONT_UI",
     "FONT_MONO",
     "TOOL_RAIL",
+    "WORKFLOW_STEPS",
+    "workflow_lamp_states",
+    "workflow_step_for_tab",
+    "telemetry_text",
     "LAYER_GROUPS",
     "TREE_ICONS",
     "TREE_GUIDE",
@@ -189,6 +193,109 @@ LAYER_GROUPS: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
     ("机器人系统", ("arm", "tracker", "scanner", "turntable")),
     ("标注与辅助", ("markers", "obstacles", "path", "stations", "grid")),
 )
+
+#: Workflow band under the toolbar, in the style of an industrial HMI process
+#: rail (the reference shell runs ``01 加电启动 → 10 任务交付``): numbered
+#: steps, the operator always sees where he is in the process, and one click
+#: jumps to the tab that owns the step.  ``tab`` is a key of the workspace's
+#: ``_TAB_TAGS``; several steps may share a tab (a tab holds several stages),
+#: in which case the *first* matching step is the one highlighted
+#: (see :func:`workflow_step_for_tab`).
+WORKFLOW_STEPS: Tuple[Tuple[str, str, str, str], ...] = (
+    ("setup", "01", "系统装配", "URDF"),
+    ("part", "02", "工件导入", "规划"),
+    ("simulate", "03", "规划与仿真", "仿真"),
+    ("capture", "04", "取图验证", "取图"),
+    ("review", "05", "诊断评审", "诊断"),
+)
+
+#: Readiness lamps at the right end of the workflow band: (key, label).
+#: The tone is computed by :func:`workflow_lamp_states` from live state +
+#: payload, never stored here -- a lamp that has to be maintained by hand
+#: lies within one session.
+WORKFLOW_LAMPS: Tuple[Tuple[str, str], ...] = (
+    ("arm", "机械臂"),
+    ("part", "工件"),
+    ("plan", "规划"),
+    ("gate", "轨迹"),
+)
+
+
+def telemetry_text(
+    tcp_xyz: Optional[Sequence[float]],
+    station_index: int,
+    station_count: int,
+    fidelity: str,
+) -> str:
+    """The viewport telemetry line, ASCII-only by design.
+
+    Reference HMI prints a live TCP readout at the viewport's lower-left
+    corner in a monospaced face.  Our mono face has no han glyphs, so the
+    whole line is ASCII (``TCP X:.. Y:.. Z:.. mm | STN n/m | FID low``) and
+    can safely sit on ``studio_mono_font``.  ``None`` TCP (no kinematics or
+    DOF mismatch) prints placeholders instead of lying.
+    """
+    if tcp_xyz is None:
+        tcp = "X:-- Y:-- Z:-- mm"
+    else:
+        x, y, z = (float(value) for value in tcp_xyz[:3])
+        tcp = f"X:{x:+.1f} Y:{y:+.1f} Z:{z:+.1f} mm"
+    if int(station_count) > 0:
+        station = f"STN {int(station_index) + 1}/{int(station_count)}"
+    else:
+        station = "STN -/-"
+    return f"TCP {tcp} | {station} | FID {fidelity or '--'}"
+
+
+def workflow_step_for_tab(tab_label: str) -> Optional[str]:
+    """Step id that owns ``tab_label``, or ``None``.
+
+    First match wins on purpose: 规划 holds both 工件导入 and 路径调参, and
+    the earlier stage is the one an operator entering that tab is working on.
+    """
+    for step_id, _number, _label, tab in WORKFLOW_STEPS:
+        if tab == str(tab_label):
+            return step_id
+    return None
+
+
+def workflow_lamp_states(state: Any, payload: Any) -> List[Tuple[str, str]]:
+    """Tone per readiness lamp: ``ok`` / ``warn`` / ``error`` / ``idle``.
+
+    Pure state -> data, so the builder and the tests share one definition of
+    "ready".  ``payload`` is the workspace payload dict (coverage/trajectory
+    summaries may be absent -- a lamp that cannot be judged is ``idle``,
+    never ``ok``).
+    """
+    get = lambda obj, key, default=None: getattr(obj, key, default) if obj is not None else default
+    states: List[Tuple[str, str]] = []
+    coverage = {}
+    trajectory = {}
+    if isinstance(payload, dict):
+        coverage = payload.get("coverage_payload") or {}
+        trajectory = payload.get("trajectory_payload") or {}
+    elif payload is not None:
+        coverage = get(payload, "coverage_payload", {}) or {}
+        trajectory = get(payload, "trajectory_payload", {}) or {}
+
+    # 机械臂：URDF 已载入（有连杆）即就绪。
+    link_count = get(state, "urdf_link_count", 0) or 0
+    states.append(("arm", "ok" if int(link_count) > 0 else "idle"))
+    # 工件：已导入网格（三角形数 > 0）。
+    triangles = get(state, "part_triangles", 0) or 0
+    states.append(("part", "ok" if int(triangles) > 0 else "idle"))
+    # 规划：最近一次规划给出了覆盖率数字。
+    plan_value = coverage.get("global_coverage") if isinstance(coverage, dict) else None
+    states.append(("plan", "ok" if plan_value not in (None, "—", "") else "idle"))
+    # 轨迹门禁：仿真轨迹有效性三态（True/False/未知）。
+    valid = trajectory.get("valid") if isinstance(trajectory, dict) else None
+    if valid is True:
+        states.append(("gate", "ok"))
+    elif valid is False:
+        states.append(("gate", "error"))
+    else:
+        states.append(("gate", "idle"))
+    return states
 
 #: Minimal line-art badges for the scene tree.  A tree made only of words asks
 #: the operator to read every row before he knows which subsystem it is.

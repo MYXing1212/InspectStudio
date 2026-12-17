@@ -340,8 +340,10 @@ def test_hint_shrinks_before_it_wraps():
     assert len(compact) < len(full)
     assert "F1 帮助" in compact
     # A transient status hint is never dropped, only the hotkey crib is.
+    # (2026-12-17 参考ABB HMI 起提示带事件时间戳前缀「[HH:MM:SS] 」，
+    # 断言从 startswith 放宽为 contains，保留「瞬态提示不丢弃」的原意。)
     ws._status_hint = "无法回放：没有测量站点"
-    assert ws._hint_text().startswith("无法回放")
+    assert "无法回放" in ws._hint_text()
 
 
 def test_empty_card_height_is_driven_by_its_children():

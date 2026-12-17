@@ -2430,3 +2430,40 @@ UI 与相机修复」）以自己的分支为准重写了 `studio_gui.py`（4600
 ### 回归与验证
 - `tests/test_uiux_iterations.py` 23 例；全量 `results/verification/uiux_upgrade/full_pytest.log`。
 - 未决：参考文章不可访问，若用户后续给出原文再对齐其具体风格。
+
+## UI/UX 三轮迭代升级 · 参考 ABB IRB 5400-22 交互式三维工程百科（2026-12-17）
+
+参考：`D:/产品资料/【AWS Quick】ABB IRB 5400-22 喷涂机器人工业控制系统 ·
+交互式三维工程百科.html`（文章内截图 shot1 为完整软件 UI）。深色工业 HMI：
+编号流程条 + 状态灯排、TCP 等宽遥测、RAPID 黑底数据终端、带时间戳事件行。
+归档 `results/verification/uiux_abb_upgrade/`（含 ref_shot1.png）。
+
+**设计取舍**：参考用 ABB 红作唯一品牌色；本项目保留蓝色 accent——工业软件
+红色必须保留给故障/门禁；激活态复用 accent_soft，不新增色相。
+
+### 第 1 轮 — 工作流步骤条 + 就绪灯组
+- toolbar 下新增编号流程条 `WORKFLOW_STEPS`（01 系统装配→05 诊断评审），
+  点击经 `wf:<id>` 队列切页签；当前步由 `workflow_step_for_tab` 推导，
+  激活填充复用 `studio_theme_rail_active`。
+- 流程条右端 4 盏就绪灯（机械臂/工件/规划/轨迹），色调纯函数
+  `workflow_lamp_states(state, payload)`：空系统全灰，无效轨迹红。
+- `TOP_CHROME_H` 108→142（实测路径自动覆盖）。
+
+### 第 2 轮 — 指标卡 + 数据终端卡
+- 诊断页顶部三张大数字指标卡（覆盖率/测量站点/轨迹门禁），与 `diag_*`
+  行同源同值（`_sync_diag_kpis`），门禁值配色。
+- 扫描证据六行收进近黑终端卡 `diag_terminal`（`studio_theme_terminal`），
+  `diag_*` 标签与刷新路径零改动。
+
+### 第 3 轮 — 视口遥测条 + 时间戳事件
+- 画布 hint 行下新增 ASCII 等宽遥测行 `TCP … | STN n/m | FID …`
+  （纯函数 `studio_ui.telemetry_text`；mono 字体无汉字故全 ASCII；
+  TCP 与示教器同源 `RobotKinematics.tcp_pose`）。`SCENE_CHROME_H` 72→96。
+- 状态栏提示升级为事件行：提示变化时盖墙钟戳（`_note_hint_change`），
+  输出 `[HH:MM:SS] 提示 · F1 帮助…`；同条提示不重盖。
+
+### 契约变更
+- `test_t38::test_hint_shrinks_before_it_wraps` 的 `startswith("无法回放")`
+  放宽为 `contains`（时间戳前缀为有意变更，瞬态提示不丢弃的原意保留）。
+- 新增 `tests/test_uiux_abb_iterations.py` 19 例；全量见
+  `results/verification/uiux_abb_upgrade/full_pytest.log`。

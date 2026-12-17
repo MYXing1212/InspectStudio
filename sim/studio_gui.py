@@ -1634,6 +1634,15 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                 palette["text_dim"],
             ),
             (
+                # The scan-evidence terminal card: a recessed near-black
+                # surface that reads as a data terminal (reference HMI's
+                # RAPID lab block), not as form fields.
+                "studio_theme_terminal",
+                dpg.mvChildWindow,
+                (palette["bg_input"], palette["bg_input"], palette["bg_panel_alt"]),
+                palette["text_dim"],
+            ),
+            (
                 # Independent status capsule in the bottom bar: quiet raised
                 # pill, 10 px corners, hairline border, caption text.
                 "studio_theme_status_capsule",
@@ -2210,6 +2219,10 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             # every command in the menu bar, so the two things an operator does
             # all day (import a part, replan) were both a dropdown away.
             self._build_toolbar()
+            # Numbered workflow band (reference-HMI process rail): the second
+            # fixed row of the top chrome; the live chrome measurement reads
+            # body_row's offset, so the extra 34 px are absorbed automatically.
+            self._build_workflow_bar()
             self._build_status_banner()
             self._build_side_toggle()
             with dpg.group(horizontal=True, tag="body_row"):
@@ -2250,6 +2263,17 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                             wrap=geo.scene_w - 28,
                         )
                     )
+                    # Viewport telemetry (reference HMI's lower-left TCP
+                    # readout): ASCII-only so the whole line sits on the
+                    # mono face.  Updated by _sync_scene_telemetry; adds one
+                    # caption row to the measured scene chrome above the
+                    # render.
+                    telemetry = dpg.add_text(
+                        "TCP X:-- Y:-- Z:-- mm | STN -/- | FID --",
+                        tag="scene_telemetry",
+                    )
+                    self._mono_font(telemetry)
+                    self._apply_item_theme(telemetry, "studio_theme_status_dim")
                     # size= is the renderer's 1440x900 aspect; the width limit
                     # is recomputed whenever the client area changes.
                     dpg.add_image(
@@ -2573,6 +2597,102 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             self._toolbar_button(
                 "帮助", "btn_tb_help", self._show_help, "帮助与快捷键（F1）", width=64,
             )
+
+    def _build_workflow_bar(self) -> None:
+        """Numbered process rail under the toolbar, plus readiness lamps.
+
+        Modeled on the reference industrial HMI shell (``01 加电启动 → 10
+        任务交付`` across the top): the operator always sees where he is in
+        the process, and one click jumps to the tab that owns the step.  The
+        four lamps at the right end answer "is the system ready to plan"
+        without opening the diagnostics tab.  Buttons only queue (``wf:``);
+        pump() owns the tab switch, and :meth:`_sync_workflow_bar` repaints
+        the active step + lamp tones once per frame.
+        """
+        dpg = self.dpg
+        with dpg.group(horizontal=True, tag="workflow_bar"):
+            for step_id, number, label, tab in studio_ui.WORKFLOW_STEPS:
+                btn = dpg.add_button(
+                    label=f"{number} {label}",
+                    tag=f"btn_wf_{step_id}",
+                    callback=lambda _s, _v, s=step_id: self._queue_command(
+                        f"wf:{s}"
+                    ),
+                )
+                self._apply_item_theme(btn, "studio_theme_ghost")
+                self._add_tip(btn, f"打开「{tab}」页：{label}")
+            add_spacer = getattr(dpg, "add_spacer", None)
+            if add_spacer is not None:
+                add_spacer(tag="workflow_lamp_gap", width=0)
+            lamp_tips = {
+                "arm": "机械臂就绪：URDF 已载入（有连杆）",
+                "part": "工件就绪：已导入工件网格",
+                "plan": "规划就绪：最近一次规划已给出覆盖率",
+                "gate": "轨迹门禁：仿真轨迹有效性（红=无效）",
+            }
+            for lamp_key, lamp_label in studio_ui.WORKFLOW_LAMPS:
+                lamp = dpg.add_text(
+                    f"● {lamp_label}",
+                    tag=f"wf_lamp_{lamp_key}",
+                    color=studio_ui.PALETTE["text_muted"],
+                )
+                self._caption_font(lamp)
+                self._add_tip(lamp, lamp_tips.get(lamp_key, lamp_label))
+
+    def _open_tab(self, label: str, hint: str = "") -> None:
+        """Switches the visible tab and records it (pump thread only)."""
+        tag = _TAB_TAGS.get(str(label))
+        if tag and self.dpg.set_value is not None:
+            self.dpg.set_value("studio_tabs", tag)
+        self.state.active_tab = str(label)
+        if hint:
+            self._status_hint = hint
+
+    def _sync_workflow_bar(self) -> None:
+        """Marks the active workflow step and repaints the readiness lamps.
+
+        The active step uses the same accent-tinted fill as the active rail
+        tool (no new hue); the step numbers carry the process, the fill only
+        confirms it.  Lamp tones come from
+        :func:`studio_ui.workflow_lamp_states` (pure state -> data).
+        """
+        binder = getattr(self.dpg, "bind_item_theme", None)
+        configure = getattr(self.dpg, "configure_item", None)
+        if binder is None:
+            return
+        active = studio_ui.workflow_step_for_tab(
+            str(getattr(self.state, "active_tab", "") or "")
+        )
+        for step_id, _number, _label, _tab in studio_ui.WORKFLOW_STEPS:
+            theme = (
+                "studio_theme_rail_active"
+                if step_id == active
+                else "studio_theme_ghost"
+            )
+            try:
+                binder(f"btn_wf_{step_id}", theme)
+            except Exception:  # pragma: no cover - band not built
+                pass
+        tone_colors = {
+            "ok": "ok",
+            "warn": "warn",
+            "error": "error",
+            "idle": "text_muted",
+        }
+        tones = dict(
+            studio_ui.workflow_lamp_states(self.state, getattr(self, "payload", {}))
+        )
+        for lamp_key, _label in studio_ui.WORKFLOW_LAMPS:
+            tone = tones.get(lamp_key, "idle")
+            if configure is None:
+                continue
+            try:
+                configure(
+                    f"wf_lamp_{lamp_key}",
+                    color=studio_ui.PALETTE[tone_colors.get(tone, "text_muted")],
+                )
+            except Exception:  # pragma: no cover - band not built
+                pass
 
     def _build_tool_rail(self, height: int) -> None:
         """Vertical tool strip: the primary interaction surface.
@@ -2983,10 +3103,25 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             return head
         return f"{head} | 可扫面 {self._scan_percent_text()}"
 
+    def _note_hint_change(self, now_text: str = "") -> None:
+        """Stamps the wall-clock time the current hint appeared.
+
+        The status bar's hint doubles as the event line (reference HMI's
+        ``[04:47:12][自动模式运行]``): a hint without a timestamp cannot tell
+        *when* the state it describes happened.  Called from the refresh path
+        -- the stamp freezes at the moment the hint changed, it does not tick
+        with every frame.
+        """
+        hint = getattr(self, "_status_hint", "")
+        if hint != getattr(self, "_hint_seen", object()):
+            self._hint_seen = hint
+            self._hint_stamp = now_text or time.strftime("%H:%M:%S")
+
     def _hint_text(self) -> str:
         """Hotkey crib on the right; shortened when the row cannot hold it."""
         hint = getattr(self, "_status_hint", "")
-        lead = f"{hint} · " if hint else "就绪 · "
+        stamp = getattr(self, "_hint_stamp", "")
+        lead = f"[{stamp}] {hint} · " if hint else "就绪 · "
         if self._status_row_compact():
             return f"{lead}F1 帮助 · F5 规划 · F9 回放"
         return (
@@ -3597,6 +3732,76 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         self._caption_font(item)
         self._apply_item_theme(item, "studio_theme_status_dim")
         return item
+
+    def _kpi_card(self, label: str, value_tag: str, *, mono: bool = True) -> None:
+        """One headline KPI card: caption label over a large value.
+
+        Modeled on the reference shell's "总装配 95% 覆盖 31.6 µm" readout --
+        the three numbers that answer "is the plan good" lead the diagnostics
+        tab instead of hiding in a flat list.  ``mono`` values are pure
+        digits (Consolas); values that can carry CJK words stay on the CJK
+        font because the mono face has no han glyphs.
+        """
+        dpg = self.dpg
+        maker = getattr(dpg, "child_window", None)
+        width = max(88, (int(self._geometry().panel_w) - 84) // 3 - 8)
+        if maker is None:  # pragma: no cover - fake DPG without child_window
+            ctx = dpg.group(tag=f"card_{value_tag}")
+        else:
+            ctx = maker(
+                tag=f"card_{value_tag}",
+                width=width,
+                height=0,
+                autosize_y=True,
+                border=False,
+                no_scrollbar=True,
+            )
+        with ctx:
+            self._apply_item_theme(f"card_{value_tag}", "studio_theme_glass")
+            cap = dpg.add_text(label)
+            self._caption_font(cap)
+            value = dpg.add_text("—", tag=value_tag)
+            if mono:
+                self._mono_font(value)
+            else:
+                self._caption_font(value)
+
+    def _sync_diag_kpis(self) -> None:
+        """Writes the three headline KPIs; the gate value also gets a tone.
+
+        Values mirror the ``diag_*`` lines exactly (one source of truth, two
+        presentations); the gate value is additionally colour-coded -- a
+        failing gate must be red at a glance, which a text-only line hides.
+        """
+        set_value = getattr(self.dpg, "set_value", None)
+        configure = getattr(self.dpg, "configure_item", None)
+        if set_value is None:
+            return
+        payload = getattr(self, "payload", {}) or {}
+        coverage = (payload.get("coverage_payload") or {}).get("global_coverage", "—")
+        try:
+            percent = f"{float(coverage) * 100:.0f}%"
+        except (TypeError, ValueError):
+            percent = "—"
+        trajectory = payload.get("trajectory_payload") or {}
+        stations = trajectory.get("measurement_station_count", "—")
+        valid = trajectory.get("valid", None)
+        gate = {True: "通过", False: "未通过"}.get(valid, "—")
+        for tag, text in (
+            ("kpi_coverage_value", percent),
+            ("kpi_stations_value", str(stations)),
+            ("kpi_gate_value", gate),
+        ):
+            try:
+                set_value(tag, text)
+            except Exception:  # pragma: no cover - tab not built
+                pass
+        if configure is not None:
+            tone = {True: "ok", False: "error"}.get(valid, "text_muted")
+            try:
+                configure("kpi_gate_value", color=studio_ui.PALETTE[tone])
+            except Exception:  # pragma: no cover - tab not built
+                pass
 
     def _preview_size(self) -> Tuple[int, int]:
         geo = getattr(self, "_geo", None)
@@ -4619,6 +4824,15 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                     pass
             elif str(command).startswith("rail:"):
                 self._run_rail_command(str(command).split(":", 1)[1])
+            elif str(command).startswith("wf:"):
+                step_id = str(command).split(":", 1)[1]
+                step = next(
+                    (s for s in studio_ui.WORKFLOW_STEPS if s[0] == step_id), None
+                )
+                if step is not None:
+                    self._open_tab(
+                        step[3], f"工作流 {step[1]} {step[2]}：已切到「{step[3]}」页"
+                    )
             elif str(command).startswith("tp_"):
                 handler = getattr(self, "_handle_trajectory_command", None)
                 if handler is not None:
@@ -8391,6 +8605,13 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         coverage = (self.payload.get("coverage_payload") or {}).get("global_coverage", "—")
         trajectory = self.payload.get("trajectory_payload") or {}
         with dpg.tab(label="诊断", tag="tab_diagnostic"):
+            # Three headline KPIs lead the tab (reference HMI: the coverage
+            # readout sits above every evidence line).  The diag_* lines
+            # below keep their tags and values -- same truth, two views.
+            with dpg.group(horizontal=True, tag="diag_kpi_row"):
+                self._kpi_card("覆盖率", "kpi_coverage_value", mono=True)
+                self._kpi_card("测量站点", "kpi_stations_value", mono=True)
+                self._kpi_card("轨迹门禁", "kpi_gate_value", mono=False)
             with self._section("规划与覆盖", "sect_diag_plan", open_it=True):
                 self._hint_line(
                     "覆盖率、站点与轨迹有效性：判断这一次规划能不能用。"
@@ -8409,12 +8630,29 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                 self._hint_line(
                     "可扫描区域、遮挡判定与仿真门禁：定位为什么表面没有被测到。"
                 )
-                dpg.add_text("可扫描区域：—", tag="diag_scan", wrap=self._wrap())
-                dpg.add_text("遮挡判定：—", tag="diag_scan_reason", wrap=self._wrap())
-                dpg.add_text("Scanner：—", tag="diag_scanner", wrap=self._wrap())
-                dpg.add_text("热图证据：—", tag="diag_heatmap", wrap=self._wrap())
-                dpg.add_text("仿真门禁：—", tag="diag_simulation", wrap=self._wrap())
-                dpg.add_text("当前帧证据：—", tag="diag_frame_evidence", wrap=self._wrap())
+                # Recessed near-black terminal card (reference: the RAPID
+                # lab block) -- six evidence lines read as one instrument
+                # instead of six loose rows.
+                terminal = getattr(dpg, "child_window", None)
+                if terminal is not None:
+                    terminal_ctx = terminal(
+                        tag="diag_terminal",
+                        width=0,
+                        height=0,
+                        autosize_y=True,
+                        border=False,
+                        no_scrollbar=True,
+                    )
+                else:  # pragma: no cover - fake DPG without child_window
+                    terminal_ctx = dpg.group(tag="diag_terminal")
+                with terminal_ctx:
+                    self._apply_item_theme("diag_terminal", "studio_theme_terminal")
+                    dpg.add_text("可扫描区域：—", tag="diag_scan", wrap=self._wrap())
+                    dpg.add_text("遮挡判定：—", tag="diag_scan_reason", wrap=self._wrap())
+                    dpg.add_text("Scanner：—", tag="diag_scanner", wrap=self._wrap())
+                    dpg.add_text("热图证据：—", tag="diag_heatmap", wrap=self._wrap())
+                    dpg.add_text("仿真门禁：—", tag="diag_simulation", wrap=self._wrap())
+                    dpg.add_text("当前帧证据：—", tag="diag_frame_evidence", wrap=self._wrap())
             with self._section("界面状态", "sect_diag_ui", open_it=False):
                 dpg.add_text("界面", tag="diag_ui_header")
                 dpg.add_text("窗口：—", tag="diag_window")
@@ -13577,6 +13815,10 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
     def _refresh_labels(self) -> None:
         dpg = self.dpg
         self._sync_rail_modes()
+        self._sync_workflow_bar()
+        self._sync_diag_kpis()
+        self._sync_scene_telemetry()
+        self._note_hint_change()
         coverage = (self.payload.get("coverage_payload") or {}).get("global_coverage", "—")
         trajectory = self.payload.get("trajectory_payload") or {}
         # A-13: no measurement stations yet -> show an em dash, not "0/0".
@@ -15944,6 +16186,36 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
     # ------------------------------------------------------------------
     # Kinematics teaching callbacks
     # ------------------------------------------------------------------
+    def _sync_scene_telemetry(self) -> None:
+        """Writes the viewport telemetry line (TCP / station / fidelity).
+
+        Same source of truth as the teach pendant's TCP readout
+        (:meth:`RobotKinematics.tcp_pose` over the current joint state); the
+        formatting lives in :func:`studio_ui.telemetry_text` so tests and the
+        builder share one definition.
+        """
+        set_value = getattr(self.dpg, "set_value", None)
+        if set_value is None or not self._has_item("scene_telemetry"):
+            return
+        tcp_xyz = None
+        kin = getattr(self, "_robot_kin", None)
+        q = list(getattr(self.state, "joint_angles", []))
+        if kin is not None and len(q) == int(kin.dof):
+            try:
+                tcp_xyz = kin.tcp_pose(q)["position_mm"]
+            except Exception:  # pragma: no cover - pose not ready
+                tcp_xyz = None
+        state = self.state
+        set_value(
+            "scene_telemetry",
+            studio_ui.telemetry_text(
+                tcp_xyz,
+                int(getattr(state, "station_index", -1)),
+                int(getattr(state, "station_count", 0)),
+                str(getattr(state, "fidelity", "") or ""),
+            ),
+        )
+
     def _sync_kinematics(self, sync_sliders: bool = True) -> None:
         """Mirrors the joint state into the teach-pendant readouts."""
         dpg = self.dpg
@@ -16032,6 +16304,9 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             for tag in ("btn_teach_recall", "btn_teach_clear"):
                 if present(tag):
                     self._set_disabled_look(tag, not points)
+        # Viewport telemetry follows every joint update: TCP pose, station
+        # position and fidelity share one mono line above the render.
+        self._sync_scene_telemetry()
 
     def _toggle_kin_demo(self) -> None:
         self._kin_demo = not getattr(self, "_kin_demo", False)

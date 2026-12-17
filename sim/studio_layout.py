@@ -111,9 +111,12 @@ MENU_ALLOWANCE = 40      # viewport menu bar + slack above the workspace
 #: workspace down by this band (see :func:`arrange_workspace`'s ``reserve_top``).
 MENU_BAR_HEIGHT = 34
 #: Fixed rows inside the workspace window, above the scrolling body: the icon
-#: toolbar plus the two-line plan banner.  They are chrome, not content, so the
-#: body height is reduced by them before any column is sized.
-TOP_CHROME_H = 108
+#: toolbar, the numbered workflow band (01–05 process rail + readiness lamps,
+#: ~34 px) and the two-line plan banner.  They are chrome, not content, so the
+#: body height is reduced by them before any column is sized.  The live
+#: workspace measures the real offset instead of trusting this constant --
+#: it is only the fallback before the first layout.
+TOP_CHROME_H = 142
 #: The single status bar at the very bottom (was a two-line block).  Tall
 #: enough for one 26 px line plus the theme's vertical window padding; at 34 px
 #: the row did not fit and DearPyGui clipped it to zero height.
@@ -123,14 +126,15 @@ STATUS_HEIGHT = 96       # two status lines at the 26 px UI font
 #: Renderer aspect (1440x900). The canvas keeps it by cropping, never by
 #: stretching -- a square workpiece must look square in a metrology tool.
 SCENE_ASPECT = 1440.0 / 900.0
-#: Fallback in-panel chrome above the 3D image.  The caption hint row and the
-#: window paddings are the only things that still take flow space: the transport
-#: capsule floats (absolute ``pos``) and the capture-back button is hidden on
-#: the normal page.  The live workspace measures this instead of trusting the
-#: constant -- the old 152 reserved two button rows that no longer exist and
-#: left a ~90 px dead band under the render.  Pure-math callers keep the
-#: constant, which is close to the measured value on a stock font.
-SCENE_CHROME_H = 72
+#: Fallback in-panel chrome above the 3D image.  The caption hint row, the
+#: ASCII telemetry row (TCP / station / fidelity) and the window paddings are
+#: the only things that still take flow space: the transport capsule floats
+#: (absolute ``pos``) and the capture-back button is hidden on the normal
+#: page.  The live workspace measures this instead of trusting the constant --
+#: the old 152 reserved two button rows that no longer exist and left a ~90 px
+#: dead band under the render.  Pure-math callers keep the constant, which is
+#: close to the measured value on a stock font.
+SCENE_CHROME_H = 96
 
 #: Left tool rail.  A fixed narrow strip of glyph buttons that never grows with
 #: the window: it is the primary interaction surface (select / gizmo / views),
