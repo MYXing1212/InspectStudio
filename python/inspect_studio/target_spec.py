@@ -42,6 +42,15 @@ are rejected with a "did you mean" hint so a typo never degrades into a
 silently defaulted target (leading-underscore keys such as ``_note`` remain
 allowed as inert annotations), and ``schema_version`` must be ``"1.0"`` when
 present.
+
+Iteration 18 hardening: duplicate JSON keys anywhere are rejected instead of
+silently keeping the last value; ``seed`` (optional) must be an unsigned 64-bit
+integer and, when present, overrides the ``TargetNormalizer`` seed used to
+derive the stable sample point ids (it does not change sampled positions or the
+planner seed); a target ``id`` must be a JSON string (numbers, booleans, arrays
+and objects are no longer coerced through ``str()``); integers outside the
+IEEE-754 double range are reported as ``CONFIG_INVALID`` instead of raising
+``OverflowError`` into the catch-all INTERNAL handler.
 """
 
 from __future__ import annotations
@@ -85,6 +94,10 @@ _SHAPES = {
 _DEFAULT_POSITION_TOL_MM = 0.05
 _DEFAULT_ANGULAR_TOL_RAD = 0.35
 _DEFAULT_COVERAGE_THRESHOLD = 1.0
+#: ``TargetNormalizer(std::uint64_t seed)`` — the spec-level seed is the
+#: 64-bit salt of ``RngFactory``; ``cell.seed`` is separate and limited to
+#: signed 32-bit by ``PlanInputFingerprint::seed``.
+_SPEC_SEED_MAX = 0xFFFFFFFFFFFFFFFF
 
 _TOP_LEVEL_KEYS = frozenset({"schema_version", "seed", "targets"})
 _TOLERANCE_KEYS = frozenset(
@@ -104,6 +117,26 @@ _TARGET_KIND_KEYS = {
         }
     ),
 }
+
+
+class _DuplicateKeyError(ValueError):
+    def __init__(self, key: str) -> None:
+        super().__init__(key)
+        self.key = key
+
+
+def _object_without_duplicates(pairs: Sequence[Any]) -> Dict[str, Any]:
+    result: Dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise _DuplicateKeyError(key)
+        result[key] = value
+    return result
+
+
+def _short_repr(value: Any) -> str:
+    text = repr(value)
+    return text if len(text) <= 60 else text[:57] + "..."
 
 
 def _reject_unknown_keys(
@@ -160,6 +193,34 @@ def _validate_document(document: Mapping[str, Any]) -> None:
                     }
                 ],
             )
+    if "seed" in document:
+        # ``seed`` used to be listed as a known top-level key yet was never
+        # read or validated: ``"seed": "abc"`` (or true / -5 / 42.0 / null)
+        # exited 0 while ``"seed": 7`` silently kept ``cell.seed``.
+        spec_seed = document["seed"]
+        if isinstance(spec_seed, bool) or not isinstance(spec_seed, int):
+            raise ConfigError(
+                f"target_spec.seed must be an integer in [0, {_SPEC_SEED_MAX}], "
+                f"got {_short_repr(spec_seed)}",
+                field="target_spec.seed",
+                violations=[
+                    {
+                        "field": "target_spec.seed",
+                        "message": f"must be an integer in [0, {_SPEC_SEED_MAX}]",
+                    }
+                ],
+            )
+        if not 0 <= spec_seed <= _SPEC_SEED_MAX:
+            raise ConfigError(
+                f"target_spec.seed must be in [0, {_SPEC_SEED_MAX}], got {_short_repr(spec_seed)}",
+                field="target_spec.seed",
+                violations=[
+                    {
+                        "field": "target_spec.seed",
+                        "message": f"must be in [0, {_SPEC_SEED_MAX}]",
+                    }
+                ],
+            )
     targets = document.get("targets")
     if not isinstance(targets, list) or not targets:
         raise ConfigError(
@@ -183,7 +244,19 @@ def _vec3(value: Any, field: str) -> List[float]:
                 field=field,
                 violations=[{"field": field, "message": "numeric components required"}],
             )
-        out.append(float(component))
+        try:
+            out.append(float(component))
+        except OverflowError as exc:
+            # A JSON integer such as 10**400 cannot be represented as a double;
+            # ``float()`` raises OverflowError, which used to escape as
+            # INTERNAL (exit 5) instead of CONFIG_INVALID (exit 2).
+            raise ConfigError(
+                f"{field} contains a component outside the double range",
+                field=field,
+                violations=[
+                    {"field": field, "message": "component must fit in a double"}
+                ],
+            ) from exc
     if not all(math.isfinite(value) for value in out):
         raise ConfigError(
             f"{field} contains a non-finite component",
@@ -229,7 +302,16 @@ def _number(value: Any, field: str, *, positive: bool = False) -> float:
             field=field,
             violations=[{"field": field, "message": "numeric value required"}],
         )
-    number = float(value)
+    try:
+        number = float(value)
+    except OverflowError as exc:
+        # See ``_vec3``: an integer beyond the double range must be a
+        # configuration error ("must be finite"), not an uncaught OverflowError.
+        raise ConfigError(
+            f"{field} must be finite",
+            field=field,
+            violations=[{"field": field, "message": "value must fit in a double"}],
+        ) from exc
     # ``nan <= 0`` is False, so a NaN used to pass the positivity gate and
     # reach Tolerance/sample construction, where it poisoned every later
     # coverage comparison. Reject non-finite values explicitly.
@@ -294,14 +376,32 @@ def load_target_spec(path: str | Path) -> Dict[str, Any]:
             document. All failures are machine-readable ``CONFIG_INVALID``.
     """
     spec_path = Path(path)
-    if not spec_path.is_file():
+    if not spec_path.exists():
         raise ConfigError(
             f"target spec file does not exist: {spec_path}",
             field="target_spec.path",
             violations=[{"field": "target_spec.path", "message": "file not found"}],
         )
+    if not spec_path.is_file():
+        raise ConfigError(
+            f"target spec path is not a regular file: {spec_path}",
+            field="target_spec.path",
+            violations=[{"field": "target_spec.path", "message": "not a regular file"}],
+        )
     try:
-        document = json.loads(spec_path.read_text(encoding="utf-8-sig"))
+        document = json.loads(
+            spec_path.read_text(encoding="utf-8-sig"),
+            object_pairs_hook=_object_without_duplicates,
+        )
+    except _DuplicateKeyError as exc:
+        # ``json.loads`` keeps the last value for a repeated key, so a spec
+        # with two ``tolerance`` blocks or two ``position_tol_mm`` entries
+        # silently planned against whichever value came last.
+        raise ConfigError(
+            f"target spec has duplicate key {exc.key!r}",
+            field="target_spec.json",
+            violations=[{"field": exc.key, "message": "duplicate key"}],
+        ) from exc
     except (ValueError, OSError) as exc:
         raise ConfigError(
             f"cannot parse target spec {spec_path}: {exc}",
@@ -318,7 +418,8 @@ def build_targets_from_spec(
 
     Args:
         document: A validated spec from :func:`load_target_spec`.
-        seed: Determinism seed for ``TargetNormalizer``.
+        seed: Fallback determinism seed for ``TargetNormalizer``; an explicit
+            top-level ``seed`` in the document takes precedence.
 
     Returns:
         ``(targets, datasets)`` where ``datasets`` mirrors the reference target
@@ -328,7 +429,13 @@ def build_targets_from_spec(
         ConfigError: On any malformed or inconsistent target entry.
     """
     _validate_document(document)
-    normalizer = core.TargetNormalizer(int(seed))
+    if "seed" in document:
+        # The C++ ``TargetNormalizer`` is constructed with the document's
+        # seed so the spec is reproducible on its own; sample positions are
+        # seed-independent, only the stable point-id salt changes.
+        normalizer = core.TargetNormalizer(int(document["seed"]))
+    else:
+        normalizer = core.TargetNormalizer(int(seed))
     targets: List[core.DetectionTarget] = []
     datasets: List[Dict[str, Any]] = []
     seen_ids: set[str] = set()
@@ -337,11 +444,18 @@ def build_targets_from_spec(
         field = f"target_spec.targets[{index}]"
         if not isinstance(item, Mapping):
             raise ConfigError(f"{field} must be an object", field=field)
-        target_id = str(item.get("id") or "").strip()
-        if not target_id:
+        raw_id = item.get("id")
+        # ``str(item.get("id") or "")`` used to turn 123 / true / ["a"] /
+        # {"a": 1} into "123" / "True" / "['a']" / "{'a': 1}" and accept them.
+        if not isinstance(raw_id, str) or not raw_id.strip():
             raise ConfigError(
-                f"{field}.id must be a non-empty string", field=f"{field}.id"
+                f"{field}.id must be a non-empty string, got {_short_repr(raw_id)}",
+                field=f"{field}.id",
+                violations=[
+                    {"field": f"{field}.id", "message": "non-empty string required"}
+                ],
             )
+        target_id = raw_id.strip()
         if target_id in seen_ids:
             raise ConfigError(
                 f"duplicate target id {target_id!r}", field=f"{field}.id"

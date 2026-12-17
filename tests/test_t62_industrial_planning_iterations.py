@@ -2839,3 +2839,326 @@ def test_cli_rl_weight_errors_and_weights_driven_transition_export(tmp_path: Pat
     records = json.loads(exported.read_text(encoding="utf-8"))
     assert records and set(records[0]) == {"state", "action", "reward", "next_state"}
     assert len(records) == document["trajectory"]["measurement_station_count"]
+
+
+# ---------------------------------------------------------------------------
+# Iteration 18 -- gantry_plate (gantry_plate.step): target_spec tolerance and
+# boundary hardening (huge integers, duplicate keys, seed, id, cell.seed)
+# ---------------------------------------------------------------------------
+
+
+def _case18_spec(**overrides):
+    points = [list(p) for p in _GANTRY_POINTS[:16]]
+    target = {
+        "id": "roi-A",
+        "source_kind": "point_cloud_region",
+        "points_mm": points,
+        "normals": [[0.0, 0.0, 1.0] for _ in points],
+        "tolerance": {
+            "position_tol_mm": 0.5,
+            "angular_tol_rad": 0.35,
+            "coverage_threshold": 0.6,
+        },
+    }
+    target.update(overrides.pop("target", {}))
+    document = {"schema_version": "1.0", "targets": [target]}
+    document.update(overrides)
+    return document
+
+
+def _case18_write(tmp_path: Path, name: str, document) -> Path:
+    path = tmp_path / name
+    if isinstance(document, bytes):
+        path.write_bytes(document)
+    elif isinstance(document, str):
+        path.write_text(document, encoding="utf-8")
+    else:
+        path.write_text(json.dumps(document), encoding="utf-8")
+    return path
+
+
+def test_target_spec_rejects_huge_integers_duplicate_keys_and_non_string_ids(
+    tmp_path: Path,
+) -> None:
+    """10**400 tolerance/point/normal/radius values used to escape as
+    OverflowError (INTERNAL, exit 5) instead of CONFIG_INVALID; duplicate JSON
+    keys silently kept the last value; 123 / ['a'] / true / {'a': 1} ids were
+    str()-coerced and accepted."""
+    from inspect_studio import target_spec
+    from inspect_studio.config import ConfigError
+
+    huge = 10 ** 400
+    number_cases = (
+        ({"position_tol_mm": huge, "angular_tol_rad": 0.35, "coverage_threshold": 0.6},
+         "target_spec.targets[0].tolerance.position_tol_mm"),
+        ({"position_tol_mm": 0.5, "angular_tol_rad": huge, "coverage_threshold": 0.6},
+         "target_spec.targets[0].tolerance.angular_tol_rad"),
+        ({"position_tol_mm": 0.5, "angular_tol_rad": 0.35, "coverage_threshold": huge},
+         "target_spec.targets[0].tolerance.coverage_threshold"),
+        ({"position_tol_mm": -huge, "angular_tol_rad": 0.35, "coverage_threshold": 0.6},
+         "target_spec.targets[0].tolerance.position_tol_mm"),
+    )
+    for tolerance, field in number_cases:
+        with pytest.raises(ConfigError) as info:
+            target_spec.build_targets_from_spec(
+                _case18_spec(target={"tolerance": tolerance}), 42
+            )
+        assert info.value.field == field
+        assert "must be finite" in info.value.message
+        assert info.value.violations == [
+            {"field": field, "message": "value must fit in a double"}
+        ]
+
+    huge_points = [list(p) for p in _GANTRY_POINTS[:16]]
+    huge_points[0][0] = huge
+    huge_normals = [[0.0, 0.0, 1.0] for _ in range(16)]
+    huge_normals[0][2] = huge
+    vector_cases = (
+        ({"points_mm": huge_points}, "target_spec.targets[0].points_mm[0]"),
+        ({"normals": huge_normals}, "target_spec.targets[0].normals[0]"),
+        ({"sensor_hint": [huge, 0.0, 0.0]}, "target_spec.targets[0].sensor_hint"),
+    )
+    for override, field in vector_cases:
+        with pytest.raises(ConfigError) as info:
+            target_spec.build_targets_from_spec(_case18_spec(target=override), 42)
+        assert info.value.field == field
+        assert "outside the double range" in info.value.message
+        assert info.value.violations == [
+            {"field": field, "message": "component must fit in a double"}
+        ]
+
+    parametric = {
+        "id": "hole-C", "source_kind": "parametric_feature", "shape": "CYLINDER",
+        "origin_mm": [320.0, -130.0, 36.0], "axis": [0.0, 0.0, 1.0],
+        "u_direction": [1.0, 0.0, 0.0], "radius_mm": huge, "length_mm": 20.0,
+    }
+    with pytest.raises(ConfigError) as info:
+        target_spec.build_targets_from_spec(
+            {"schema_version": "1.0", "targets": [parametric]}, 42
+        )
+    assert info.value.field == "target_spec.targets[0].radius_mm"
+    assert "must be finite" in info.value.message
+
+    patch = {
+        "id": "face-P", "source_kind": "parametric_feature", "shape": "PATCH",
+        "origin_mm": [320.0, -130.0, 36.0], "extent_u_mm": huge, "extent_v_mm": 10.0,
+    }
+    with pytest.raises(ConfigError) as info:
+        target_spec.build_targets_from_spec(
+            {"schema_version": "1.0", "targets": [patch]}, 42
+        )
+    assert info.value.field == "target_spec.targets[0].extent_u_mm"
+
+    cad = {
+        "id": "face-A", "source_kind": "cad_face", "kind": "CAD_FACE",
+        "support_points_mm": [
+            [huge, 0.0, 0.0], [10.0, 0.0, 0.0],
+            [10.0, 10.0, 39.02], [0.0, 10.0, 39.02],
+        ],
+        "normal_hint": [0.0, 0.0, 1.0],
+    }
+    with pytest.raises(ConfigError) as info:
+        target_spec.build_targets_from_spec(
+            {"schema_version": "1.0", "targets": [cad]}, 42
+        )
+    assert info.value.field == "target_spec.targets[0].support_points_mm[0]"
+    assert "outside the double range" in info.value.message
+
+    # Duplicate JSON keys anywhere used to be resolved by "last one wins".
+    base_text = json.dumps(_case18_spec(), indent=2)
+    dup_tol = base_text.replace(
+        '"position_tol_mm": 0.5,',
+        '"position_tol_mm": 0.5,\n      "position_tol_mm": 5.0,', 1,
+    )
+    assert dup_tol.count('"position_tol_mm"') == 2
+    dup_tol_obj = base_text.replace(
+        '"tolerance": {',
+        '"tolerance": {"position_tol_mm": 0.05, "angular_tol_rad": 0.35,'
+        ' "coverage_threshold": 0.6},\n    "tolerance": {', 1,
+    )
+    for index, (text, key) in enumerate(
+        ((dup_tol, "position_tol_mm"), (dup_tol_obj, "tolerance"))
+    ):
+        path = _case18_write(tmp_path, f"dup_{index}.json", text)
+        with pytest.raises(ConfigError) as info:
+            target_spec.load_target_spec(path)
+        assert info.value.field == "target_spec.json"
+        assert f"duplicate key {key!r}" in info.value.message
+        assert info.value.violations == [{"field": key, "message": "duplicate key"}]
+    top_dup = (
+        '{"schema_version": "1.0", "seed": 42, "seed": 7, "targets": '
+        + json.dumps(_case18_spec()["targets"]) + "}"
+    )
+    with pytest.raises(ConfigError) as info:
+        target_spec.load_target_spec(_case18_write(tmp_path, "dup_seed.json", top_dup))
+    assert info.value.violations == [{"field": "seed", "message": "duplicate key"}]
+
+    for bad_id in (123, ["a"], True, {"a": 1}, None, "", "   "):
+        with pytest.raises(ConfigError) as info:
+            target_spec.build_targets_from_spec(
+                _case18_spec(target={"id": bad_id}), 42
+            )
+        assert info.value.field == "target_spec.targets[0].id"
+        assert "must be a non-empty string" in info.value.message
+        assert info.value.violations[0]["message"] == "non-empty string required"
+
+    with pytest.raises(ConfigError) as info:
+        target_spec.load_target_spec(tmp_path)
+    assert info.value.field == "target_spec.path"
+    assert info.value.violations == [
+        {"field": "target_spec.path", "message": "not a regular file"}
+    ]
+
+
+def test_target_spec_seed_is_validated_and_overrides_the_normalizer_seed() -> None:
+    """``seed`` was a known top-level key nobody read: junk values exited 0
+    and a valid seed 7 silently stayed on cell.seed. It now validates as an
+    unsigned 64-bit integer and seeds TargetNormalizer (positions unchanged,
+    stable point ids re-salted)."""
+    from inspect_studio import target_spec
+    from inspect_studio.config import ConfigError
+
+    for bad in ("abc", "42", -5, 42.0, True, None, 2 ** 64):
+        with pytest.raises(ConfigError) as info:
+            target_spec.build_targets_from_spec(_case18_spec(seed=bad), 42)
+        assert info.value.field == "target_spec.seed"
+        assert info.value.violations[0]["field"] == "target_spec.seed"
+        assert "18446744073709551615" in info.value.message
+
+    _, base = target_spec.build_targets_from_spec(_case18_spec(), 42)
+    _, fallback7 = target_spec.build_targets_from_spec(_case18_spec(), 7)
+    _, seeded7 = target_spec.build_targets_from_spec(_case18_spec(seed=7), 42)
+    assert seeded7[0]["point_ids"] == fallback7[0]["point_ids"]
+    assert seeded7[0]["point_ids"] != base[0]["point_ids"]
+    assert seeded7[0]["positions"] == base[0]["positions"]
+    assert seeded7[0]["normals"] == base[0]["normals"]
+
+    for spec_seed in (2 ** 32, 2 ** 64 - 1):
+        _, seeded = target_spec.build_targets_from_spec(
+            _case18_spec(seed=spec_seed), 42
+        )
+        assert seeded[0]["point_ids"] != base[0]["point_ids"]
+        assert seeded[0]["positions"] == base[0]["positions"]
+
+
+def test_config_cell_seed_is_bounded_to_int32() -> None:
+    """cell.seed reaches PlanInputFingerprint::seed (signed 32-bit int) and
+    PlannerSettings::seed (uint32); 2**31 passed validation and died inside a
+    pybind11 setter (INTERNAL exit 5)."""
+    from inspect_studio import config as config_module
+    from inspect_studio.config import ConfigError
+
+    for bad in (
+        "cell.seed=2147483648",
+        "cell.seed=4294967295",
+        "cell.seed=4294967296",
+        "cell.seed=18446744073709551615",
+        "cell.seed=18446744073709551616",
+        "cell.seed=-1",
+        "cell.seed=1.5",
+        "cell.seed=true",
+    ):
+        with pytest.raises(ConfigError) as info:
+            config_module.load_config(overrides=[bad])
+        assert info.value.field == "cell.seed"
+        assert "[0, 2147483647]" in info.value.message
+        assert info.value.violations[0]["field"] == "cell.seed"
+
+    config = config_module.load_config(overrides=["cell.seed=2147483647"])
+    assert config.seed() == 2147483647
+
+    code, document = _run_cli("validate", "--set", "cell.seed=2147483647")
+    assert code == 0
+
+    code, document = _run_cli("validate", "--set", "cell.seed=2147483648")
+    assert code == 2 and document["code"] == "CONFIG_INVALID"
+    assert document["details"]["field"] == "cell.seed"
+    assert document["details"]["violations"] == [
+        {
+            "field": "cell.seed",
+            "message": "must be an integer in [0, 2147483647], got 2147483648",
+        }
+    ]
+    assert "must be an integer in [0, 2147483647], got 2147483648" in document["message"]
+
+    code, document = _run_cli("validate", "--set", "cell.seed=18446744073709551616")
+    assert code == 2 and document["details"]["field"] == "cell.seed"
+
+
+def test_cli_gantry_plate_spec_boundary_errors_and_seed_plan_version(tmp_path: Path) -> None:
+    """CLI envelope for huge integers / duplicate keys / non-string ids / bad
+    spec seed (all CONFIG_INVALID, exit 2) and the spec seed taking effect on
+    plan_version while positions stay identical."""
+    huge = 10 ** 400
+    huge_spec = _case18_spec(
+        target={"tolerance": {
+            "position_tol_mm": huge, "angular_tol_rad": 0.35,
+            "coverage_threshold": 0.6,
+        }}
+    )
+    huge_path = _case18_write(tmp_path, "huge_tol.json", huge_spec)
+    base_text = json.dumps(_case18_spec(), indent=2)
+    dup_path = _case18_write(
+        tmp_path, "dup_key.json",
+        base_text.replace(
+            '"position_tol_mm": 0.5,',
+            '"position_tol_mm": 0.5,\n      "position_tol_mm": 5.0,', 1,
+        ),
+    )
+    id_path = _case18_write(tmp_path, "id_number.json", _case18_spec(target={"id": 123}))
+    seed_path = _case18_write(tmp_path, "seed_str.json", _case18_spec(seed="abc"))
+
+    def run_spec(spec: Path, *extra: str):
+        return _run_cli(
+            "run", "--part", str(DATA / "gantry_plate.step"),
+            "--part-offset", "320,-130,36", "--target-spec", str(spec),
+            "--fidelity", "low", "--headless", *extra,
+        )
+
+    code, document = run_spec(huge_path)
+    assert code == 2 and document["code"] == "CONFIG_INVALID"
+    field = "target_spec.targets[0].tolerance.position_tol_mm"
+    assert document["details"]["field"] == field
+    assert "must be finite" in document["message"]
+    assert document["details"]["violations"] == [
+        {"field": field, "message": "value must fit in a double"}
+    ]
+
+    code, document = run_spec(dup_path)
+    assert code == 2 and document["details"]["field"] == "target_spec.json"
+    assert document["details"]["violations"] == [
+        {"field": "position_tol_mm", "message": "duplicate key"}
+    ]
+    assert "duplicate key 'position_tol_mm'" in document["message"]
+
+    code, document = run_spec(id_path)
+    assert code == 2 and document["details"]["field"] == "target_spec.targets[0].id"
+    assert "must be a non-empty string" in document["message"]
+
+    code, document = run_spec(seed_path)
+    assert code == 2 and document["details"]["field"] == "target_spec.seed"
+
+    # A valid spec seed (7) differs from the default cell.seed (42) only in
+    # the stable point-id salt and therefore in plan_version.
+    out42, out7 = tmp_path / "out42", tmp_path / "out7"
+    code, doc42 = run_spec(
+        _case18_write(tmp_path, "seed_42.json", _case18_spec(seed=42)),
+        "--target-coverage", "0.6", "--out", str(out42),
+    )
+    assert code == 0 and doc42.get("plan_version"), doc42.get("message")
+    code, doc7 = run_spec(
+        _case18_write(tmp_path, "seed_7.json", _case18_spec(seed=7)),
+        "--target-coverage", "0.6", "--out", str(out7),
+    )
+    assert code == 0 and doc7.get("plan_version"), doc7.get("message")
+    assert doc7["plan_version"] != doc42["plan_version"]
+    assert doc7["coverage"]["global_coverage"] == doc42["coverage"]["global_coverage"]
+    bundle42 = json.loads((out42 / "plan_bundle.json").read_text(encoding="utf-8"))
+    bundle7 = json.loads((out7 / "plan_bundle.json").read_text(encoding="utf-8"))
+    target42 = bundle42["payload"]["scene_dataset"]["targets"][0]
+    target7 = bundle7["payload"]["scene_dataset"]["targets"][0]
+    assert target7["id"] == target42["id"] == "roi-A"
+    assert target7["point_ids"] != target42["point_ids"]
+    assert len(target7["point_ids"]) == len(target42["point_ids"]) == 16
+    assert target7["positions"] == target42["positions"]
+    assert target7["normals"] == target42["normals"]

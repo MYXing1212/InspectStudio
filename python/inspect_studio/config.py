@@ -90,6 +90,14 @@ WORKPIECE_ENVELOPE_MM: Dict[str, Tuple[float, float]] = {
 #: placeholder scan (contract §1.2).
 _DOCUMENTATION_KEYS = frozenset({"_note", "_notes"})
 
+#: ``cell.seed`` also reaches ``PlanInputFingerprint::seed`` (``int``, i.e.
+#: signed 32-bit, ExportGate.h), ``PlannerSettings::seed`` (``std::uint32_t``)
+#: and ``KernelParams/Config::seed`` (uint64). The tightest of these domains
+#: is the signed 32-bit fingerprint field: 2**31 passed validation and blew up
+#: inside a pybind11 setter as an INTERNAL TypeError (exit 5) instead of
+#: CONFIG_INVALID.
+CELL_SEED_MAX = 0x7FFFFFFF
+
 
 class ConfigError(RuntimeError):
     """A ``CONFIG_INVALID`` failure with a machine-readable field path.
@@ -800,11 +808,18 @@ def validate_structure(documents: Mapping[str, Mapping[str, Any]]) -> None:
         )
 
     seed = cell.get("seed")
-    if not isinstance(seed, int) or isinstance(seed, bool) or seed < 0:
+    if (
+        not isinstance(seed, int)
+        or isinstance(seed, bool)
+        or not 0 <= seed <= CELL_SEED_MAX
+    ):
+        # PlanInputFingerprint::seed is a signed 32-bit int: values above
+        # 2**31-1 used to pass here and raise TypeError inside the pybind11
+        # setter (exit 5). 2**31-1 itself reaches every kernel field.
         violations.append(
             {
                 "field": "cell.seed",
-                "message": f"must be a non-negative integer, got {seed!r}",
+                "message": f"must be an integer in [0, {CELL_SEED_MAX}], got {seed!r}",
             }
         )
 
