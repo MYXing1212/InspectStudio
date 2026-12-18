@@ -2567,3 +2567,124 @@ UI 与相机修复」）以自己的分支为准重写了 `studio_gui.py`（4600
   2 skipped`。
 - 列宽必须用 `init_width_or_weight` + `width_fixed`，`width` 对 table
   column 无效——首版截图出现列头挤在左侧、右侧大片空白。
+
+## 机械臂对象树单部件显隐（2026-12-18）
+
+### 需求
+- 用户反馈：场景树「机械臂」下关掉任意一个子项，整条机械臂都不可见。
+
+### 根因
+- `arm_base` / `arm_links` / `arm_tool` 三行全部绑定同一个 `arm` 图层；
+  `tree_visibility` 直接写 `state.layers["arm"]`，关任一子项即关闭整层
+  （`_populate_scene` 的 URDF 分支同样只看 `layers["arm"]`）。
+- 末端工具行原意是 tool0 夹爪网格，但主场景按设计用 Scanner 替换了 tip
+  link 网格（避免夹爪穿过扫描头），该行实际没有可控几何。
+
+### 修复
+- **状态**：`SCENE_TREE` 的 `arm_tool` 改绑 `scanner` 图层（法兰上的 Scanner
+  就是末端工具，与既有 `_TREE_GIZMO_TARGET["arm_tool"]="scanner"` 一致）；
+  `arm_base` / `arm_links` 保留共享 `arm` 图层（master，仍可整层隐藏），
+  并新增 `state.arm_parts`（`ARM_PART_NODES = ("arm_base", "arm_links")`）。
+  `tree_visibility` 对这两行写独立开关（勾选时同时恢复 master）；
+  `tree_group` 同步组内图层 + 所有 part 开关；新增 `tree_node_visible` /
+  `tree_group_visible` / `tree_group_any_visible`，勾选/三态/退隐统一走它们。
+- **场景**：`_populate_scene` 按 URDF link 序号过滤：首 link=base、末 link=tool0
+  （网格仍由 Scanner 取代）、中间=links；无 URDF 骨架归 links；隐藏某部件
+  只少一组 `urdf:<link>:*`，其余 link 的 pose 绑定照常。碰撞红壳跳过隐藏
+  part；`_scene_signature` 纳入 `arm_parts`；inspector 对 base/links 只统计
+  本部件成员、可见性按 part；选中某 arm 行只高亮对应部件；`arm_tool` 提示
+  明确控制 Scanner；状态提示改为「对象可见性已更新」。
+- **整组**：分组眼睛仍一键开/关全部（arm + scanner 图层 + 两个 part）；
+  部分隐藏时组行不灰、眼睛未勾选，再点一次全部恢复；「全部显示」同步恢复
+  `arm_parts`。
+
+### 验证
+- 新增 `tests/test_t66_arm_part_visibility.py`（场景级：关基座只少 base、
+  关连杆只少 links、关工具只少 Scanner、整组仍全关）；t17 新增 4 例
+  （单部件 / 整组 / 全部显示 / 部分组态）；t56 新增隐藏部件不画红壳；
+  t07/t15/t59 更新为独立开关语义。
+- 全量 pytest：**2128 passed, 4 skipped**；真实 GUI 冒烟（demo 关节运动 35 s + 四路预览）无异常。
+
+### 顺手修复：plan_version 不再依赖检出路径（t62 4 例）
+- 本机干净 HEAD 上 t62 有 4 例 `plan_version` 硬编码断言失败（状态、覆盖率、轨迹等断言均正确）：`fingerprint_from_run` 把工件镜像里的 `source_path`（零件绝对路径）计入了 `workpiece_digest`，同一计划在不同检出目录会得到不同 `plan_version`（文档里的旧黄金值来自另一工作区）。
+- 整改（`python/inspect_studio/fingerprint.py`）：`_plan_dataset()` 递归剔除 provenance 键（`source_path` / `source_digest`）后再哈希 targets / workpiece / obstacles / markers；t62 新增回归 `test_fingerprint_ignores_the_checkout_path_of_the_workpiece`（不同路径同摘要、同版本；真正改顶点仍变），并更新 4 处黄金值（bearing `plan-4cc0da9ffbfa`、battery `plan-0a992ca985ca`、fanuc 轴 `plan-94dbb8c10d27`）。
+- 另：`inspect_core` 是 12-16 构建的，缺少 12-17 `2d461a2` 的 `Simulation.cpp` 变更，会让 t62 的仿真状态类断言失败；已按当前源码重建（CUDA 12.8 / sm_86 / `USE_CUDA=ON`）。
+
+## 预览停靠条全部收起后的重新打开入口（2026-12-18）
+
+### 需求
+- 用户反馈：底部传感器预览停靠条把四个复选框全部取消后整条消失（符合预期），但“好像没有打开的途径”。
+
+### 现状核实
+- 停靠条头部取消最后一个复选框 → `_arrange_previews` 把 `preview_dock` 收起（`_preview_dock_h=0`）。重新打开其实已有两条入口：菜单栏「视图 → 传感器预览」四个勾选项，以及右侧「视图」页的「传感器预览」按钮/复选框；但停靠条消失后它们不显眼，操作者没有找到。
+
+### 修复
+- 顶部图标工具栏“视图”组新增常驻 **「▽ 预览」** 下拉（`btn_tb_previews` + `preview_picker` 弹窗）：内含与停靠条头部相同的四个复选框（`pick_view_<name>`，与 `chk_` / `view_toggle_` / `menu_view_` 同步）以及「全部打开 / 收起全部」（复用 `views:all` / `views:none` 队列命令），并带一行“停靠条收起后，在此重新勾选即可打开”的提示；停靠条收起时依然可见。（按钮不挂 tooltip：同一 item 上 popup 与 tooltip 会争用 ImGui popup id。）
+- `_arrange_previews` 在停靠条由开→合的瞬间把状态栏提示写为“传感器预览已全部收起 · 顶部「▽ 预览」可重新打开”；`_apply` / `_arrange_previews` / `_pump_window_state` / 启动 `--views` 同步 `pick_view_*`。
+- 视图页“传感器预览”说明补充新入口；README 更新四路预览与重新打开说明。
+
+### 验证
+- t35 新增 4 例（`pick_view` 勾选 → 停靠条重开 1/4 路、全部收起后状态提示含「▽ 预览」、取消最后一个 dock 复选框即提示工具栏入口、分组命令重开）；新增 `tests/test_t67_preview_reopen.py` 4 例（工具栏常驻按钮/弹窗、四个开关与 dock 同源、全部/收起队列命令、按钮本身无副作用）。
+- 真实 DPG 上下文构建工具栏验证：`btn_tb_previews` 与后续工具栏项仍挂在 `studio_toolbar`，弹窗子项挂在 `preview_picker`；启动冒烟（四路预览）无异常。
+- 相关定向 166 passed / 2 skipped；全量 pytest：**2136 passed, 4 skipped**（316 s）。
+
+## 视图页 / 停靠条传感器按钮无效（命令队列错投，2026-12-18）
+
+### 现象与根因
+- 用户反馈：「视图」页的传感器预览按钮（Tracker 双目 / Scanner / 全部 / 收起全部）点了没反应。同一根因还影响：工具栏「▽ 预览」弹窗的「全部打开 / 收起全部」、停靠条头部「全开 / 收起」、每路标题栏的「⊕」（聚焦）、工具栏「日志」与状态栏错误 chip。
+- 根因：`_queue_command()` 把按钮命令投到 `_pending_commands`（由 `_pump_commands` 消费），但 `views:*`、`focus_preview:*`、`console`、`errors` 等的处理只写在 `_pump_keys()`（消费 `_pending_keys`）；`_pump_commands` 没有这些分支，命令被静默丢弃（9393a44 拆分两条命令队列时的接线遗漏）。`--views` 默认开窗、停靠条复选框、菜单勾选项走的是 `_apply` 直连，所以只有“按钮”失效，不容易定位。
+
+### 修复
+- `_pump_commands` 把未识别的命令收进 `leftover`，循环结束后并入 `_pending_keys` 并调用一次 `_pump_keys()`，统一由同一个派发器执行；已识别命令不重复执行，`_pump_keys` 行为不变。
+- 按钮回调继续走 `_queue_command`（仍在 pump 线程执行，不破坏回调/pump 拆分契约）；`views:` / `focus_preview:` / `console` / `errors` 以及 `layers:`、`help`、`replan` 等键式动作从此两条队列都能到达。
+
+### 验证
+- t35 新增 1 例：从全收起状态 `views:tracker` → `_pump_commands` → 停靠条重开 2/4 路，再 `views:none` 收起；新增 `tests/test_t68_command_routing.py` 4 例（`views` 四命令、`focus_preview`/`console`/`errors`、键队列仍生效、每条命令恰好执行一次）。
+- 相关定向 230 passed / 2 skipped；全量 pytest：**2141 passed, 4 skipped**（316.7 s）。
+
+## 停靠条收起后无法重新打开（窗口状态对账清掉刚开启的预览，2026-12-18）
+
+### 现象
+- 用户：点停靠条「收起」或取消四个复选框后，再从「视图 → 传感器预览」（或「视图」页传感器预览按钮）勾选任一路，停靠条不回来。上一轮修完按钮命令队列后仍复现，说明还有第二处根因。
+
+### 根因
+- pump 顺序：`_pump_keys` → `_pump_commands` → … → `_pump_window_state` → … → `_pump_layout`。
+- 菜单项 / 按钮 / 复选框开启预览时，`_apply({"kind": "view", ...})` 只把 `view_windows[name]` / `state.views[name]` 置 True 并设 `_layout_dirty=True`；停靠条收起时 `view_panel_<name>` 的 `show` 仍是上一拍由 `_arrange_previews` 写入的 False。
+- 紧接着 `_pump_window_state` 把面板 `show=False` 当作“操作者点了标题栏 X 关闭”，把刚开启的 `view_windows` / `state.views` 清回 False；随后 `_pump_layout` 看到全 False，停靠条永远不展开。这也解释了为什么从菜单、视图页、工具栏预览都打不开，而默认 `--views` 启动正常（启动时面板 show=True）。
+- 既有 t28 测试 `test_window_state_uses_show_flag_when_child_has_no_visible_state` 固化了“面板隐藏 = 用户关闭”的旧浮动窗口假设；停靠后面板由布局自己隐藏，该假设不成立。
+
+### 修复
+- `_pump_window_state` 在 `_layout_dirty` 为真（有尚未应用的预览/布局变更）时跳过预览面板对账，等 `_arrange_previews` 把面板 `show` 同步到新状态后再对账；帮助窗对账不受影响。停靠后的预览面板没有标题栏 X，关闭走面板内 × / 复选框（`_apply` 直连），不会漏掉真实关闭。
+- 与上一轮的命令队列修复互补：队列让按钮命令能到达 `_apply`；本修复让 pump 顺序不再把刚开启的预览清掉。
+
+### 验证
+- t28 新增 2 例：从收起状态用菜单开启预览，先 `_pump_window_state()` 再 `_arrange_previews()`，view 保持 True 且停靠条出现；`_queue_command("views:tracker")` → `_pump_commands` → `_pump_window_state` → `_arrange_previews` 走完整按钮路径。
+- 真机复验（4 路 → 点「收起」→「视图 → 传感器预览 → Tracker · 左目」）：停靠条以 1/4 路恢复；工具栏「▽ 预览」弹窗再勾右目 → 2/4 路并排。截图 `results/ui_check8_reopened.png`、`results/ui_check9_after_pick.png`。
+- 全量 pytest：**2143 passed, 4 skipped**（见最终回归）。
+
+## 工具轨「选择」不可选中、手柄不可用（空状态卡遮挡 + 箭头不可拾取，2026-12-18）
+
+### 现象
+- 用户反馈：工具栏（左侧工具轨）里的选择按钮不可被选中，平移手柄和旋转手柄均不可用。
+- 实机探针（离屏窗口 + 真实 DPG 点击/按键消息；不传 `--part`，等同启动脚本）确认三处独立根因：
+  1. **选择工具不是模式**：点 ◎ 只写状态栏提示并清空 `state.selected`；`gizmo_enabled` 仍为 True，`rail_active_commands` 只认 gizmo 模式 → → 继续高亮，◎ 永远点不亮。
+  2. **空状态卡遮挡 + 命中偏移**：未导入工件时导入卡（360×151）居中盖在默认 Scanner 手柄上；`_pump_drag` 先判 `_empty_card_at` 再判手柄；而 `_empty_card_viewport` 用的是工作区原点而非场景面板内容原点，命中框整体偏移（实测 x 少 355 px）。结果：卡既抓不住（拖不走），又可能在其他位置抢点击；→ / ◌ 虽然切了模式，画布上的箭头/圆环被卡盖住、拖不动，看起来“手柄不可用”。
+  3. **平移箭头头部不参与拾取**：`build_handles` 画了 102→120 mm 的箭头头部，但 `pick()` 只测 8→102 mm 的杆；拉近/聚焦后 18 mm 超过 10 px 容差，点箭头尖端会落空转成转视角。
+- 另外：运动学页「显示 Gizmo」复选框从不回写；「选择」不再清空选中后没有取消选择的途径；点击 →/◌ 时若目标图层被场景树隐藏（如「末端工具 / Scanner」），手柄同样不会出现。
+
+### 修复
+- 工具组三选一：`rail_active_commands` 在手柄关闭时返回 `select_mode`；`_run_rail_command("select_mode")` 改为收起手柄（`gizmo_toggle False`），不再清空选中；→ / ◌ 恢复手柄并按模式点亮。`_apply` / `_refresh_labels` 同步 `kin_gizmo_enabled`；工具轨 ◎ tooltip 改为“选择：点模型选中（收起 Gizmo 手柄）”。
+- 手柄可用性：`_run_rail_command` 与右键 `gizmo_translate` / `gizmo_rotate` 启用后调用 `_ensure_gizmo_target_visible()`：目标图层被场景树隐藏时自动恢复该层并提示（“已恢复被隐藏的 末端 Scanner 图层并启用 Gizmo 手柄”）。
+- 空状态卡避让：`_gizmo_handles_are_visible()` 为真时卡锚到画布顶部（12 px），选择模式或导入工件后回到居中/隐藏；`_pump_drag` 中手柄命中优先于 `_empty_card_at`；`_empty_card_viewport` 改为“场景面板内容原点 + 卡位置”（由 scene_image 视口矩形减其父级相对位置得到），卡恢复可拖动。
+- 箭头拾取：`pick()` 把 `handle.head` 三角形（边/内部）并入抓取距离，新增 `_point_in_triangle` / `_triangle_distance`。
+- 取消选择：Esc 未冻结时清空选中（冻结时仍先退冻结）；点击画布空白处清空选中；帮助窗口补 Esc 说明。
+
+### 验证
+- 新增 `tests/test_t69_tool_rail_modes.py`（10 例）：按钮真实队列链路；选择→收手柄且保留选中；→/◌ 恢复并按模式点亮；主题只亮一个；`kin_gizmo_enabled` 跟随；右键/工具轨恢复被隐藏的目标图层；Esc 取消选择且冻结优先；`_pump_drag` 手柄优先于空状态卡。
+- `tests/test_t24_tool_gizmo.py` 新增 1 例：近距相机下箭头尖端与头部内部均可拾取。
+- `tests/test_t38_ui_design_system.py` 新增 2 例：手柄可见时卡跳顶部、选择态回居中；卡命中矩形跟随场景面板原点。
+- `tests/test_t32_studio_pick.py` 新增 1 例：点击画布空白取消选择。
+- 真机复验（真实 DPG 输入，离屏 1804×1015 客户区，不传 `--part`，4 路预览）：
+  - 点击 ◎ → 仅 `rail_select` active、`gizmo_enabled=False`、`kin_gizmo_enabled=False`；→ → `rail_move` active、手柄恢复；◌ → `rail_rotate` active、模式 rotate；再点 ◎ → 回选择模式。
+  - 空状态卡实际视口 `[697,221,360,151]`，手柄尖端 `(733,415)`：卡不压手柄；在箭头尖端按下 → `_gizmo_drag=0`、状态“Gizmo · 平移 X 轴”（不再被卡吃掉）；在卡中心按下 → `_empty_drag` 正常建立（卡可拖动）。
+- 全量 pytest：**2158 passed, 4 skipped**（444.6 s）。

@@ -1597,6 +1597,8 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                 # (it only re-enabled what `--views` had already enabled).
                 if self._has_item(f"menu_view_{name}"):
                     self.dpg.set_value(f"menu_view_{name}", True)
+                if self._has_item(f"pick_view_{name}"):
+                    self.dpg.set_value(f"pick_view_{name}", True)
         if urdf_path:
             self._load_urdf(urdf_path)
         # Probe set for the stand-in workpiece; an import replaces it later.
@@ -2806,6 +2808,14 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                     preset_callback(preset),
                     f"{label}视角（标准 ViewCube 方向，F8 复位为等轴）", width=78,
                 )
+            # The dock hides itself when the last feed is unchecked; this
+            # always-visible dropdown is the way back to it.  No tooltip here:
+            # the button owns a popup, and two popup kinds on one item fight
+            # for the same ImGui popup id.
+            self._toolbar_button(
+                "▽ 预览", "btn_tb_previews", lambda: None, "", width=78,
+            )
+            self._build_preview_picker("btn_tb_previews")
             self._toolbar_divider()  # view | playback
 
             # -- simulation playback group (mirrors the canvas capsule) ----
@@ -2843,6 +2853,52 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             self._toolbar_button(
                 "帮助", "btn_tb_help", self._show_help, "帮助与快捷键（F1）", width=64,
             )
+
+    def _build_preview_picker(self, parent: Any) -> None:
+        """Popup attached to the toolbar 预览 button.
+
+        The bottom dock collapses when the last of its four feed checkboxes is
+        unchecked (the canvas takes the height back).  The 视图 menu and the
+        视图 tab can reopen a feed, but they are easy to miss once the dock is
+        gone; this dropdown stays visible in the toolbar the whole time and
+        carries the same four switches plus 全部打开 / 收起全部.
+        """
+        dpg = self.dpg
+        popup = getattr(dpg, "popup", None)
+        if popup is None:  # pragma: no cover - fake/legacy DPG
+            return
+        try:
+            with popup(
+                parent,
+                mousebutton=getattr(dpg, "mvMouseButton_Left", 1),
+                tag="preview_picker",
+            ):
+                dpg.add_text("传感器预览", tag="preview_picker_title")
+                for name, text in _PREVIEW_TITLES.items():
+                    dpg.add_checkbox(
+                        label=text,
+                        tag=f"pick_view_{name}",
+                        default_value=bool(self.state.views.get(name, False)),
+                        callback=self._on_dock_view_toggle,
+                        user_data=name,
+                    )
+                with dpg.group(horizontal=True, tag="preview_picker_actions"):
+                    dpg.add_button(
+                        label="全部打开",
+                        tag="btn_pick_views_all",
+                        callback=lambda: self._queue_command("views:all"),
+                    )
+                    dpg.add_button(
+                        label="收起全部",
+                        tag="btn_pick_views_none",
+                        callback=lambda: self._queue_command("views:none"),
+                    )
+                dpg.add_text(
+                    "停靠条收起后，在此重新勾选即可打开",
+                    tag="preview_picker_hint",
+                )
+        except Exception:  # pragma: no cover - DPG build without popup support
+            pass
 
     def _build_workflow_bar(self) -> None:
         """Numbered process rail under the toolbar, plus readiness lamps.
@@ -2969,17 +3025,47 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             return
         self._queue_command(f"rail:{command}")
 
+    def _ensure_gizmo_target_visible(self) -> None:
+        """Restores the layer of the current gizmo target when it is hidden.
+
+        Clicking 平移手柄 / 旋转手柄 (or the right-click Gizmo entries) promises a
+        visible, grabbable handle.  The default target is the Scanner; when the
+        operator hid "末端工具 / Scanner" (or Tracker / 工件) in the scene tree,
+        ``_gizmo_frame()`` returns None and the canvas shows no handles at all,
+        which reads as "the handle tools are unusable".  They just asked to
+        manipulate the object, so bring that single layer back and say so.
+        """
+        target = str(getattr(self.state, "gizmo_target", "scanner") or "scanner")
+        layers = getattr(self.state, "layers", None) or {}
+        layer = target if target in ("scanner", "tracker", "workpiece") else ""
+        if not layer or bool(layers.get(layer, True)):
+            return
+        self._apply({"kind": "layer", "name": layer, "value": True})
+        label = {
+            "scanner": "末端 Scanner",
+            "tracker": "Tracker 双目",
+            "workpiece": "工件",
+        }.get(target, target)
+        self._status_hint = f"已恢复被隐藏的 {label} 图层并启用 Gizmo 手柄"
+
     def _run_rail_command(self, command: str) -> None:
         """Executes one rail command (called from pump only)."""
         if command == "select_mode":
-            self._apply({"kind": "select", "name": ""})
-            self._status_hint = "选择模式：点击模型选中，双击聚焦"
+            # The rail's three interaction tools are exclusive: 选择 puts the
+            # manipulator handles away and lights the select button, → / ◌
+            # bring the handles back in the wanted mode.  (Previously this
+            # only cleared the selection while the gizmo stayed armed, so the
+            # select button could never be "selected" and → looked stuck.)
+            self._apply({"kind": "gizmo_toggle", "value": False})
+            self._status_hint = "选择模式：点击模型选中（Gizmo 手柄已收起）"
         elif command == "gizmo_translate":
             self._apply({"kind": "gizmo_mode", "value": "translate"})
             self._apply({"kind": "gizmo_toggle", "value": True})
+            self._ensure_gizmo_target_visible()
         elif command == "gizmo_rotate":
             self._apply({"kind": "gizmo_mode", "value": "rotate"})
             self._apply({"kind": "gizmo_toggle", "value": True})
+            self._ensure_gizmo_target_visible()
         elif command == "focus_selection":
             node = str(getattr(self.state, "selected", "") or "")
             layer = next(
@@ -3015,12 +3101,14 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         self._refresh_labels()
 
     def _sync_rail_modes(self) -> None:
-        """Lights up the rail button of the active tool (gizmo mode).
+        """Lights up the rail button of the active tool.
 
-        A tool button that never changes when its mode changes forces the
-        operator to watch the canvas to know which tool is armed.  The active
-        fill is decided by :func:`studio_ui.rail_active_commands` (pure data),
-        so builder and refresh path cannot drift apart.
+        The rail is an exclusive tool group: 选择 while the gizmo is off,
+        otherwise 平移手柄 / 旋转手柄 for the armed mode.  A tool button that
+        never changes when its mode changes forces the operator to watch the
+        canvas to know which tool is armed.  The active fill is decided by
+        :func:`studio_ui.rail_active_commands` (pure data), so builder and
+        refresh path cannot drift apart.
         """
         binder = getattr(self.dpg, "bind_item_theme", None)
         if binder is None:
@@ -3461,6 +3549,20 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                 pass
         return summed
 
+    def _gizmo_handles_are_visible(self) -> bool:
+        """True when the armed gizmo will actually draw handles.
+
+        The empty-state card checks this to step out of the way on a clean
+        launch; a bare test workspace without kinematics raises here and is
+        treated as "no handles", keeping the card centred.
+        """
+        if not getattr(self.state, "gizmo_enabled", True):
+            return False
+        try:
+            return self._gizmo_frame() is not None
+        except Exception:  # pragma: no cover - partially built workspace
+            return False
+
     def _sync_empty_state(self, geo: Any) -> None:
         """Shows/hides the card and centres it on the *image*, not the panel.
 
@@ -3518,6 +3620,15 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             image_h = int(getattr(geo, "image_h", 400))
         base_x = image_origin[0] + max(0, (image_w - card_w) // 2)
         base_y = image_origin[1] + max(0, (image_h - card_h) // 2)
+        # On a clean launch (no part imported) the centred import prompt sits
+        # right on top of the default Scanner gizmo, making its arrows/rings
+        # look unusable.  The Scanner is mid-canvas, so keep the card at the
+        # top edge while handles are armed; it returns to the centre when the
+        # gizmo is put away (选择) or once a part is imported and it hides.
+        # (A bottom anchor was tried first: on a short canvas the 151 px card
+        # still reached the gizmo at ~56% height.)
+        if not has_part and self._gizmo_handles_are_visible():
+            base_y = image_origin[1] + 12
         # Compact centred card is draggable so it never permanently hides the
         # arm or tracker; its offset is clamped inside the picture.
         off_x, off_y = getattr(self, "_empty_card_offset", (0, 0)) or (0, 0)
@@ -3530,14 +3641,24 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         self._empty_card_offset = (off_x, off_y)
         pos = (base_x + off_x, base_y + off_y)
         self._empty_card_pos = (int(pos[0]), int(pos[1]), int(card_w), int(card_h))
-        # Viewport-space rect for drag hit-testing: translate the parent-content
-        # position using the live image widget viewport origin when available.
+        # Viewport-space rect for drag hit-testing.  ``pos`` is relative to the
+        # scene panel's content origin, so derive that origin from the live
+        # image: its viewport rect minus its parent-relative position.  The old
+        # code used the workspace origin instead, which shifted the hit rect by
+        # the whole scene-panel offset -- the visible card could not be grabbed
+        # and the shifted rect stole clicks elsewhere on the canvas.
         vp_origin = None
         rect = self._scene_widget_rect() if hasattr(self, "_scene_widget_rect") else None
-        if rect is not None:
-            wx, wy = self._workspace_origin()
-            vp_origin = (wx, wy)
-        elif get_pos is not None:
+        if rect is not None and get_pos is not None:
+            try:
+                local = list(get_pos("scene_image"))
+                vp_origin = (
+                    float(rect[0]) - float(local[0]),
+                    float(rect[1]) - float(local[1]),
+                )
+            except Exception:  # pragma: no cover - depends on DPG build
+                vp_origin = None
+        if vp_origin is None and get_pos is not None:
             try:
                 panel_pos = list(get_pos("scene_panel"))
                 wx, wy = self._workspace_origin()
@@ -5033,18 +5154,30 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                 self._toggle_playback()
             elif action == "escape_frozen_view":
                 # The custom import window owns Esc while it is open: closing
-                # the picker takes priority over leaving a frozen canvas.
+                # the picker takes priority over leaving a frozen canvas or
+                # clearing a selection.  Both behaviours below are retained:
+                # dismiss the frozen canvas first, otherwise clear selection.
+                # The select tool no longer doubles as a deselect action, so
+                # Esc and a click on empty canvas are the two ways back to
+                # "nothing selected".
                 if getattr(self, "_import_dialog_open", False):
                     self._on_import_cancel()
                     continue
-                # Esc: dismiss the frozen canvas only; never closes anything
-                # else, so a dialog's own Esc handling is untouched.
                 frozen = (
                     getattr(self, "_capture_view_active", False)
                     or getattr(self, "_canvas_freeze", None) is not None
                 )
                 if frozen:
                     self._return_to_3d_scene()
+                elif str(getattr(self.state, "selected", "") or ""):
+                    self._apply({"kind": "select", "name": ""})
+                    sync = getattr(self, "_sync_tree_selection", None)
+                    if sync is not None:
+                        sync()
+                    refresh = getattr(self, "_refresh_inspector", None)
+                    if refresh is not None:
+                        refresh()
+                    self._status_hint = "已取消选择"
             elif action == "console":
                 self._toggle_console()
             elif action == "errors":
@@ -5124,6 +5257,15 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                     closed = False
             if closed:
                 self._help_open = False
+        # Feed panels are docked child windows whose ``show`` is owned by
+        # :meth:`_arrange_previews`.  A feed that was just checked on (from the
+        # 视图 menu, the 视图 page buttons or the toolbar 预览 dropdown) still
+        # has show=False here while the dock is collapsed; treating that as an
+        # operator close cleared the state before _pump_layout could reopen the
+        # dock -- which is why "after unchecking all four nothing opens it
+        # again".  Only reconcile once the pending layout has been applied.
+        if getattr(self, "_layout_dirty", False):
+            return
         for name in list(getattr(self, "view_windows", {})):
             if not self.view_windows.get(name):
                 continue
@@ -5153,7 +5295,12 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             self.view_windows[name] = False
             self.state.views[name] = False
             self._layout_dirty = True
-            for tag in (f"chk_{name}", f"menu_view_{name}", f"view_toggle_{name}"):
+            for tag in (
+                f"chk_{name}",
+                f"menu_view_{name}",
+                f"view_toggle_{name}",
+                f"pick_view_{name}",
+            ):
                 if self._has_item(tag):
                     self.dpg.set_value(tag, False)
 
@@ -5170,6 +5317,7 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             return
         commands = list(pending)
         del pending[:]
+        leftover: List[str] = []
         for command in commands:
             if command == "ik":
                 self._run_ik_solve()
@@ -5196,9 +5344,11 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                 if command == "gizmo_translate":
                     self._apply({"kind": "gizmo_mode", "value": "translate"})
                     self._apply({"kind": "gizmo_toggle", "value": True})
+                    self._ensure_gizmo_target_visible()
                 elif command == "gizmo_rotate":
                     self._apply({"kind": "gizmo_mode", "value": "rotate"})
                     self._apply({"kind": "gizmo_toggle", "value": True})
+                    self._ensure_gizmo_target_visible()
                 else:
                     self._apply({"kind": "gizmo_toggle", "value": False})
             elif command == "capture_tab":
@@ -5232,6 +5382,22 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                 handler = getattr(self, "_handle_trajectory_command", None)
                 if handler is not None:
                     handler(str(command))
+            else:
+                # Key-style UI actions (``views:*``, ``focus_preview:*``,
+                # ``console``, ``errors``, …) are dispatched by ``_pump_keys``.
+                # Buttons in the 视图 page, the dock header and the toolbar
+                # popup enqueue them through ``_queue_command``, which lands
+                # here; silently ignoring them is why those buttons did
+                # nothing.  Forward the leftovers to the same dispatcher.
+                leftover.append(str(command))
+        if leftover:
+            pending_keys = getattr(self, "_pending_keys", None)
+            if pending_keys is None:
+                pending_keys = self._pending_keys = []
+            pending_keys.extend(leftover)
+            pump_keys = getattr(self, "_pump_keys", None)
+            if pump_keys is not None:
+                pump_keys()
 
     # ------------------------------------------------------------------
     # Form helpers
@@ -5768,9 +5934,11 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                                 )
                                 box = dpg.add_checkbox(
                                     tag=f"tree_group_{group_id}",
-                                    default_value=all(
-                                        self.state.layers.get(layer, True)
-                                        for layer in layers
+                                    # A group eye is "on" only when every member
+                                    # is drawn: arm parts have their own switches
+                                    # on top of the shared layer.
+                                    default_value=studio_state.tree_group_visible(
+                                        self.state, group_id
                                     ),
                                     callback=lambda _s, v, g: self._apply(
                                         {"kind": "tree_group", "name": g, "value": v}
@@ -5827,8 +5995,13 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                                     self._add_tip(row_sel, f"{label} · 图层 {layer}")
                                     box = dpg.add_checkbox(
                                         tag=f"tree_chk_{node_id}",
-                                        default_value=self.state.layers.get(
-                                            layer, True
+                                        # Arm base / link rows have their own
+                                        # switch; all other rows follow the
+                                        # layer.  tree_node_visible resolves
+                                        # both so the initial tick and the
+                                        # _sync_tree_checks refresh agree.
+                                        default_value=studio_state.tree_node_visible(
+                                            self.state, node_id
                                         ),
                                         # DPG's run_callbacks passes (sender,
                                         # app_data, user_data) for a 3-parameter
@@ -5846,7 +6019,18 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                                     self._apply_item_theme(
                                         box, "studio_theme_tree_eye"
                                     )
-                                    self._add_tip(box, f"{label}：显示 / 隐藏")
+                                    if node_id in studio_state.ARM_PART_NODES:
+                                        box_tip = (
+                                            f"{label}：仅显示 / 隐藏此部件"
+                                            "（整组开关在分组行）"
+                                        )
+                                    elif node_id == "arm_tool":
+                                        box_tip = (
+                                            f"{label}：显示 / 隐藏法兰上的 Scanner"
+                                        )
+                                    else:
+                                        box_tip = f"{label}：显示 / 隐藏"
+                                    self._add_tip(box, box_tip)
                             if group_id == "root_path":
                                 # The planned waypoints live under the 轨迹 group
                                 # as an expandable branch; row children are
@@ -7236,18 +7420,12 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         if str(getattr(self.state, "selected", "") or "") == str(node_id):
             return "studio_theme_tree_selected"
         if node_id in studio_state.TREE_GROUPS:
-            layers = studio_state.tree_group_layers(node_id)
+            # A group dims only when nothing below it is drawn; a partially
+            # hidden group (e.g. one arm part off) stays readable.
+            visible = studio_state.tree_group_any_visible(self.state, node_id)
         else:
-            layer = next(
-                (
-                    item[2]
-                    for item in studio_state.SCENE_TREE
-                    if item[0] == node_id
-                ),
-                "",
-            )
-            layers = [layer] if layer else []
-        if layers and all(not self.state.layers.get(layer, True) for layer in layers):
+            visible = studio_state.tree_node_visible(self.state, node_id)
+        if not visible:
             return "studio_theme_tree_hidden"
         return "studio_theme_section"
 
@@ -7294,19 +7472,28 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             self._refresh_labels()
             return
         if node in studio_state.TREE_GROUPS:
-            self._apply({"kind": "tree_group", "name": node})
+            # Flip the whole group: a partially hidden group comes back fully
+            # on, a fully shown one goes fully off (same tri-state rule as the
+            # tree header checkbox).
+            self._apply(
+                {
+                    "kind": "tree_group",
+                    "name": node,
+                    "value": not studio_state.tree_group_visible(self.state, node),
+                }
+            )
         else:
             layer = next(
                 (item[2] for item in studio_state.SCENE_TREE if item[0] == node),
                 "",
             )
-            if not layer:
+            if not layer and node not in studio_state.ARM_PART_NODES:
                 return
             self._apply(
                 {
                     "kind": "tree_visibility",
                     "name": node,
-                    "value": not bool(self.state.layers.get(layer, True)),
+                    "value": not studio_state.tree_node_visible(self.state, node),
                 }
             )
         self._refresh_inspector()
@@ -7326,8 +7513,20 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         label = entry[1] if entry is not None else ""
         layer = entry[2] if entry is not None else ""
         boxes = getattr(self, "_prop_boxes", None) or {}
-        members = [name for name in boxes if layer and _layer_group(name) == layer]
-        visible = bool(self.state.layers.get(layer, True)) if layer else False
+        if node in studio_state.ARM_PART_NODES:
+            # The base / link rows share the "arm" layer but own a part
+            # switch; inspect only the members that row controls.
+            members = [
+                name for name in boxes if self._arm_part_of(name) == node
+            ]
+        else:
+            members = [name for name in boxes if layer and _layer_group(name) == layer]
+        if node in studio_state.TREE_GROUPS:
+            visible = studio_state.tree_group_visible(self.state, node)
+        elif layer or node in studio_state.ARM_PART_NODES:
+            visible = studio_state.tree_node_visible(self.state, node)
+        else:
+            visible = False
         type_text = _scene_subsystem(node)
         box_text = "—"
         centre_text = "—"
@@ -7358,6 +7557,10 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         for layer in list(self.state.layers):
             studio_state.apply_action(
                 self.state, {"kind": "layer", "name": layer, "value": True}
+            )
+        for node in studio_state.ARM_PART_NODES:
+            studio_state.apply_action(
+                self.state, {"kind": "tree_visibility", "name": node, "value": True}
             )
         self._sync_tree_checks()
         self._scene_dirty = True
@@ -7401,7 +7604,7 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                 )
             with self._section("传感器预览", "sect_feeds", open_it=True):
                 self._hint_line(
-                    "顶部停靠条可勾选任意组合（1–4 路并排）· 滚轮缩放 · 双击聚焦到主画布"
+                    "顶部停靠条可勾选任意组合（1–4 路并排）· 顶部工具栏「▽ 预览」或 视图 菜单随时重新打开 · 滚轮缩放 · 双击聚焦到主画布"
                 )
                 # One click per task group: four equal-weight feeds made the main
                 # canvas small and forced the operator to hunt for the pair that
@@ -9767,6 +9970,7 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                 "F7  导入工件（STL / OBJ / PLY / STEP / IGES）",
                 "F8  复位视角（等轴）",
                 "F9  播放 / 暂停测量站点回放",
+                "Esc 退出冻结画面；画布未冻结时取消当前选择",
             ):
                 dpg.add_text("· " + line, wrap=700)
             dpg.add_separator()
@@ -9915,11 +10119,17 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         active = current if current in names else (names[0] if names else None)
         self._preview_tab = active
 
+        was_open = int(getattr(self, "_preview_dock_h", 0) or 0) > 0
         self._preview_dock_h = dock_h
         self._preview_cell_w = image_w
         self._preview_image_w = image_w
         self._preview_image_h = image_h
         self._preview_panel_w = panel_w
+        if was_open and not names:
+            # The last feed was just unchecked and the dock collapsed.  Point
+            # at the permanent toolbar entry so the operator does not have to
+            # hunt through the 视图 menu / tab to get the strip back.
+            self._status_hint = "传感器预览已全部收起 · 顶部「▽ 预览」可重新打开"
         tabs_shown = getattr(self, "view_tabs_shown", None)
         if tabs_shown is None:  # bare test doubles skip __init__
             tabs_shown = self.view_tabs_shown = {}
@@ -9945,6 +10155,7 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                     f"view_toggle_{name}",
                     f"chk_{name}",
                     f"menu_view_{name}",
+                    f"pick_view_{name}",
                 ):
                     if exists is not None and not exists(tag):
                         continue
@@ -11608,19 +11819,23 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             # must never borrow the camera later in the same drag.
             self._press_pos = (x, y)
             self._drag_pos = (x, y)
+            self._camera_drag_active = self._in_scene(x, y)
+            # A middle press is always a pan: it must not be captured by a
+            # manipulator handle sitting under the cursor.  A handle hit also
+            # wins over the empty-state import card: on a clean launch that
+            # card is centred on the canvas, right over the default Scanner
+            # gizmo, and letting the card swallow the press made both handle
+            # tools look dead until a part was imported.
+            if name is None and not getattr(self, "_mouse_middle_down", False):
+                pixel = self._canvas_pixel(x, y)
+                if pixel is not None and self._gizmo_drag_begin(pixel):
+                    return
             if self._empty_card_at(x, y):
                 off = getattr(self, "_empty_card_offset", (0, 0)) or (0, 0)
                 self._empty_drag = (x, y, int(off[0]), int(off[1]))
                 self._camera_drag_active = False
                 self._ui_gesture = True
                 return
-            self._camera_drag_active = self._in_scene(x, y)
-            # A middle press is always a pan: it must not be captured by a
-            # manipulator handle sitting under the cursor.
-            if name is None and not getattr(self, "_mouse_middle_down", False):
-                pixel = self._canvas_pixel(x, y)
-                if pixel is not None and self._gizmo_drag_begin(pixel):
-                    return
             # Pan belongs to the middle button ONLY.  A held modifier must
             # never change what the left button does: when Shift used to flip
             # orbit into pan, simply holding Shift (typing, multi-select, a
@@ -11721,6 +11936,16 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                 return
         name = self._pick_object_at(pos[0], pos[1])
         if name is None:
+            # Clicking empty canvas clears the selection.  The select tool is
+            # a real mode now instead of a deselect action, so this (and Esc)
+            # is how the operator gets back to "nothing selected".  The nav
+            # cube branch above already returned, so a view snap never
+            # deselects.
+            if str(getattr(self.state, "selected", "") or ""):
+                self._apply({"kind": "select", "name": ""})
+                self._sync_tree_selection()
+                self._refresh_inspector()
+                self._status_hint = "已取消选择"
             return
         layer = _layer_group(name)
         node = _LAYER_NODE.get(layer, "")
@@ -12000,6 +12225,49 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             file=sys.stderr,
         )
 
+    def _arm_part_visible(self, node_id: str) -> bool:
+        """Whether one arm tree row is drawn (master layer AND part switch)."""
+        if node_id in studio_state.ARM_PART_NODES:
+            layers = getattr(self.state, "layers", None) or {}
+            parts = getattr(self.state, "arm_parts", None) or {}
+            return bool(layers.get("arm", True)) and bool(
+                parts.get(node_id, True)
+            )
+        return studio_state.tree_node_visible(self.state, node_id)
+
+    def _arm_part_of(self, name: str) -> str:
+        """Maps a scene prop to the arm tree row that controls it.
+
+        The first URDF link is the base, the last is the tool flange (its
+        gripper meshes are replaced by the mounted Scanner), everything in
+        between moves with the joint chain.  The no-URDF line skeleton stands
+        in for the links.  Non-arm props return ``""``.
+        """
+        raw = (
+            name[len(_COLLISION_HL_PREFIX):]
+            if name.startswith(_COLLISION_HL_PREFIX)
+            else name
+        )
+        if raw == "arm_skeleton":
+            return "arm_links"
+        if not raw.startswith("urdf:"):
+            return ""
+        pieces = raw.split(":", 2)
+        if len(pieces) < 2:
+            return ""
+        link = pieces[1]
+        urdf = getattr(self, "_urdf", None)
+        links = list(getattr(urdf, "links", None) or [])
+        names = [str(getattr(item, "name", "")) for item in links]
+        if len(names) < 2 or link not in names:
+            return ""
+        index = names.index(link)
+        if index == 0:
+            return "arm_base"
+        if index >= len(names) - 1:
+            return "arm_tool"
+        return "arm_links"
+
     def _scene_signature(self) -> Tuple[Any, ...]:
         """Identity of everything ``_populate_scene`` has to *rebuild*.
 
@@ -12016,6 +12284,11 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         """
         layers = frozenset(
             name for name, enabled in self.state.layers.items() if enabled
+        )
+        arm_parts = frozenset(
+            name
+            for name, enabled in (getattr(self.state, "arm_parts", None) or {}).items()
+            if enabled
         )
         imported = getattr(self, "_imported_mesh", None)
         imported_id = id(imported) if imported is not None else 0
@@ -12039,6 +12312,7 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             id(self.payload),
             pose_key,
             layers,
+            arm_parts,
             self.state.station_index,
             getattr(self.state, "selected", ""),
             imported_id,
@@ -12110,6 +12384,10 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             group = _layer_group(name)
             if group and not self.state.layers.get(group, True):
                 continue
+            if name == "arm_skeleton" and not self._arm_part_visible("arm_links"):
+                # The no-URDF skeleton stands in for the joint links; the base
+                # and tool rows have no separate geometry in that fallback.
+                continue
             if name == "workpiece" and scan_mesh is not None:
                 # Same shape, per-vertex coverage colours instead of the flat
                 # light grey. The scan layer is an either/or replacement: two
@@ -12131,7 +12409,7 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                 tracker_names.append(name)
             if name == "workpiece" and scan_mesh is None:
                 workpiece_names.append(name)
-        if self._urdf is not None and self.state.layers.get("arm", True):
+        if self._urdf is not None:
             # Name -> link index, so a pose change can move each primitive with
             # its own link frame. Built from the URDF rather than parsed out of
             # the ``urdf:<link>:<part>`` string: link names are user data.
@@ -12145,18 +12423,36 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                 if self._urdf.links
                 else ""
             )
+            selected = str(getattr(self.state, "selected", "") or "")
             for name, geometry, _colour in urdf_visual.build_link_meshes(self.o3d, self._urdf, frames):
                 # The tip link of the demo arm carries a parallel gripper: two
                 # 95 mm jaws standing 112 mm proud of the flange.  A scanner is
                 # bolted to that flange in this cell, so the jaws would run
                 # straight through the open tool ring and read as a modelling
-                # error -- the mounted prop *is* the tool here.
+                # error -- the mounted prop *is* the tool here (the "末端工具"
+                # row drives that Scanner, not these hidden jaws).
                 if tip_tag and name.startswith(tip_tag):
                     continue
-                self._add_material(
-                    name, geometry, highlight=(highlight == "arm")
-                )
                 owner = owner_of.get(name)
+                if owner is not None and owner >= len(self._urdf.links) - 1:
+                    continue
+                # Base and joint-link rows have independent switches on top of
+                # the shared "arm" layer.  Hiding one row must not hide the
+                # rest of the arm: filter each link primitive by its own part.
+                part = "arm_base" if owner == 0 else "arm_links"
+                if not self._arm_part_visible(part):
+                    continue
+                self._add_material(
+                    name,
+                    geometry,
+                    highlight=(
+                        highlight == "arm"
+                        and (
+                            selected not in studio_state.ARM_PART_NODES
+                            or selected == part
+                        )
+                    ),
+                )
                 if owner is not None:
                     bindings.append((name, owner))
         if self._imported_mesh is not None and self.state.layers.get("workpiece", True):
@@ -13925,7 +14221,7 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             "tracker": "已切到 Tracker 双目预览",
             "scanner": "已切到 Scanner 预览",
             "all": "已打开全部四路预览",
-            "none": "预览已全部收起（停靠条收起，画布取回高度）",
+            "none": "预览已全部收起（停靠条收起，画布取回高度）· 顶部「▽ 预览」可重新打开",
             "default": "预览已恢复默认分组",
         }.get(str(group), "预览分组已切换")
         self._refresh_labels()
@@ -14613,7 +14909,13 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         )
         # Gizmo mode and the trajectory editor mirror the same state the drag
         # path writes, so a hotkey or a failed solve cannot leave the panel
-        # showing a pose that no longer exists.
+        # showing a pose that no longer exists.  The "显示 Gizmo" checkbox is
+        # part of that mirror: the rail's 选择 / 手柄 buttons and the context
+        # menu can toggle the handles without touching the panel.
+        if self._has_item("kin_gizmo_enabled"):
+            dpg.set_value(
+                "kin_gizmo_enabled", bool(getattr(self.state, "gizmo_enabled", True))
+            )
         if self._has_item("kin_gizmo_mode"):
             label = next(
                 (
@@ -14710,15 +15012,20 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                 continue
             tag = f"tree_chk_{node_id}"
             if has_item is None or has_item(tag):
-                dpg.set_value(tag, self.state.layers.get(layer, True))
-        # A group row is "on" only when every layer below it is on, which is
-        # what makes the click-to-toggle-all behaviour predictable.
+                # Arm base / link rows have their own switch; all other rows
+                # follow the layer.  Resolving both here keeps one source of
+                # truth with the initial checkbox values.
+                dpg.set_value(
+                    tag, studio_state.tree_node_visible(self.state, node_id)
+                )
+        # A group row is "on" only when every member (layer and arm part) is
+        # shown, which is what makes the click-to-toggle-all behaviour
+        # predictable.
         for group_id in studio_state.TREE_GROUPS:
-            layers = studio_state.tree_group_layers(group_id)
             tag = f"tree_group_{group_id}"
             if has_item is None or has_item(tag):
                 dpg.set_value(
-                    tag, all(self.state.layers.get(layer, True) for layer in layers)
+                    tag, studio_state.tree_group_visible(self.state, group_id)
                 )
         # Hidden objects recede to the muted tier (name + badge), the way an
         # industrial tree greys out what the viewport is not drawing.  Cached
@@ -14726,6 +15033,12 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         signature = (
             str(getattr(self.state, "selected", "") or ""),
             tuple(sorted((k, bool(v)) for k, v in self.state.layers.items())),
+            tuple(
+                sorted(
+                    (k, bool(v))
+                    for k, v in (getattr(self.state, "arm_parts", None) or {}).items()
+                )
+            ),
         )
         if signature == getattr(self, "_tree_dim_sig", None):
             return
@@ -14735,7 +15048,7 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         for node_id, _label, layer in studio_state.SCENE_TREE:
             if not layer:
                 continue
-            hidden = not self.state.layers.get(layer, True)
+            hidden = not studio_state.tree_node_visible(self.state, node_id)
             self._apply_item_theme(f"tree_sel_{node_id}", self._tree_row_theme(node_id))
             if configure is not None and (has_item is None or has_item(f"tree_icon_{node_id}")):
                 try:
@@ -14748,10 +15061,7 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                 except Exception:  # pragma: no cover - depends on DPG build
                     pass
         for group_id in studio_state.TREE_GROUPS:
-            layers = studio_state.tree_group_layers(group_id)
-            hidden = bool(layers) and all(
-                not self.state.layers.get(layer, True) for layer in layers
-            )
+            hidden = not studio_state.tree_group_any_visible(self.state, group_id)
             self._apply_item_theme(f"tree_sel_{group_id}", self._tree_row_theme(group_id))
             if configure is not None and (has_item is None or has_item(f"tree_gicon_{group_id}")):
                 try:
@@ -14852,6 +15162,25 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             self._gizmo_last_camera = None
         if kind in ("layer", "tree_visibility", "tree_group"):
             self._sync_tree_checks()
+        if kind == "gizmo_toggle":
+            # The 运动学 tab's "显示 Gizmo" switch mirrors the same state; the
+            # rail's 选择 / 手柄 buttons and the right-click menu change the
+            # handles without touching that widget, which used to leave the
+            # checkbox showing the opposite of the canvas.
+            setter = getattr(self.dpg, "set_value", None)
+            exists = getattr(self.dpg, "does_item_exist", None)
+            try:
+                has_switch = exists is None or exists("kin_gizmo_enabled")
+            except Exception:  # pragma: no cover - fake/legacy DPG
+                has_switch = False
+            if setter is not None and has_switch:
+                try:
+                    setter(
+                        "kin_gizmo_enabled",
+                        bool(getattr(self.state, "gizmo_enabled", True)),
+                    )
+                except Exception:  # pragma: no cover - item gone
+                    pass
         if kind == "view":
             name = str(action.get("name", ""))
             enabled = bool(self.state.views.get(name))
@@ -14861,7 +15190,12 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             # when it is closed.  Opening a feed makes it the primary one.
             if enabled:
                 self._preview_tab = name
-            for tag in (f"chk_{name}", f"menu_view_{name}", f"view_toggle_{name}"):
+            for tag in (
+                f"chk_{name}",
+                f"menu_view_{name}",
+                f"view_toggle_{name}",
+                f"pick_view_{name}",
+            ):
                 exists = getattr(self.dpg, "does_item_exist", None)
                 if exists is None or exists(tag):
                     self.dpg.set_value(tag, enabled)
@@ -14886,7 +15220,7 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         # ("layer:markers:off") belongs in the diagnostic tab, not in the hint.
         hint = {
             "layer": "图层已更新",
-            "tree_visibility": "图层已更新",
+            "tree_visibility": "对象可见性已更新",
             "tree_group": "整组可见性已更新",
             "view": "预览停靠条已更新",
             "turntable": (
@@ -14953,6 +15287,14 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             ),
         }.get(str(kind))
         if hint:
+            if kind == "view" and not any(
+                bool(enabled)
+                for enabled in (getattr(self.state, "views", None) or {}).values()
+            ):
+                # The last feed was closed and the dock is about to collapse;
+                # name the always-visible toolbar entry instead of a generic
+                # "preview bar updated".
+                hint = "传感器预览已全部收起 · 顶部「▽ 预览」可重新打开"
             self._status_hint = hint
         self._refresh_labels()
 
@@ -15584,6 +15926,17 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             # this again once its transform table exists.
             return False
         links = {index for index in links if 0 <= index < len(urdf.links)}
+        # Only paint shells for links the operator still shows: hiding the
+        # joint-link row must not re-add red copies of the hidden links.  The
+        # tip link is replaced by the mounted Scanner, so it never has a shell.
+        links = {
+            index
+            for index in links
+            if index < len(urdf.links) - 1
+            and self._arm_part_visible(
+                "arm_base" if index == 0 else "arm_links"
+            )
+        }
         if not links:
             return False
         try:

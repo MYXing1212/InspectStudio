@@ -341,10 +341,29 @@ def test_tree_group_action_toggles_all_member_layers():
     result = studio_state.apply_action(state, {"kind": "tree_group", "name": "root_arm"})
     assert result == "tree_group:root_arm:off"
     assert state.layers["arm"] is False
+    # The tool row is the mounted Scanner, so the group eye also covers it.
+    assert state.layers["scanner"] is False
+    assert state.arm_parts == {"arm_base": False, "arm_links": False}
 
     # Second click flips the whole group back on.
     studio_state.apply_action(state, {"kind": "tree_group", "name": "root_arm"})
     assert state.layers["arm"] is True
+    assert state.layers["scanner"] is True
+    assert state.arm_parts == {"arm_base": True, "arm_links": True}
+
+
+def test_partial_arm_group_comes_back_fully_on_with_one_click():
+    state = studio_state.StudioState()
+    studio_state.apply_action(
+        state, {"kind": "tree_visibility", "name": "arm_base", "value": False}
+    )
+    assert studio_state.tree_group_visible(state, "root_arm") is False
+    # A partially hidden group flips to fully shown, not fully hidden.
+    studio_state.apply_action(state, {"kind": "tree_group", "name": "root_arm"})
+    assert state.arm_parts == {"arm_base": True, "arm_links": True}
+    assert state.layers["arm"] is True
+    assert state.layers["scanner"] is True
+    assert studio_state.tree_group_visible(state, "root_arm") is True
 
 
 def test_tree_group_partial_state_flips_to_on_not_off():
@@ -363,7 +382,9 @@ def test_tree_group_rejects_unknown_or_leaf_nodes():
 
 
 def test_tree_group_layers_are_distinct_and_ordered():
-    assert studio_state.tree_group_layers("root_arm") == ("arm",)
+    # arm rows share the arm layer for base/links; the tool row is the mounted
+    # Scanner on tool0, so it contributes the scanner layer to the group.
+    assert studio_state.tree_group_layers("root_arm") == ("arm", "scanner")
     assert studio_state.tree_group_layers("root_sensors") == (
         "tracker",
         "scanner",
@@ -573,6 +594,84 @@ def test_tree_group_checkbox_toggles_the_group_and_repaints():
     assert ws.dpg.values["tree_chk_arm_base"] is True
 
 
+def test_arm_part_checkbox_hides_only_its_own_part():
+    ws = _workspace()
+    ws._build_tree_panel()
+    ws._sync_tree_checks()
+    assert ws.dpg.values["tree_chk_arm_base"] is True
+    assert ws.dpg.values["tree_chk_arm_links"] is True
+    assert ws.dpg.values["tree_chk_arm_tool"] is True
+    assert ws.dpg.values["tree_group_root_arm"] is True
+
+    callback, user_data = ws.dpg.callbacks["tree_chk_arm_base"]
+    _invoke(callback, user_data, False)
+    assert ws.state.arm_parts == {"arm_base": False, "arm_links": True}
+    assert ws.state.layers["arm"] is True, "the shared arm layer must stay on"
+    assert ws.state.layers["scanner"] is True, "the mounted tool stays visible"
+    assert ws.dpg.values["tree_chk_arm_base"] is False
+    assert ws.dpg.values["tree_chk_arm_links"] is True
+    assert ws.dpg.values["tree_chk_arm_tool"] is True
+    assert ws.dpg.values["tree_group_root_arm"] is False, "group eye shows partial"
+    # A partially hidden group stays readable; only the hidden row recedes.
+    assert ws.dpg.themes["tree_sel_arm_base"] == "studio_theme_tree_hidden"
+    assert ws.dpg.themes["tree_sel_arm_links"] == "studio_theme_section"
+    assert ws.dpg.themes["tree_sel_root_arm"] == "studio_theme_section"
+
+    # The tool row hides only the mounted Scanner; the shared sensor-scanner
+    # checkbox mirrors the same layer.
+    callback, user_data = ws.dpg.callbacks["tree_chk_arm_tool"]
+    _invoke(callback, user_data, False)
+    assert ws.state.layers["scanner"] is False
+    assert ws.state.layers["arm"] is True
+    assert ws.state.arm_parts == {"arm_base": False, "arm_links": True}
+    assert ws.dpg.values["tree_chk_sensor_scanner"] is False
+    assert ws.dpg.values["tree_chk_arm_tool"] is False
+
+
+def test_arm_links_checkbox_keeps_the_base_and_tool_visible():
+    ws = _workspace()
+    ws._build_tree_panel()
+    ws._sync_tree_checks()
+    callback, user_data = ws.dpg.callbacks["tree_chk_arm_links"]
+    _invoke(callback, user_data, False)
+    assert ws.state.arm_parts == {"arm_base": True, "arm_links": False}
+    assert ws.state.layers["arm"] is True
+    assert ws.state.layers["scanner"] is True
+    assert ws.dpg.values["tree_chk_arm_base"] is True
+    assert ws.dpg.values["tree_chk_arm_links"] is False
+    assert ws.dpg.values["tree_chk_arm_tool"] is True
+
+
+def test_arm_group_eye_hides_and_restores_every_part_and_the_tool():
+    ws = _workspace()
+    ws._build_tree_panel()
+    callback, user_data = ws.dpg.callbacks["tree_group_root_arm"]
+    _invoke(callback, user_data, False)
+    assert ws.state.layers["arm"] is False
+    assert ws.state.layers["scanner"] is False
+    assert ws.state.arm_parts == {"arm_base": False, "arm_links": False}
+    for tag in ("tree_chk_arm_base", "tree_chk_arm_links", "tree_chk_arm_tool"):
+        assert ws.dpg.values[tag] is False
+    _invoke(callback, user_data, True)
+    assert ws.state.layers["arm"] is True
+    assert ws.state.layers["scanner"] is True
+    assert ws.state.arm_parts == {"arm_base": True, "arm_links": True}
+    assert ws.dpg.values["tree_chk_arm_base"] is True
+    assert ws.dpg.values["tree_chk_arm_tool"] is True
+
+
+def test_show_all_layers_restores_arm_parts_and_tool():
+    ws = _workspace()
+    ws._build_tree_panel()
+    studio_state.apply_action(
+        ws.state, {"kind": "tree_group", "name": "root_arm", "value": False}
+    )
+    ws._on_show_all_layers()
+    assert ws.state.arm_parts == {"arm_base": True, "arm_links": True}
+    assert ws.state.layers["arm"] is True
+    assert ws.state.layers["scanner"] is True
+
+
 def test_tree_panel_group_rows_are_derived_from_the_catalogue():
     ws = _workspace()
     ws._build_tree_panel()
@@ -735,7 +834,11 @@ def test_expand_and_collapse_all_reach_every_group():
 def test_hidden_layers_dim_their_row_and_badge_but_selection_wins():
     ws = _workspace()
     ws._build_tree_panel()
-    ws.state.layers["arm"] = False
+    # Hide the whole arm group (arm layer + both part switches + the mounted
+    # Scanner tool) so the group row itself is fully hidden.
+    studio_state.apply_action(
+        ws.state, {"kind": "tree_group", "name": "root_arm", "value": False}
+    )
     ws._sync_tree_checks()
     palette = studio_gui.studio_ui.PALETTE
     assert ws.dpg.themes["tree_sel_arm_base"] == "studio_theme_tree_hidden"

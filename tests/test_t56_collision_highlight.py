@@ -212,6 +212,27 @@ def test_arm_vs_workpiece_highlights_the_arm_link_only():
     assert not any(name.startswith(PREFIX) for name in ws.scene.items)
 
 
+def test_highlight_skips_links_whose_arm_part_is_hidden():
+    """Hiding a part row must not re-add red shells for its hidden links."""
+    ws = _scene_workspace()
+    ws.state.arm_parts["arm_links"] = False
+    ws._sync_collision_highlight(_shot_report())  # link_2 / link_3
+    assert not any(name.startswith(PREFIX) for name in ws.scene.items)
+
+    ws.state.arm_parts["arm_links"] = True
+    ws.state.arm_parts["arm_base"] = False
+    base = pose_score.CollisionReport(
+        available=True,
+        collided=True,
+        min_distance_mm=-10.0,
+        pairs=[
+            pose_score.CollisionPair(link_index=0, target="工件", distance_mm=-10.0)
+        ],
+    )
+    ws._sync_collision_highlight(base)
+    assert not any(name.startswith(PREFIX) for name in ws.scene.items)
+
+
 def test_highlight_follows_the_pose_delta():
     ws = _scene_workspace()
     ws._sync_collision_highlight(_shot_report())

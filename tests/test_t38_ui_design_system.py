@@ -395,6 +395,55 @@ def test_empty_card_centres_on_the_image_not_the_panel():
     assert y == 43 + (600 - need) // 2
 
 
+def test_empty_card_steps_above_an_armed_gizmo_and_returns_to_centre():
+    """Clean launch: the centred import prompt sat on the Scanner gizmo."""
+    sizes = {
+        "empty_state_card": (440, 150),
+        "scene_image": (1000, 600),
+        "empty_title": (120, 26),
+        "empty_body": (300, 44),
+        "btn_empty_import": (380, 34),
+    }
+    positions = {"scene_image": (0, 43)}
+    dpg = _MeasuringDpg(sizes=sizes, positions=positions)
+    ws = _workspace(dpg)
+    ws._gizmo_frame = lambda: True  # handles exist at the default pose
+    ws._sync_empty_state(ws._geo)
+    x, y = dpg.config["empty_state_card"]["pos"]
+    need = ws._empty_card_height()
+    assert x == (1000 - 440) // 2
+    assert y == 43 + 12, "card must sit above the armed handles (mid-canvas)"
+
+    ws.state.gizmo_enabled = False  # 选择 mode: handles put away
+    ws._sync_empty_state(ws._geo)
+    _x, y = dpg.config["empty_state_card"]["pos"]
+    assert y == 43 + (600 - need) // 2
+
+
+def test_empty_card_hit_rect_follows_the_scene_panel_origin():
+    """The draggable card's hit rect used to be shifted by the panel origin."""
+    sizes = {
+        "empty_state_card": (440, 150),
+        "scene_image": (1000, 600),
+        "empty_title": (120, 26),
+        "empty_body": (300, 44),
+        "btn_empty_import": (380, 34),
+    }
+    positions = {
+        "studio_main": (0, 34), "scene_panel": (100, 20), "scene_image": (5, 43)
+    }
+    dpg = _MeasuringDpg(sizes=sizes, positions=positions)
+    ws = _workspace(dpg)
+    ws.state.gizmo_enabled = False  # centred card, easy geometry
+    ws._sync_empty_state(ws._geo)
+    need = ws._empty_card_height()
+    left, top, width, height = ws._empty_card_viewport
+    # scene_image viewport = studio_main + scene_panel + scene_image.
+    assert left == 105 + (1000 - 440) // 2
+    assert top == 97 + (600 - need) // 2
+    assert (width, height) == (440, need)
+
+
 def test_empty_card_hides_once_a_part_is_loaded():
     dpg = _MeasuringDpg(sizes={"empty_state_card": (440, 150), "scene_image": (1000, 600)})
     ws = _workspace(dpg)

@@ -6,6 +6,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from sim.studio_state import (  # noqa: E402
+    ARM_PART_NODES,
     FIDELITY_LEVELS,
     RIBBON_TABS,
     SCENE_TREE,
@@ -14,6 +15,8 @@ from sim.studio_state import (  # noqa: E402
     StudioState,
     apply_action,
     selected_layer,
+    tree_group_visible,
+    tree_node_visible,
 )
 
 
@@ -103,10 +106,27 @@ def test_tree_visibility_action_drives_layer_and_selection_maps_to_layer():
     state = StudioState()
     assert apply_action(state, {"kind": "tree_visibility", "name": "scene_workpiece", "value": False}) == "tree_visibility:scene_workpiece:off"
     assert state.layers["workpiece"] is False
-    # multiple tree nodes can share a layer
-    apply_action(state, {"kind": "tree_visibility", "name": "arm_tool", "value": False})
-    assert state.layers["arm"] is False
+    # The arm rows no longer collapse into one switch: arm_tool is the mounted
+    # Scanner's layer, while arm_base / arm_links keep a per-part switch on top
+    # of the shared "arm" layer.  Hiding one part must not hide the whole arm.
+    assert apply_action(state, {"kind": "tree_visibility", "name": "arm_tool", "value": False}) == "tree_visibility:arm_tool:off"
+    assert state.layers["scanner"] is False
+    assert state.layers["arm"] is True
+    assert apply_action(state, {"kind": "tree_visibility", "name": "arm_base", "value": False}) == "tree_visibility:arm_base:off"
+    assert state.arm_parts["arm_base"] is False
+    assert state.layers["arm"] is True
+    assert tree_node_visible(state, "arm_base") is False
+    assert tree_node_visible(state, "arm_links") is True
+    assert tree_node_visible(state, "arm_tool") is False
+    # The master layer remains the gate that hides the whole arm.
+    apply_action(state, {"kind": "layer", "name": "arm", "value": False})
+    assert tree_node_visible(state, "arm_links") is False
+    assert apply_action(state, {"kind": "tree_visibility", "name": "arm_links", "value": True}) == "tree_visibility:arm_links:on"
+    assert state.layers["arm"] is True
+    assert tree_node_visible(state, "arm_links") is True
     assert apply_action(state, {"kind": "tree_visibility", "name": "root_arm", "value": False}) == "ignored:tree_visibility"
+    assert tree_group_visible(state, "root_arm") is False
+    assert set(ARM_PART_NODES) == {"arm_base", "arm_links"}
 
     apply_action(state, {"kind": "select", "name": "scene_heatmap"})
     assert state.selected == "scene_heatmap"

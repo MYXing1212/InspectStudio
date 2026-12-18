@@ -32,16 +32,24 @@ __all__ = [
     "selected_layer",
     "object_pose",
     "tree_group_layers",
+    "ARM_PART_NODES",
+    "tree_node_visible",
+    "tree_group_visible",
+    "tree_group_any_visible",
 ]
 
 #: Scene-tree node catalogue: (node id, human label, controlling layer or "").
 #: Children with a layer id drive visibility; structural groups have "".
+#: The two ``arm`` rows (base / joint links) additionally carry their own
+#: switch in :data:`ARM_PART_NODES` so hiding one part never hides the whole
+#: robot; ``arm_tool`` drives the Scanner layer because the mounted Scanner is
+#: the tool on ``tool0`` (the URDF gripper meshes are replaced by it).
 #: Kept here (pure data) so the tree can be validated without a GUI.
 SCENE_TREE: Tuple[Tuple[str, str, str], ...] = (
     ("root_arm", "机械臂 (Robot Arm)", ""),
     ("arm_base", "基座 / base_link", "arm"),
     ("arm_links", "关节连杆 (6 轴)", "arm"),
-    ("arm_tool", "末端工具 / tool0", "arm"),
+    ("arm_tool", "末端工具 / Scanner (tool0)", "scanner"),
     ("root_scene", "检测场景 (Scene)", ""),
     ("scene_workpiece", "工件 (Workpiece)", "workpiece"),
     ("scene_scan_cover", "可扫描区域 (Scan Coverage)", "scan_coverage"),
@@ -82,6 +90,13 @@ def _tree_groups() -> Dict[str, Tuple[str, ...]]:
 
 #: Group id -> member node ids (reading order).
 TREE_GROUPS: Dict[str, Tuple[str, ...]] = _tree_groups()
+
+#: Arm rows that share the ``arm`` layer but keep an independent switch.
+#: Without this split, unchecking one row cleared ``layers["arm"]`` and hid
+#: the whole robot.  ``arm_tool`` is intentionally not listed: the mounted
+#: Scanner owns ``tool0``, so its row drives the ``scanner`` layer and the
+#: sensor-scanner row shares that state.
+ARM_PART_NODES: Tuple[str, ...] = ("arm_base", "arm_links")
 
 
 def tree_group_layers(group: str) -> Tuple[str, ...]:
@@ -169,6 +184,12 @@ class StudioState:
     layers: Dict[str, bool] = field(
         default_factory=lambda: {name: True for name in _LAYER_NAMES}
     )
+    #: Independent switches for the arm rows that share the ``arm`` layer.
+    #: The master layer still gates both (a legacy ``layer:arm:off`` action
+    #: hides the whole arm); the tree's row checkboxes flip one part at a time.
+    arm_parts: Dict[str, bool] = field(
+        default_factory=lambda: {node: True for node in ARM_PART_NODES}
+    )
     views: Dict[str, bool] = field(
         default_factory=lambda: {name: False for name in VIEW_NAMES}
     )
@@ -242,6 +263,7 @@ class StudioState:
             "part_triangles": self.part_triangles,
             "active_tab": self.active_tab,
             "layers": dict(self.layers),
+            "arm_parts": dict(self.arm_parts),
             "views": dict(self.views),
             "view_modes": dict(self.view_modes),
             "show_detections": self.show_detections,
@@ -274,6 +296,40 @@ def selected_layer(state: "StudioState") -> str:
         if node_id == state.selected:
             return layer
     return ""
+
+
+def tree_node_visible(state: "StudioState", node_id: str) -> bool:
+    """Whether one scene-tree row is currently drawn.
+
+    A row with a layer follows that layer, except the two arm rows that share
+    ``arm`` (:data:`ARM_PART_NODES`): those also carry an independent
+    ``arm_parts`` switch, and the master layer still gates both.  Structural
+    group rows and unknown ids report ``False``.
+    """
+    node = str(node_id)
+    layers = getattr(state, "layers", None) or {}
+    parts = getattr(state, "arm_parts", None) or {}
+    for item_id, _label, layer in SCENE_TREE:
+        if item_id != node:
+            continue
+        if not layer:
+            return False
+        if item_id in ARM_PART_NODES:
+            return bool(layers.get(layer, True)) and bool(parts.get(item_id, True))
+        return bool(layers.get(layer, True))
+    return False
+
+
+def tree_group_visible(state: "StudioState", group: str) -> bool:
+    """True when every member of a tree group is drawn (group eye checked)."""
+    nodes = TREE_GROUPS.get(str(group), ())
+    return bool(nodes) and all(tree_node_visible(state, node) for node in nodes)
+
+
+def tree_group_any_visible(state: "StudioState", group: str) -> bool:
+    """True when at least one member is drawn (group row stays undimmed)."""
+    nodes = TREE_GROUPS.get(str(group), ())
+    return any(tree_node_visible(state, node) for node in nodes)
 
 
 def object_pose(state: "StudioState", name: str) -> Dict[str, List[float]]:
@@ -470,26 +526,46 @@ def apply_action(state: StudioState, action: Mapping[str, Any]) -> str:
         node = str(action.get("name", ""))
         layer_by_id = {item[0]: item[2] for item in SCENE_TREE}
         layer = layer_by_id.get(node, "")
-        if not layer or layer not in state.layers:
+        parts = getattr(state, "arm_parts", None)
+        if node in ARM_PART_NODES and isinstance(parts, dict) and node in parts:
+            # The two arm rows that share the ``arm`` layer own a per-part
+            # switch; toggling one used to clear the master layer and hide the
+            # whole robot.  Ticking a row while the master layer is off must
+            # bring that part back, so the master is re-enabled with it.
+            enabled = bool(action.get("value", not parts[node]))
+            parts[node] = enabled
+            if enabled:
+                state.layers["arm"] = True
+            description = f"tree_visibility:{node}:{'on' if enabled else 'off'}"
+        elif not layer or layer not in state.layers:
             return f"ignored:tree_visibility"
-        enabled = bool(action.get("value", not state.layers[layer]))
-        state.layers[layer] = enabled
-        description = f"tree_visibility:{node}:{'on' if enabled else 'off'}"
+        else:
+            enabled = bool(action.get("value", not state.layers[layer]))
+            state.layers[layer] = enabled
+            description = f"tree_visibility:{node}:{'on' if enabled else 'off'}"
     elif kind == "tree_group":
-        # A group row toggles every layer below it in one click. ``value`` may
-        # be omitted: then the group flips as a whole (all-on -> all-off),
-        # which is the behaviour of the tri-state header checkbox.
+        # A group row toggles every layer (and arm part switch) below it in
+        # one click. ``value`` may be omitted: then the group flips as a whole
+        # (all-on -> all-off), which is the behaviour of the tri-state header
+        # checkbox.
         group = str(action.get("name", ""))
         layers = tree_group_layers(group)
         if not layers:
             return "ignored:tree_group"
+        members = TREE_GROUPS.get(group, ())
+        part_nodes = [node for node in members if node in ARM_PART_NODES]
         requested = action.get("value")
         if requested is None:
-            enabled = not all(state.layers.get(layer, True) for layer in layers)
+            enabled = not tree_group_visible(state, group)
         else:
             enabled = bool(requested)
         for layer in layers:
             state.layers[layer] = enabled
+        parts = getattr(state, "arm_parts", None)
+        if isinstance(parts, dict):
+            for node in part_nodes:
+                if node in parts:
+                    parts[node] = enabled
         description = f"tree_group:{group}:{'on' if enabled else 'off'}"
     elif kind == "urdf":
         state.urdf_path = str(action.get("value", ""))

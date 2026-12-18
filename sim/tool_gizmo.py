@@ -404,6 +404,31 @@ def _polyline_distance(pixel: np.ndarray, points: np.ndarray, closed: bool) -> f
     return best
 
 
+def _point_in_triangle(point: np.ndarray, first: np.ndarray, second: np.ndarray, third: np.ndarray) -> bool:
+    """True when ``point`` lies inside (or on the edge of) a 2-D triangle."""
+    def cross(origin: np.ndarray, a: np.ndarray, b: np.ndarray) -> float:
+        return float((a[0] - origin[0]) * (b[1] - origin[1]) - (a[1] - origin[1]) * (b[0] - origin[0]))
+
+    d1 = cross(first, second, point)
+    d2 = cross(second, third, point)
+    d3 = cross(third, first, point)
+    has_neg = d1 < 0.0 or d2 < 0.0 or d3 < 0.0
+    has_pos = d1 > 0.0 or d2 > 0.0 or d3 > 0.0
+    return not (has_neg and has_pos)
+
+
+def _triangle_distance(pixel: np.ndarray, triangle: np.ndarray) -> float:
+    """Pixel distance to a filled triangle: 0 inside, otherwise nearest edge."""
+    first, second, third = (np.asarray(vertex, dtype=float) for vertex in triangle)
+    if _point_in_triangle(pixel, first, second, third):
+        return 0.0
+    return min(
+        _segment_distance(pixel, first, second),
+        _segment_distance(pixel, second, third),
+        _segment_distance(pixel, third, first),
+    )
+
+
 def pick(
     handles: Sequence[Handle],
     camera: GizmoCamera,
@@ -415,7 +440,11 @@ def pick(
     Only the currently displayed mode is tested, so an arrow can never be
     selected while the rings are on screen.  Segments with an endpoint behind
     the eye are skipped: their projected pixels are mirrored across the image
-    and would otherwise create phantom hit zones.
+    and would otherwise create phantom hit zones.  A translate arrow's head is
+    part of its grab area: the head is drawn from the shaft end to the tip, so
+    testing only the shaft made the arrowhead — the obvious place to click —
+    miss once the camera was close enough that 18 mm spans more than the
+    tolerance.
     """
     target = np.asarray(pixel, dtype=float).reshape(2)
     best: Optional[GizmoPick] = None
@@ -428,6 +457,10 @@ def pick(
         segments = pixels.copy()
         segments[~visible] = np.array([1e6, 1e6])
         distance = _polyline_distance(target, segments, handle.closed and bool(np.all(visible)))
+        if handle.head is not None:
+            head_pixels, head_visible = camera.project(handle.head)
+            if bool(np.all(head_visible)):
+                distance = min(distance, _triangle_distance(target, head_pixels))
         if distance <= tolerance_px and (best is None or distance < best.distance_px):
             best = GizmoPick(handle, distance)
     return best
