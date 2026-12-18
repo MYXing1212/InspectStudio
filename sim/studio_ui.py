@@ -170,7 +170,7 @@ TOOL_RAIL: Tuple[Tuple[str, str, str, str], ...] = (
     # of prose turned sideways.  Every glyph here is verified against the
     # actual UI font by tests/test_t38_ui_design_system.py -- notdef glyphs
     # silently render as "?".  The full name lives in the tooltip.
-    ("select", "◎", "选择：点模型选中，Esc 取消（左键点选）", "select_mode"),
+    ("select", "◎", "选择：点模型选中（收起 Gizmo 手柄）", "select_mode"),
     ("move", "→", "平移手柄：拖动末端工具坐标系", "gizmo_translate"),
     ("rotate", "◌", "旋转手柄：绕轴旋转当前目标", "gizmo_rotate"),
     ("focus", "⊕", "聚焦选中对象（双击模型同效）", "focus_selection"),
@@ -735,18 +735,29 @@ def rail_commands() -> List[str]:
 def rail_active_commands(state: Any) -> Tuple[str, ...]:
     """Rail commands whose button should read as the *active* tool.
 
-    Only the two gizmo modes are toggles with a visible on/off state, so only
-    they get the active fill; selection is the ambient mode and never lights
-    up (a permanently highlighted button tells the operator nothing).  Pure
+    The three interaction tools on the rail are an exclusive group:
+
+    * **选择** (``select_mode``) is the ambient tool and is active while the
+      manipulator handles are switched off;
+    * **平移手柄 / 旋转手柄** (``gizmo_translate`` / ``gizmo_rotate``) are
+      active while the gizmo is enabled in that mode.
+
+    Before this the select button could never light up and clicking it left
+    the gizmo armed, so operators read the rail as broken.  State objects
+    without gizmo attributes (bare test doubles) light nothing.  Pure
     state -> data, so the builder, the refresh path and the tests share one
     definition of "which tool is on".
     """
     try:
+        if not hasattr(state, "gizmo_enabled"):
+            return ()
         enabled = bool(getattr(state, "gizmo_enabled", False))
         mode = str(getattr(state, "gizmo_mode", "") or "")
     except Exception:  # pragma: no cover - defensive: state is duck-typed
         return ()
-    if not enabled or mode not in ("translate", "rotate"):
+    if not enabled:
+        return ("select_mode",)
+    if mode not in ("translate", "rotate"):
         return ()
     return (f"gizmo_{mode}",)
 

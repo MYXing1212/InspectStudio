@@ -2632,3 +2632,30 @@ UI 与相机修复」）以自己的分支为准重写了 `studio_gui.py`（4600
 - t28 新增 2 例：从收起状态用菜单开启预览，先 `_pump_window_state()` 再 `_arrange_previews()`，view 保持 True 且停靠条出现；`_queue_command("views:tracker")` → `_pump_commands` → `_pump_window_state` → `_arrange_previews` 走完整按钮路径。
 - 真机复验（4 路 → 点「收起」→「视图 → 传感器预览 → Tracker · 左目」）：停靠条以 1/4 路恢复；工具栏「▽ 预览」弹窗再勾右目 → 2/4 路并排。截图 `results/ui_check8_reopened.png`、`results/ui_check9_after_pick.png`。
 - 全量 pytest：**2143 passed, 4 skipped**（见最终回归）。
+
+## 工具轨「选择」不可选中、手柄不可用（空状态卡遮挡 + 箭头不可拾取，2026-12-18）
+
+### 现象
+- 用户反馈：工具栏（左侧工具轨）里的选择按钮不可被选中，平移手柄和旋转手柄均不可用。
+- 实机探针（离屏窗口 + 真实 DPG 点击/按键消息；不传 `--part`，等同启动脚本）确认三处独立根因：
+  1. **选择工具不是模式**：点 ◎ 只写状态栏提示并清空 `state.selected`；`gizmo_enabled` 仍为 True，`rail_active_commands` 只认 gizmo 模式 → → 继续高亮，◎ 永远点不亮。
+  2. **空状态卡遮挡 + 命中偏移**：未导入工件时导入卡（360×151）居中盖在默认 Scanner 手柄上；`_pump_drag` 先判 `_empty_card_at` 再判手柄；而 `_empty_card_viewport` 用的是工作区原点而非场景面板内容原点，命中框整体偏移（实测 x 少 355 px）。结果：卡既抓不住（拖不走），又可能在其他位置抢点击；→ / ◌ 虽然切了模式，画布上的箭头/圆环被卡盖住、拖不动，看起来“手柄不可用”。
+  3. **平移箭头头部不参与拾取**：`build_handles` 画了 102→120 mm 的箭头头部，但 `pick()` 只测 8→102 mm 的杆；拉近/聚焦后 18 mm 超过 10 px 容差，点箭头尖端会落空转成转视角。
+- 另外：运动学页「显示 Gizmo」复选框从不回写；「选择」不再清空选中后没有取消选择的途径；点击 →/◌ 时若目标图层被场景树隐藏（如「末端工具 / Scanner」），手柄同样不会出现。
+
+### 修复
+- 工具组三选一：`rail_active_commands` 在手柄关闭时返回 `select_mode`；`_run_rail_command("select_mode")` 改为收起手柄（`gizmo_toggle False`），不再清空选中；→ / ◌ 恢复手柄并按模式点亮。`_apply` / `_refresh_labels` 同步 `kin_gizmo_enabled`；工具轨 ◎ tooltip 改为“选择：点模型选中（收起 Gizmo 手柄）”。
+- 手柄可用性：`_run_rail_command` 与右键 `gizmo_translate` / `gizmo_rotate` 启用后调用 `_ensure_gizmo_target_visible()`：目标图层被场景树隐藏时自动恢复该层并提示（“已恢复被隐藏的 末端 Scanner 图层并启用 Gizmo 手柄”）。
+- 空状态卡避让：`_gizmo_handles_are_visible()` 为真时卡锚到画布顶部（12 px），选择模式或导入工件后回到居中/隐藏；`_pump_drag` 中手柄命中优先于 `_empty_card_at`；`_empty_card_viewport` 改为“场景面板内容原点 + 卡位置”（由 scene_image 视口矩形减其父级相对位置得到），卡恢复可拖动。
+- 箭头拾取：`pick()` 把 `handle.head` 三角形（边/内部）并入抓取距离，新增 `_point_in_triangle` / `_triangle_distance`。
+- 取消选择：Esc 未冻结时清空选中（冻结时仍先退冻结）；点击画布空白处清空选中；帮助窗口补 Esc 说明。
+
+### 验证
+- 新增 `tests/test_t69_tool_rail_modes.py`（10 例）：按钮真实队列链路；选择→收手柄且保留选中；→/◌ 恢复并按模式点亮；主题只亮一个；`kin_gizmo_enabled` 跟随；右键/工具轨恢复被隐藏的目标图层；Esc 取消选择且冻结优先；`_pump_drag` 手柄优先于空状态卡。
+- `tests/test_t24_tool_gizmo.py` 新增 1 例：近距相机下箭头尖端与头部内部均可拾取。
+- `tests/test_t38_ui_design_system.py` 新增 2 例：手柄可见时卡跳顶部、选择态回居中；卡命中矩形跟随场景面板原点。
+- `tests/test_t32_studio_pick.py` 新增 1 例：点击画布空白取消选择。
+- 真机复验（真实 DPG 输入，离屏 1804×1015 客户区，不传 `--part`，4 路预览）：
+  - 点击 ◎ → 仅 `rail_select` active、`gizmo_enabled=False`、`kin_gizmo_enabled=False`；→ → `rail_move` active、手柄恢复；◌ → `rail_rotate` active、模式 rotate；再点 ◎ → 回选择模式。
+  - 空状态卡实际视口 `[697,221,360,151]`，手柄尖端 `(733,415)`：卡不压手柄；在箭头尖端按下 → `_gizmo_drag=0`、状态“Gizmo · 平移 X 轴”（不再被卡吃掉）；在卡中心按下 → `_empty_drag` 正常建立（卡可拖动）。
+- 全量 pytest：**2158 passed, 4 skipped**（444.6 s）。

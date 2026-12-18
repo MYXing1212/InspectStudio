@@ -160,6 +160,35 @@ def test_pick_returns_the_arrow_under_the_cursor_and_nothing_elsewhere():
     assert tool_gizmo.pick(handles, camera, (4.0, 4.0)) is None
 
 
+def test_pick_accepts_the_arrowhead_not_only_the_shaft():
+    """The head is drawn but was not part of the grab area.
+
+    At a close focus the 18 mm arrowhead is more than the 10 px pick
+    tolerance away from the shaft end, so clicking the obvious arrow tip
+    fell through to camera orbit.
+    """
+    target = np.array([300.0, -250.0, 500.0])
+    far_eye = np.array([1200.0, -1300.0, 1050.0])
+    close_eye = target + (far_eye - target) * 0.35
+    camera = tool_gizmo.GizmoCamera.from_eye(
+        close_eye, target, (0.0, 0.0, 1.0), FOV_DEG, WIDTH, HEIGHT
+    )
+    frame = _frame(origin=(300.0, -470.0, 500.0))
+    handles = tool_gizmo.build_handles(frame, "translate")
+    tip_px, tip_visible = camera.project([handles[1].head[0]])
+    shaft_end_px, _ = camera.project([handles[1].line[-1]])
+    assert bool(tip_visible[0])
+    # The tip is well outside the default tolerance measured from the shaft.
+    assert float(np.linalg.norm(tip_px[0] - shaft_end_px[0])) > 20.0
+    hit = tool_gizmo.pick(handles, camera, tip_px[0])
+    assert hit is not None and hit.axis == 1
+
+    # The interior of the head is a grab area too, not just its outline.
+    centre_px, _ = camera.project([handles[1].head.mean(axis=0)])
+    centre_hit = tool_gizmo.pick(handles, camera, centre_px[0])
+    assert centre_hit is not None and centre_hit.axis == 1
+
+
 def test_pick_ignores_a_handle_that_lies_behind_the_camera():
     camera = _camera()
     origin = camera.eye - camera.forward * 400.0

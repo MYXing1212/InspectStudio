@@ -132,6 +132,21 @@ def test_release_after_a_drag_is_not_a_pick(monkeypatch):
     assert ws.state.selected == ""
 
 
+def test_click_on_empty_canvas_clears_the_selection(monkeypatch):
+    """The select tool is a mode now; empty canvas / Esc are the deselect paths."""
+    ws = _workspace()
+    ws.state.selected = "scene_workpiece"
+    ws._pick_pending = True
+    ws._press_pos = (100.0, 100.0)
+    ws.dpg.mouse = (100.0, 100.0)
+    monkeypatch.setattr(ws, "_in_scene", lambda x, y: True)
+    monkeypatch.setattr(ws, "_pick_object_at", lambda x, y: None)
+    monkeypatch.setattr(ws, "_sync_tree_selection", lambda: None)
+    monkeypatch.setattr(ws, "_refresh_inspector", lambda: None)
+    ws._pump_pick()
+    assert ws.state.selected == ""
+
+
 def test_click_outside_the_canvas_does_not_select(monkeypatch):
     ws = _workspace()
     ws._pick_pending = True

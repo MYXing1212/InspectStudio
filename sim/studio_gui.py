@@ -2863,17 +2863,47 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             return
         self._queue_command(f"rail:{command}")
 
+    def _ensure_gizmo_target_visible(self) -> None:
+        """Restores the layer of the current gizmo target when it is hidden.
+
+        Clicking 平移手柄 / 旋转手柄 (or the right-click Gizmo entries) promises a
+        visible, grabbable handle.  The default target is the Scanner; when the
+        operator hid "末端工具 / Scanner" (or Tracker / 工件) in the scene tree,
+        ``_gizmo_frame()`` returns None and the canvas shows no handles at all,
+        which reads as "the handle tools are unusable".  They just asked to
+        manipulate the object, so bring that single layer back and say so.
+        """
+        target = str(getattr(self.state, "gizmo_target", "scanner") or "scanner")
+        layers = getattr(self.state, "layers", None) or {}
+        layer = target if target in ("scanner", "tracker", "workpiece") else ""
+        if not layer or bool(layers.get(layer, True)):
+            return
+        self._apply({"kind": "layer", "name": layer, "value": True})
+        label = {
+            "scanner": "末端 Scanner",
+            "tracker": "Tracker 双目",
+            "workpiece": "工件",
+        }.get(target, target)
+        self._status_hint = f"已恢复被隐藏的 {label} 图层并启用 Gizmo 手柄"
+
     def _run_rail_command(self, command: str) -> None:
         """Executes one rail command (called from pump only)."""
         if command == "select_mode":
-            self._apply({"kind": "select", "name": ""})
-            self._status_hint = "选择模式：点击模型选中，双击聚焦"
+            # The rail's three interaction tools are exclusive: 选择 puts the
+            # manipulator handles away and lights the select button, → / ◌
+            # bring the handles back in the wanted mode.  (Previously this
+            # only cleared the selection while the gizmo stayed armed, so the
+            # select button could never be "selected" and → looked stuck.)
+            self._apply({"kind": "gizmo_toggle", "value": False})
+            self._status_hint = "选择模式：点击模型选中（Gizmo 手柄已收起）"
         elif command == "gizmo_translate":
             self._apply({"kind": "gizmo_mode", "value": "translate"})
             self._apply({"kind": "gizmo_toggle", "value": True})
+            self._ensure_gizmo_target_visible()
         elif command == "gizmo_rotate":
             self._apply({"kind": "gizmo_mode", "value": "rotate"})
             self._apply({"kind": "gizmo_toggle", "value": True})
+            self._ensure_gizmo_target_visible()
         elif command == "focus_selection":
             node = str(getattr(self.state, "selected", "") or "")
             layer = next(
@@ -2909,12 +2939,14 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         self._refresh_labels()
 
     def _sync_rail_modes(self) -> None:
-        """Lights up the rail button of the active tool (gizmo mode).
+        """Lights up the rail button of the active tool.
 
-        A tool button that never changes when its mode changes forces the
-        operator to watch the canvas to know which tool is armed.  The active
-        fill is decided by :func:`studio_ui.rail_active_commands` (pure data),
-        so builder and refresh path cannot drift apart.
+        The rail is an exclusive tool group: 选择 while the gizmo is off,
+        otherwise 平移手柄 / 旋转手柄 for the armed mode.  A tool button that
+        never changes when its mode changes forces the operator to watch the
+        canvas to know which tool is armed.  The active fill is decided by
+        :func:`studio_ui.rail_active_commands` (pure data), so builder and
+        refresh path cannot drift apart.
         """
         binder = getattr(self.dpg, "bind_item_theme", None)
         if binder is None:
@@ -3355,6 +3387,20 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                 pass
         return summed
 
+    def _gizmo_handles_are_visible(self) -> bool:
+        """True when the armed gizmo will actually draw handles.
+
+        The empty-state card checks this to step out of the way on a clean
+        launch; a bare test workspace without kinematics raises here and is
+        treated as "no handles", keeping the card centred.
+        """
+        if not getattr(self.state, "gizmo_enabled", True):
+            return False
+        try:
+            return self._gizmo_frame() is not None
+        except Exception:  # pragma: no cover - partially built workspace
+            return False
+
     def _sync_empty_state(self, geo: Any) -> None:
         """Shows/hides the card and centres it on the *image*, not the panel.
 
@@ -3412,6 +3458,15 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             image_h = int(getattr(geo, "image_h", 400))
         base_x = image_origin[0] + max(0, (image_w - card_w) // 2)
         base_y = image_origin[1] + max(0, (image_h - card_h) // 2)
+        # On a clean launch (no part imported) the centred import prompt sits
+        # right on top of the default Scanner gizmo, making its arrows/rings
+        # look unusable.  The Scanner is mid-canvas, so keep the card at the
+        # top edge while handles are armed; it returns to the centre when the
+        # gizmo is put away (选择) or once a part is imported and it hides.
+        # (A bottom anchor was tried first: on a short canvas the 151 px card
+        # still reached the gizmo at ~56% height.)
+        if not has_part and self._gizmo_handles_are_visible():
+            base_y = image_origin[1] + 12
         # Compact centred card is draggable so it never permanently hides the
         # arm or tracker; its offset is clamped inside the picture.
         off_x, off_y = getattr(self, "_empty_card_offset", (0, 0)) or (0, 0)
@@ -3424,14 +3479,24 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         self._empty_card_offset = (off_x, off_y)
         pos = (base_x + off_x, base_y + off_y)
         self._empty_card_pos = (int(pos[0]), int(pos[1]), int(card_w), int(card_h))
-        # Viewport-space rect for drag hit-testing: translate the parent-content
-        # position using the live image widget viewport origin when available.
+        # Viewport-space rect for drag hit-testing.  ``pos`` is relative to the
+        # scene panel's content origin, so derive that origin from the live
+        # image: its viewport rect minus its parent-relative position.  The old
+        # code used the workspace origin instead, which shifted the hit rect by
+        # the whole scene-panel offset -- the visible card could not be grabbed
+        # and the shifted rect stole clicks elsewhere on the canvas.
         vp_origin = None
         rect = self._scene_widget_rect() if hasattr(self, "_scene_widget_rect") else None
-        if rect is not None:
-            wx, wy = self._workspace_origin()
-            vp_origin = (wx, wy)
-        elif get_pos is not None:
+        if rect is not None and get_pos is not None:
+            try:
+                local = list(get_pos("scene_image"))
+                vp_origin = (
+                    float(rect[0]) - float(local[0]),
+                    float(rect[1]) - float(local[1]),
+                )
+            except Exception:  # pragma: no cover - depends on DPG build
+                vp_origin = None
+        if vp_origin is None and get_pos is not None:
             try:
                 panel_pos = list(get_pos("scene_panel"))
                 wx, wy = self._workspace_origin()
@@ -4923,14 +4988,27 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             elif action == "play":
                 self._toggle_playback()
             elif action == "escape_frozen_view":
-                # Esc: dismiss the frozen canvas only; never closes anything
-                # else, so a dialog's own Esc handling is untouched.
+                # Esc: dismiss the frozen canvas first; otherwise clear the
+                # current selection.  The select tool no longer doubles as a
+                # deselect action (it is a real tool mode now), so Esc and a
+                # click on empty canvas are the two ways back to "nothing
+                # selected".  A dialog's own Esc handling is still untouched
+                # because this handler only queues this action.
                 frozen = (
                     getattr(self, "_capture_view_active", False)
                     or getattr(self, "_canvas_freeze", None) is not None
                 )
                 if frozen:
                     self._return_to_3d_scene()
+                elif str(getattr(self.state, "selected", "") or ""):
+                    self._apply({"kind": "select", "name": ""})
+                    sync = getattr(self, "_sync_tree_selection", None)
+                    if sync is not None:
+                        sync()
+                    refresh = getattr(self, "_refresh_inspector", None)
+                    if refresh is not None:
+                        refresh()
+                    self._status_hint = "已取消选择"
             elif action == "console":
                 self._toggle_console()
             elif action == "errors":
@@ -5097,9 +5175,11 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                 if command == "gizmo_translate":
                     self._apply({"kind": "gizmo_mode", "value": "translate"})
                     self._apply({"kind": "gizmo_toggle", "value": True})
+                    self._ensure_gizmo_target_visible()
                 elif command == "gizmo_rotate":
                     self._apply({"kind": "gizmo_mode", "value": "rotate"})
                     self._apply({"kind": "gizmo_toggle", "value": True})
+                    self._ensure_gizmo_target_visible()
                 else:
                     self._apply({"kind": "gizmo_toggle", "value": False})
             elif command == "capture_tab":
@@ -9732,6 +9812,7 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                 "F7  导入工件（STL / OBJ / PLY / STEP / IGES）",
                 "F8  复位视角（等轴）",
                 "F9  播放 / 暂停测量站点回放",
+                "Esc 退出冻结画面；画布未冻结时取消当前选择",
             ):
                 dpg.add_text("· " + line, wrap=700)
             dpg.add_separator()
@@ -11580,19 +11661,23 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             # must never borrow the camera later in the same drag.
             self._press_pos = (x, y)
             self._drag_pos = (x, y)
+            self._camera_drag_active = self._in_scene(x, y)
+            # A middle press is always a pan: it must not be captured by a
+            # manipulator handle sitting under the cursor.  A handle hit also
+            # wins over the empty-state import card: on a clean launch that
+            # card is centred on the canvas, right over the default Scanner
+            # gizmo, and letting the card swallow the press made both handle
+            # tools look dead until a part was imported.
+            if name is None and not getattr(self, "_mouse_middle_down", False):
+                pixel = self._canvas_pixel(x, y)
+                if pixel is not None and self._gizmo_drag_begin(pixel):
+                    return
             if self._empty_card_at(x, y):
                 off = getattr(self, "_empty_card_offset", (0, 0)) or (0, 0)
                 self._empty_drag = (x, y, int(off[0]), int(off[1]))
                 self._camera_drag_active = False
                 self._ui_gesture = True
                 return
-            self._camera_drag_active = self._in_scene(x, y)
-            # A middle press is always a pan: it must not be captured by a
-            # manipulator handle sitting under the cursor.
-            if name is None and not getattr(self, "_mouse_middle_down", False):
-                pixel = self._canvas_pixel(x, y)
-                if pixel is not None and self._gizmo_drag_begin(pixel):
-                    return
             # Pan belongs to the middle button ONLY.  A held modifier must
             # never change what the left button does: when Shift used to flip
             # orbit into pan, simply holding Shift (typing, multi-select, a
@@ -11693,6 +11778,16 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                 return
         name = self._pick_object_at(pos[0], pos[1])
         if name is None:
+            # Clicking empty canvas clears the selection.  The select tool is
+            # a real mode now instead of a deselect action, so this (and Esc)
+            # is how the operator gets back to "nothing selected".  The nav
+            # cube branch above already returned, so a view snap never
+            # deselects.
+            if str(getattr(self.state, "selected", "") or ""):
+                self._apply({"kind": "select", "name": ""})
+                self._sync_tree_selection()
+                self._refresh_inspector()
+                self._status_hint = "已取消选择"
             return
         layer = _layer_group(name)
         node = _LAYER_NODE.get(layer, "")
@@ -14656,7 +14751,13 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         )
         # Gizmo mode and the trajectory editor mirror the same state the drag
         # path writes, so a hotkey or a failed solve cannot leave the panel
-        # showing a pose that no longer exists.
+        # showing a pose that no longer exists.  The "显示 Gizmo" checkbox is
+        # part of that mirror: the rail's 选择 / 手柄 buttons and the context
+        # menu can toggle the handles without touching the panel.
+        if self._has_item("kin_gizmo_enabled"):
+            dpg.set_value(
+                "kin_gizmo_enabled", bool(getattr(self.state, "gizmo_enabled", True))
+            )
         if self._has_item("kin_gizmo_mode"):
             label = next(
                 (
@@ -14903,6 +15004,25 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             self._gizmo_last_camera = None
         if kind in ("layer", "tree_visibility", "tree_group"):
             self._sync_tree_checks()
+        if kind == "gizmo_toggle":
+            # The 运动学 tab's "显示 Gizmo" switch mirrors the same state; the
+            # rail's 选择 / 手柄 buttons and the right-click menu change the
+            # handles without touching that widget, which used to leave the
+            # checkbox showing the opposite of the canvas.
+            setter = getattr(self.dpg, "set_value", None)
+            exists = getattr(self.dpg, "does_item_exist", None)
+            try:
+                has_switch = exists is None or exists("kin_gizmo_enabled")
+            except Exception:  # pragma: no cover - fake/legacy DPG
+                has_switch = False
+            if setter is not None and has_switch:
+                try:
+                    setter(
+                        "kin_gizmo_enabled",
+                        bool(getattr(self.state, "gizmo_enabled", True)),
+                    )
+                except Exception:  # pragma: no cover - item gone
+                    pass
         if kind == "view":
             name = str(action.get("name", ""))
             enabled = bool(self.state.views.get(name))

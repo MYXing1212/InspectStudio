@@ -238,7 +238,7 @@ def test_inspector_focus_button_shares_the_rail_command():
 # 第 3 轮：视觉统一 + 状态反馈
 # ---------------------------------------------------------------------------
 def test_rail_active_commands_is_pure_state_to_data():
-    """只有开启且模式为平移/旋转的 Gizmo 才算「当前工具」。"""
+    """工具轨三选一：手柄关闭时「选择」点亮，手柄开启时亮对应模式。"""
     as_state = lambda **kw: types.SimpleNamespace(
         gizmo_enabled=True, gizmo_mode="translate", **kw
     )
@@ -246,13 +246,17 @@ def test_rail_active_commands_is_pure_state_to_data():
     assert studio_ui.rail_active_commands(
         types.SimpleNamespace(gizmo_enabled=True, gizmo_mode="rotate")
     ) == ("gizmo_rotate",)
+    # 手柄关闭 = 选择工具激活；这正是之前「选择按钮不可被选中」的根因。
     assert studio_ui.rail_active_commands(
         types.SimpleNamespace(gizmo_enabled=False, gizmo_mode="translate")
-    ) == ()
+    ) == ("select_mode",)
+    assert studio_ui.rail_active_commands(
+        types.SimpleNamespace(gizmo_enabled=False, gizmo_mode="rotate")
+    ) == ("select_mode",)
     assert studio_ui.rail_active_commands(
         types.SimpleNamespace(gizmo_enabled=True, gizmo_mode="")
     ) == ()
-    # 选择是常驻模式：从不「点亮」，也没有 gizmo 属性的裸状态同样不点亮。
+    # 没有 gizmo 属性的裸状态不点亮任何工具。
     assert studio_ui.rail_active_commands(types.SimpleNamespace()) == ()
 
 
@@ -278,6 +282,20 @@ def test_sync_rail_modes_binds_exactly_one_active_theme():
     rest = [theme for item, theme in bound if item != "rail_rotate"]
     assert rest and all(theme == "studio_theme_rail" for theme in rest)
     assert len(bound) == len(studio_ui.TOOL_RAIL)
+
+
+def test_sync_rail_modes_lights_select_when_handles_are_off():
+    ws = object.__new__(studio_gui._StudioWorkspace)
+    bound: list = []
+    ws.dpg = types.SimpleNamespace(
+        bind_item_theme=lambda item, theme: bound.append((item, theme))
+    )
+    ws.state = types.SimpleNamespace(gizmo_enabled=False, gizmo_mode="rotate")
+    studio_gui._StudioWorkspace._sync_rail_modes(ws)
+    active = [item for item, theme in bound if theme == "studio_theme_rail_active"]
+    assert active == ["rail_select"]
+    rest = [theme for item, theme in bound if item != "rail_select"]
+    assert rest and all(theme == "studio_theme_rail" for theme in rest)
 
 
 def test_hint_text_binds_caption_font_and_dim_theme():
