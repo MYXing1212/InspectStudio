@@ -176,7 +176,10 @@ def test_tree_and_layer_and_view_checkboxes_receive_the_right_target():
     _build_all_callbacks(ws)
 
     dpg_invoke(ws.dpg.callbacks["tree_chk_arm_base"], False)
-    assert ws.state.layers["arm"] is False
+    # Arm base / link rows own a per-part switch on top of the shared arm
+    # layer; hiding one part must not hide the whole robot.
+    assert ws.state.arm_parts["arm_base"] is False
+    assert ws.state.layers["arm"] is True
 
     dpg_invoke(ws.dpg.callbacks["tree_chk_sensor_scanner"], False)
     assert ws.state.layers["scanner"] is False

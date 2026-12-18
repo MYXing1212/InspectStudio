@@ -200,12 +200,24 @@ def test_planning_tab_no_longer_duplicates_the_global_object_tree():
 def test_inspector_visibility_switch_toggles_the_selected_layer():
     ws = _rich_workspace()
     node_id, _label, layer = next(
-        item for item in studio_state.SCENE_TREE if item[2]
+        item for item in studio_state.SCENE_TREE
+        if item[0] == "scene_workpiece"
     )
     ws.state.selected = node_id
     was = bool(ws.state.layers.get(layer, True))
     ws._on_inspector_visibility_toggle()
     assert ws.state.layers[layer] is (not was)
+
+
+def test_inspector_visibility_switch_toggles_only_an_arm_part():
+    ws = _rich_workspace()
+    ws.state.selected = "arm_base"
+    ws._on_inspector_visibility_toggle()
+    assert ws.state.arm_parts["arm_base"] is False
+    assert ws.state.layers["arm"] is True
+    assert ws.state.layers["scanner"] is True
+    ws._on_inspector_visibility_toggle()
+    assert ws.state.arm_parts["arm_base"] is True
 
 
 def test_joint_rows_offer_editable_numeric_box_and_hidden_legacy_readout():

@@ -400,6 +400,26 @@ def canonical_digest(payload: Any) -> str:
     return _kernel().sha256_hex(text)
 
 
+#: Dataset keys that record provenance only (where the data was loaded from).
+#: Hashing them made the plan fingerprint -- and therefore every cache key and
+#: plan_version -- depend on the checkout directory the data happened to live
+#: in; the kernel never reads them.
+_PROVENANCE_KEYS = frozenset({"source_path", "source_digest"})
+
+
+def _plan_dataset(value: Any) -> Any:
+    """Recursively drops provenance-only keys from a dataset mirror."""
+    if isinstance(value, Mapping):
+        return {
+            key: _plan_dataset(item)
+            for key, item in value.items()
+            if key not in _PROVENANCE_KEYS
+        }
+    if isinstance(value, (list, tuple)):
+        return [_plan_dataset(item) for item in value]
+    return value
+
+
 def fingerprint_from_run(
     scenario: Any,
     config: Any,
@@ -447,20 +467,28 @@ def fingerprint_from_run(
 
     fingerprint = core.PlanInputFingerprint()
     fingerprint.scanner_capability_digest = scanner_capability_digest or ""
-    fingerprint.target_spec_digest = target_spec_digest or canonical_digest(targets)
+    fingerprint.target_spec_digest = target_spec_digest or canonical_digest(
+        _plan_dataset(targets)
+    )
     fingerprint.sampling_digest = sampling_digest or canonical_digest({
         "point_ids": [target.get("point_ids", []) for target in targets],
         "candidate_joint_angles": [
             list(row) for row in getattr(scenario, "candidate_joint_angles", [])
         ],
     })
-    fingerprint.workpiece_digest = canonical_digest(dataset.get("workpiece", {}))
-    fingerprint.cell_environment_digest = canonical_digest({
+    # ``source_path`` in the mesh mirrors is provenance (where the file was
+    # loaded from).  It used to be hashed, so the same plan got a different
+    # plan_version whenever the repository was checked out in another
+    # directory -- tests with pinned versions passed only in one workspace.
+    fingerprint.workpiece_digest = canonical_digest(
+        _plan_dataset(dataset.get("workpiece", {}))
+    )
+    fingerprint.cell_environment_digest = canonical_digest(_plan_dataset({
         "obstacles": dataset.get("obstacles", []),
         "external_axes": robot.get("external_axes", []),
         "robot_base": robot.get("base", {}),
         "ball_cage": dataset.get("markers", {}),
-    })
+    }))
     fingerprint.robot_tool_digest = canonical_digest({
         "robot": {key: value for key, value in robot.items() if key != "external_axes"},
         "sensor_type": getattr(scenario, "sensor_type", ""),

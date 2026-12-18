@@ -1933,7 +1933,9 @@ def test_cli_bearing_608zz_scanner_template_baseline(tmp_path: Path) -> None:
     report = run(("--scanner-template", str(template)), out_name="template_out")
     for payload in (default_report, report):
         assert payload["status"] == "blocked"
-        assert payload["plan_version"] == "plan-169eafc910f5"
+        # Path-independent fingerprint (see the fingerprint test at the end):
+        # the same inputs must produce the same plan_version in any checkout.
+        assert payload["plan_version"] == "plan-4cc0da9ffbfa"
         targets = payload["scene"]["targets"]
         assert targets["count"] == 1 and targets["point_count"] == 8
         assert targets["ids"] == ["bearing_upward_faces"]
@@ -2138,11 +2140,11 @@ def test_cli_validate_set_errors_and_battery_tray_require_exportable(tmp_path: P
     assert code == 3 and doc["code"] == "EXPORT_BLOCKED"
     assert doc["details"]["blocking_reasons"] == gate_reasons
     assert doc["details"]["gate_code"] == "SIMULATION_FAILED"
-    assert doc["details"]["plan_version"] == "plan-83fcd3b3d367"
+    assert doc["details"]["plan_version"] == "plan-0a992ca985ca"
     assert doc["details"]["artifacts"]["report"] == str(req_dir / "report.json")
     saved = json.loads((req_dir / "report.json").read_text(encoding="utf-8"))
     assert saved["status"] == "blocked"
-    assert saved["plan_version"] == "plan-83fcd3b3d367"
+    assert saved["plan_version"] == "plan-0a992ca985ca"
     assert saved["scene"]["targets"]["point_count"] == 16
     assert saved["trajectory"]["measurement_station_count"] == 4
     assert saved["trajectory"]["valid"] is True
@@ -3255,7 +3257,7 @@ def test_cli_fanuc_base_link_workpiece_axis_native_measurability(
     assert completed.returncode == 0, completed.stderr
     report = json.loads(completed.stdout)
     assert report["status"] == "blocked"
-    assert report["plan_version"] == "plan-af793df26473"
+    assert report["plan_version"] == "plan-94dbb8c10d27"
     trajectory = report["trajectory"]
     assert trajectory["valid"] is True
     assert trajectory["measurement_station_count"] == 4
@@ -3355,7 +3357,7 @@ def test_fanuc_axis_legacy_sensors_and_require_exportable_envelope(
     code, blocked = run("required", "--require-exportable")
     assert code == 3 and blocked["code"] == "EXPORT_BLOCKED"
     details = blocked["details"]
-    assert details["plan_version"] == "plan-af793df26473"
+    assert details["plan_version"] == "plan-94dbb8c10d27"
     assert details["gate_code"] == "SIMULATION_FAILED"
     assert details["blocking_reasons"] == [
         "simulation_passed_approximate",
@@ -3620,3 +3622,50 @@ def test_fingerprint_from_run_reads_resolved_documents_not_provenance() -> None:
     assert plan_version_for(with_axis) != plan_version_for(base)
     assert plan_version_for(with_tool) != plan_version_for(base)
     assert plan_version_for(with_tracker) != plan_version_for(base)
+
+
+def test_fingerprint_ignores_the_checkout_path_of_the_workpiece() -> None:
+    """Where the mesh file lives is provenance, not a plan input.
+
+    The workpiece mirror records ``source_path``; hashing it made plan_version
+    depend on the directory the repository was checked out in, so pinned
+    versions passed in one workspace and failed in another.
+    """
+    from inspect_studio.fingerprint import fingerprint_from_run, plan_version_for
+
+    class _Config:
+        documents = {"robot": {"base": {"position_mm": [0.0, 0.0, 0.0]}}}
+
+        def seed(self):
+            return 42
+
+    def scenario(path: str, vertices=None):
+        return SimpleNamespace(
+            dataset={
+                "targets": [],
+                "workpiece": {
+                    "id": "workpiece",
+                    "vertices": vertices or [[0.0, 0.0, 0.0]],
+                    "source_path": path,
+                },
+                "obstacles": [],
+                "markers": {},
+            },
+            candidate_joint_angles=[[0.0] * 6],
+            profile_payload={},
+            sensor_type="area_structured_light",
+        )
+
+    first = fingerprint_from_run(scenario(r"E:\other\checkout\part.stl"), _Config())
+    second = fingerprint_from_run(
+        scenario(r"D:\desktop\InspectStudio\tests\data\part.stl"), _Config()
+    )
+    assert first.workpiece_digest == second.workpiece_digest
+    assert plan_version_for(first) == plan_version_for(second)
+    # A real geometry change must still change the digest and the version.
+    changed = fingerprint_from_run(
+        scenario(r"D:\desktop\InspectStudio\tests\data\part.stl", [[1.0, 2.0, 3.0]]),
+        _Config(),
+    )
+    assert changed.workpiece_digest != first.workpiece_digest
+    assert plan_version_for(changed) != plan_version_for(first)

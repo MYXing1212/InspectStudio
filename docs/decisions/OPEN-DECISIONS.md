@@ -2538,3 +2538,45 @@ UI 与相机修复」）以自己的分支为准重写了 `studio_gui.py`（4600
   构建点移除硬编码 width。
 - `studio_theme_section`（抬升底色 + accent 文字）统一应用于 `_section`；
   仿真页改为「回放控制 / 位姿得分热图」两区块。
+
+## 机械臂对象树单部件显隐（2026-12-18）
+
+### 需求
+- 用户反馈：场景树「机械臂」下关掉任意一个子项，整条机械臂都不可见。
+
+### 根因
+- `arm_base` / `arm_links` / `arm_tool` 三行全部绑定同一个 `arm` 图层；
+  `tree_visibility` 直接写 `state.layers["arm"]`，关任一子项即关闭整层
+  （`_populate_scene` 的 URDF 分支同样只看 `layers["arm"]`）。
+- 末端工具行原意是 tool0 夹爪网格，但主场景按设计用 Scanner 替换了 tip
+  link 网格（避免夹爪穿过扫描头），该行实际没有可控几何。
+
+### 修复
+- **状态**：`SCENE_TREE` 的 `arm_tool` 改绑 `scanner` 图层（法兰上的 Scanner
+  就是末端工具，与既有 `_TREE_GIZMO_TARGET["arm_tool"]="scanner"` 一致）；
+  `arm_base` / `arm_links` 保留共享 `arm` 图层（master，仍可整层隐藏），
+  并新增 `state.arm_parts`（`ARM_PART_NODES = ("arm_base", "arm_links")`）。
+  `tree_visibility` 对这两行写独立开关（勾选时同时恢复 master）；
+  `tree_group` 同步组内图层 + 所有 part 开关；新增 `tree_node_visible` /
+  `tree_group_visible` / `tree_group_any_visible`，勾选/三态/退隐统一走它们。
+- **场景**：`_populate_scene` 按 URDF link 序号过滤：首 link=base、末 link=tool0
+  （网格仍由 Scanner 取代）、中间=links；无 URDF 骨架归 links；隐藏某部件
+  只少一组 `urdf:<link>:*`，其余 link 的 pose 绑定照常。碰撞红壳跳过隐藏
+  part；`_scene_signature` 纳入 `arm_parts`；inspector 对 base/links 只统计
+  本部件成员、可见性按 part；选中某 arm 行只高亮对应部件；`arm_tool` 提示
+  明确控制 Scanner；状态提示改为「对象可见性已更新」。
+- **整组**：分组眼睛仍一键开/关全部（arm + scanner 图层 + 两个 part）；
+  部分隐藏时组行不灰、眼睛未勾选，再点一次全部恢复；「全部显示」同步恢复
+  `arm_parts`。
+
+### 验证
+- 新增 `tests/test_t66_arm_part_visibility.py`（场景级：关基座只少 base、
+  关连杆只少 links、关工具只少 Scanner、整组仍全关）；t17 新增 4 例
+  （单部件 / 整组 / 全部显示 / 部分组态）；t56 新增隐藏部件不画红壳；
+  t07/t15/t59 更新为独立开关语义。
+- 全量 pytest：**2128 passed, 4 skipped**；真实 GUI 冒烟（demo 关节运动 35 s + 四路预览）无异常。
+
+### 顺手修复：plan_version 不再依赖检出路径（t62 4 例）
+- 本机干净 HEAD 上 t62 有 4 例 `plan_version` 硬编码断言失败（状态、覆盖率、轨迹等断言均正确）：`fingerprint_from_run` 把工件镜像里的 `source_path`（零件绝对路径）计入了 `workpiece_digest`，同一计划在不同检出目录会得到不同 `plan_version`（文档里的旧黄金值来自另一工作区）。
+- 整改（`python/inspect_studio/fingerprint.py`）：`_plan_dataset()` 递归剔除 provenance 键（`source_path` / `source_digest`）后再哈希 targets / workpiece / obstacles / markers；t62 新增回归 `test_fingerprint_ignores_the_checkout_path_of_the_workpiece`（不同路径同摘要、同版本；真正改顶点仍变），并更新 4 处黄金值（bearing `plan-4cc0da9ffbfa`、battery `plan-0a992ca985ca`、fanuc 轴 `plan-94dbb8c10d27`）。
+- 另：`inspect_core` 是 12-16 构建的，缺少 12-17 `2d461a2` 的 `Simulation.cpp` 变更，会让 t62 的仿真状态类断言失败；已按当前源码重建（CUDA 12.8 / sm_86 / `USE_CUDA=ON`）。
