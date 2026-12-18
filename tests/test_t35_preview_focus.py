@@ -259,6 +259,91 @@ def test_the_dock_keeps_a_readable_height_with_one_feed_open():
     assert ws.dpg.shown["preview_dock"] is True
 
 
+def test_the_collapsed_dock_can_be_reopened_from_the_picker_checkboxes():
+    """The toolbar picker uses the same callback as the dock header boxes."""
+    ws = _workspace(views=())
+    ws._arrange_previews()
+    assert ws._preview_dock_h == 0
+    assert ws.dpg.shown["preview_dock"] is False
+
+    ws._on_dock_view_toggle(None, True, "scanner_camera")
+    ws._arrange_previews()
+    assert ws._preview_dock_h >= studio_gui._MIN_PREVIEW_DOCK_H
+    assert ws.dpg.shown["preview_dock"] is True
+    assert ws.dpg.values["preview_dock_summary"] == "1/4 路"
+    assert ws.dpg.values["pick_view_scanner_camera"] is True
+    assert ws.dpg.values["pick_view_tracker_left"] is False
+
+
+def test_collapsing_the_dock_leaves_a_visible_reopen_hint():
+    ws = _workspace(views=("tracker_left",))
+    ws._arrange_previews()
+    assert ws._preview_dock_h > 0
+    for name in studio_state.VIEW_NAMES:
+        ws.view_windows[name] = False
+    ws._arrange_previews()
+    assert ws._preview_dock_h == 0
+    # The last uncheck must tell the operator where the way back is.
+    assert "▽ 预览" in ws._status_hint
+    assert "收起" in ws._status_hint
+    for name in studio_state.VIEW_NAMES:
+        assert ws.dpg.values[f"pick_view_{name}"] is False
+
+
+def test_unchecking_the_last_dock_box_points_at_the_toolbar_entry():
+    ws = _workspace(views=("tracker_left",))
+    ws._on_dock_view_toggle(None, False, "tracker_left")
+    assert "▽ 预览" in ws._status_hint
+    assert "收起" in ws._status_hint
+
+
+def test_group_commands_reopen_a_collapsed_dock():
+    ws = _workspace(views=())
+    ws._arrange_previews()
+    assert ws._preview_dock_h == 0
+    ws._apply_preview_group("tracker")
+    ws._arrange_previews()
+    assert ws.dpg.shown["preview_dock"] is True
+    assert ws.dpg.values["pick_view_tracker_left"] is True
+    assert ws.dpg.values["pick_view_tracker_right"] is True
+    assert ws.dpg.values["pick_view_scanner_camera"] is False
+    assert ws.dpg.values["preview_dock_summary"] == "2/4 路"
+
+
+def test_view_tab_buttons_reach_the_dock_after_all_feeds_collapse():
+    """The buttons queue ``views:*`` through ``_queue_command``; pump must run it.
+
+    ``_pump_keys`` knew how to dispatch those actions but the buttons put them
+    on the other queue, so 视图页「Tracker 双目 / Scanner / 全部 / 收起全部」,
+    the dock's 全开/收起 and the toolbar 预览 popup buttons were silent.
+    """
+    ws = _workspace(views=())
+    ws._pending_commands = []
+    ws._pending_keys = []
+    ws._queue_command = studio_gui._StudioWorkspace._queue_command.__get__(ws)
+    ws._pump_commands = (
+        studio_gui._StudioWorkspace._pump_commands.__get__(ws)
+    )
+    ws._pump_keys = studio_gui._StudioWorkspace._pump_keys.__get__(ws)
+    ws._arrange_previews()
+    assert ws._preview_dock_h == 0
+
+    ws._queue_command("views:tracker")
+    ws._pump_commands()
+    assert ws.state.views["tracker_left"] is True
+    assert ws.state.views["tracker_right"] is True
+    assert ws.view_windows["tracker_left"] is True
+    ws._arrange_previews()
+    assert ws.dpg.shown["preview_dock"] is True
+    assert ws.dpg.values["preview_dock_summary"] == "2/4 路"
+
+    ws._queue_command("views:none")
+    ws._pump_commands()
+    assert not any(ws.state.views.values())
+    ws._arrange_previews()
+    assert ws._preview_dock_h == 0
+
+
 # ---------------------------------------------------------------------------
 # Per-feed HUD
 # ---------------------------------------------------------------------------

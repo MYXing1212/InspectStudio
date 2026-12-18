@@ -240,3 +240,48 @@ def test_window_state_uses_show_flag_when_child_has_no_visible_state():
     ws.dpg.shown["view_panel_scanner_camera"] = True
     ws._pump_window_state()
     assert ws.view_windows["scanner_camera"] is True
+
+
+def test_a_feed_enabled_from_the_menu_survives_the_pump_reconcile():
+    """Pump order matters: window-state runs before the pending layout.
+
+    Once the dock is collapsed its panels are show=False.  A menu item that
+    enables a feed sets view_windows=True; if _pump_window_state treated the
+    stale show=False as an operator close, the view was cleared again before
+    _pump_layout could reopen the dock (the user-visible "can't open it again").
+    """
+    ws = _workspace()
+    ws._queue_previews = lambda: None
+    ws._refresh_labels = lambda: None
+    ws._arrange_previews()
+    assert ws.dpg.shown["preview_dock"] is False
+
+    ws._on_menu_view(None, True, "tracker_left")
+    assert ws.view_windows["tracker_left"] is True
+    ws._pump_window_state()  # pump runs this BEFORE _pump_layout
+    assert ws.view_windows["tracker_left"] is True
+    assert ws.state.views["tracker_left"] is True
+
+    ws._arrange_previews()
+    assert ws.dpg.shown["preview_dock"] is True
+    assert ws.dpg.shown["view_panel_tracker_left"] is True
+
+
+def test_view_page_buttons_reopen_the_dock_through_the_real_command_queue():
+    ws = _workspace()
+    ws._queue_previews = lambda: None
+    ws._refresh_labels = lambda: None
+    ws._status_hint = ""
+    ws._pending_commands = []
+    ws._pending_keys = []
+    ws._arrange_previews()
+    assert ws.dpg.shown["preview_dock"] is False
+
+    ws._queue_command("views:tracker")  # what the 视图 page buttons do
+    ws._pump_commands()
+    ws._pump_window_state()
+    assert ws.view_windows["tracker_left"] is True
+    assert ws.state.views["tracker_left"] is True
+    ws._arrange_previews()
+    assert ws.dpg.shown["preview_dock"] is True
+    assert ws.dpg.values["view_toggle_tracker_left"] is True

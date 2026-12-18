@@ -1501,6 +1501,8 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                 # (it only re-enabled what `--views` had already enabled).
                 if self._has_item(f"menu_view_{name}"):
                     self.dpg.set_value(f"menu_view_{name}", True)
+                if self._has_item(f"pick_view_{name}"):
+                    self.dpg.set_value(f"pick_view_{name}", True)
         if urdf_path:
             self._load_urdf(urdf_path)
         # Probe set for the stand-in workpiece; an import replaces it later.
@@ -2644,6 +2646,14 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                     preset_callback(preset),
                     f"{label}视角（标准 ViewCube 方向，F8 复位为等轴）", width=78,
                 )
+            # The dock hides itself when the last feed is unchecked; this
+            # always-visible dropdown is the way back to it.  No tooltip here:
+            # the button owns a popup, and two popup kinds on one item fight
+            # for the same ImGui popup id.
+            self._toolbar_button(
+                "▽ 预览", "btn_tb_previews", lambda: None, "", width=78,
+            )
+            self._build_preview_picker("btn_tb_previews")
             self._toolbar_divider()  # view | playback
 
             # -- simulation playback group (mirrors the canvas capsule) ----
@@ -2681,6 +2691,52 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             self._toolbar_button(
                 "帮助", "btn_tb_help", self._show_help, "帮助与快捷键（F1）", width=64,
             )
+
+    def _build_preview_picker(self, parent: Any) -> None:
+        """Popup attached to the toolbar 预览 button.
+
+        The bottom dock collapses when the last of its four feed checkboxes is
+        unchecked (the canvas takes the height back).  The 视图 menu and the
+        视图 tab can reopen a feed, but they are easy to miss once the dock is
+        gone; this dropdown stays visible in the toolbar the whole time and
+        carries the same four switches plus 全部打开 / 收起全部.
+        """
+        dpg = self.dpg
+        popup = getattr(dpg, "popup", None)
+        if popup is None:  # pragma: no cover - fake/legacy DPG
+            return
+        try:
+            with popup(
+                parent,
+                mousebutton=getattr(dpg, "mvMouseButton_Left", 1),
+                tag="preview_picker",
+            ):
+                dpg.add_text("传感器预览", tag="preview_picker_title")
+                for name, text in _PREVIEW_TITLES.items():
+                    dpg.add_checkbox(
+                        label=text,
+                        tag=f"pick_view_{name}",
+                        default_value=bool(self.state.views.get(name, False)),
+                        callback=self._on_dock_view_toggle,
+                        user_data=name,
+                    )
+                with dpg.group(horizontal=True, tag="preview_picker_actions"):
+                    dpg.add_button(
+                        label="全部打开",
+                        tag="btn_pick_views_all",
+                        callback=lambda: self._queue_command("views:all"),
+                    )
+                    dpg.add_button(
+                        label="收起全部",
+                        tag="btn_pick_views_none",
+                        callback=lambda: self._queue_command("views:none"),
+                    )
+                dpg.add_text(
+                    "停靠条收起后，在此重新勾选即可打开",
+                    tag="preview_picker_hint",
+                )
+        except Exception:  # pragma: no cover - DPG build without popup support
+            pass
 
     def _build_workflow_bar(self) -> None:
         """Numbered process rail under the toolbar, plus readiness lamps.
@@ -4954,6 +5010,15 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                     closed = False
             if closed:
                 self._help_open = False
+        # Feed panels are docked child windows whose ``show`` is owned by
+        # :meth:`_arrange_previews`.  A feed that was just checked on (from the
+        # 视图 menu, the 视图 page buttons or the toolbar 预览 dropdown) still
+        # has show=False here while the dock is collapsed; treating that as an
+        # operator close cleared the state before _pump_layout could reopen the
+        # dock -- which is why "after unchecking all four nothing opens it
+        # again".  Only reconcile once the pending layout has been applied.
+        if getattr(self, "_layout_dirty", False):
+            return
         for name in list(getattr(self, "view_windows", {})):
             if not self.view_windows.get(name):
                 continue
@@ -4983,7 +5048,12 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             self.view_windows[name] = False
             self.state.views[name] = False
             self._layout_dirty = True
-            for tag in (f"chk_{name}", f"menu_view_{name}", f"view_toggle_{name}"):
+            for tag in (
+                f"chk_{name}",
+                f"menu_view_{name}",
+                f"view_toggle_{name}",
+                f"pick_view_{name}",
+            ):
                 if self._has_item(tag):
                     self.dpg.set_value(tag, False)
 
@@ -5000,6 +5070,7 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             return
         commands = list(pending)
         del pending[:]
+        leftover: List[str] = []
         for command in commands:
             if command == "ik":
                 self._run_ik_solve()
@@ -5062,6 +5133,22 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                 handler = getattr(self, "_handle_trajectory_command", None)
                 if handler is not None:
                     handler(str(command))
+            else:
+                # Key-style UI actions (``views:*``, ``focus_preview:*``,
+                # ``console``, ``errors``, …) are dispatched by ``_pump_keys``.
+                # Buttons in the 视图 page, the dock header and the toolbar
+                # popup enqueue them through ``_queue_command``, which lands
+                # here; silently ignoring them is why those buttons did
+                # nothing.  Forward the leftovers to the same dispatcher.
+                leftover.append(str(command))
+        if leftover:
+            pending_keys = getattr(self, "_pending_keys", None)
+            if pending_keys is None:
+                pending_keys = self._pending_keys = []
+            pending_keys.extend(leftover)
+            pump_keys = getattr(self, "_pump_keys", None)
+            if pump_keys is not None:
+                pump_keys()
 
     # ------------------------------------------------------------------
     # Form helpers
@@ -7279,7 +7366,7 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                 )
             with self._section("传感器预览", "sect_feeds", open_it=True):
                 self._hint_line(
-                    "顶部停靠条可勾选任意组合（1–4 路并排）· 滚轮缩放 · 双击聚焦到主画布"
+                    "顶部停靠条可勾选任意组合（1–4 路并排）· 顶部工具栏「▽ 预览」或 视图 菜单随时重新打开 · 滚轮缩放 · 双击聚焦到主画布"
                 )
                 # One click per task group: four equal-weight feeds made the main
                 # canvas small and forced the operator to hunt for the pair that
@@ -9793,11 +9880,17 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         active = current if current in names else (names[0] if names else None)
         self._preview_tab = active
 
+        was_open = int(getattr(self, "_preview_dock_h", 0) or 0) > 0
         self._preview_dock_h = dock_h
         self._preview_cell_w = image_w
         self._preview_image_w = image_w
         self._preview_image_h = image_h
         self._preview_panel_w = panel_w
+        if was_open and not names:
+            # The last feed was just unchecked and the dock collapsed.  Point
+            # at the permanent toolbar entry so the operator does not have to
+            # hunt through the 视图 menu / tab to get the strip back.
+            self._status_hint = "传感器预览已全部收起 · 顶部「▽ 预览」可重新打开"
         tabs_shown = getattr(self, "view_tabs_shown", None)
         if tabs_shown is None:  # bare test doubles skip __init__
             tabs_shown = self.view_tabs_shown = {}
@@ -9823,6 +9916,7 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                     f"view_toggle_{name}",
                     f"chk_{name}",
                     f"menu_view_{name}",
+                    f"pick_view_{name}",
                 ):
                     if exists is not None and not exists(tag):
                         continue
@@ -13874,7 +13968,7 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             "tracker": "已切到 Tracker 双目预览",
             "scanner": "已切到 Scanner 预览",
             "all": "已打开全部四路预览",
-            "none": "预览已全部收起（停靠条收起，画布取回高度）",
+            "none": "预览已全部收起（停靠条收起，画布取回高度）· 顶部「▽ 预览」可重新打开",
             "default": "预览已恢复默认分组",
         }.get(str(group), "预览分组已切换")
         self._refresh_labels()
@@ -14818,7 +14912,12 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             # when it is closed.  Opening a feed makes it the primary one.
             if enabled:
                 self._preview_tab = name
-            for tag in (f"chk_{name}", f"menu_view_{name}", f"view_toggle_{name}"):
+            for tag in (
+                f"chk_{name}",
+                f"menu_view_{name}",
+                f"view_toggle_{name}",
+                f"pick_view_{name}",
+            ):
                 exists = getattr(self.dpg, "does_item_exist", None)
                 if exists is None or exists(tag):
                     self.dpg.set_value(tag, enabled)
@@ -14910,6 +15009,14 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             ),
         }.get(str(kind))
         if hint:
+            if kind == "view" and not any(
+                bool(enabled)
+                for enabled in (getattr(self.state, "views", None) or {}).values()
+            ):
+                # The last feed was closed and the dock is about to collapse;
+                # name the always-visible toolbar entry instead of a generic
+                # "preview bar updated".
+                hint = "传感器预览已全部收起 · 顶部「▽ 预览」可重新打开"
             self._status_hint = hint
         self._refresh_labels()
 
