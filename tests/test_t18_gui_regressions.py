@@ -53,6 +53,49 @@ def test_a_replan_that_raises_keeps_the_reason_in_the_status():
     assert "bad tracker threshold" in ws._status_hint
 
 
+def test_a_plan_finished_after_a_parameter_edit_is_discarded():
+    """F5, edit the safety margin while the worker runs, plan returns.
+
+    The result was installed, the dirty flag cleared and "参数已同步" shown
+    beside a margin the plan was never built from.
+    """
+    from concurrent.futures import Future
+
+    ws = _workspace()
+    ws.view_model = None
+    ws._replan_executor = None
+    ws._replan_future = None
+    ws.state.part_path = "parts/bracket.stl"
+    future: Future = Future()
+
+    class _Pool:
+        def submit(self, fn, snapshot):
+            return future
+
+    ws._replan_executor = _Pool()
+    ws.on_replan = lambda _params: {"station_link_frames": []}
+    ws._request_replan()
+    studio_state.apply_action(ws.state, {"kind": "safety_margin", "value": 12.0})
+    future.set_result({"station_link_frames": [], "fidelity_level": "mid"})
+    replans_before = ws._replans
+    ws._pump_replan()
+
+    assert ws._replans == replans_before, "a stale result must not be installed"
+    assert ws.state.dirty_parameters is True
+    assert ws.state.last_action == "replan:discarded:params_changed"
+    assert "未应用" in ws._status_hint
+
+    # Same inputs at submit and completion: applied as before.
+    future2: Future = Future()
+    ws._replan_executor = SimpleNamespace(submit=lambda fn, snapshot: future2)
+    ws._request_replan()
+    future2.set_result({"station_link_frames": [], "fidelity_level": "mid"})
+    ws._queue_previews = lambda: None
+    ws._pump_replan()
+    assert ws._replans == replans_before + 1
+    assert ws.state.last_action == "replan:applied"
+
+
 # ---------------------------------------------------------------------------
 # Station playback with a URDF loaded
 # ---------------------------------------------------------------------------

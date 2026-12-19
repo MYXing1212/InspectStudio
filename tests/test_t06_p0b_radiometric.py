@@ -195,9 +195,10 @@ def test_v7_frame_covariance_matches_point_prediction():
                                       core.FidelityProfile())
     assert capture.valid_count > 0
     point = capture.measured_points[0]
-    # simulateCapture builds the normal from the incident ray, so reproduce
-    # that convention when querying the point-level entry.
-    normal = (-np.asarray(point) / np.linalg.norm(point)).tolist()
+    # simulateCapture judges a hit with the hit triangle's surface normal
+    # (it used to substitute the reversed ray, which disabled the incidence
+    # gates), so the point query uses the plane's own normal.
+    normal = [0.0, 0.0, -1.0]
     pred = sensor.predict_measurement(list(point), normal, _pose(),
                                       core.FidelityProfile())
     assert pred.measurable is True
@@ -205,6 +206,43 @@ def test_v7_frame_covariance_matches_point_prediction():
                                capture.covariance_mm2[0], rtol=1e-12, atol=0.0)
     np.testing.assert_allclose(pred.bias_mm, capture.bias_mm[0],
                                rtol=1e-12, atol=0.0)
+
+
+def test_frame_mode_applies_the_incidence_gate_with_the_surface_normal():
+    """A plane tilted 70 deg is beyond the 45 deg incidence limit.
+
+    With the reversed ray as normal every hit looked head-on and the whole
+    frame was reported measurable.
+    """
+    # The explicit incidence limit belongs to the geometric proxy; the
+    # radiometric chain models the same effect through modulation instead.
+    sensor = core.make_area_sensor(SENSORS)
+    proxy = core.ImagingParams()
+    proxy.mode = core.ImagingMode.GEOMETRIC_PROXY
+    sensor.set_imaging(proxy)
+    tilt = math.radians(70.0)
+    normal = [math.sin(tilt), 0.0, -math.cos(tilt)]
+    centre = np.array([0.0, 0.0, 490.0])
+    u = np.array([math.cos(tilt), 0.0, math.sin(tilt)])
+    v = np.array([0.0, 1.0, 0.0])
+    mesh = core.Mesh()
+    mesh.id = "tilted"
+    mesh.vertices = [
+        (centre + 2000.0 * (sx * u + sy * v)).tolist()
+        for sx, sy in ((-1, -1), (1, -1), (1, 1), (-1, 1))
+    ]
+    mesh.normals = [normal] * 4
+    mesh.triangles = [[0, 1, 2], [0, 2, 3]]
+    scene = core.Scene()
+    scene.workpiece = mesh
+    capture = sensor.simulate_capture(_pose(), scene, core.FidelityProfile())
+    payload = json.loads(capture.serialize_json())
+    assert capture.valid_count == 0
+    counts = payload["summary"]["failure_counts"]
+    assert any("incidence" in reason for reason in counts), counts
+
+    head_on = sensor.simulate_capture(_pose(), _plane_scene(), core.FidelityProfile())
+    assert head_on.valid_count > 0
 
 
 def test_v6a_capture_is_byte_deterministic():

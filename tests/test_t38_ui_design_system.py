@@ -383,6 +383,7 @@ def test_empty_card_centres_on_the_image_not_the_panel():
     positions = {"scene_image": (0, 43)}
     dpg = _MeasuringDpg(sizes=sizes, positions=positions)
     ws = _workspace(dpg)
+    ws._score_hud_rect = _NO_SCORE_CARD  # centring rule only
     ws._sync_empty_state(ws._geo)
     x, y = dpg.config["empty_state_card"]["pos"]
     # The height is the measured content height, not the stale one the window
@@ -407,6 +408,7 @@ def test_empty_card_steps_above_an_armed_gizmo_and_returns_to_centre():
     positions = {"scene_image": (0, 43)}
     dpg = _MeasuringDpg(sizes=sizes, positions=positions)
     ws = _workspace(dpg)
+    ws._score_hud_rect = _NO_SCORE_CARD  # centring rule only
     ws._gizmo_frame = lambda: True  # handles exist at the default pose
     ws._sync_empty_state(ws._geo)
     x, y = dpg.config["empty_state_card"]["pos"]
@@ -434,6 +436,7 @@ def test_empty_card_hit_rect_follows_the_scene_panel_origin():
     }
     dpg = _MeasuringDpg(sizes=sizes, positions=positions)
     ws = _workspace(dpg)
+    ws._score_hud_rect = _NO_SCORE_CARD  # centring rule only
     ws.state.gizmo_enabled = False  # centred card, easy geometry
     ws._sync_empty_state(ws._geo)
     need = ws._empty_card_height()
@@ -442,6 +445,42 @@ def test_empty_card_hit_rect_follows_the_scene_panel_origin():
     assert left == 105 + (1000 - 440) // 2
     assert top == 97 + (600 - need) // 2
     assert (width, height) == (440, need)
+
+
+def _NO_SCORE_CARD(*_args):
+    """Stand-in for ``_score_hud_rect`` when a test pins the centring rule."""
+    return None
+
+
+def test_empty_card_steps_beside_the_score_card_on_a_narrow_canvas():
+    """At 1280x720 the centred prompt printed through the pose-score card."""
+    sizes = {
+        "empty_state_card": (360, 150),
+        "scene_image": (750, 300),
+        "empty_title": (120, 26),
+        "empty_body": (300, 44),
+        "btn_empty_import": (320, 34),
+    }
+    positions = {"scene_image": (0, 43)}
+    dpg = _MeasuringDpg(sizes=sizes, positions=positions)
+    ws = _workspace(dpg)
+    ws.state.gizmo_enabled = False
+    hud = (14, 43 + 14, 308, 224)
+    ws._score_hud_rect = lambda *_a: hud
+    ws._sync_empty_state(ws._geo)
+    x, y = dpg.config["empty_state_card"]["pos"]
+    w, h = 360, ws._empty_card_height()
+    hx, hy, hw, hh = hud
+    assert not (x < hx + hw and hx < x + w and y < hy + hh and hy < y + h)
+    assert x == hx + hw + 12, "first choice: right of the score card"
+    assert x + w <= 750
+
+    # No room beside it and none below it: the far corner, still clear.
+    dpg.sizes["scene_image"] = (560, 300)
+    ws._empty_card_offset = (0, 0)
+    ws._sync_empty_state(ws._geo)
+    x, y = dpg.config["empty_state_card"]["pos"]
+    assert (x, y) == (560 - w, 43 + 300 - h)
 
 
 def test_empty_card_hides_once_a_part_is_loaded():

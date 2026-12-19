@@ -68,9 +68,22 @@ from .config import ConfigError
 __all__ = [
     "TARGET_SPEC_SCHEMA_VERSION",
     "SOURCE_KINDS",
+    "AUTO_TARGET_MIN_UP",
+    "AUTO_TARGET_MAX_POINTS",
+    "auto_target_spec_from_mesh",
     "load_target_spec",
     "build_targets_from_spec",
 ]
+
+#: Default selection for :func:`auto_target_spec_from_mesh`: triangles whose
+#: outward normal is within 60 degrees of +Z, i.e. the surfaces a scanner
+#: carried above the part can face.  Undersides and vertical walls beyond that
+#: are not requested; a supplied ``--target-spec`` replaces the whole rule.
+AUTO_TARGET_MIN_UP = 0.5
+#: Sample budget of the default spec.  Coverage is evaluated per sample, per
+#: candidate pose, with a ray cast through the whole mesh, so the budget bounds
+#: the Studio F5 time on 10k+ triangle CAD parts.
+AUTO_TARGET_MAX_POINTS = 48
 
 TARGET_SPEC_SCHEMA_VERSION = "1.0"
 
@@ -590,3 +603,142 @@ def build_targets_from_spec(
         targets.append(target)
 
     return targets, datasets
+
+
+def _is_closed(triangles: Any) -> bool:
+    """True when every undirected edge is shared by exactly two triangles."""
+    import numpy as np
+
+    faces = np.asarray(triangles, dtype=np.int64).reshape(-1, 3)
+    if not len(faces):
+        return False
+    edges = np.concatenate([faces[:, [0, 1]], faces[:, [1, 2]], faces[:, [2, 0]]])
+    edges.sort(axis=1)
+    _unique, counts = np.unique(edges, axis=0, return_counts=True)
+    return bool(np.all(counts == 2))
+
+
+def auto_target_spec_from_mesh(
+    vertices: Any,
+    triangles: Any,
+    *,
+    coverage_threshold: float,
+    source: str = "",
+    max_points: int = AUTO_TARGET_MAX_POINTS,
+    min_up: float = AUTO_TARGET_MIN_UP,
+    position_tol_mm: float = _DEFAULT_POSITION_TOL_MM,
+) -> Dict[str, Any]:
+    """Default detection-target spec for a mesh that came without one.
+
+    The Studio lets an operator import a part and press F5 without writing a
+    spec, but a configured mesh is not plannable without targets (see
+    ``scenario.build_targets``).  This builds the documented default instead
+    of guessing silently: one ``point_cloud_region`` target sampled from the
+    triangles that face upward (outward normal z >= ``min_up``).
+
+    * Orientation: a closed mesh uses its outward normals (winding flipped when
+      the signed volume is negative); an open mesh has no inside, so each facet
+      is oriented toward +Z and the test becomes ``|n_z| >= min_up``.
+    * Sampling is deterministic and area-weighted: ``max_points`` stratified
+      positions along the cumulative selected area, each mapped to a point
+      strictly inside its triangle, with that facet's normal.
+    * ``coverage_threshold`` should be the operator's target coverage, so the
+      export gate and the planner ask for the same fraction.
+
+    Raises:
+        ConfigError: When the mesh is empty or has no upward-facing surface.
+    """
+    import numpy as np
+
+    points = np.asarray(vertices, dtype=float).reshape(-1, 3)
+    faces = np.asarray(triangles, dtype=np.int64).reshape(-1, 3)
+    if not len(points) or not len(faces):
+        raise ConfigError(
+            "cannot build default targets: the part mesh has no triangles",
+            field="target_spec.auto",
+        )
+    if not (0.0 < float(coverage_threshold) <= 1.0):
+        raise ConfigError(
+            f"coverage_threshold must be in (0, 1], got {coverage_threshold!r}",
+            field="target_spec.auto.coverage_threshold",
+        )
+    a, b, c = points[faces[:, 0]], points[faces[:, 1]], points[faces[:, 2]]
+    cross = np.cross(b - a, c - a)
+    norm = np.linalg.norm(cross, axis=1)
+    valid = norm > 1e-12
+    normals = np.zeros_like(cross)
+    normals[valid] = cross[valid] / norm[valid, None]
+    closed = _is_closed(faces)
+    if closed:
+        signed_volume = float(np.einsum("ij,ij->i", a, np.cross(b, c)).sum()) / 6.0
+        if signed_volume < 0.0:
+            normals = -normals
+        facing = normals[:, 2] >= float(min_up)
+    else:
+        flip = normals[:, 2] < 0.0
+        normals[flip] = -normals[flip]
+        facing = normals[:, 2] >= float(min_up)
+    selected = np.flatnonzero(valid & facing)
+    if not len(selected):
+        raise ConfigError(
+            "cannot build default targets: the part has no upward-facing "
+            f"surface (normal z >= {min_up:g}); supply --target-spec",
+            field="target_spec.auto",
+        )
+    areas = 0.5 * norm[selected]
+    cumulative = np.cumsum(areas)
+    total = float(cumulative[-1])
+    # A coarse CAD face is often two triangles, so the budget is not capped by
+    # the triangle count: several strata may share one large facet.
+    count = int(max(1, int(max_points)))
+    sample_points: List[List[float]] = []
+    sample_normals: List[List[float]] = []
+    seen: set[tuple] = set()
+    for k in range(count):
+        position = (k + 0.5) / count * total
+        slot = int(min(len(selected) - 1, np.searchsorted(cumulative, position)))
+        start = float(cumulative[slot - 1]) if slot > 0 else 0.0
+        local = (position - start) / float(areas[slot]) if areas[slot] > 0 else 0.5
+        local = min(max(local, 0.05), 0.95)
+        # Square-root warp keeps the point uniformly inside the triangle; the
+        # second coordinate is a fixed irrational stride of the first, so two
+        # strata landing on one large facet never share a point.
+        r1 = math.sqrt(local)
+        r2 = min(max((local * 7.0 + 0.381966) % 1.0, 0.05), 0.95)
+        face = faces[selected[slot]]
+        point = (
+            (1.0 - r1) * points[face[0]]
+            + r1 * (1.0 - r2) * points[face[1]]
+            + r1 * r2 * points[face[2]]
+        )
+        key = tuple(np.round(point, 6))
+        if key in seen:
+            continue
+        seen.add(key)
+        sample_points.append([float(value) for value in point])
+        sample_normals.append([float(value) for value in normals[selected[slot]]])
+    return {
+        "schema_version": TARGET_SPEC_SCHEMA_VERSION,
+        "_note": (
+            "Studio default targets (auto-generated, not an inspection plan "
+            "authored by a person): area-weighted samples on the faces of "
+            f"{source or 'the imported part'} whose outward normal z >= "
+            f"{min_up:g} ({'closed' if closed else 'open'} mesh). Replace with "
+            "--target-spec to inspect other faces."
+        ),
+        "targets": [
+            {
+                "id": "studio_part_upward_faces",
+                "source_kind": "point_cloud_region",
+                "kind": "PCD_REGION",
+                "points_mm": sample_points,
+                "normals": sample_normals,
+                "sensor_hint": [0.0, 0.0, 1.0],
+                "tolerance": {
+                    "position_tol_mm": float(position_tol_mm),
+                    "angular_tol_rad": _DEFAULT_ANGULAR_TOL_RAD,
+                    "coverage_threshold": float(coverage_threshold),
+                },
+            }
+        ],
+    }

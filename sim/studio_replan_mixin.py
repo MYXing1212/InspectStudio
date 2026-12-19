@@ -1,0 +1,302 @@
+"""Replan orchestration: snapshot, worker submission, stale-result
+guard, progress strip and committing an accepted plan.
+
+Split out of ``sim.studio_gui._StudioWorkspace`` (2026-12-20 audit, D5).
+Methods are unchanged; they run on the workspace instance (``self``) and
+rely on the attributes it initialises.
+"""
+
+from __future__ import annotations
+
+import math
+import os
+import time
+from concurrent.futures import ThreadPoolExecutor
+from typing import Any, Dict, Mapping, Optional
+
+import numpy as np
+
+from sim import studio_errors, studio_state
+from sim.studio_constants import (  # noqa: F401
+    _plan_inputs,
+)
+
+__all__ = ["StudioReplanMixin"]
+
+
+class StudioReplanMixin:
+    """Replan orchestration on the workspace instance."""
+
+    def _on_replan_clicked(self) -> None:
+        if self.on_replan is None:
+            self.state.last_action = "replan:no-callback"
+            self._status_hint = "无规划回调（只读视图）"
+            self._refresh_labels()
+            return
+        failure = ""
+        # The worker result supplies the replacement fingerprint, so the
+        # queued plan-start action is emitted only after that result exists.
+        # This keeps controller and payload snapshots identical.
+        try:
+            replacement = self.on_replan(self._replan_snapshot())
+        except Exception as exc:  # replan failures must not close the viewer
+            replacement = None
+            failure = f"{type(exc).__name__}: {exc}"
+            self.state.last_action = f"replan:rejected:{failure}"
+        self._finish_replan(replacement, failure)
+
+    def _replan_snapshot(self) -> Dict[str, Any]:
+        """State snapshot handed to ``on_replan``, plus the imported part.
+
+        ``part_plan`` carries what the planner needs to reproduce the part on
+        screen: the file, the translation applied at import and the
+        operator's workpiece pose (about the raw-bounds pivot).  The turntable
+        is not included -- it is a jog of the configured external axis, not a
+        placement.  Built on the render thread; the worker only reads it.
+        """
+        snapshot = self.state.to_dict()
+        part = str(getattr(self.state, "part_path", "") or "")
+        if part and getattr(self, "_imported_mesh", None) is not None:
+            try:
+                pose = np.asarray(self._object_transform("workpiece"), dtype=float)
+            except Exception:  # pragma: no cover - no geometry yet
+                pose = np.eye(4, dtype=float)
+            snapshot["part_plan"] = {
+                "path": part,
+                "translation": [float(v) for v in getattr(self, "_part_translation", (0.0, 0.0, 0.0))],
+                "pose": [[round(float(v), 9) for v in row] for row in pose.tolist()],
+            }
+        else:
+            snapshot["part_plan"] = None
+        return snapshot
+
+    def _request_replan(self) -> None:
+        """Starts a plan off the UI thread and paints the busy state.
+
+        The planner is synchronous and takes seconds.  Called from the button
+        callback it froze the frame: the canvas kept the old picture, the
+        button stayed lit, and nothing on screen said "working".  The call now
+        runs in a single-worker pool; the pump collects the result and the
+        progress strip animates while it runs.  Every path that cannot use the
+        pool (no callback, pool setup failed) falls back to the synchronous
+        call, so the command never silently does nothing.
+        """
+        if getattr(self, "on_replan", None) is None:
+            self._on_replan_clicked()
+            return
+        if getattr(self, "_replan_future", None) is not None:
+            self._status_hint = "规划已在进行中，请稍候"
+            return
+        self._plan_busy_since = time.perf_counter()
+        self._plan_done_until = 0.0
+        self._set_plan_progress(0.08, "规划中…正在评估可达性与可见性")
+        try:
+            if self._replan_executor is None:
+                self._replan_executor = ThreadPoolExecutor(
+                    max_workers=1, thread_name_prefix="inspect-replan"
+                )
+            snapshot = self._replan_snapshot()
+            # Remember what the worker plans with: the form stays editable
+            # while it runs, so the result may describe superseded inputs.
+            self._replan_inputs = _plan_inputs(snapshot)
+            self._replan_future = self._replan_executor.submit(self.on_replan, snapshot)
+        except Exception:  # pragma: no cover - thread pool unavailable
+            self._replan_future = None
+            self._on_replan_clicked()
+
+    def _pump_replan(self) -> None:
+        """Collects a worker result and animates the progress strip."""
+        future = getattr(self, "_replan_future", None)
+        if future is None:
+            # Settle the bar once the "done" window expires.
+            done_until = float(getattr(self, "_plan_done_until", 0.0))
+            if done_until and time.perf_counter() >= done_until:
+                self._plan_done_until = 0.0
+                self._set_plan_progress(0.0, None, hide=True)
+            return
+        elapsed = time.perf_counter() - float(getattr(self, "_plan_busy_since", 0.0))
+        if not future.done():
+            # Indeterminate sweep: the planner reports no progress, so a fixed
+            # 30-80 % band is the honest encoding -- it never claims to be
+            # nearly finished.
+            self._set_plan_progress(
+                0.3 + 0.5 * (0.5 + 0.5 * math.sin(elapsed * 3.2)),
+                "规划中…正在评估可达性与可见性",
+            )
+            return
+        self._replan_future = None
+        failure = ""
+        try:
+            replacement = future.result()
+        except Exception as exc:
+            replacement = None
+            failure = f"{type(exc).__name__}: {exc}"
+            self.state.last_action = f"replan:rejected:{failure}"
+        self._finish_replan(replacement, failure)
+
+    def _set_plan_progress(
+        self, value: float, text: Optional[str], hide: bool = False
+    ) -> None:
+        """Writes the progress strip and the action-bar caption."""
+        dpg = self.dpg
+        set_value = getattr(dpg, "set_value", None)
+        if set_value is not None:
+            try:
+                set_value("plan_progress", max(0.0, min(1.0, float(value))))
+            except Exception:  # pragma: no cover - depends on DPG build
+                pass
+        configure = getattr(dpg, "configure_item", None)
+        if configure is not None:
+            try:
+                configure("plan_progress", show=not hide)
+                idle = bool(hide or getattr(self, "_replan_future", None) is None)
+                has_part = bool(getattr(self.state, "part_path", ""))
+                configure("btn_replan_primary", enabled=bool(idle and has_part))
+                configure("btn_tb_replan", enabled=bool(idle and has_part))
+            except Exception:  # pragma: no cover - depends on DPG build
+                pass
+        if text is not None and self._has_item("plan_bar_state"):
+            try:
+                set_value("plan_bar_state", text)
+            except Exception:  # pragma: no cover - depends on DPG build
+                pass
+
+    def _finish_replan(self, replacement: Any, failure: str) -> None:
+        """Shared tail: apply a replacement or report a rejection.
+
+        Extracted from ``_on_replan_clicked`` so the synchronous path (tests,
+        no-pool hosts) and the worker path end in exactly the same state.
+        """
+        if replacement is None:
+            if not failure:
+                failure = "回调返回空结果"
+                self.state.last_action = "replan:rejected:empty"
+            self._plan_done_until = 0.0
+            self._set_plan_progress(1.0, f"规划失败：{failure}", hide=True)
+            if getattr(self, "view_model", None) is not None:
+                self._vm_queue(("plan_failed", {"message": failure}))
+            # Do NOT confirm. Confirming clears ``dirty_parameters`` and makes the
+            # status bar say "已同步", but nothing was applied -- the scene is
+            # still the previous plan. Keeping the dirty flag is the honest state
+            # and keeps the replan button meaningful.
+            error = self._report_error(
+                studio_errors.error_from_reason(
+                    code="PLAN-REJECTED",
+                    title="重新规划被拒绝",
+                    detail=failure,
+                    recovery=(
+                        "按诊断页的阻断原因修改参数后再次规划；当前场景仍是"
+                        "上一次结果，未做任何改动。"
+                    ),
+                    action="retry",
+                    context={"last_action": self.state.last_action},
+                    expected=False,
+                ),
+                source="plan",
+                retry=self._request_replan,
+            )
+            # The chip carries the code, but the status line must still say
+            # *why*: losing the reason was the original defect this path fixed.
+            self._status_hint = (
+                f"重新规划被拒绝：{failure}"
+                f"（参数未应用，当前场景仍是上一次结果）· {error.code}"
+            )
+            self._refresh_labels()
+            return
+        planned_with = getattr(self, "_replan_inputs", None)
+        self._replan_inputs = None
+        if planned_with is not None and planned_with != _plan_inputs(self._replan_snapshot()):
+            # The operator edited a planning parameter while the worker ran.
+            # Installing the result would clear the dirty flag and show
+            # "参数已同步" next to values the plan was never built from (the
+            # controller only learns about the generation after the worker
+            # returns, so its edit-sequence guard cannot see these edits).
+            # Discard it, as the replanning contract does for stale results.
+            self._plan_done_until = 0.0
+            self._set_plan_progress(1.0, "规划结果已丢弃：规划期间参数已修改", hide=True)
+            self.state.last_action = "replan:discarded:params_changed"
+            self._status_hint = (
+                "规划期间参数已修改，本次结果未应用（场景仍是上一次结果）"
+                "· 按 F5 用当前参数重新规划"
+            )
+            self._refresh_labels()
+            return
+        fingerprint = replacement.get("input_fingerprint") or {}
+        snapshot_digest = str(fingerprint.get("digest") or "") or None
+        self._plan_done_until = time.perf_counter() + 1.6
+        self._set_plan_progress(1.0, "规划完成 · 参数已同步", hide=False)
+        # The parameters on screen are now the ones the plan was built from.
+        self._params_dirty = False
+        if getattr(self, "view_model", None) is not None:
+            # Commit the immutable replacement before changing the rendered
+            # scene or clearing the dirty marker.
+            self._vm_queue(
+                ("plan_started", {"snapshot_digest": snapshot_digest}),
+                ("plan_applied", {"payload": dict(replacement)}),
+            )
+            self._status_hint = "重新规划完成，正在提交证据…"
+            self._refresh_labels()
+            return
+        self._apply_committed_replan(replacement)
+
+    def _apply_committed_replan(self, replacement: Mapping[str, Any]) -> None:
+        """Installs a replacement only after the controller accepted it."""
+        new_level = replacement.get("fidelity_level")
+        if new_level in studio_state.FIDELITY_LEVELS:
+            self.state.fidelity = str(new_level)
+        self.payload.update(dict(replacement))
+        # A replan mutates the payload in place, so its ``id`` (part of the
+        # scene signature) is unchanged. Invalidate explicitly to avoid
+        # serving stale geometry from the cache.
+        self._scene_signature_cache = None
+        stations = len(replacement.get("station_link_frames") or [])
+        self.state.station_count = stations
+        self.state.station_index = 0 if stations else -1
+        self._replans += 1
+        studio_state.apply_action(self.state, {"kind": "confirm"})
+        self.state.last_action = "replan:applied"
+        self._status_hint = f"重新规划已应用（第 {self._replans} 次）"
+        part_plan = replacement.get("studio_part_plan")
+        if isinstance(part_plan, Mapping):
+            # Say what was planned: the imported file, and whether its targets
+            # are the auto-generated default rather than an authored spec.
+            name = os.path.basename(str(part_plan.get("source_path") or ""))
+            if part_plan.get("auto_targets"):
+                targets = f"自动目标：朝上表面 {part_plan.get('auto_sample_count')} 点"
+            else:
+                targets = f"目标规格：{os.path.basename(str(part_plan.get('target_spec') or ''))}"
+            self._status_hint += f" · 规划对象 {name}（{targets}）"
+        self._scene_dirty = True
+        # A new plan starts at its first station: the old frozen timeline frame
+        # belongs to the superseded plan and the old cursor key would make
+        # _sync_simulation_pose skip the new frame 0 when counts/digests match.
+        self._timeline_frame = None
+        self._vm_cursor_key = None
+        self._sync_station_pose(align_cursor=False)
+        self._score_final_dirty = True
+        # Fidelity / sensor may have changed: the measurability predicate is
+        # built from those, so the overlay has to be rebuilt, not just refreshed.
+        self._reset_scan_overlay()
+        self._queue_previews()
+        # The first successful planning run turns "开始规划" into a replan
+        # command; the pinned bar and the toolbar share the wording.
+        configure = getattr(self.dpg, "configure_item", None)
+        if configure is not None:
+            label = "重新规划  F5" if self._replans else "开始规划  F5"
+            for tag in ("btn_replan_primary", "btn_tb_replan"):
+                if not self._has_item(tag):
+                    continue
+                try:
+                    configure(tag, label=label)
+                except Exception:  # pragma: no cover - depends on DPG build
+                    pass
+        # Every applied planning replacement leaves a portable bundle behind;
+        # the CLI replan path writes the same content-addressed directory.
+        try:
+            self._export_plan_bundle_now()
+        except Exception:  # pragma: no cover - export must never break apply
+            pass
+        rebuild_tp = getattr(self, "_rebuild_trajectory_tree", None)
+        if rebuild_tp is not None:
+            rebuild_tp()
+        self._refresh_labels()

@@ -140,3 +140,32 @@ def test_studio_replan_retries_without_tracker_override(monkeypatch):
     assert len(attempts) == 2
     assert any("tracker_n_min" in item for item in attempts[0])
     assert not any("tracker_n_min" in item for item in attempts[1])
+
+
+def test_studio_replan_forwards_the_occlusion_switch(monkeypatch):
+    """「启用遮挡判据」 marked the plan dirty but never reached the planner."""
+    attempts = []
+
+    def fake_replan(args, level):
+        attempts.append(list(args.overrides))
+        if len(attempts) == 1:
+            raise cli.CliError("CONFIG_INVALID", "unknown fidelity key")
+        return {"fidelity_level": level}
+
+    monkeypatch.setattr(cli, "_replan_payload", fake_replan)
+    cli._studio_replan(
+        _args(),
+        {"fidelity": "low", "safety_margin_mm": 3.0, "tracker_n_min": 5,
+         "occlusion": False},
+    )
+    assert "fidelity.levels.low.occlusion.enabled=false" in attempts[0]
+    # The tracker-key fallback must not drop the operator's occlusion choice.
+    assert "fidelity.levels.low.occlusion.enabled=false" in attempts[1]
+
+    attempts.clear()
+    monkeypatch.setattr(
+        cli, "_replan_payload",
+        lambda args, level: attempts.append(list(args.overrides)) or {},
+    )
+    cli._studio_replan(_args(), {"fidelity": "mid", "occlusion": True})
+    assert "fidelity.levels.mid.occlusion.enabled=true" in attempts[0]

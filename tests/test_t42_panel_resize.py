@@ -24,7 +24,9 @@ import pytest
 from sim import file_drop, studio_gui, studio_layout
 
 ROOT = Path(__file__).resolve().parents[1]
-GUI_SRC = (ROOT / "sim" / "studio_gui.py").read_text(encoding="utf-8-sig")
+import studio_source_helper  # noqa: E402
+
+GUI_SRC = studio_source_helper.studio_source()  # studio_gui.py + its mixins
 LAYOUT_SRC = (ROOT / "sim" / "studio_layout.py").read_text(encoding="utf-8-sig")
 
 
@@ -211,7 +213,9 @@ def test_pump_wires_separator_before_layout_and_drag():
 
 
 def test_press_handler_never_queries_dpg():
-    body = GUI_SRC.split("def _on_mouse_down(self)", 1)[1].split("def _workspace_origin", 1)[0]
+    body = studio_source_helper.source_between(
+        "def _on_mouse_down(self)", "def _workspace_origin"
+    )
     assert "self._splitter_press_pending = True" in body
     assert "get_mouse_pos" not in body
 

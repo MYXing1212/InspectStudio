@@ -157,7 +157,7 @@ python -m inspect_studio run --config configs/cell.json \
 | `--time-law off\|trapezoidal\|scurve` | 轨迹时间律 |
 | `calibrate --samples PATH [--convention ...] [--exclude ...] [--out PATH]` | 手眼标定，输出变换、诊断与配置回填片段 |
 | `quality --samples PATH [--no-fit] [--out PATH]` | 拟合 dropout 模型并报告有效覆盖率 |
-| `--part PATH` | 本次运行的工件网格（STL/OBJ/PLY/STEP/IGES）。与 `--studio` 同时给出时只影响 3D 视图；单独给出时写入 `cell.scene.workpiece_mesh_path`，headless 规划即按真实工件求解，此时必须再给 `--target-spec`（参考 3×3 靶标只定义在替代盒的顶面） |
+| `--part PATH` | 本次运行的工件网格（STL/OBJ/PLY/STEP/IGES）。与 `--studio` 同时给出时先载入 3D 视图，按 F5 时连同在工作台里看到的摆放一起进入规划（给了 `--target-spec` 就用它，否则自动在工件朝上的表面生成默认检测目标，规划完成后状态栏会显示规划对象和目标来源）；在工作台里导入的工件同样如此；单独给出时写入 `cell.scene.workpiece_mesh_path`，headless 规划即按真实工件求解，此时必须再给 `--target-spec`（参考 3×3 靶标只定义在替代盒的顶面） |
 | `--studio` / `--urdf PATH` | 打开工作台 / 载入机械臂模型 |
 | `--views ...` | 启动时打开的预览窗口 |
 | `--visualize` / `--headless` / `--screenshot PATH` | 交互窗口 / 不弹窗 / 离屏截图 |

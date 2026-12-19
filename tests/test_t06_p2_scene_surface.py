@@ -136,3 +136,37 @@ def test_footprint_basis_serializes_as_a_stable_string():
     assert payload["footprintBasis"] == "kSceneSurface"
     assert isinstance(payload["footprintBasis"], str)
     assert payload["standoffDeviationMm"] == pytest.approx(0.0, abs=1e-6)
+
+
+def _one_sample_target(normal):
+    samples = core.SamplePointSet()
+    samples.positions = [[0.0, 0.0, 0.0]]
+    samples.normals = [list(normal)]
+    samples.weights = [1.0]
+    samples.ids = ["sheet_point"]
+    tolerance = core.Tolerance()
+    tolerance.position_tol_mm = 0.05
+    tolerance.angular_tol_rad = 0.35
+    tolerance.coverage_threshold = 1.0
+    target = core.DetectionTarget()
+    target.id = "target_sheet"
+    target.kind = core.TargetKind.CAD_FACE
+    target.samples = samples
+    target.tolerance = tolerance
+    return target
+
+
+@pytest.mark.parametrize("scene_factory", [core.Scene, lambda: _plane_scene(z=0.0)])
+def test_a_sample_viewed_from_behind_is_not_covered(scene_factory):
+    """Open sheet: the ray lands on the sample itself, from its back side.
+
+    The sensor predicates use |cos(incidence)|, so before the back-face gate
+    the planner credited the underside normal (-Z) to a sensor above the sheet,
+    while the Studio overlay and the native measurability chain rejected it.
+    """
+    behind = _report(scene_factory(), _one_sample_target((0.0, 0.0, -1.0)))
+    assert behind.global_coverage == 0.0
+    assert behind.per_point_worst_failure[0] == int(core.MeasurementFailure.INCIDENCE)
+
+    facing = _report(scene_factory(), _one_sample_target((0.0, 0.0, 1.0)))
+    assert facing.global_coverage == pytest.approx(1.0)

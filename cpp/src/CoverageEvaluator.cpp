@@ -204,6 +204,24 @@ CoverageReport EvaluateImpl(const std::vector<DetectionTarget>& targets,
       }
     }
 
+    // Back-face gate on the TARGET's normal. The sensor predicates use
+    // |cos(incidence)| (a hit normal from CAD may point either way), so on
+    // its own the planner accepted a sample viewed from behind: on an open
+    // sheet the camera ray lands on the sample itself (surfaceMatched passes)
+    // and the |cos| gate is symmetric. The target normal is authoritative
+    // (DetectionTarget keeps caller-supplied normals and orients PCA normals
+    // toward the sensor hint), and both the Studio overlay and the native
+    // measurability chain already reject n.(sensor - p) <= 0. A zero normal
+    // carries no side information and is not gated.
+    std::vector<char> frontFacing(sampleCount, 1U);
+    for (std::size_t j = 0; j < sampleCount; ++j) {
+      const Vec3& normal = samples[j].normal;
+      if (!(normal.squaredNorm() > 1e-24)) continue;
+      if (!(normal.dot(pose.position - samples[j].position) > 0.0)) {
+        frontFacing[j] = 0U;
+      }
+    }
+
     KernelParams rayParams;
     rayParams.points = evalPositions;
     rayParams.primary.reserve(sampleCount);
@@ -247,11 +265,15 @@ CoverageReport EvaluateImpl(const std::vector<DetectionTarget>& targets,
         // Both halves are disabled at low fidelity (design §7.1).
         const bool shadowed =
             sensor.projectorShadowed(evalPositions[j], pose, scene, fp);
-        const bool measurable = prediction.measurable && !shadowed;
+        const bool backFacing = frontFacing[j] == 0U;
+        const bool measurable = prediction.measurable && !shadowed && !backFacing;
         if (!measurable) {
+          // Viewed from behind is an incidence beyond 90 deg: reported as
+          // kIncidence so the failure enum (and its ordinals) stays unchanged.
           const int failure = static_cast<int>(
-              shadowed ? MeasurementFailure::kProjectorShadow
-                       : MeasurementFailureFromReason(prediction.reason));
+              backFacing ? MeasurementFailure::kIncidence
+              : shadowed ? MeasurementFailure::kProjectorShadow
+                         : MeasurementFailureFromReason(prediction.reason));
           // Unknown reasons map to kConfigIncomplete, which is deliberately
           // the largest enum value: a new cause can never look harmless.
           report.perPointWorstFailure[j] =

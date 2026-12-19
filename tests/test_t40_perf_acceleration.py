@@ -29,7 +29,9 @@ import pytest
 from sim import camera_sim, scan_coverage, sensor_views, studio_gui
 
 ROOT = Path(__file__).resolve().parents[1]
-GUI_SRC = (ROOT / "sim" / "studio_gui.py").read_text(encoding="utf-8-sig")
+import studio_source_helper  # noqa: E402
+
+GUI_SRC = studio_source_helper.studio_source()  # studio_gui.py + its mixins
 
 
 # ---------------------------------------------------------------------------

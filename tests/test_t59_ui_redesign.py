@@ -22,7 +22,9 @@ from sim import studio_gui, studio_state, studio_layout, studio_ui
 from test_t17_studio_layout import _RichDpg, _workspace
 
 ROOT = Path(__file__).resolve().parents[1]
-GUI_SRC = (ROOT / "sim" / "studio_gui.py").read_text(encoding="utf-8-sig")
+import studio_source_helper  # noqa: E402
+
+GUI_SRC = studio_source_helper.studio_source()  # studio_gui.py + its mixins
 
 
 class _TagDpg(_RichDpg):
@@ -50,9 +52,7 @@ def _rich_workspace() -> studio_gui._StudioWorkspace:
 
 
 def _source_between(start: str, end: str) -> str:
-    left = GUI_SRC.index(start)
-    right = GUI_SRC.index(end, left)
-    return GUI_SRC[left:right]
+    return studio_source_helper.source_between(start, end)
 
 
 # ---------------------------------------------------------------------------
@@ -318,6 +318,8 @@ def test_preview_lamp_flips_with_frame_presence():
     ws._sync_preview_lamp("left")
     assert ws.dpg.config["lamp_left"]["label"] == "● 同步"
     assert ws.dpg.config["lamp_left"]["color"] == palette["ok"]
+    # add_text shows its value, not its label: the visible word must flip too.
+    assert ws.dpg.values.get("lamp_left") == "● 同步"
     assert ws.dpg.config["empty_hint_left"]["show"] is False
 
 

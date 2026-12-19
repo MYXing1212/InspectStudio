@@ -412,7 +412,9 @@ def test_studio_video_generation_and_playback_hooks(tmp_path: Path, monkeypatch)
 
 
 def test_studio_menu_exposes_plan_import_export_and_video_controls() -> None:
-    source = (ROOT / "sim" / "studio_gui.py").read_text(encoding="utf-8-sig")
+    import studio_source_helper
+
+    source = studio_source_helper.studio_source()
     for token in (
         "导入规划结果…",
         "生成规划视频",

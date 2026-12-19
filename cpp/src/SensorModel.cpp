@@ -346,39 +346,6 @@ MeasurementPrediction RadiometricPrediction(
   return prediction;
 }
 
-/// P0-b V7 helper: nearest ray/triangle hit in a mesh (Möller-Trumbore).
-bool RayHitDistance(const Vec3& origin, const Vec3& direction, double maxT,
-                    const Mesh& mesh, double* hitT) {
-  bool found = false;
-  double best = maxT;
-  const std::size_t vertexCount = mesh.vertices.size();
-  for (const std::array<int, 3>& triangle : mesh.triangles) {
-    if (!detail::TriangleInRange(triangle, vertexCount)) continue;
-    const Vec3& a = mesh.vertices[triangle[0]];
-    const Vec3& b = mesh.vertices[triangle[1]];
-    const Vec3& c = mesh.vertices[triangle[2]];
-    const Vec3 edge1 = b - a;
-    const Vec3 edge2 = c - a;
-    const Vec3 pvec = direction.cross(edge2);
-    const double determinant = edge1.dot(pvec);
-    if (std::abs(determinant) < 1e-12) continue;
-    const double inverse = 1.0 / determinant;
-    const Vec3 tvec = origin - a;
-    const double u = tvec.dot(pvec) * inverse;
-    if (u < -1e-9 || u > 1.0 + 1e-9) continue;
-    const Vec3 qvec = tvec.cross(edge1);
-    const double v = direction.dot(qvec) * inverse;
-    if (v < -1e-9 || u + v > 1.0 + 1e-9) continue;
-    const double t = edge2.dot(qvec) * inverse;
-    if (t > 1e-6 && t < best) {
-      best = t;
-      found = true;
-    }
-  }
-  if (found) *hitT = best;
-  return found;
-}
-
 /// P0-a1 ⑥: read the frame-width station declaration from the device's own
 /// config block. It is a static semantic declaration, NOT a simulation
 /// assumption, so it is read only from `sensorNode` -- never from the
@@ -891,19 +858,40 @@ CaptureResult CaptureFromRays(const SensorModel& sensor, const Pose& pose,
       continue;
     }
     const Vec3 direction = (rotation * localRay).normalized();
+    // Nearest hit over the workpiece and every obstacle, keeping the surface
+    // normal of the triangle that was actually hit. The normal used to be the
+    // reversed ray (`-direction`), which made every hit look head-on: the
+    // camera and projector incidence gates could never fire in frame mode,
+    // while the point mode (CoverageEvaluator) judged the same point with the
+    // real surface normal.
     double hit = 2000.0;
-    bool found = RayHitDistance(origin, direction, hit, scene.workpiece, &hit);
-    for (const Mesh& obstacle : scene.obstacles) {
-      if (RayHitDistance(origin, direction, hit, obstacle, &hit)) found = true;
-    }
+    Vec3 pWorld = Vec3::Zero();
+    Vec3 nWorld = Vec3::Zero();
+    bool found = false;
+    const auto consider = [&](const Mesh& mesh) {
+      Vec3 point = Vec3::Zero();
+      Vec3 normal = Vec3::Zero();
+      if (!detail::RayHitSurface(origin, direction, hit, mesh, &point, &normal)) {
+        return;
+      }
+      found = true;
+      hit = (point - origin).norm();
+      pWorld = point;
+      nWorld = normal;
+    };
+    consider(scene.workpiece);
+    for (const Mesh& obstacle : scene.obstacles) consider(obstacle);
     if (!found) {
       ++result.invalidCount;
       failureCounts["no_surface_hit"] =
           failureCounts.value("no_surface_hit", 0) + 1;
       continue;
     }
-    const Vec3 pWorld = origin + direction * hit;
-    const Vec3 nWorld = -(rotation * localRay).normalized();
+    if (!(nWorld.norm() > 0.5) || !nWorld.allFinite()) {
+      // Degenerate triangle: no orientation exists, so no incidence verdict
+      // can be made. Fall back to the head-on approximation explicitly.
+      nWorld = -direction;
+    }
     const MeasurementPrediction prediction =
         sensor.predictMeasurement(pWorld, nWorld, pose, fp);
     result.failureReason.push_back(prediction.reason);

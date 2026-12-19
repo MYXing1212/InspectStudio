@@ -282,3 +282,65 @@ def test_popout_button_tooltip_mentions_the_detached_window_and_double_click():
     source = Path(studio_gui.__file__).read_text(encoding="utf-8")
     assert "弹出到独立窗口" in source
     assert "双击画面仍聚焦主画布" in source
+
+
+# ---------------------------------------------------------------------------
+# 停靠条：面板起点实测 + 宽列 HUD 移到图像右侧（2026-12-20 审计 F5 / D6）
+# ---------------------------------------------------------------------------
+class _MovingDpg(_MeasuringDpg):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.moves: list = []
+        self.values: Dict[str, Any] = {}
+
+    def move_item(self, tag, parent=None):
+        self.moves.append((tag, parent))
+
+    def set_value(self, tag, value):
+        self.values[tag] = value
+
+
+def _dock_workspace(client_w: int, feeds: int) -> Any:
+    dpg = _MovingDpg(
+        sizes={"bar_tracker_left": (273, 36), "hud_tracker_left": (530, 22),
+               "bar_tracker_right": (273, 36), "hud_tracker_right": (530, 22)},
+        positions={"preview_row": (10, 51)},
+    )
+    ws = _workspace(dpg)
+    ws.frames = {}
+    ws._vertical_budget = lambda: 200
+    ws._viewport_client = lambda: (client_w, 1974)
+    ws._menu_bar_height = lambda: 24
+    names = list(studio_layout.PREVIEW_ORDER)[:feeds]
+    ws.view_windows = {name: name in names for name in studio_state.VIEW_NAMES}
+    return ws
+
+
+def test_dock_header_is_the_measured_panel_offset():
+    """面板从 y=51 开始，按 34 px 常数算会让面板超出停靠条底边 17 px。"""
+    ws = _dock_workspace(3587, 2)
+    assert ws._measure_dock_header() == 51 + studio_layout.WINDOW_PAD_Y
+    ws._arrange_previews()
+    panel_h = ws.dpg.config["view_panel_tracker_left"]["height"]
+    assert 51 + panel_h + studio_layout.WINDOW_PAD_Y <= ws._preview_dock_h
+
+
+def test_wide_columns_put_the_hud_beside_a_larger_picture():
+    wide = _dock_workspace(3587, 2)
+    wide._arrange_previews()
+    assert ("hud_tracker_left", "hudcol_tracker_left") in wide.dpg.moves
+    side_w = wide._preview_image_w
+
+    # Four feeds on a 1700 px client leave no room beside the picture: the
+    # HUD stays under it and the picture keeps the stacked budget.
+    narrow = _dock_workspace(1700, 4)
+    narrow._arrange_previews()
+    assert not any(parent and parent.startswith("hudcol_") for _t, parent in narrow.dpg.moves)
+
+    stacked = studio_layout.multiview_dock_geometry(
+        3587 - 2 * studio_layout.WINDOW_PAD - 2 * studio_layout.WINDOW_PAD_X, 2,
+        max_h=studio_gui._MAX_PREVIEW_DOCK_H,
+        header_h=51 + studio_layout.WINDOW_PAD_Y,
+        panel_chrome_h=wide._measure_dock_panel_chrome(),
+    )
+    assert side_w > stacked[1], "the HUD line's height goes back to the picture"

@@ -1105,7 +1105,7 @@ def test_tree_branch_builds_expandable_parent_and_position_rows():
     ):
         assert dpg.does_item_exist(tag), tag
     assert dpg.config["tree_tp_rows"]["show"] is True
-    assert dpg.values["tree_tp_title"] == "轨迹点 · 3"
+    assert dpg.config["tree_tp_title"]["label"] == "轨迹点 · 3"
     assert dpg.config["tree_tp_expand"]["label"] == studio_ui.TREE_CHEVRON_OPEN
     assert ws._tp_rows == 3
     assert len(ws._tp_registries) == 3
@@ -1207,7 +1207,7 @@ def test_trajectory_tree_rebuild_replaces_rows_after_edit_and_keeps_selection():
     assert "tree_tp_sel_2" not in dpg.bindings
     assert ws._tp_rows == 2
     assert len(ws._tp_registries) == 2
-    assert dpg.values["tree_tp_title"] == "轨迹点 · 2"
+    assert dpg.config["tree_tp_title"]["label"] == "轨迹点 · 2"
     assert dpg.bindings["tree_tp_sel_1"] == "tree_tp_registry_1"
     assert ws._tp_selected == 0
 
@@ -1261,7 +1261,7 @@ def test_right_click_opens_popup_at_pointer_and_menu_action_queues():
     assert ws.state.station_index == 1
     assert ws._tp_selected == 1
     assert ws._tp_rows == 2
-    assert dpg.values["tree_tp_title"] == "轨迹点 · 2"
+    assert dpg.config["tree_tp_title"]["label"] == "轨迹点 · 2"
     assert not dpg.does_item_exist("tree_tp_sel_2")
     assert ws._scene_dirty is True
     assert ws._score_final_dirty is True
@@ -1368,7 +1368,7 @@ def test_update_current_and_insert_use_current_pose_snapshot():
     assert ws.state.station_index == 3
     assert ws._tp_selected == 3
     assert ws._tp_rows == 4
-    assert dpg.values["tree_tp_title"] == "轨迹点 · 4"
+    assert dpg.config["tree_tp_title"]["label"] == "轨迹点 · 4"
     assert ws._status_hint == "已在轨迹点 P03 之后插入当前位姿（本地编辑：未经规划器碰撞 / 覆盖 / 仿真校验）"
     assert ws.payload["trajectory_payload"]["local_edit"]["revision"] == 2
     assert dpg.does_item_exist("tree_tp_sel_3")
@@ -1666,7 +1666,7 @@ def test_rebuild_hooks_fire_on_replan_import_and_urdf_load():
     ws._apply_committed_replan(replacement)
     assert calls == ["rebuild"]
     assert ws._tp_rows == 4
-    assert ws.dpg.values["tree_tp_title"] == "轨迹点 · 4"
+    assert ws.dpg.config["tree_tp_title"]["label"] == "轨迹点 · 4"
     assert ws.dpg.does_item_exist("tree_tp_sel_3")
 
     # _load_urdf success path rebuilds the branch too.
@@ -1698,7 +1698,7 @@ def test_rebuild_hooks_fire_on_replan_import_and_urdf_load():
     assert ws._apply_imported_plan(str(REAL_BUNDLE)) is True
     assert len(calls) == 4, "replan hook + urdf hook + replan-in-import + import hook"
     assert ws._tp_rows == expected_count
-    assert ws.dpg.values["tree_tp_title"] == f"轨迹点 · {expected_count}"
+    assert ws.dpg.config["tree_tp_title"]["label"] == f"轨迹点 · {expected_count}"
     assert ws.dpg.does_item_exist(f"tree_tp_sel_{expected_count - 1}")
     assert ws._status_hint.startswith(f"已导入规划结果：{expected_count} 站")
 
@@ -1738,7 +1738,9 @@ def test_preview_overlay_labels_are_chinese():
 
 
 def test_preview_hud_and_status_widgets_do_not_bind_mono_font():
-    lines = inspect.getsource(studio_gui).splitlines()
+    import studio_source_helper
+
+    lines = studio_source_helper.studio_source().splitlines()
     creation_markers = (
         'tag=f"status_cap_val_{key}"',
         'tag=f"score_val_{key}"',

@@ -194,7 +194,9 @@ def test_table_uses_distinct_colours_for_seq_and_marker():
     assert 'palette["info"]' in source, "序号列用蓝色"
     assert 'palette["ok"]' in source, "标志点编号用青绿色"
     assert 'palette["text_dim"]' in source, "左右目检测序号用灰色"
-    assert 'f"m{row[\'marker\']}"' in source
+    # The id already carries its "m" prefix; a second one rendered "mm0".
+    assert 'f"m{row[\'marker\']}"' not in source
+    assert 'str(row["marker"])' in source
     widget = inspect.getsource(studio_gui._StudioWorkspace._build_ui)
     assert 'tag="matched_table"' in widget
     assert 'label="序号"' in widget and 'label="标志点"' in widget
@@ -246,7 +248,7 @@ def test_populate_matched_table_builds_rows_and_only_rebuilds_on_change():
     assert log["rows"] == ["matched_row_1", "matched_row_2"]
     assert ws._matched_row_tags == ["matched_row_1", "matched_row_2"]
     assert [value for _row, value, _color in log["texts"]] == [
-        "1", "mm0", "#3", "#9", "2", "mm1", "#4", "#10",
+        "1", "m0", "#3", "#9", "2", "m1", "#4", "#10",
     ]
     palette = studio_ui.PALETTE
     assert [color for _row, _value, color in log["texts"][:4]] == [

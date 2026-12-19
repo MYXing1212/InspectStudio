@@ -704,8 +704,10 @@ def apply_action(state: StudioState, action: Mapping[str, Any]) -> str:
         state.gizmo_frame = frame
         description = f"gizmo_frame:{frame}"
     elif kind == "object_pose":
-        # Fixture pose deltas are GUI simulation only (the turntable precedent):
-        # they never reach the planner. A partial update is allowed so a drag
+        # The tracker pose delta is GUI simulation only (the turntable
+        # precedent). The workpiece pose of an *imported* part is baked into
+        # the planned mesh by cli._route_studio_part, and the workspace marks
+        # the plan dirty for it (studio_gui._apply). A partial update is allowed so a drag
         # can write only the coordinate it solved; a malformed vector is
         # rejected wholesale rather than half-applying a pose.
         name = str(action.get("name", ""))

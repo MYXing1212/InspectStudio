@@ -2833,3 +2833,28 @@ UI 与相机修复」）以自己的分支为准重写了 `studio_gui.py`（4600
   - 合成双击不会触发 DPG 全局 double-click 回调（同一脚本在停靠条图片上也不触发，属合成输入限制）；双击重置由 `_pump_keys` 单测覆盖。
   - 4 路 2×2 复核：图格 334×209（顶行相机/左目，底行点云/右目）；滚轮到 `tracker_right` 中心 `(1070,487.5)`，命中 `tracker_right`，仅它 zoom=1.1（其余 1.0），`_distance=2250` 不变、`_scene_dirty=False`，字幕显示「缩放 1.1x」。
 - 全量 pytest：**2175 passed, 4 skipped**（440.0 s）。
+
+
+## 全项目审计整改：规划链路 / 覆盖语义 / Studio 拆分与布局实测（2026-12-20）
+
+### 已整改
+- F1 规划页「启用遮挡判据」开关实际传入规划：`cli._studio_replan` 写 `fidelity.levels.<level>.occlusion.enabled=<bool>`，tracker 键回退路径保留该覆盖；实测 `occlusion=False` 时回传 payload 的 `parameters.occlusion=False`。
+- F2 规划期间编辑参数：提交时记录规划输入子集 `_PLAN_INPUT_KEYS`，完成时与当前状态比对，不一致则丢弃结果、保持脏标记并提示重新 F5，不再把旧参数结果装修成「参数已同步」。
+- F3–F8 UI：场景树底部「选中：…」状态条按 `_tree_body_height()` 实测偏移预算，不再被裁；「待导入工件」提示加 wrap；预览坞用 `_measure_dock_header()` 读 `preview_row` 实测头部、HUD wrap 改为从居中图像左缘到列右缘的可用宽度；`_score_hud_rect()` / `_empty_card_avoid_score()` 避免窄画布空状态卡压住得分卡；参数标签改为「碰撞余量」（单位进字段格式）与「最少标志点」，完整术语进 tooltip，预览模式下拉 96 px；Tracker 匹配表直接显示标志点 id，不再重复 `m` 前缀。
+- D1（方案 A）Studio 导入件进入规划：`cli._route_studio_part` 按规划器自身的 B-rep 容差加载导入件并叠加导入平移；操作员用 Gizmo 改过的工件位姿烘焙进网格（写 `<out>/studio_part/<名>_posed.stl`）；未给 `--target-spec` 时由 `target_spec.auto_target_spec_from_mesh` 从同一网格生成默认目标（朝上表面 n_z ≥ 0.5，面积加权 48 点，闭合网格取外法向、开放网格朝 +Z，`coverage_threshold` 取界面目标覆盖率）并写到同目录。GUI `_replan_snapshot()` 携带 `part_plan`，导入/移动工件标脏，规划完成后状态栏写明规划对象与目标来源；Tracker 位姿、转台点动仍不进规划。
+- D3（方案 A）`CoverageEvaluator` 按目标法向做背面剔除：每个位姿要求 `n_target·(sensor − p) > 0`，背面记 `kIncidence`（不新增枚举、序号不变，零法向不判）。闭合网格不受影响，开放薄板不再被背面误计为覆盖。
+- D4 `SensorModel.cpp::CaptureFromRays` 改用命中三角形的插值法向（工件与障碍物取最近命中），删除 `RayHitDistance`；此前反向入射射线当法向导致帧模式入射角判据形同关闭。V7 测试改用平面真实法向，并新增倾斜 70° 平面帧模式全部判为入射角不合格的用例。
+- D5（第一期）`_StudioWorkspace` 拆出 4 个 mixin（方法逐字搬迁）：`studio_layout_mixin`（37 个方法）、`studio_replan_mixin`（7）、`studio_tree_mixin`（42）、`studio_preview_mixin`（31）；共享私有常量/辅助函数移到 `studio_constants.py` 并在 `studio_gui` 回导入，`studio_gui.<名>` 仍可用；`studio_gui.py` 19 057 → 14 625 行；源码文本类测试改读 `tests/studio_source_helper.py`。
+- D6（方案：HUD 移到图像右侧）列宽足够（HUD 可用宽 ≥ 260 px）时 HUD 与空提示移到 `hudcol_<feed>`，图像拿回一行高度；窄列（如 1700 px 四路）保持原堆叠。实测 3587×1974 两路缩略图 238×149 → 285×178，HUD 单行在右侧。
+- 顺带修复：预览卡片状态灯只改 `label` 未改值导致永远「○ 离线」，改为同时 `set_value`；场景树「轨迹点 · N」行是 `add_selectable`，改 `configure_item(label=...)`（selectable 的 `value` 是选中状态），相关 6 处测试断言改为检查 label。
+
+### 仍未处理
+- D2（字号固定 26 px，小窗口 / 100% 缩放下不可用）按用户决定保持不动，仅列为最低支持规格事项。
+- D5 第二期：渲染/相机/拾取（约 3 000 行）、取图工作台、运动学/示教、诊断与日志仍在 `studio_gui.py`。
+- `simulateCapture` 的内参射线 `x` 分量按 `fy` 缩放（`fx ≠ fy` 时方向偏），属可改可不改，未动。
+- 审查记录与截图见 `.agents/tasks/full-project-audit-2026-12-20.md`（截图在 `.workbuddy/audit_shots/`，已 gitignore）。
+
+### 验证
+- 新增 `tests/test_studio_part_planning.py`（9 例）；内核新增背面剔除与 CaptureFromRays 法向用例；`test_studio_replan_forwards_the_occlusion_switch`、`test_a_plan_finished_after_a_parameter_edit_is_discarded`、`test_empty_card_steps_beside_the_score_card_on_a_narrow_canvas` 等。
+- 内核已重新编译并替换 `.venv` 中的 `inspect_core*.pyd`（原文件备份 `build/tmp/inspect_core.pre-2026-12-20.pyd`）；黄金 SHA 不变。
+- 全量 pytest：**2204 passed, 2 skipped**（124.03 s，提交前复跑）；真实窗口导入 `flange_housing.stl` → F5：规划网格 = 导入文件，目标 `studio_part_upward_faces` 48 点，2 站；7 个页签 + Tracker 放大巡检无异常。

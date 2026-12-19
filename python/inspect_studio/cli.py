@@ -526,10 +526,11 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         metavar="PATH",
         help="workpiece mesh for this run (STL/PLY/OBJ/STEP/IGES). With "
-        "--studio it is what the 3D view shows; without it the mesh becomes "
-        "cell.scene.workpiece_mesh_path, so a headless run plans on the real "
-        "part and requires --target-spec (the reference 3x3 grid belongs to the "
-        "stand-in box)",
+        "--studio it is loaded into the 3D view and planned on F5 (with "
+        "--target-spec when given, else default targets on its upward faces); "
+        "without --studio the mesh becomes cell.scene.workpiece_mesh_path, so a "
+        "headless run plans on the real part and requires --target-spec (the "
+        "reference 3x3 grid belongs to the stand-in box)",
     )
     run.add_argument(
         "--part-offset",
@@ -845,8 +846,9 @@ def _apply_part_as_workpiece(args: argparse.Namespace) -> None:
     field (and of ``workpiece_format``) and the report's ``config`` section
     records it like any other override.
 
-    Studio sessions keep the old meaning: ``--part`` is what the 3D view shows,
-    optionally a different file from the one being planned.
+    Studio sessions are not routed here: the workbench opens with no plan,
+    and F5 routes the part that is *currently imported* (with its on-screen
+    placement) through :func:`_route_studio_part` instead.
 
     Args:
         args: Parsed CLI namespace; mutated in place.
@@ -2733,6 +2735,145 @@ def _default_fidelity_level(args: argparse.Namespace) -> str:
         return "mid"
 
 
+#: Workpiece keys owned by the Studio's imported part once one is planned.
+_STUDIO_PART_KEYS = (
+    "cell.scene.workpiece_mesh_path=",
+    "cell.scene.workpiece_format=",
+    "cell.scene.workpiece_translation_mm=",
+)
+
+
+def _write_binary_stl(path: Path, vertices: Any, triangles: Any) -> None:
+    """Writes a little-endian binary STL (facet normals from the winding)."""
+    points = np.asarray(vertices, dtype=np.float64).reshape(-1, 3)
+    faces = np.asarray(triangles, dtype=np.int64).reshape(-1, 3)
+    a, b, c = points[faces[:, 0]], points[faces[:, 1]], points[faces[:, 2]]
+    normal = np.cross(b - a, c - a)
+    length = np.linalg.norm(normal, axis=1)
+    length[length <= 0.0] = 1.0
+    normal = normal / length[:, None]
+    record = np.zeros(
+        len(faces),
+        dtype=[("n", "<f4", 3), ("v", "<f4", (3, 3)), ("attr", "<u2")],
+    )
+    record["n"] = normal
+    record["v"] = np.stack([a, b, c], axis=1)
+    with open(path, "wb") as handle:
+        handle.write(b"InspectStudio studio part (posed)".ljust(80, b" "))
+        handle.write(np.uint32(len(faces)).tobytes())
+        handle.write(record.tobytes())
+
+
+def _route_studio_part(
+    args: argparse.Namespace,
+    part_plan: Mapping[str, Any],
+    level: str,
+    coverage_threshold: float,
+) -> Tuple[List[str], Optional[str], Dict[str, Any]]:
+    """Turns the Studio's imported part into planner inputs.
+
+    The Studio used to plan the configured workpiece (the reference stand-in
+    box and its 3x3 targets) no matter which part the operator had imported,
+    while the scan overlay on screen was computed on the imported part.  The
+    part now reaches the planner exactly as it is shown:
+
+    * the file is loaded with the planner's own B-rep tolerance, the import
+      translation is applied, and the operator's workpiece pose (gizmo) is
+      baked in.  With an identity pose the original file is routed with a
+      translation override; otherwise the posed mesh is written as a binary
+      STL under ``<out>/studio_part`` and that file is routed;
+    * without ``--target-spec`` a default spec is generated from that same
+      mesh (:func:`target_spec.auto_target_spec_from_mesh`) and written next
+      to it, so the report points at the exact targets that were planned.
+
+    Returns:
+        ``(overrides, target_spec_path, provenance)``.
+    """
+    from sim.scene_builder import SceneBuilder
+
+    from .target_spec import auto_target_spec_from_mesh
+
+    raw = str(part_plan.get("path") or "").strip()
+    path = Path(raw).expanduser()
+    if not path.is_absolute():
+        path = Path.cwd() / path
+    if not path.is_file():
+        raise CliError(
+            "FILE_MISSING",
+            f"imported part does not exist: {path}",
+            {"field": "studio.part_path", "path": str(path)},
+        )
+    suffix = path.suffix.upper()
+    if suffix not in _PART_FORMATS:
+        raise CliError(
+            "CONFIG_INVALID",
+            f"unsupported part format {suffix or '(none)'}",
+            {"field": "studio.part_path", "path": str(path)},
+        )
+    translation = [float(value) for value in (part_plan.get("translation") or (0.0, 0.0, 0.0))]
+    pose = np.asarray(part_plan.get("pose") if part_plan.get("pose") is not None else np.eye(4),
+                      dtype=float).reshape(4, 4)
+    if len(translation) != 3 or not all(math.isfinite(v) for v in translation) or not np.all(
+        np.isfinite(pose)
+    ):
+        raise CliError(
+            "CONFIG_INVALID",
+            "imported part placement must be finite",
+            {"field": "studio.part_pose"},
+        )
+    directory, paths = _resolve_paths(args)
+    config = load_config(
+        directory, paths=paths, overrides=tuple(args.overrides or ()), fidelity_level=level
+    )
+    loaded = SceneBuilder(config.brep_triangulation_tolerance_mm()).load_mesh(str(path))
+    vertices = np.asarray(loaded.vertices, dtype=float).reshape(-1, 3) + np.asarray(translation)
+    triangles = np.asarray(loaded.triangles, dtype=np.int64).reshape(-1, 3)
+    out_dir = Path(getattr(args, "out", None) or "results/studio") / "studio_part"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    posed = not np.allclose(pose, np.eye(4), atol=1e-12)
+    if posed:
+        vertices = vertices @ pose[:3, :3].T + pose[:3, 3]
+        # The planner reads the STL back as float32; sample on those values.
+        vertices = vertices.astype(np.float32).astype(float)
+        mesh_path = out_dir / f"{path.stem}_posed.stl"
+        _write_binary_stl(mesh_path, vertices, triangles)
+        overrides = [
+            f"cell.scene.workpiece_mesh_path={mesh_path.resolve().as_posix()}",
+            "cell.scene.workpiece_format=STL",
+            "cell.scene.workpiece_translation_mm=[0.0, 0.0, 0.0]",
+        ]
+    else:
+        mesh_path = path
+        overrides = [
+            f"cell.scene.workpiece_mesh_path={path.as_posix()}",
+            f"cell.scene.workpiece_format={_PART_FORMATS[suffix]}",
+            f"cell.scene.workpiece_translation_mm={json.dumps(translation)}",
+        ]
+    spec_path = getattr(args, "target_spec", None)
+    auto = not spec_path
+    sample_count = None
+    if auto:
+        document = auto_target_spec_from_mesh(
+            vertices, triangles, coverage_threshold=coverage_threshold, source=path.name
+        )
+        sample_count = len(document["targets"][0]["points_mm"])
+        spec_file = out_dir / f"{path.stem}_auto_targets.json"
+        spec_file.write_text(
+            json.dumps(document, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+        spec_path = str(spec_file)
+    provenance = {
+        "source_path": str(path),
+        "mesh_path": str(mesh_path),
+        "posed": bool(posed),
+        "translation_mm": translation,
+        "target_spec": str(spec_path),
+        "auto_targets": bool(auto),
+        "auto_sample_count": sample_count,
+    }
+    return overrides, str(spec_path), provenance
+
+
 def _studio_replan(
     args: argparse.Namespace,
     params: Mapping[str, Any],
@@ -2751,16 +2892,47 @@ def _studio_replan(
     safety = float(params.get("safety_margin_mm", 5.0))
     n_min = int(params.get("tracker_n_min", 4))
     base_overrides = [str(value) for value in (getattr(args, "overrides", None) or [])]
+    part_plan = params.get("part_plan")
+    part_provenance: Optional[Dict[str, Any]] = None
+    if isinstance(part_plan, Mapping) and str(part_plan.get("path") or "").strip():
+        # The imported part replaces whatever workpiece the launch configured
+        # (including a --part-offset translation, which the GUI already
+        # applied when it loaded the part).
+        base_overrides = [
+            item for item in base_overrides if not item.startswith(_STUDIO_PART_KEYS)
+        ]
+        part_overrides, spec_path, part_provenance = _route_studio_part(
+            studio_args, part_plan, level, float(studio_args.target_coverage)
+        )
+        base_overrides += part_overrides
+        studio_args.target_spec = spec_path
     safety_override = f"robot.collision.safety_margin_mm={safety}"
     tracker_override = f"fidelity.levels.{level}.tracker_n_min={n_min}"
-    studio_args.overrides = base_overrides + [safety_override, tracker_override]
+    # The ribbon's 「启用遮挡判据」 switch marks the plan dirty and promises
+    # "关闭后退化为仅视场/景深筛选", but the value was never forwarded: every
+    # replan silently used the tier's configured occlusion setting.
+    occlusion_overrides: List[str] = []
+    if params.get("occlusion") is not None:
+        occlusion = "true" if bool(params.get("occlusion")) else "false"
+        occlusion_overrides.append(
+            f"fidelity.levels.{level}.occlusion.enabled={occlusion}"
+        )
+    studio_args.overrides = (
+        base_overrides + [safety_override, tracker_override] + occlusion_overrides
+    )
     try:
         planned = _replan_payload(studio_args, level)
     except (CliError, ValueError, KeyError):
         # The tracker threshold may be absent from a custom fidelity file;
-        # retry with only the universally valid collision override.
-        studio_args.overrides = base_overrides + [safety_override]
+        # retry without it.  The occlusion switch is kept: every tier carries
+        # an ``occlusion`` block, and dropping it here would plan with a
+        # setting the operator explicitly turned off.
+        studio_args.overrides = base_overrides + [safety_override] + occlusion_overrides
         planned = _replan_payload(studio_args, level)
+    if planned is not None and part_provenance is not None:
+        # Lets the ribbon say *what* was planned (the imported file and
+        # whether its targets were auto-generated) next to the result.
+        planned["studio_part_plan"] = part_provenance
     return planned
 
 

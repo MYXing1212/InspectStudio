@@ -35,6 +35,11 @@ DIRTY_KIND_DOMAINS: Dict[str, Tuple[DirtyDomain, str]] = {
     "safety_margin": (DirtyDomain.ROBOT, "robot.collision.safety_margin_mm"),
     "tracker_n_min": (DirtyDomain.TRACKER, "fidelity.tracker_n_min"),
     "occlusion": (DirtyDomain.SCANNER, "scanner.occlusion_enabled"),
+    # The imported part and its placement are planner inputs (the Studio
+    # routes them into cell.scene.workpiece_mesh_path); the tracker pose and
+    # the turntable jog are not.
+    "part": (DirtyDomain.SCENE, "cell.scene.workpiece_mesh_path"),
+    "workpiece_pose": (DirtyDomain.SCENE, "cell.scene.workpiece_pose"),
 }
 
 #: Banner severity -> text colour (RGB 0-255).  Red is reserved for a hard
