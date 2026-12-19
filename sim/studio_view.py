@@ -168,7 +168,7 @@ class StudioViewMixin:
     def _build_simulation_tab(self) -> None:
         """§8.3 playback panel.  Every control only queues an action."""
         dpg = self.dpg
-        with dpg.tab(label="仿真", tag="tab_simulation"):
+        with self._tab_page("仿真", "tab_simulation"):
             with self._section("回放控制", "sect_sim_playback", open_it=True):
                 self._hint_line(
                     "回放只用于观察：播放不会把规划标为「仿真通过」，导出仍由门禁决定。"
@@ -196,29 +196,44 @@ class StudioViewMixin:
                     dpg.add_button(
                         label="■ 停止", tag="btn_sim_stop", callback=self._on_sim_stop
                     )
-                dpg.add_slider_float(
-                    label="时间轴",
-                    tag="sim_timeline",
-                    default_value=0.0,
-                    min_value=0.0,
-                    max_value=1.0,
-                    format="%.3f",
-                    callback=self._on_sim_seek,
+                # Label-left rows: DearPyGui draws a widget's own ``label`` to
+                # its *right*, which left the timeline caption dangling after
+                # the track and the two combos as unlabeled stubs.
+                self._form_row(
+                    "时间轴",
+                    lambda width: dpg.add_slider_float(
+                        tag="sim_timeline",
+                        default_value=0.0,
+                        min_value=0.0,
+                        max_value=1.0,
+                        format="%.3f",
+                        width=width,
+                        callback=self._on_sim_seek,
+                    ),
+                    mono=True,
                 )
-                dpg.add_combo(
-                    label="倍速",
-                    tag="combo_sim_speed",
-                    items=["0.25×", "0.5×", "1×", "2×", "4×"],
-                    default_value="1×",
-                    callback=self._on_sim_speed,
-                )
-                dpg.add_combo(
-                    label="视角",
-                    tag="combo_sim_view",
-                    items=["自由", "跟随 Scanner", "顶视", "正视"],
-                    default_value="自由",
-                    callback=self._on_sim_view,
-                )
+                # Speed and view share one row: caption over combo, each half
+                # of the column (``half`` stretch kind, see _PANEL_STRETCH_TAGS).
+                caption = getattr(self, "_caption_font", None) or (lambda _item: None)
+                with dpg.group(horizontal=True):
+                    with dpg.group():
+                        caption(dpg.add_text("倍速"))
+                        dpg.add_combo(
+                            tag="combo_sim_speed",
+                            items=["0.25×", "0.5×", "1×", "2×", "4×"],
+                            default_value="1×",
+                            width=140,
+                            callback=self._on_sim_speed,
+                        )
+                    with dpg.group():
+                        caption(dpg.add_text("视角"))
+                        dpg.add_combo(
+                            tag="combo_sim_view",
+                            items=["自由", "跟随 Scanner", "顶视", "正视"],
+                            default_value="自由",
+                            width=140,
+                            callback=self._on_sim_view,
+                        )
                 dpg.add_checkbox(
                     label="循环播放", tag="chk_sim_loop", callback=self._on_sim_loop
                 )

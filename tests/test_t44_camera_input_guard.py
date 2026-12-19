@@ -80,9 +80,12 @@ def _physical_ws(left: bool, middle: bool = False):
 
 
 # ---------------------------------------------------------------------------
-# Frozen 2D canvas: camera input returns to the live 3D scene first
+# Frozen 2D canvas: only double-click / Esc / the return button dismiss it.
+# Camera gestures used to dismiss the still image implicitly; that contract
+# was changed on the Tracker overlay fix because a single click on a toggle
+# floated over the picture was being read as "leave the enlarged view".
 # ---------------------------------------------------------------------------
-def test_orbit_in_focused_preview_dismisses_still_image_and_rotates():
+def test_orbit_gesture_keeps_the_frozen_still_image():
     ws = _camera_ws()
     ws._canvas_freeze = {"source": "tracker_left"}
     ws._preview_focus = "tracker_left"
@@ -96,18 +99,22 @@ def test_orbit_in_focused_preview_dismisses_still_image_and_rotates():
 
     ws._return_to_3d_scene = back
     ws._on_mouse_down()          # press edge
-    ws._pump_drag()              # anchor frame must leave the frozen view
-    assert calls == ["back"]
-    assert ws._canvas_freeze is None
+    ws._pump_drag()              # must NOT leave the frozen view
+    assert calls == []
+    assert ws._canvas_freeze is not None
 
+    # After an explicit dismissal a fresh press/drag orbits the live 3D view.
+    ws._return_to_3d_scene()
+    ws._on_mouse_down()
+    ws._pump_drag()
     ws._pointer = lambda: (110.0, 100.0)
     ws._on_mouse_move()
     ws._pump_drag()
-    assert ws._yaw < -0.85, "the same drag must now orbit the live 3D view"
-    assert calls == ["back"], "dismiss exactly once, not on every frame"
+    assert ws._yaw < -0.85
+    assert calls == ["back"]
 
 
-def test_wheel_in_capture_result_dismisses_still_image_and_zooms():
+def test_wheel_in_capture_result_keeps_the_still_image():
     ws = _camera_ws()
     ws._capture_view_active = True
     calls = []
@@ -120,9 +127,9 @@ def test_wheel_in_capture_result_dismisses_still_image_and_zooms():
     ws._return_to_3d_scene = back
     ws._wheel_request = 1.0
     ws._pump_wheel()
-    assert calls == ["back"]
-    assert ws._distance == pytest.approx(2170.0)
-    assert ws._scene_dirty is True
+    assert calls == []
+    assert ws._capture_view_active is True
+    assert ws._distance == pytest.approx(2250.0)  # not zoomed while frozen
 
 
 def test_ensure_3d_scene_is_a_noop_on_a_live_canvas():

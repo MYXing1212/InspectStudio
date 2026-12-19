@@ -165,12 +165,15 @@ NARROW_MIN_W = TOOL_RAIL_W + MIN_SCENE_W + 2 * WINDOW_PAD + GAP
 MIN_SIDE_W = 260
 
 TREE_RATIO = 0.16
-PANEL_RATIO = 0.22
+PANEL_RATIO = 0.25
 MAX_TREE_W = 280
-#: The parameter rows are a fixed 404 px wide (176 px label + 220 px field),
-#: so a panel much wider than this is dead space rather than room for controls.
-#: The extra width goes to the 3D view, which is what the operator is looking at.
-MAX_PANEL_W = 320
+#: Widest the property panel grows.  It used to stop at 320 px "because the
+#: rows were a fixed width"; that is no longer true -- every row re-fits to the
+#: live column (see ``_sync_panel_widths``) -- and 320 px was too narrow to hold
+#: a two-row page selector, a label + field pair and the pinned pendant header
+#: without clipping.  440 px gives forms room to breathe while the 3D canvas
+#: still absorbs everything else.
+MAX_PANEL_W = 440
 #: Smallest workspace that still shows a usable 3D view next to a side wall.
 MIN_DOCKED_APP_W = 1180
 #: Gap kept between a floating preview and the viewport edge.

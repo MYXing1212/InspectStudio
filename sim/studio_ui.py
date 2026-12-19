@@ -26,6 +26,12 @@ from typing import Dict, List, Optional, Sequence, Tuple
 __all__ = [
     "PALETTE",
     "STATUS_TONES",
+    "TAB_TONES",
+    "TAB_ROWS",
+    "TAB_KEYS",
+    "SECTION_TABS",
+    "tone_blend",
+    "tone_text",
     "FONT_UI",
     "FONT_MONO",
     "TOOL_RAIL",
@@ -140,6 +146,83 @@ STATUS_TONES: Dict[str, Tuple[Tuple[int, int, int], str]] = {
     "error": (PALETTE["error"], "×"),
     "idle": (PALETTE["text_muted"], "○"),
 }
+
+# ---------------------------------------------------------------------------
+# Per-page identity colour
+# ---------------------------------------------------------------------------
+#: One hue per right-panel page.  The page selector, the section headers, the
+#: card borders and the step bands of a page all derive from its hue, so an
+#: operator knows which module they are in from the colour alone.  Hues are
+#: kept apart on the wheel (blue / green / violet / amber / cyan / orange /
+#: rose) and saturated just enough to stay below the primary-action accent in
+#: weight: they tint surfaces and text, they never fill a large block.
+TAB_TONES: Dict[str, Tuple[int, int, int]] = {
+    "规划": (82, 148, 255),
+    "仿真": (64, 200, 120),
+    "视图": (172, 132, 246),
+    "取图": (246, 176, 52),
+    "URDF": (40, 196, 214),
+    "运动学": (255, 140, 82),
+    "诊断": (238, 104, 146),
+}
+#: Page selector rows (label order = tab order).  Two rows keep every label at
+#: full body size: seven tabs in one row do not fit a 440 px column.
+TAB_ROWS: Tuple[Tuple[str, ...], ...] = (
+    ("规划", "仿真", "视图", "取图"),
+    ("URDF", "运动学", "诊断"),
+)
+#: ASCII theme keys (theme tags must not depend on a CJK label).
+TAB_KEYS: Dict[str, str] = {
+    "规划": "plan",
+    "仿真": "sim",
+    "视图": "view",
+    "取图": "capture",
+    "URDF": "urdf",
+    "运动学": "kin",
+    "诊断": "diag",
+}
+#: Section tag -> page label, for sections built outside a page context.
+SECTION_TABS: Dict[str, str] = {
+    "sect_objects": "规划",
+    "sect_params": "规划",
+    "sect_plan": "规划",
+    "sect_sim_playback": "仿真",
+    "sect_sim_score": "仿真",
+    "sect_view_diag": "视图",
+    "sect_tracker": "视图",
+    "sect_feeds": "视图",
+    "sect_diag_plan": "诊断",
+    "sect_diag_scan": "诊断",
+    "sect_diag_ui": "诊断",
+    "sect_urdf_model": "URDF",
+    "sect_urdf_state": "URDF",
+    "sect_kin_tcp": "运动学",
+    "sect_kin_teach": "运动学",
+    "sect_kin_gizmo": "运动学",
+    "sect_kin_traj": "运动学",
+    "sect_kin_turntable": "运动学",
+    "sect_kin_ik": "运动学",
+}
+
+
+def tone_blend(
+    over: Tuple[int, int, int],
+    under: Tuple[int, int, int],
+    amount: float,
+) -> Tuple[int, int, int]:
+    """``over`` mixed onto ``under`` by ``amount`` (0 = under, 1 = over)."""
+    a = max(0.0, min(1.0, float(amount)))
+    return (
+        int(round(under[0] + (over[0] - under[0]) * a)),
+        int(round(under[1] + (over[1] - under[1]) * a)),
+        int(round(under[2] + (over[2] - under[2]) * a)),
+    )
+
+
+def tone_text(tone: Tuple[int, int, int]) -> Tuple[int, int, int]:
+    """A hue lifted toward white so it stays readable on a dark surface."""
+    return tone_blend((255, 255, 255), tone, 0.28)
+
 
 #: Font family hints, tried in order.  ``_resolve_cjk_font`` owns the search;
 #: these names only document the intent and are used for the monospace face.

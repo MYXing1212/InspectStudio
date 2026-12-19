@@ -2688,3 +2688,82 @@ UI 与相机修复」）以自己的分支为准重写了 `studio_gui.py`（4600
   - 点击 ◎ → 仅 `rail_select` active、`gizmo_enabled=False`、`kin_gizmo_enabled=False`；→ → `rail_move` active、手柄恢复；◌ → `rail_rotate` active、模式 rotate；再点 ◎ → 回选择模式。
   - 空状态卡实际视口 `[697,221,360,151]`，手柄尖端 `(733,415)`：卡不压手柄；在箭头尖端按下 → `_gizmo_drag=0`、状态“Gizmo · 平移 X 轴”（不再被卡吃掉）；在卡中心按下 → `_empty_drag` 正常建立（卡可拖动）。
 - 全量 pytest：**2158 passed, 4 skipped**（444.6 s）。
+
+## Tracker 放大区覆盖层开关连点退出放大（2026-12-19）
+
+### 现象
+- 用户：Tracker 双相机放大后，点顶部浮层「标志点」「编号」开关，放大的双相机图立刻关闭、退回底部缩略图；两个按钮都如此。
+- 放大退出契约原本只有三种：再次双击画面、Esc、「返回 3D 场景」；开关只应重绘叠加层，不应改退出状态。
+
+### 根因
+- DPG 的 `add_mouse_double_click_handler` 注册在 viewport 作用域（handler registry 不能挂在 window 内），无法区分「双击图片」与「连点图片上方的浮层按钮」。
+- 浮层 `freeze_bar` 位于 `scene_image` 矩形内：连点同一开关时 DPG 仍投递 `reset_view_hit`；`_pump_keys` 只做预览缩略图/场景命中测试，把浮层点击当成「再次双击画布」，执行 `_return_to_3d_scene()`。
+- 该路径绕过了 `_toggle_freeze_overlay()` 的「只重绘、不退出」约定，所以原有单测没覆盖到。
+
+### 修复
+- `sim/studio_gui.py`：
+  - 新增 `_FREEZE_BAR_CLICK_GUARD_S = 0.45`；浮层按钮回调改走 `_queue_freeze_bar_command()`，回调内只打时间戳并入队（继续遵守「DPG 回调只设状态」）。
+  - 新增 `_canvas_overlay_at(x, y)`：用按钮 `get_item_rect_min/size` 的精确 viewport 矩形，并按父链重建子窗口 `freeze_bar` 的 viewport 矩形（DPG 2.3.1 对 child_window 无 rect_min），命中浮层即视为非场景手势。
+  - `_pump_keys` 的 `reset_view_hit` 分支在进入预览/场景判定之前，先用时间戳与浮层矩形两道守卫；真正的图片双击仍按原契约退出。
+- `tests/test_uiux_panel_and_pair.py`：按钮接线断言迁移到新的 `_queue_freeze_bar_command()`。
+
+### 验证
+- 新增 `tests/test_uiux_freeze_bar_click_guard.py`（7 例）：浮层矩形命中、连点开关不退放大、无布局时时间戳守卫、真正图片双击仍退出、回调只设状态入队、接线与 pump 守卫静态断言；相关回归 69 passed。
+- 真机进程内验收 `results/verification/freeze_bar_guard/verify_guard.py`：聚焦 Tracker 双相机 → 点「标志点」→ 注入伪 `reset_view_hit`；`report.json` 实测 `pair_still_frozen=true`、`detections=false`、`freeze_bar_visible=true`，截图 `verified_crop.png` 显示放大图与浮层仍在。
+- 全量 pytest：**2168 passed, 2 skipped**。
+
+## Tracker 放大退出契约收紧（2026-12-19 第二轮）
+
+### 现象
+- 上一轮"双击守卫"上线后用户复测：点「标志点 / 编号」放大图仍会闪回缩略图。
+- 用真实鼠标事件（`results/verification/freeze_bar_guard/verify_real_click.py`，按 DPG 实测按钮矩形换算屏幕坐标）复现成功：单击两个开关后 `_return_to_3d_scene()` 被调用一次，放大图退出。
+
+### 根因（上一轮判断不完整）
+- 真正的退出路径不是双击，而是**按下阶段**的拖拽：`_on_mouse_down` → `_pump_drag` → `_in_scene` → `_ensure_3d_scene` → `_return_to_3d_scene`。
+- 浮层按钮压在 `scene_image` 区域内，`_in_scene()` 原先只排除 console/help/error_drawer，没有排除 `freeze_bar`；而按钮回调在**释放**时才执行，把时间戳设在回调里对按下这一帧来说太晚。
+- 同一根因还覆盖单击（pick）与滚轮：三者都调用 `_ensure_3d_scene()` 隐式退出放大，与用户契约「只有再次双击 / Esc 才缩小」冲突。
+
+### 修复
+- `sim/studio_gui.py`：
+  - `_in_scene()` 增加 `_canvas_overlay_at(x, y)` 守卫：浮层命中一律不算场景输入，一处覆盖 click / drag / wheel / double-click。
+  - `_pump_drag()`：预览缩略图判定之后、场景判定之内，冻结态直接 return，不再 `_ensure_3d_scene()`；缩略图平移照常。
+  - `_pump_wheel()` / `_pump_pick()`：冻结态不再经 `_ensure_3d_scene()` 退出；缩略图滚轮/选择照常。
+  - 显式退出路径保留且仅保留：再次双击画面、`escape_frozen_view`、`capture_back`（以及 F8 `reset_view`）。
+- 契约变更：相机手势不再隐式退出冻结视图（原 t44 两个测试固化旧契约，已随新契约更新）。
+
+### 验证
+- `tests/test_uiux_freeze_bar_click_guard.py` 扩至 13 例：新增「`_in_scene` 拒绝浮层但保留画面」「单击浮层/画面均不退出」「click/drag/wheel 三入口守卫」。
+- `tests/test_t44_camera_input_guard.py` 迁移 2 例到新契约：拖拽/滚轮保持冻结；显式退出后拖拽仍能旋转；缩略图拖拽/滚轮回归保留。
+- 真实鼠标验收 `verify_real_click.py`：按钮矩形实测 `[395,270]`/`[583,270]`，点击后 `pair_still_frozen=true`、`return_calls=0`，截图 `final_crop.png` 显示放大图与浮层仍在。
+- 进程内命令验收：`freeze_markers` / `freeze_ids` 令 `show_detections` / `show_marker_ids` 由 True→False 且放大态保持，证明显隐切换与缩放互不干扰。
+- 全量 pytest：**2173 passed, 2 skipped**。
+
+## Tracker 放大区：光标中心同步缩放 + 标志点重绘 + 单一匹配表（2026-12-19）
+
+### 需求
+- 放大后的 Tracker 双相机图支持滚轮缩放，必须**以鼠标所在位置为中心**，左右两路同步缩放。
+- 放大后标志点圆环与编号重新绘制，不能把小位图直接放大成糊字；编号要能放大看清。
+- 原左右图底部各一行「匹配: m0,m1,...」重复；改为**只保留一份**带配色的表格，序号与标志点编号颜色必须区分。
+
+### 设计与实现
+- `sim/pair_zoom.py`（新增，纯几何无 DPG）：
+  - `zoom_at_point()` 用 `apply_zoom_pan` 的闭式逆变换求光标下源像素，缩放后仍固定在光标处；随后用 `preview_transform.clamp_preview_pan()` 收紧边界。
+  - `point_to_canvas()` 提供同一变换的正向投影；`overlay_points()` 把左右目源检测坐标经「图像合成 → letterbox → zoom/pan」重投影，圆环半径乘以 zoom 跟随实际标志点尺寸。
+  - `matched_rows()` 每个匹配 ID 只出一行（序号 / 标志点 / 左目检测# / 右目检测#）。
+- `sim/studio_gui.py`：
+  - 放大态使用单一 `_pair_zoom = {"zoom", "pan_x", "pan_y"}`；左右目共用一个合成栅格，同步由构造保证。
+  - `_tracker_pair_image()` 以 `overlay=False` 取无烘焙标记的原始双图；`_render_pair_texture()` 缩放后再重绘标志点。
+  - `_pump_wheel()` 在冻结 pair 时路由到 `_zoom_pair_at()`，不再退出放大；`_canvas_overlay_at()` 同时排除 `freeze_bar` 与 `matched_table`，表格上滚轮只滚表格。
+  - 右面板/场景加 `matched_table` 浮层：标题「匹配标志点 · 双目共用一份」，四列表头，滚动行。序号用 `palette["info"]`（蓝）、标志点用 `palette["ok"]`（青绿）、左右目检测序号用 `palette["text_dim"]`（灰）。
+  - `_refresh_freeze_overlay_buttons()` / `_return_to_3d_scene()` / `_focus_preview()` 统一管理表格显隐与缩放复位。
+- `sim/camera_sim.py`：
+  - 新增 `overlay_markers()`：先在最终画布上画全部圆环，再贪心排布编号标签（匹配点优先、同行碰撞跳过），避免 240 个标签堆成不可读的一团；字号恒定 18 不随 zoom 增长。
+  - 新增 `overlay_pair_banner()`：只画左右目顶部信息条，不再重复底部匹配列表。
+- 真机验收暴露并修复：
+  - `add_table_row` 不是上下文管理器（返回行 id），改用 `dpg.table_row` 上下文。
+  - 表格缓存键判定移到删除/清空之前，避免每次滚轮都清空 `_matched_row_tags` 并留下未跟踪的行。
+
+### 验证
+- 新增 `tests/test_uiux_pair_zoom_table.py`（13 例）：光标定点缩放闭式/边界、重投影、圆环随 zoom、单一匹配行、滚轮路由不退出、表格建行/缓存/配色/字号常量/标签避让。
+- 真机进程内验收 `results/verification/pair_zoom_table/verify_zoom.py`：真实 GUI 聚焦 Tracker 双相机，逐帧注入 8 个滚轮 notch；`report.json` 实测 1.0→2.1435888x、`pair_still_frozen=true`、`anchor_error_px=[0,0]`、`matched_row_tags=240`；截图 `01_focus_1x.png` / `02_zoom_about_cursor.png` 显示左右同步放大、圆环重绘、编号可读、单一表格。
+- 相关回归 `72 passed`；全量 pytest：**2186 passed, 2 skipped**（127.54 s）。

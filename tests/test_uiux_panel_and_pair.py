@@ -84,9 +84,13 @@ def test_sync_panel_widths_refits_registered_items():
     ws._sync_panel_widths()
     label_w, field_w = ws._row_widths()
     assert configured[field]["width"] == field_w
-    # switch: available - switch-label column(120)
+    # the switch pill and its label column split the row; together (plus the
+    # ~7 px item gap) they span the full usable width.
     available = 800 - 56
-    assert configured[switch]["width"] == max(96, available - max(120, label_w - 40))
+    label_col, switch_w = ws._switch_widths()
+    assert configured[switch]["width"] == switch_w
+    assert label_col + 7 + switch_w == available
+    assert label_col > switch_w  # captions like "标志点识别 / 双目匹配" must fit
 
 
 def test_sync_panel_widths_survives_stale_items():
@@ -126,7 +130,7 @@ def test_tracker_pair_image_joins_both_sides():
     ws = _ws()
     left, right = _frame_pair()
     ws.frames = {"tracker_left": object(), "tracker_right": object()}
-    ws._image_for_frame = lambda name, frame, mode, transform=False: (
+    ws._image_for_frame = lambda name, frame, mode, transform=False, overlay=True: (
         left if name == "tracker_left" else right
     )
     image = ws._tracker_pair_image()
@@ -160,7 +164,7 @@ def test_focus_preview_tracker_promotes_pair():
     left, right = _frame_pair()
     ws.frames = {"tracker_left": object(), "tracker_right": object()}
 
-    def image_for(name, frame, mode, transform=False):
+    def image_for(name, frame, mode, transform=False, overlay=True):
         return left if name == "tracker_left" else right
 
     ws._image_for_frame = image_for
@@ -187,7 +191,7 @@ def test_focus_preview_single_feed_unchanged():
     ws = _ws()
     frame_img = np.full((480, 640, 3), 90, dtype=np.uint8)
     ws.frames = {"scanner_camera": object()}
-    ws._image_for_frame = lambda name, frame, mode, transform=False: frame_img
+    ws._image_for_frame = lambda name, frame, mode, transform=False, overlay=True: frame_img
     ws.dpg = SimpleNamespace(configure_item=None, set_value=lambda t, v: None)
     ws._focus_preview("scanner_camera")
     assert ws._canvas_freeze["pair"] is False
@@ -200,7 +204,7 @@ def test_toggle_freeze_overlay_rerenders_without_exit():
     ws = _ws()
     left, right = _frame_pair()
     ws.frames = {"tracker_left": object(), "tracker_right": object()}
-    ws._image_for_frame = lambda name, frame, mode, transform=False: (
+    ws._image_for_frame = lambda name, frame, mode, transform=False, overlay=True: (
         left if name == "tracker_left" else right
     )
     ws.dpg = SimpleNamespace(configure_item=None, set_value=lambda t, v: None)
@@ -236,7 +240,7 @@ def test_toggle_freeze_overlay_unknown_kind_ignored():
     ws = _ws()
     left, _right = _frame_pair()
     ws.frames = {"tracker_left": object(), "tracker_right": object()}
-    ws._image_for_frame = lambda name, frame, mode, transform=False: left
+    ws._image_for_frame = lambda name, frame, mode, transform=False, overlay=True: left
     ws.dpg = SimpleNamespace(configure_item=None, set_value=lambda t, v: None)
     ws._focus_preview("tracker_left")
     actions = []
@@ -278,7 +282,7 @@ def test_freeze_bar_floats_over_the_canvas():
     assert '"freeze_bar"' in source
     assert '"btn_freeze_markers"' in source
     assert '"btn_freeze_ids"' in source
-    assert 'self._queue_command("freeze_markers")' in source
+    assert 'self._queue_freeze_bar_command("freeze_markers")' in source
     # 不再塞进底部传输胶囊（那里只有站点播放与返回按钮）。
     capsule_start = source.index("transport_capsule")
     capsule_end = source.index("freeze_bar", capsule_start)

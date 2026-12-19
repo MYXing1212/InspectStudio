@@ -80,7 +80,10 @@ def test_wide_three_column_proportions_are_pinned(width: int, height: int):
     geo = studio_layout.compute_geometry(width, height)
     assert geo.layout_mode == "wide"
     assert 260 <= geo.tree_w <= 280
-    assert 300 <= geo.panel_w <= 320
+    # The property panel is 25 % of the usable width, clamped to [300, 440]:
+    # wide enough that a label + field row, the page selector and the pendant
+    # header never clip, still capped so the canvas absorbs the remainder.
+    assert 300 <= geo.panel_w <= studio_layout.MAX_PANEL_W
     # Centre canvas absorbs the remainder instead of the sides stretching.
     assert geo.scene_w == (
         geo.window_w

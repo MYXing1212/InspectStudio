@@ -13,6 +13,7 @@ the currently displayed scene.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import math
 import os
@@ -32,6 +33,7 @@ if _ROOT not in sys.path:
 
 from sim import (  # noqa: E402
     camera_sim,
+    pair_zoom,
     capture_workflow,
     file_drop,
     plan_edit,
@@ -683,7 +685,40 @@ _PANEL_STRETCH_TAGS: Dict[str, str] = {
     "btn_capture_log": "quarter",
     # 运动学 tab: solve action
     "btn_ik_solve": "full",
+    "btn_capture_locate": "half",
+    "btn_capture": "full",
+    "joint_dock_stub": "full",
+    # Capture result / failure cards span the column.
+    "cap_result_card": "card",
+    "cap_error_card": "card",
+    # Always-visible pendant header: the three actions share what the title
+    # and the axis count leave over, so 「收起」 can never be pushed off the edge.
+    "btn_joint_home": "jbtn",
+    "btn_joint_random": "jbtn",
+    "btn_joint_dock_toggle": "jbtn",
 }
+#: Floating Tracker overlay bar over an enlarged stereo pair.  Wide enough for
+#: a caption plus two switches at the 26 px font, tall enough to be a target.
+_FREEZE_BAR_W = 520
+_FREEZE_BAR_H = 56
+#: Single shared matched-ID table for the enlarged Tracker pair.  Sits at the
+#: bottom-left of the canvas, clear of the centred transport capsule. One copy
+#: only: the two feeds report the same IDs, so repeating the row under each
+#: half was noise (and the old text row was truncated at 100 chars).
+_MATCHED_TABLE_W = 430
+_MATCHED_TABLE_H = 196
+_MATCHED_TABLE_MARGIN = 12
+#: DPG's mouse-double-click handler is viewport-wide: two clicks on the same
+#: overlay switch also count as a double-click.  A switch click marks this
+#: window so the scene handler cannot mistake it for "leave enlarged view".
+_FREEZE_BAR_CLICK_GUARD_S = 0.45
+#: Page selector rows: tag -> (row index, weights of that row).  Every page
+#: button stretches to an equal share of the row, so the selector always spans
+#: the panel instead of hugging the left edge.
+_TAB_SELECTOR_ROW_H = 34
+#: Height the selector claims in the panel's vertical budget: two button rows
+#: plus the item spacing between and around them.
+_TAB_SELECTOR_H = 2 * _TAB_SELECTOR_ROW_H + 3 * 7
 #: Scene-tree root id -> subsystem name the inspector reports as the node's
 #: *type*.  One walk of ``SCENE_TREE`` resolves a node to the root block it
 #: belongs to, so the panel answers "机械臂 / 检测场景 / 外部轴 / …" without a
@@ -1140,7 +1175,111 @@ def _geometry_is_empty(geometry: Any) -> bool:
     return bool(np.all(np.abs(high - low) <= 1e-9))
 
 
+#: Provisional height of a section card before its content has been measured.
+_SECTION_CARD_FIRST_H = 96
+#: Vertical padding a card adds around its measured body (2 x window padding,
+#: plus the 1 px border on each side).
+_SECTION_CARD_PAD_H = 2 * 8 + 4
+
+
+class _PageContext:
+    """Context manager for one right-panel page (a plain group, not a tab).
+
+    The native DearPyGui tab bar cannot hold seven labels in a 440 px column:
+    it falls back to scroll arrows and truncates the labels.  Pages are plain
+    groups switched by the two-row coloured selector, so every page label is
+    always visible.  Entering a page also publishes its identity so the
+    sections built inside pick up the page hue.
+    """
+
+    def __init__(self, workspace: Any, label: str, inner: Any) -> None:
+        self._workspace = workspace
+        self._label = label
+        self._inner = inner
+
+    def __enter__(self) -> Any:
+        self._workspace._current_tab = self._label
+        enter = getattr(self._inner, "__enter__", None)
+        return enter() if enter is not None else self._inner
+
+    def __exit__(self, *exc: Any) -> Any:
+        leave = getattr(self._inner, "__exit__", None)
+        result = leave(*exc) if leave is not None else False
+        self._workspace._current_tab = ""
+        return result
+
+
+class _SectionCard:
+    """A collapsing header whose body is a tinted, bordered card.
+
+    The header carries the page hue; the body sits on a slightly lighter,
+    hue-tinted surface with a hairline border, so a panel of several sections
+    reads as separate modules instead of one wall of rows.  When the host DPG
+    (or a test double) has no ``child_window`` the body is simply the header's
+    own content area, exactly as before.
+    """
+
+    def __init__(self, workspace: Any, header: Any, tag: str, key: str) -> None:
+        self._workspace = workspace
+        self._header = header
+        self._tag = tag
+        self._key = key
+        self._card: Any = None
+        self._body: Any = None
+
+    def __enter__(self) -> Any:
+        enter = getattr(self._header, "__enter__", None)
+        value = enter() if enter is not None else self._header
+        dpg = self._workspace.dpg
+        maker = getattr(dpg, "child_window", None)
+        group = getattr(dpg, "group", None)
+        if maker is not None and group is not None:
+            try:
+                # DearPyGui's ``autosize_y`` makes a child *fill* its parent
+                # instead of fitting its content, so the card gets a provisional
+                # height and ``_fit_section_cards`` resizes it to the measured
+                # height of ``<tag>_body`` every frame.
+                self._card = maker(
+                    tag=f"{self._tag}_card",
+                    width=0,
+                    height=_SECTION_CARD_FIRST_H,
+                    border=True,
+                    no_scrollbar=True,
+                )
+                self._card.__enter__()
+                self._workspace._apply_item_theme(
+                    f"{self._tag}_card", f"studio_theme_card_{self._key}"
+                )
+                self._body = group(tag=f"{self._tag}_body")
+                self._body.__enter__()
+                cards = self._workspace.__dict__.setdefault("_section_cards", [])
+                cards.append((f"{self._tag}_card", f"{self._tag}_body"))
+            except Exception:  # pragma: no cover - depends on DPG build
+                self._card = None
+                self._body = None
+        return value
+
+    def __exit__(self, *exc: Any) -> Any:
+        for part in (self._body, self._card):
+            if part is None:
+                continue
+            try:
+                part.__exit__(*exc)
+            except Exception:  # pragma: no cover - depends on DPG build
+                pass
+        leave = getattr(self._header, "__exit__", None)
+        return leave(*exc) if leave is not None else False
+
+
 class _StudioWorkspace(studio_view.StudioViewMixin):
+    #: Pages are plain groups (not tab items) once ``_init_paged_tabs`` ran.
+    _paged_tabs = False
+    #: Label of the page being built (read by ``_section`` for its hue).
+    _current_tab = ""
+    #: Page tag currently shown (paged mode only).
+    _active_page_tag = "tab_planning"
+    #: Last wrap width pushed to the panel's text rows.
+    _wrap_synced = 0
     def __init__(
         self,
         payload: Mapping[str, Any],
@@ -1429,6 +1568,12 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             for name in studio_state.VIEW_NAMES
         }
         self._wheel_request = 0.0  # deferred wheel delta, resolved in pump()
+        # Enlarged Tracker pair zoom.  The two feeds share *one* zoom/pan
+        # because they are one composited raster, so left/right can never
+        # drift apart.  Reset on every focus; never enters StudioState.
+        self._pair_zoom = {"zoom": 1.0, "pan_x": 0.0, "pan_y": 0.0}
+        self._pair_layout: Dict[str, Any] = {}
+        self._pair_fit: Dict[str, float] = {}
         # --- adaptive layout ------------------------------------------------
         # ``_geo`` is the column split of the current client area; ``_plan`` is
         # the viewport/preview-wall decision taken at start-up. Both are
@@ -1727,6 +1872,120 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         except Exception:  # pragma: no cover - depends on DPG build
             pass
         self._bind_state_themes()
+
+    def _bind_page_themes(self) -> None:
+        """Hue themes for the right panel: one set per page.
+
+        Per page (``studio_ui.TAB_TONES``):
+
+        * ``studio_theme_section_<key>``: collapsing-header band tinted with the
+          hue, hue-lifted label text;
+        * ``studio_theme_card_<key>``: the section body -- a surface one step
+          lighter than the panel with a hue-tinted hairline, so modules stand
+          off the column instead of melting into it;
+        * ``studio_theme_tabsel_<key>_on`` / ``_off``: the page selector button,
+          filled with the hue when its page is open, a quiet tint otherwise;
+        * ``studio_theme_band_<key>``: the flat sub-title band of a step/group.
+
+        Components target one widget type each (header / child window /
+        button), so a theme bound to a section never recolours the controls
+        inside it.
+        """
+        dpg = self.dpg
+        if getattr(dpg, "theme", None) is None:
+            return
+        palette = studio_ui.PALETTE
+        alt = palette["bg_panel_alt"]
+        panel_bg = (24, 29, 36)
+
+        def colour(role: str, value: Any) -> None:
+            enum = getattr(dpg, role, None)
+            if enum is not None:
+                dpg.add_theme_color(enum, value)
+
+        def style(role: str, *values: Any) -> None:
+            enum = getattr(dpg, role, None)
+            if enum is not None:
+                dpg.add_theme_style(enum, *values)
+
+        header_type = getattr(dpg, "mvCollapsingHeader", dpg.mvAll)
+        for label, tone in studio_ui.TAB_TONES.items():
+            key = studio_ui.TAB_KEYS[label]
+            lifted = studio_ui.tone_text(tone)
+            try:
+                with dpg.theme(tag=f"studio_theme_section_{key}"):
+                    with dpg.theme_component(header_type):
+                        colour("mvThemeCol_Header", studio_ui.tone_blend(tone, alt, 0.26))
+                        colour("mvThemeCol_HeaderHovered", studio_ui.tone_blend(tone, alt, 0.38))
+                        colour("mvThemeCol_HeaderActive", studio_ui.tone_blend(tone, alt, 0.48))
+                        colour("mvThemeCol_Text", lifted)
+                        colour("mvThemeCol_Border", studio_ui.tone_blend(tone, palette["border"], 0.45))
+                with dpg.theme(tag=f"studio_theme_card_{key}"):
+                    with dpg.theme_component(dpg.mvChildWindow):
+                        colour("mvThemeCol_ChildBg", studio_ui.tone_blend(tone, panel_bg, 0.05))
+                        colour("mvThemeCol_Border", studio_ui.tone_blend(tone, palette["border"], 0.34))
+                        style("mvStyleVar_ChildBorderSize", 1)
+                        style("mvStyleVar_ChildRounding", 4)
+                        style("mvStyleVar_WindowPadding", 10, 8)
+                with dpg.theme(tag=f"studio_theme_tabsel_{key}_on"):
+                    with dpg.theme_component(dpg.mvButton):
+                        colour("mvThemeCol_Button", studio_ui.tone_blend(tone, (14, 18, 24), 0.66))
+                        colour("mvThemeCol_ButtonHovered", studio_ui.tone_blend(tone, (14, 18, 24), 0.78))
+                        colour("mvThemeCol_ButtonActive", studio_ui.tone_blend(tone, (14, 18, 24), 0.9))
+                        colour("mvThemeCol_Text", (246, 249, 252))
+                        colour("mvThemeCol_Border", tone)
+                        style("mvStyleVar_FrameBorderSize", 2)
+                with dpg.theme(tag=f"studio_theme_tabsel_{key}_off"):
+                    with dpg.theme_component(dpg.mvButton):
+                        colour("mvThemeCol_Button", studio_ui.tone_blend(tone, alt, 0.10))
+                        colour("mvThemeCol_ButtonHovered", studio_ui.tone_blend(tone, alt, 0.26))
+                        colour("mvThemeCol_ButtonActive", studio_ui.tone_blend(tone, alt, 0.38))
+                        colour("mvThemeCol_Text", lifted)
+                        colour("mvThemeCol_Border", studio_ui.tone_blend(tone, palette["border"], 0.30))
+                with dpg.theme(tag=f"studio_theme_band_{key}"):
+                    with dpg.theme_component(dpg.mvButton):
+                        colour("mvThemeCol_Button", studio_ui.tone_blend(tone, alt, 0.16))
+                        colour("mvThemeCol_ButtonHovered", studio_ui.tone_blend(tone, alt, 0.16))
+                        colour("mvThemeCol_ButtonActive", studio_ui.tone_blend(tone, alt, 0.16))
+                        colour("mvThemeCol_Text", lifted)
+                        colour("mvThemeCol_Border", studio_ui.tone_blend(tone, palette["border"], 0.22))
+                        style("mvStyleVar_ButtonTextAlign", 0.0, 0.5)
+            except Exception:  # pragma: no cover - depends on DPG build
+                continue
+
+    def _bind_freeze_bar_theme(self) -> None:
+        """The Tracker overlay bar: opaque dark card with a 2 px hue frame.
+
+        It floats over a bright, busy picture (240 green marker rings), so the
+        translucent capsule the transport row uses is not enough: the bar is
+        near-opaque and framed in the 视图 hue to read as a control, not as part
+        of the image.
+        """
+        dpg = self.dpg
+        if getattr(dpg, "theme", None) is None:
+            return
+        tone = studio_ui.TAB_TONES["视图"]
+        try:
+            with dpg.theme(tag="studio_theme_freeze_bar"):
+                with dpg.theme_component(dpg.mvChildWindow):
+                    for role, value in (
+                        ("mvThemeCol_ChildBg", (16, 19, 26, 244)),
+                        ("mvThemeCol_Border", tone),
+                    ):
+                        enum = getattr(dpg, role, None)
+                        if enum is not None:
+                            dpg.add_theme_color(enum, value)
+                    for role, values in (
+                        ("mvStyleVar_ChildBorderSize", (2,)),
+                        ("mvStyleVar_ChildRounding", (12,)),
+                        ("mvStyleVar_WindowPadding", (14, 8)),
+                        ("mvStyleVar_ItemSpacing", (12, 4)),
+                    ):
+                        enum = getattr(dpg, role, None)
+                        if enum is not None:
+                            dpg.add_theme_style(enum, *values)
+        except Exception:  # pragma: no cover - depends on DPG build
+            pass
 
     def _bind_state_themes(self) -> None:
         """Per-item themes: primary action, switch on/off, disabled look.
@@ -2158,6 +2417,8 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                                 dpg.add_theme_style(tr, 0)
             except Exception:  # pragma: no cover - depends on DPG build
                 continue
+        self._bind_page_themes()
+        self._bind_freeze_bar_theme()
         # One tinted band per subsystem group: the header row of a group is a
         # block of its own hue, which is the strongest hierarchy cue the tree
         # has -- stronger than font weight, and readable at a glance.
@@ -2432,6 +2693,9 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         # Workpiece picker: viewport-scope window so it can use the workbench
         # theme instead of DearPyGui's unstyled native file dialog.
         self._build_part_import_dialog()
+        # Root-scope value registry for the active right-panel page; must exist
+        # before any page is built (a window child cannot own a registry).
+        self._init_paged_tabs()
 
         geo = self._geometry()
         with dpg.window(**self._main_window_kwargs()):
@@ -2557,26 +2821,61 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                     # the pair in place, so they can never exit the view.
                     with dpg.child_window(
                         tag="freeze_bar",
-                        width=352,
-                        height=40,
-                        border=False,
+                        width=_FREEZE_BAR_W,
+                        height=_FREEZE_BAR_H,
+                        border=True,
                         no_scrollbar=True,
                     ):
-                        self._apply_item_theme("freeze_bar", "studio_theme_capsule")
+                        self._apply_item_theme("freeze_bar", "studio_theme_freeze_bar")
                         with dpg.group(horizontal=True, tag="freeze_bar_row"):
-                            dpg.add_text("Tracker 双相机")
+                            freeze_title = dpg.add_text(
+                                "Tracker 叠加", tag="freeze_bar_title",
+                                color=studio_ui.tone_text(studio_ui.TAB_TONES["视图"]),
+                            )
                             dpg.add_button(
-                                label="标志点高亮 ● 开", tag="btn_freeze_markers",
-                                callback=lambda: self._queue_command("freeze_markers"),
-                                width=132,
+                                label="标志点 ● 开", tag="btn_freeze_markers",
+                                callback=lambda: self._queue_freeze_bar_command("freeze_markers"),
+                                width=176, height=_FREEZE_BAR_H - 20,
                             )
                             dpg.add_button(
                                 label="编号 ● 开", tag="btn_freeze_ids",
-                                callback=lambda: self._queue_command("freeze_ids"),
-                                width=96,
+                                callback=lambda: self._queue_freeze_bar_command("freeze_ids"),
+                                width=150, height=_FREEZE_BAR_H - 20,
                             )
                         if dpg.configure_item is not None:
                             dpg.configure_item("freeze_bar", show=False)
+                    # Single shared matched-ID table.  Only visible while a
+                    # Tracker pair is enlarged; the row number and the marker
+                    # ID use distinct palette colours so the table's序号 can
+                    # never be mistaken for a marker's own detection number.
+                    with dpg.child_window(
+                        tag="matched_table",
+                        width=_MATCHED_TABLE_W,
+                        height=_MATCHED_TABLE_H,
+                        border=True,
+                        no_scrollbar=False,
+                    ):
+                        self._apply_item_theme("matched_table", "studio_theme_terminal")
+                        title = dpg.add_text(
+                            "匹配标志点 · 双目共用一份", tag="matched_table_title"
+                        )
+                        self._apply_item_theme(title, "studio_theme_status_dim")
+                        with dpg.table(
+                            tag="matched_table_rows",
+                            header_row=True,
+                            borders_innerH=False,
+                            borders_innerV=False,
+                            borders_outerH=False,
+                            borders_outerV=False,
+                            scrollY=True,
+                            height=_MATCHED_TABLE_H - 38,
+                        ):
+                            dpg.add_table_column(label="序号", width_fixed=True, init_width_or_weight=58)
+                            dpg.add_table_column(label="标志点", width_fixed=True, init_width_or_weight=96)
+                            dpg.add_table_column(label="左目#", width_fixed=True, init_width_or_weight=84)
+                            dpg.add_table_column(label="右目#", width_fixed=True, init_width_or_weight=84)
+                        if dpg.configure_item is not None:
+                            dpg.configure_item("matched_table", show=False)
                     # Pose-score HUD: floats over the canvas' top-left corner,
                     # opposite the navigation cube, and is the *first* widget in
                     # the viewport that answers "is this pose any good".  Always
@@ -2604,14 +2903,23 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                     # The tab content is taller than the panel on small screens;
                     # a scrollable wrapper keeps every row reachable instead of
                     # clipping the last widgets (the old fixed 540x700 panel did).
+                    paged = bool(getattr(self, "_paged_tabs", False))
+                    if paged:
+                        # Fixed above the scroll area: the page switch never
+                        # scrolls away with the content it switches.
+                        self._build_tab_selector()
                     with dpg.child_window(
                         tag="control_scroll",
                         width=geo.panel_w - 24,
                         height=self._joint_scroll_height(geo),
                         border=False,
                     ):
-                        with dpg.tab_bar(
-                            tag="studio_tabs", draw_selected_overline=True
+                        with (
+                            contextlib.nullcontext()
+                            if paged
+                            else dpg.tab_bar(
+                                tag="studio_tabs", draw_selected_overline=True
+                            )
                         ):
                             self._build_planning_tab()
                             self._build_simulation_tab()
@@ -2624,6 +2932,7 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                     # outside its scroll area, so a joint is one drag away no
                     # matter which tab is open.
                     self._build_joint_dock(geo)
+                    self._build_joint_dock_stub()
                     # Pinned below the scroll area: "the action" never scrolls
                     # out of reach no matter which tab is open.
                     self._build_action_bar(geo)
@@ -2680,6 +2989,10 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         startup_tab = os.environ.get("INSPECT_STUDIO_TAB", "").strip()
         if startup_tab in _TAB_TAGS:
             dpg.set_value("studio_tabs", _TAB_TAGS[startup_tab])
+        if getattr(self, "_paged_tabs", False):
+            # Light the selector for the page that is open at start-up (the
+            # per-frame poll only reacts to a *change* of the active page).
+            self._apply_tab_page(str(dpg.get_value("studio_tabs") or "tab_planning"))
 
     # ------------------------------------------------------------------
     # Shell pieces: toolbar, tool rail, action bar, status bar, empty state
@@ -3576,7 +3889,9 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         exists = getattr(self.dpg, "does_item_exist", None)
         if configure is None or (exists is not None and not exists("empty_state_card")):
             return
-        has_part = bool(getattr(self.state, "part_path", ""))
+        # An enlarged feed / capture result replaces the 3D picture, so the
+        # "no workpiece yet" prompt about that picture steps aside with it.
+        has_part = bool(getattr(self.state, "part_path", "")) or self._canvas_is_frozen()
         get_size = getattr(self.dpg, "get_item_rect_size", None)
         get_pos = getattr(self.dpg, "get_item_pos", None)
 
@@ -3746,6 +4061,7 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                     image_w, image_h = int(size[0]), int(size[1])
             except Exception:  # pragma: no cover - depends on DPG build
                 pass
+        self._scene_image_h = image_h
         back_shown = False
         if exists is None or exists("btn_capture_back"):
             try:
@@ -3784,24 +4100,116 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         exists = getattr(self.dpg, "does_item_exist", None)
         if configure is None or (exists is not None and not exists("freeze_bar")):
             return
-        shown = False
-        try:
-            shown = bool(
-                self.dpg.get_item_configuration("freeze_bar").get("show")
-            )
-        except Exception:  # pragma: no cover - depends on DPG build
-            shown = False
+        # The bar belongs to an enlarged tracker *pair*: the freeze state, not a
+        # widget query, says whether it is on screen -- the query lags the
+        # ``show=True`` that was configured earlier in the same frame.
+        shown = bool((getattr(self, "_canvas_freeze", None) or {}).get("pair"))
         if not shown:
             return
-        bar_w, bar_h = 352, 40
+        bar_w = min(_FREEZE_BAR_W, max(300, int(image_w) - 24))
+        bar_h = _FREEZE_BAR_H
         pos = (
             img_origin[0] + max(0, (int(image_w) - bar_w) // 2),
             img_origin[1] + 10,
         )
         try:
-            configure("freeze_bar", pos=[int(pos[0]), int(pos[1])])
+            configure(
+                "freeze_bar",
+                width=int(bar_w),
+                height=int(bar_h),
+                pos=[int(pos[0]), int(pos[1])],
+            )
         except Exception:  # pragma: no cover - depends on DPG build
             pass
+        self._sync_matched_table(img_origin, image_w)
+
+    def _sync_matched_table(
+        self, img_origin: Tuple[int, int], image_w: int
+    ) -> None:
+        """Pins the single matched-ID table to the canvas' bottom-left."""
+        configure = getattr(self.dpg, "configure_item", None)
+        exists = getattr(self.dpg, "does_item_exist", None)
+        if configure is None or (exists is not None and not exists("matched_table")):
+            return
+        freeze = getattr(self, "_canvas_freeze", None) or {}
+        if not bool(freeze.get("pair")):
+            return
+        pos = (
+            img_origin[0] + _MATCHED_TABLE_MARGIN,
+            img_origin[1] + max(0, int(getattr(self, "_scene_image_h", 0))
+                               - _MATCHED_TABLE_H - _MATCHED_TABLE_MARGIN),
+        )
+        try:
+            configure("matched_table", pos=[int(pos[0]), int(pos[1])])
+        except Exception:  # pragma: no cover - depends on DPG build
+            pass
+
+    def _populate_matched_table(self) -> None:
+        """Rebuilds the shared matched-ID table from the frozen detections.
+
+        ``seq`` (row number) is deliberately coloured differently from the
+        marker's own detection number: teal for the row, amber for the marker
+        ID, dim for the per-camera indices.  That separation is the whole
+        point of the table -- a row count must not read like marker ``m12``.
+        """
+        dpg = self.dpg
+        exists = getattr(dpg, "does_item_exist", None)
+        if exists is not None and not exists("matched_table_rows"):
+            return
+        delete = getattr(dpg, "delete_item", None)
+        # ``add_table_row`` is the immediate API and returns the row UUID, not
+        # a context manager; the row's cells must be added while it is on the
+        # container stack, so use DearPyGui's ``table_row`` context helper.
+        table_row = getattr(dpg, "table_row", None)
+        add_text = getattr(dpg, "add_text", None)
+        if delete is None or table_row is None or add_text is None:
+            return
+        freeze = getattr(self, "_canvas_freeze", None) or {}
+        if not bool(freeze.get("pair")):
+            return
+        detections = getattr(self, "detections", {}) or {}
+        matched = detections.get("matched") or []
+        # Rebuilding 240 rows on every wheel notch is wasteful.  The table
+        # only depends on the matched set and the two feeds' detection lists,
+        # so a cheap key of those ids suppresses identical repopulations.
+        key = (
+            tuple(str(value) for value in matched),
+            tuple(
+                str(item.get("id", "")) for item in detections.get("left") or []
+            ),
+            tuple(
+                str(item.get("id", "")) for item in detections.get("right") or []
+            ),
+        )
+        if key == getattr(self, "_matched_table_key", None):
+            return
+        # Only tear down the old rows once we know a rebuild is needed; doing
+        # it before the key check emptied ``_matched_row_tags`` on every wheel
+        # notch and left the visible rows untracked (so they could pile up).
+        for tag in list(getattr(self, "_matched_row_tags", [])):
+            try:
+                if exists is None or exists(tag):
+                    delete(tag)
+            except Exception:  # pragma: no cover - stale DPG id
+                pass
+        self._matched_row_tags = []
+        self._matched_table_key = key
+        rows = pair_zoom.matched_rows(matched, detections)
+        palette = studio_ui.PALETTE
+        for row in rows:
+            tag = f"matched_row_{int(row['seq'])}"
+            with table_row(parent="matched_table_rows", tag=tag, height=22):
+                add_text(str(row["seq"]), color=palette["info"])
+                add_text(f"m{row['marker']}", color=palette["ok"])
+                add_text(
+                    "-" if row["left"] is None else f"#{row['left']}",
+                    color=palette["text_dim"],
+                )
+                add_text(
+                    "-" if row["right"] is None else f"#{row['right']}",
+                    color=palette["text_dim"],
+                )
+            self._matched_row_tags.append(tag)
 
     # ------------------------------------------------------------------
     # Pose-score HUD
@@ -4038,6 +4446,9 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                 width=int(width),
                 height=int(height),
                 pos=[origin[0] + margin, origin[1] + margin],
+                # The score describes the 3D pose; over an enlarged feed it
+                # would sit on top of the very picture being inspected.
+                show=not self._canvas_is_frozen(),
             )
         except Exception:  # pragma: no cover - depends on DPG build
             pass
@@ -4179,6 +4590,9 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                 border=False,
                 no_scrollbar=True,
             )
+        # Three equal cards that span the column and re-fit on every re-flow
+        # (the build-time ``width`` above is only the first-frame estimate).
+        self._stretch(f"card_{value_tag}", "kpi")
         with ctx:
             self._apply_item_theme(f"card_{value_tag}", "studio_theme_glass")
             cap = dpg.add_text(label)
@@ -5127,6 +5541,20 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                 pos = self._pointer()
                 if pos is None:
                     continue
+                # The tracker toggle bar sits on top of the picture.  A
+                # double-click on a switch (or two quick clicks on two of
+                # them) must retoggle the overlay, not dismiss the pair.
+                last_toggle = float(
+                    getattr(self, "_freeze_bar_click_t", float("-inf"))
+                )
+                if (
+                    getattr(self, "_canvas_freeze", None) is not None
+                    and time.monotonic() - last_toggle
+                    < _FREEZE_BAR_CLICK_GUARD_S
+                ):
+                    continue
+                if self._canvas_overlay_at(pos[0], pos[1]):
+                    continue
                 preview = self._preview_at(pos[0], pos[1])
                 if preview is not None:
                     # Double-click on a feed promotes it to the main canvas --
@@ -5217,6 +5645,11 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             tag = get_value("studio_tabs")
         except (TypeError, ValueError):
             return
+        if getattr(self, "_paged_tabs", False) and tag != self._active_page_tag:
+            # Paged mode: the value is the single source of truth (a selector
+            # click and every ``_open_tab`` / deep link write it); the page
+            # visibility and the selector highlight follow it here.
+            self._apply_tab_page(str(tag))
         label = _TAB_LABELS.get(str(tag))
         if label is not None and self.state.active_tab != label:
             self.state.active_tab = label
@@ -5422,6 +5855,18 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         field = max(120, available - label - 14)
         return label, field
 
+    def _switch_widths(self) -> Tuple[int, int]:
+        """(label, switch) widths of a switch row.
+
+        The label gets the larger share: Chinese captions such as
+        "标志点识别 / 双目匹配" are ~10 glyphs wide and were clipped when the
+        pill took everything the old fixed 120 px label left over.
+        """
+        available = max(240, int(self._geometry().panel_w) - 56)
+        switch = max(88, min(112, int(available * 0.30)))
+        label = max(120, available - switch - 7)
+        return label, switch
+
     def _sync_panel_widths(self) -> None:
         """Re-fits every registered panel control to the current column.
 
@@ -5435,8 +5880,7 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             return
         label_w, field_w = self._row_widths()
         available = max(240, int(self._geometry().panel_w) - 56)
-        switch_label = max(120, label_w - 40)
-        switch_w = max(96, available - switch_label)
+        _switch_label, switch_w = self._switch_widths()
         # Equal-split rows: the gaps between DPG group items cost ~7 px each.
         half_w = max(88, (available - 7) // 2)
         third_w = max(88, (available - 14) // 3)
@@ -5448,6 +5892,11 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             "third": third_w,
             "quarter": quarter_w,
             "full": available,
+            # Pendant header buttons: what the title and the axis count leave.
+            "jbtn": max(56, (available - 204) // 3),
+            # A bordered card inside a section card: one border + padding each.
+            "card": max(200, available - 24),
+            "kpi": max(88, (available - 18) // 3),
         }
         targets = list(getattr(self, "_panel_stretch", []) or [])
         exists = getattr(self.dpg, "does_item_exist", None)
@@ -5456,10 +5905,79 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                 continue
             targets.append((tag, kind))
         for item, kind in targets:
+            width = widths.get(kind)
+            if width is None:
+                width = self._weighted_width(kind, available, field_w)
             try:
-                configure(item, width=widths.get(kind, field_w))
+                configure(item, width=width)
             except Exception:  # pragma: no cover - stale/deleted item
                 pass
+        self._sync_text_wraps()
+
+    @staticmethod
+    def _weighted_width(kind: str, available: int, default: int) -> int:
+        """Width of one cell of a weighted row (``"row:<index>/<w0>,<w1>,..."``).
+
+        A row of mixed controls (a combo plus two buttons) cannot use the equal
+        ``half`` / ``third`` kinds; the weights say how the usable width is
+        split.  The ~7 px gap DearPyGui leaves between group items is charged
+        before the split, so the last cell ends at the panel's right edge.
+        """
+        try:
+            head, _, tail = str(kind).partition("/")
+            if not head.startswith("row:"):
+                return default
+            index = int(head[4:])
+            weights = [max(0.01, float(part)) for part in tail.split(",")]
+            usable = max(1, int(available) - 7 * (len(weights) - 1))
+            return max(48, int(usable * weights[index] / sum(weights)))
+        except (ValueError, IndexError):
+            return default
+
+    def _sync_text_wraps(self) -> None:
+        """Re-wraps the panel's full-row text to the live column width.
+
+        Hint and readout lines are built with ``wrap=self._wrap()`` -- the
+        width of the panel *at build time*.  After the column widened they kept
+        breaking at the old, narrow measure, so every explanation stayed a thin
+        ragged column on the left of a wide panel.  Only full-row wraps (>=
+        200 px) are touched; the small label wraps beside a field are left as
+        they are.
+        """
+        dpg = self.dpg
+        children = getattr(dpg, "get_item_children", None)
+        item_type = getattr(dpg, "get_item_type", None)
+        get_config = getattr(dpg, "get_item_configuration", None)
+        configure = getattr(dpg, "configure_item", None)
+        exists = getattr(dpg, "does_item_exist", None)
+        if None in (children, item_type, get_config, configure):
+            return
+        if exists is not None and not exists("control_scroll"):
+            return
+        wrap = int(self._wrap())
+        if wrap == int(getattr(self, "_wrap_synced", 0)):
+            return
+        stack: List[Any] = ["control_scroll"]
+        seen = 0
+        while stack and seen < 4000:
+            node = stack.pop()
+            try:
+                slots = children(node) or {}
+            except Exception:  # pragma: no cover - stale item
+                continue
+            for kids in (slots.values() if isinstance(slots, dict) else ()):
+                for kid in kids or ():
+                    seen += 1
+                    stack.append(kid)
+                    try:
+                        if not str(item_type(kid)).endswith("mvText"):
+                            continue
+                        current = int(get_config(kid).get("wrap", 0) or 0)
+                        if current >= 200 and current != wrap:
+                            configure(kid, wrap=wrap)
+                    except Exception:  # pragma: no cover - stale item
+                        continue
+        self._wrap_synced = wrap
 
     def _form_row(
         self, label: str, adder: Callable[[int], Any], *, mono: bool = False
@@ -5509,9 +6027,9 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         state is a word, not only a tick mark.
         """
         dpg = self.dpg
-        label_w, _field_w = self._row_widths()
+        switch_label_w, _switch_w = self._switch_widths()
         with dpg.group(horizontal=True):
-            label_item = dpg.add_button(label=label, width=max(120, label_w - 40))
+            label_item = dpg.add_button(label=label, width=switch_label_w)
             self._apply_item_theme(label_item, "studio_theme_label")
             item = dpg.add_button(
                 label=self._switch_text(on),
@@ -5574,9 +6092,188 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         maker = getattr(self.dpg, "collapsing_header", None)
         if maker is None:  # pragma: no cover - very old DPG build / test double
             return self.dpg.group()
+        key = self._page_key(tag)
         item = maker(label=label, tag=tag, default_open=bool(open_it))
-        self._apply_item_theme(tag, "studio_theme_section")
+        # The header takes its page's hue (``studio_theme_section_<page>``);
+        # the neutral ``studio_theme_section`` stays registered for the tree
+        # rows that share it, and is the fallback if a hue theme is missing.
+        self._apply_item_theme(tag, f"studio_theme_section_{key}")
+        return _SectionCard(self, item, tag, key)
+
+    def _fit_section_cards(self) -> None:
+        """Sizes every visible section card to its measured content.
+
+        Runs from ``pump()``.  A card is only measured while its body is on
+        screen (the page is open and the header expanded); a hidden or collapsed
+        card keeps its last height.  Text that re-wraps after a column resize
+        changes the body height, and the next frame's measurement follows it.
+        """
+        cards = getattr(self, "_section_cards", None)
+        if not cards:
+            return
+        dpg = self.dpg
+        get_size = getattr(dpg, "get_item_rect_size", None)
+        visible = getattr(dpg, "is_item_visible", None)
+        configure = getattr(dpg, "configure_item", None)
+        if get_size is None or visible is None or configure is None:
+            return
+        heights = self.__dict__.setdefault("_section_card_h", {})
+        for card, body in cards:
+            try:
+                if not visible(body):
+                    continue
+                body_h = int(list(get_size(body))[1])
+            except Exception:  # pragma: no cover - not laid out yet
+                continue
+            if body_h <= 0:
+                continue
+            want = body_h + _SECTION_CARD_PAD_H
+            if abs(int(heights.get(card, 0)) - want) <= 1:
+                continue
+            try:
+                configure(card, height=int(want))
+                heights[card] = want
+            except Exception:  # pragma: no cover - stale item
+                continue
+
+    def _page_key(self, tag: str = "") -> str:
+        """ASCII theme key of the page a widget is being built for."""
+        label = str(getattr(self, "_current_tab", "") or "") or studio_ui.SECTION_TABS.get(
+            str(tag), "规划"
+        )
+        return studio_ui.TAB_KEYS.get(label, "plan")
+
+    def _band(self, text: str, tag: Any = None, *, mono: bool = False) -> Any:
+        """A full-width, hue-tinted sub-title band (step / group heading).
+
+        Replaces the bare ``separator + text`` pair that every plain page used
+        for its sub-headings: a band in the page hue is visible from across the
+        room, a hairline and a line of the same-coloured text are not.  It is a
+        flat button (an exact-width, left-aligned label) registered for stretch,
+        so it always spans the panel.
+        """
+        kwargs: Dict[str, Any] = {"label": text, "width": 200, "height": 28}
+        if tag is not None:
+            kwargs["tag"] = tag
+        item = self.dpg.add_button(**kwargs)
+        self._apply_item_theme(item, f"studio_theme_band_{self._page_key()}")
+        stretch = getattr(self, "_panel_stretch", None)
+        if stretch is not None:
+            stretch.append((item, "full"))
         return item
+
+    def _stretch(self, item: Any, kind: str) -> Any:
+        """Registers ``item`` so every re-flow re-fits it to the live column."""
+        stretch = getattr(self, "_panel_stretch", None)
+        if stretch is not None and item is not None:
+            stretch.append((item, kind))
+        return item
+
+    # -- right-panel pages ------------------------------------------------
+    def _init_paged_tabs(self) -> bool:
+        """Switches the right panel from native tabs to hue-coloured pages.
+
+        Needs a value registry to hold the active page tag under the legacy
+        ``studio_tabs`` name (every ``set_value("studio_tabs", ...)`` caller and
+        the per-frame poll keep working unchanged).  A DPG double without the
+        registry keeps the native tab bar.
+        """
+        dpg = self.dpg
+        registry = getattr(dpg, "value_registry", None)
+        maker = getattr(dpg, "add_string_value", None)
+        if registry is None or maker is None or getattr(dpg, "group", None) is None:
+            return False
+        try:
+            with registry():
+                maker(default_value="tab_planning", tag="studio_tabs")
+        except Exception:  # pragma: no cover - depends on DPG build
+            return False
+        self._paged_tabs = True
+        self._tab_pages: List[Tuple[str, str]] = []
+        self._active_page_tag = "tab_planning"
+        return True
+
+    def _tab_page(self, label: str, tag: str) -> Any:
+        """One right-panel page: a native tab, or a switchable group (paged)."""
+        dpg = self.dpg
+        if not getattr(self, "_paged_tabs", False):
+            return dpg.tab(label=label, tag=tag)
+        pages = getattr(self, "_tab_pages", None)
+        if pages is None:
+            pages = self._tab_pages = []
+        first = not pages
+        pages.append((label, tag))
+        return _PageContext(self, label, dpg.group(tag=tag, show=first))
+
+    def _build_tab_selector(self) -> None:
+        """Two rows of page buttons, each in its page hue, spanning the panel."""
+        dpg = self.dpg
+        with dpg.group(tag="tab_selector"):
+            for row_index, row in enumerate(studio_ui.TAB_ROWS):
+                weights = ",".join("1" for _ in row)
+                with dpg.group(horizontal=True, tag=f"tab_selector_row_{row_index}"):
+                    for column, label in enumerate(row):
+                        key = studio_ui.TAB_KEYS[label]
+                        button = dpg.add_button(
+                            label=label,
+                            tag=f"tabsel_{key}",
+                            width=96,
+                            height=_TAB_SELECTOR_ROW_H,
+                            callback=self._on_tab_select,
+                            user_data=_TAB_TAGS[label],
+                        )
+                        self._apply_item_theme(button, f"studio_theme_tabsel_{key}_off")
+                        self._stretch(button, f"row:{column}/{weights}")
+
+    def _on_tab_select(
+        self, _sender: Any = None, _app_data: Any = None, user_data: Any = None
+    ) -> None:
+        """Selector click: only the active-page value is written here."""
+        if not user_data:
+            return
+        setter = getattr(self.dpg, "set_value", None)
+        if setter is not None:
+            setter("studio_tabs", str(user_data))
+
+    def _apply_tab_page(self, tag: str) -> None:
+        """Shows exactly one page and lights the matching selector button."""
+        configure = getattr(self.dpg, "configure_item", None)
+        if configure is None:
+            return
+        for label, page in list(getattr(self, "_tab_pages", []) or []):
+            try:
+                configure(page, show=(page == tag))
+            except Exception:  # pragma: no cover - stale item
+                pass
+            key = studio_ui.TAB_KEYS.get(label, "plan")
+            self._apply_item_theme(
+                f"tabsel_{key}",
+                f"studio_theme_tabsel_{key}_{'on' if page == tag else 'off'}",
+            )
+        scroller = getattr(self.dpg, "set_y_scroll", None)
+        if scroller is not None:
+            try:
+                scroller("control_scroll", 0.0)
+            except Exception:  # pragma: no cover - depends on DPG build
+                pass
+        self._active_page_tag = str(tag)
+        self._follow_pendant(str(tag))
+
+    def _follow_pendant(self, tag: str) -> None:
+        """Opens the pendant on the 运动学 page and folds it away elsewhere.
+
+        The pendant used to be pinned open on every page; with the page
+        selector above it, the tab area was left ~320 px tall and every page
+        but the first section fell below the fold.  The sliders now follow the
+        page that needs them, and a one-line stub keeps them one click away on
+        every other page.  Once the operator toggles the pendant by hand that
+        choice wins for the rest of the session.
+        """
+        if getattr(self, "_joint_dock_pinned", False):
+            return
+        wanted = tag == "tab_kinematics"
+        if wanted != bool(getattr(self, "_joint_dock_open", True)):
+            self._toggle_joint_dock(auto=True)
 
     def _build_planning_tab(self) -> None:
         """Three folding modules: objects, parameters, plan.
@@ -5589,7 +6286,7 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         """
         dpg = self.dpg
         state = self.state
-        with dpg.tab(label="规划", tag="tab_planning"):
+        with self._tab_page("规划", "tab_planning"):
             # -- ① selected object ----------------------------------------
             # The left scene tree is the single global object list; the right
             # panel no longer repeats a layer checkbox tree or import button.
@@ -5609,7 +6306,7 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                 label_w, _field_w = self._row_widths()
                 with dpg.group(horizontal=True, tag="inspector_vis_row"):
                     label_item = dpg.add_button(
-                        label="可见性", width=max(120, label_w - 40)
+                        label="可见性", width=self._switch_widths()[0]
                     )
                     self._apply_item_theme(label_item, "studio_theme_label")
                     switch = dpg.add_button(
@@ -5636,7 +6333,7 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                 )
                 stretch = getattr(self, "_panel_stretch", None)
                 if stretch is not None:
-                    stretch.append((focus_btn, "field"))
+                    stretch.append((focus_btn, "full"))
                 self._add_tip(
                     focus_btn, "把 3D 视口对准当前选中的对象（F3 同效）"
                 )
@@ -7579,7 +8276,7 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         tab keeps only what the tree does not offer.
         """
         dpg = self.dpg
-        with dpg.tab(label="视图", tag="tab_view"):
+        with self._tab_page("视图", "tab_view"):
             with self._section("显示诊断", "sect_view_diag", open_it=True):
                 dpg.add_checkbox(
                     label="不可测原因着色（诊断）",
@@ -7593,14 +8290,26 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                     "默认只高亮当前位姿可测区域；开启诊断后按拒绝原因给整件着色"
                     "（灰=出视场，紫=出景深，黄=入射角，红=遮挡）。"
                 )
-                self._hint_line("场景图层显隐在左侧「场景对象」树；标志点编号开关在顶部工具栏。")
-            with self._section("Tracker 叠加", "sect_tracker", open_it=False):
-                # This one is a switch: it is a mode, not a layer.
+                self._hint_line("场景图层显隐在左侧「场景对象」树；Tracker 标志点开关见下方「Tracker 叠加」。")
+            with self._section("Tracker 叠加", "sect_tracker", open_it=True):
+                # These are switches: they are modes, not layers.  The same two
+                # also float over the canvas while the stereo pair is enlarged
+                # (see ``freeze_bar``) -- one state, two entry points.
                 self._toggle_row(
                     "标志点识别 / 双目匹配", "chk_detections",
                     bool(self.state.show_detections),
                     "detections", lambda st: bool(st.show_detections),
                     "在 Tracker 双目图上叠加检测框与匹配连线",
+                )
+                self._toggle_row(
+                    "标志点编号标签", "chk_marker_ids",
+                    bool(self.state.show_marker_ids),
+                    "marker_ids", lambda st: bool(st.show_marker_ids),
+                    "在每个标志点圆环旁标注编号（240 个全标会很密，可只看圆环）",
+                )
+                self._hint_line(
+                    "双击 Tracker 缩略图放大为左右双相机时，画面顶部居中会出现同样的开关，"
+                    "可直接显隐标志点与编号，无需回到这里。"
                 )
             with self._section("传感器预览", "sect_feeds", open_it=True):
                 self._hint_line(
@@ -7674,12 +8383,15 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         )
 
     def _step_header(self, glyph: str, title: str, hint: str = "") -> None:
-        """One numbered wizard step: separator, caption, optional guidance."""
-        dpg = self.dpg
-        dpg.add_separator()
-        dpg.add_text(f"{glyph} {title}")
+        """One numbered wizard step: a hue band, then optional guidance.
+
+        The step used to be a hairline plus a line of body text -- four steps
+        read as one undifferentiated list.  The band spans the panel in the
+        page hue, so "where am I in the workflow" is visible at a glance.
+        """
+        self._band(f"{glyph} {title}")
         if hint:
-            dpg.add_text(hint, wrap=self._wrap())
+            self._hint_line(hint)
 
     def _build_capture_tab(self) -> None:
         """Four explicit steps: source, locate, preview, capture.
@@ -7692,10 +8404,9 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         dpg = self.dpg
         selection = self._capture_selection
         shown = capture_workflow.visible_fields(selection.source)
-        with dpg.tab(label="取图", tag="tab_capture"):
-            dpg.add_text(
-                "选来源 → 定位 → 预览 → 捕获。取图只复制仿真结果，不会改动规划载荷。",
-                wrap=self._wrap(),
+        with self._tab_page("取图", "tab_capture"):
+            self._hint_line(
+                "选来源 → 定位 → 预览 → 捕获。取图只复制仿真结果，不会改动规划载荷。"
             )
 
             # -- ① source ------------------------------------------------
@@ -7756,11 +8467,12 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             )
             dpg.add_text("姿态：—", tag="cap_locate_summary", wrap=self._wrap())
             with dpg.group(horizontal=True):
-                dpg.add_button(
+                locate = dpg.add_button(
                     label="定位到该位姿", tag="btn_capture_locate",
                     callback=lambda: self._queue_command("capture_locate"),
                     width=200,
                 )
+                self._stretch(locate, "half")
                 dpg.add_text("未定位", tag="cap_locate_state")
 
             # -- ③ preview ------------------------------------------------
@@ -7799,11 +8511,13 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
 
             # -- ④ capture ------------------------------------------------
             self._step_header("④", "捕获", "捕获会冻结当前帧；导出只对冻结结果有效。")
-            dpg.add_button(
+            capture_btn = dpg.add_button(
                 label="捕获并在画布查看", tag="btn_capture",
                 callback=lambda: self._queue_command("capture"),
-                width=220,
+                width=220, height=40,
             )
+            self._apply_item_theme(capture_btn, "studio_theme_primary")
+            self._stretch(capture_btn, "full")
             dpg.add_text("结果：尚未捕获", tag="cap_result", wrap=self._wrap())
             with self._card_container("cap_result_card"):
                 dpg.add_text("已捕获", tag="cap_result_title")
@@ -7837,10 +8551,8 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                         label="打开日志", tag="btn_capture_log",
                         callback=lambda: self._queue_command("console"),
                     )
-            dpg.add_separator()
-            dpg.add_text(
-                "捕获后主画布显示冻结的结果；点画布中的「返回 3D 场景」继续调姿态。",
-                wrap=self._wrap(),
+            self._hint_line(
+                "捕获后主画布显示冻结的结果；点画布中的「返回 3D 场景」继续调姿态。"
             )
         with dpg.file_dialog(
             directory_selector=False,
@@ -8522,17 +9234,23 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         configure = getattr(self.dpg, "configure_item", None)
         if configure is not None and self._has_item("btn_capture_back"):
             configure("btn_capture_back", show=False)
-        if self._has_item("freeze_bar"):
-            try:
-                configure("freeze_bar", show=False)
-            except Exception:  # pragma: no cover - depends on DPG build
-                pass
+        for tag in ("freeze_bar", "matched_table"):
+            if self._has_item(tag):
+                try:
+                    configure(tag, show=False)
+                except Exception:  # pragma: no cover - depends on DPG build
+                    pass
+        self._pair_zoom = {"zoom": 1.0, "pan_x": 0.0, "pan_y": 0.0}
+        self._matched_table_key = None
         self.dpg.set_value(
             "scene_hint",
             "工件 / 标志点 / Tracker / 末端 Scanner / 轨迹 / URDF 机械臂"
             "（左键旋转 · 中键拖拽平移 · 滚轮缩放 · F8 复位）",
         )
         self._scene_dirty = True
+        # The pose score and the empty-state prompt were hidden while the feed
+        # owned the canvas; bring them (and the transport capsule) back.
+        self._sync_canvas_overlays()
         self.render_scene()
         self._refresh_labels()
 
@@ -8585,12 +9303,21 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
 
     def _build_urdf_tab(self) -> None:
         dpg = self.dpg
-        with dpg.tab(label="URDF", tag="tab_urdf"):
-            dpg.add_text("正式模型请导入 URDF；演示 URDF 仅为仿真示意几何")
-            dpg.add_button(label="导入 URDF 文件…", callback=self._on_import_urdf)
-            dpg.add_button(label="加载演示 URDF", callback=self._on_load_demo_urdf)
-            dpg.add_text("未加载", tag="urdf_path_text", wrap=self._wrap())
-            dpg.add_text("link 数：0", tag="urdf_link_text")
+        with self._tab_page("URDF", "tab_urdf"):
+            with self._section("机械臂模型", "sect_urdf_model", open_it=True):
+                self._hint_line("正式模型请导入 URDF；演示 URDF 仅为仿真示意几何")
+                imp = dpg.add_button(
+                    label="导入 URDF 文件…", callback=self._on_import_urdf, width=200
+                )
+                self._apply_item_theme(imp, "studio_theme_primary")
+                self._stretch(imp, "full")
+                demo = dpg.add_button(
+                    label="加载演示 URDF", callback=self._on_load_demo_urdf, width=200
+                )
+                self._stretch(demo, "full")
+            with self._section("当前模型", "sect_urdf_state", open_it=True):
+                dpg.add_text("未加载", tag="urdf_path_text", wrap=self._wrap())
+                dpg.add_text("link 数：0", tag="urdf_link_text")
 
         with dpg.file_dialog(
             directory_selector=False,
@@ -8752,10 +9479,15 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         # Publish what the layout will actually charge, so the pump's drift
         # check compares against the applied value, not a guess.
         self._action_bar_chrome_used = action_h
+        selector_h = _TAB_SELECTOR_H if getattr(self, "_paged_tabs", False) else 0
+        if not getattr(self, "_joint_dock_open", True):
+            # The folded pendant leaves a 30 px stub plus its item spacing.
+            selector_h += 30 + studio_layout.ITEM_SPACING_Y
         return (
             2 * studio_layout.WINDOW_PAD_Y
             + 2 * studio_layout.ITEM_SPACING_Y
             + action_h
+            + selector_h
         )
 
     def _joint_scroll_height(self, geometry: Any = None) -> int:
@@ -8806,18 +9538,18 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                 self._caption_font(
                     dpg.add_text(f"{self._joint_dof()} 轴", tag="joint_dock_dof")
                 )
-                dpg.add_button(
-                    label="回零", tag="btn_joint_home",
-                    callback=self._on_joint_home, width=56,
-                )
-                dpg.add_button(
-                    label="随机", tag="btn_joint_random",
-                    callback=self._on_joint_random, width=56,
-                )
-                dpg.add_button(
-                    label="收起", tag="btn_joint_dock_toggle",
-                    callback=self._toggle_joint_dock, width=56,
-                )
+                # Caption-size labels and a stretch kind ("jbtn"): the three
+                # actions share whatever the title and the axis count leave, so
+                # 「收起」 is never pushed past the panel's right edge.
+                for label, tag, callback in (
+                    ("回零", "btn_joint_home", self._on_joint_home),
+                    ("随机", "btn_joint_random", self._on_joint_random),
+                    ("收起", "btn_joint_dock_toggle", self._toggle_joint_dock),
+                ):
+                    button = dpg.add_button(
+                        label=label, tag=tag, callback=callback, width=64
+                    )
+                    self._caption_font(button)
             # The rows scroll *inside* the band: a 7-axis import on a short
             # client must not grow the band past its capped share.
             rows_h = max(
@@ -8831,11 +9563,38 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             ):
                 self._add_joint_slider_rows()
 
-    def _toggle_joint_dock(self) -> None:
-        """Collapses / expands the pendant, handing the height to the tabs."""
+    def _build_joint_dock_stub(self) -> None:
+        """One-line re-open strip shown while the pendant is folded away."""
+        dpg = self.dpg
+        stub = dpg.add_button(
+            label="» 关节示教（点击展开）",
+            tag="joint_dock_stub",
+            width=200,
+            height=30,
+            callback=self._toggle_joint_dock,
+            show=not bool(getattr(self, "_joint_dock_open", True)),
+        )
+        self._apply_item_theme(stub, "studio_theme_band_kin")
+        self._stretch(stub, "full")
+
+    def _toggle_joint_dock(self, *_args: Any, auto: bool = False) -> None:
+        """Collapses / expands the pendant, handing the height to the tabs.
+
+        ``auto`` marks the page-driven toggle (see :meth:`_follow_pendant`); a
+        click by the operator pins the choice so the page no longer overrides
+        it.  DearPyGui passes ``(sender, app_data)`` to a button callback,
+        which ``*_args`` swallows.
+        """
+        if not auto:
+            self._joint_dock_pinned = True
         self._joint_dock_open = not self._joint_dock_open
         configure = getattr(self.dpg, "configure_item", None)
         exists = getattr(self.dpg, "does_item_exist", None)
+        if configure is not None and (exists is None or exists("joint_dock_stub")):
+            try:
+                configure("joint_dock_stub", show=not self._joint_dock_open)
+            except Exception:  # pragma: no cover - depends on DPG build
+                pass
         if configure is not None and (exists is None or exists("joint_dock")):
             try:
                 configure(
@@ -8855,136 +9614,151 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             apply_geometry(self._geometry())
 
     def _build_kinematics_tab(self) -> None:
-        """Industrial-style teach pendant: TCP readout, IK and teach points."""
+        """Teach-pendant page: five hue-carded modules instead of one long list.
+
+        The page used to be a column of bare lines and fixed-width buttons that
+        all hugged the left edge.  It is now five sections (state / teach /
+        gizmo + trajectory / turntable / IK), every row label-left with the
+        control column stretched to the panel's right edge.
+        """
         dpg = self.dpg
-        with dpg.tab(label="运动学", tag="tab_kinematics"):
-            dpg.add_text("实时关节控制 · 关节角以度显示 · 限位内有效", wrap=self._wrap())
-            dpg.add_text("TCP 位置：—", tag="kin_tcp_pos", wrap=self._wrap())
-            dpg.add_text("TCP 姿态 RPY：—", tag="kin_tcp_rpy", wrap=self._wrap())
-            dpg.add_text("状态：手动示教", tag="kin_mode", wrap=self._wrap())
-            dpg.add_text("IK：—", tag="kin_ik_status", wrap=self._wrap())
-            dpg.add_separator()
-            # The six sliders live in the always-visible band below this tab
-            # (see _build_joint_dock): the pendant must not be one tab-switch
-            # away from the thing an operator touches most.
-            with dpg.group(horizontal=True):
-                dpg.add_text("关节角在下方常驻面板中调节", tag="kin_dock_hint")
-            with dpg.group(horizontal=True):
-                dpg.add_button(label="记录示教点", callback=self._on_teach_save, width=120)
-            with dpg.group(horizontal=True):
-                dpg.add_button(label="演示运动", tag="btn_kin_demo", callback=self._toggle_kin_demo, width=120)
-                dpg.add_text("关节按正弦轨迹循环", tag="kin_demo_hint")
-            dpg.add_separator()
-            self._build_gizmo_rows()
-            dpg.add_separator()
-            dpg.add_text("外部轴 · 工件转台")
-            turntable_w = max(170, min(450, self._geometry().panel_w - 150))
-            with dpg.group(horizontal=True):
-                dpg.add_checkbox(
-                    label="启用转台",
-                    tag="kin_turntable_enabled",
-                    default_value=bool(getattr(self.state, "turntable_enabled", False)),
-                    callback=lambda _s, v: self._apply(
-                        {"kind": "turntable_toggle", "value": v}
-                    ),
+        with self._tab_page("运动学", "tab_kinematics"):
+            with self._section("TCP 与状态", "sect_kin_tcp", open_it=True):
+                self._hint_line("实时关节控制 · 关节角以度显示 · 限位内有效")
+                dpg.add_text("TCP 位置：—", tag="kin_tcp_pos", wrap=self._wrap())
+                dpg.add_text("TCP 姿态 RPY：—", tag="kin_tcp_rpy", wrap=self._wrap())
+                dpg.add_text("状态：手动示教", tag="kin_mode", wrap=self._wrap())
+                dpg.add_text("IK：—", tag="kin_ik_status", wrap=self._wrap())
+            with self._section("示教与演示", "sect_kin_teach", open_it=True):
+                # The six sliders live in the always-visible band below this
+                # page (see _build_joint_dock): the pendant must not be one
+                # page-switch away from the thing an operator touches most.
+                self._hint_line("关节角在下方常驻面板中调节", tag="kin_dock_hint")
+                save = dpg.add_button(
+                    label="记录示教点", callback=self._on_teach_save, width=200
                 )
-                dpg.add_text("0.0°", tag="kin_turntable_angle")
-            dpg.add_slider_float(
-                tag="kin_turntable",
-                min_value=-studio_state.TURNTABLE_LIMIT_DEG,
-                max_value=studio_state.TURNTABLE_LIMIT_DEG,
-                default_value=float(getattr(self.state, "turntable_angle_deg", 0.0)),
-                width=turntable_w,
-                format="%.0f°",
-                callback=lambda _s, v: self._apply({"kind": "turntable", "value": float(v)}),
-            )
-            with dpg.group(horizontal=True):
-                dpg.add_button(
-                    label="-90°",
-                    width=110,
-                    callback=lambda: self._apply(
-                        {
-                            "kind": "turntable",
-                            "value": float(
-                                getattr(self.state, "turntable_angle_deg", 0.0) - 90.0
-                            ),
-                        }
-                    ),
-                )
-                dpg.add_button(
-                    label="+90°",
-                    width=110,
-                    callback=lambda: self._apply(
-                        {
-                            "kind": "turntable",
-                            "value": float(
-                                getattr(self.state, "turntable_angle_deg", 0.0) + 90.0
-                            ),
-                        }
-                    ),
-                )
-                dpg.add_button(
-                    label="转台回零",
-                    width=110,
-                    callback=lambda: self._apply({"kind": "turntable", "value": 0.0}),
-                )
-            with dpg.group(horizontal=True):
+                self._stretch(save, "full")
                 # Empty combo boxes are indistinguishable from a broken widget,
                 # so an empty list shows a placeholder and the buttons are
                 # disabled (see _sync_kinematics).
-                dpg.add_combo(
-                    tag="kin_teach_combo", items=[_NO_TEACH_POINTS], width=200
-                )
-                dpg.add_button(
-                    label="调用", tag="btn_teach_recall",
-                    callback=self._on_teach_recall, width=80,
-                )
-                dpg.add_button(
-                    label="清空", tag="btn_teach_clear",
-                    callback=self._on_teach_clear, width=80,
-                )
-            dpg.add_separator()
-            dpg.add_text("笛卡尔 IK 目标（mm / deg）")
-            # Six stacked rows rather than two rows of three: three
-            # label+field+step-button triples never fit a 470 px panel, so the
-            # fields were squeezed to ~30 px and showed "0.(" instead of "0.0".
-            for tag, label, value, step in (
-                ("kin_ik_x", "X (mm)", 300.0, 5.0),
-                ("kin_ik_y", "Y (mm)", -200.0, 5.0),
-                ("kin_ik_z", "Z (mm)", 600.0, 5.0),
-                ("kin_ik_roll", "R (°)", 0.0, 1.0),
-                ("kin_ik_pitch", "P (°)", 0.0, 1.0),
-                ("kin_ik_yaw", "W (°)", 0.0, 1.0),
-            ):
                 self._form_row(
-                    label,
-                    lambda width, tag=tag, value=value, step=step: dpg.add_input_float(
-                        tag=tag,
-                        default_value=value,
-                        width=width,
-                        format="%.1f",
-                        step=step,
-                        step_fast=step * 10.0,
+                    "示教点",
+                    lambda width: dpg.add_combo(
+                        tag="kin_teach_combo", items=[_NO_TEACH_POINTS], width=width
                     ),
                 )
-            dpg.add_button(
-                label="IK 求解并应用", tag="btn_ik_solve", callback=self._on_ik_solve
-            )
-            dpg.add_text("提示：先加载 URDF，再拖动关节滑块观察 3D 实时联动。", wrap=self._wrap())
+                with dpg.group(horizontal=True):
+                    recall = dpg.add_button(
+                        label="调用", tag="btn_teach_recall",
+                        callback=self._on_teach_recall, width=120,
+                    )
+                    self._stretch(recall, "half")
+                    clear = dpg.add_button(
+                        label="清空", tag="btn_teach_clear",
+                        callback=self._on_teach_clear, width=120,
+                    )
+                    self._stretch(clear, "half")
+                with dpg.group(horizontal=True):
+                    demo = dpg.add_button(
+                        label="演示运动", tag="btn_kin_demo",
+                        callback=self._toggle_kin_demo, width=150,
+                    )
+                    self._stretch(demo, "half")
+                    self._hint_line("关节按正弦轨迹循环", tag="kin_demo_hint")
+            self._build_gizmo_rows()
+            with self._section("外部轴 · 工件转台", "sect_kin_turntable", open_it=True):
+                with dpg.group(horizontal=True):
+                    dpg.add_checkbox(
+                        label="启用转台",
+                        tag="kin_turntable_enabled",
+                        default_value=bool(getattr(self.state, "turntable_enabled", False)),
+                        callback=lambda _s, v: self._apply(
+                            {"kind": "turntable_toggle", "value": v}
+                        ),
+                    )
+                    dpg.add_text("0.0°", tag="kin_turntable_angle")
+                self._form_row(
+                    "转台角度",
+                    lambda width: dpg.add_slider_float(
+                        tag="kin_turntable",
+                        min_value=-studio_state.TURNTABLE_LIMIT_DEG,
+                        max_value=studio_state.TURNTABLE_LIMIT_DEG,
+                        default_value=float(
+                            getattr(self.state, "turntable_angle_deg", 0.0)
+                        ),
+                        width=width,
+                        format="%.0f°",
+                        callback=lambda _s, v: self._apply(
+                            {"kind": "turntable", "value": float(v)}
+                        ),
+                    ),
+                    mono=True,
+                )
+                with dpg.group(horizontal=True):
+                    for label, delta in (("-90°", -90.0), ("+90°", 90.0)):
+                        step = dpg.add_button(
+                            label=label,
+                            width=100,
+                            callback=lambda _s=None, _a=None, u=delta: self._apply(
+                                {
+                                    "kind": "turntable",
+                                    "value": float(
+                                        getattr(self.state, "turntable_angle_deg", 0.0)
+                                        + u
+                                    ),
+                                }
+                            ),
+                        )
+                        self._stretch(step, "third")
+                    zero = dpg.add_button(
+                        label="转台回零",
+                        width=100,
+                        callback=lambda: self._apply({"kind": "turntable", "value": 0.0}),
+                    )
+                    self._stretch(zero, "third")
+            with self._section("笛卡尔 IK 目标", "sect_kin_ik", open_it=True):
+                self._hint_line("目标位姿（mm / deg）；先加载 URDF，再观察 3D 实时联动。")
+                # Six stacked rows rather than two rows of three: three
+                # label+field+step-button triples never fit the panel, so the
+                # fields were squeezed to ~30 px and showed "0.(" for "0.0".
+                for tag, label, value, step in (
+                    ("kin_ik_x", "X (mm)", 300.0, 5.0),
+                    ("kin_ik_y", "Y (mm)", -200.0, 5.0),
+                    ("kin_ik_z", "Z (mm)", 600.0, 5.0),
+                    ("kin_ik_roll", "R (°)", 0.0, 1.0),
+                    ("kin_ik_pitch", "P (°)", 0.0, 1.0),
+                    ("kin_ik_yaw", "W (°)", 0.0, 1.0),
+                ):
+                    self._form_row(
+                        label,
+                        lambda width, tag=tag, value=value, step=step: dpg.add_input_float(
+                            tag=tag,
+                            default_value=value,
+                            width=width,
+                            format="%.1f",
+                            step=step,
+                            step_fast=step * 10.0,
+                        ),
+                        mono=True,
+                    )
+                solve = dpg.add_button(
+                    label="IK 求解并应用", tag="btn_ik_solve", callback=self._on_ik_solve
+                )
+                self._apply_item_theme(solve, "studio_theme_primary")
 
     def _build_gizmo_rows(self) -> None:
         """Tool-frame gizmo plus the hand-built trajectory editor.
 
-        Lives on the kinematics tab because that is where the operator already
+        Lives on the kinematics page because that is where the operator already
         thinks about "how the wrist is posed": the gizmo is the Cartesian way
         to say the same thing, and a trajectory point is a captured pose.  The
-        point list is a dropdown (not a table) so it fits the 470 px panel; it
-        is also the insertion anchor, which is why selecting a row does *not*
-        move the arm by itself.
+        point list is a dropdown (not a table) so it fits the panel; it is also
+        the insertion anchor, which is why selecting a row does *not* move the
+        arm by itself.
         """
         dpg = self.dpg
-        dpg.add_text("工具 Gizmo · 拖动 3D Scanner 测量坐标系")
-        with dpg.group(horizontal=True):
+        with self._section("工具 Gizmo", "sect_kin_gizmo", open_it=True):
+            self._hint_line("拖动 3D Scanner 测量坐标系；Tracker / 工件直接改位姿")
             dpg.add_checkbox(
                 label="显示 Gizmo",
                 tag="kin_gizmo_enabled",
@@ -8993,77 +9767,104 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                     {"kind": "gizmo_toggle", "value": bool(v)}
                 ),
             )
-            dpg.add_combo(
-                tag="kin_gizmo_mode",
-                items=list(_GIZMO_MODE_LABELS),
-                width=118,
-                callback=self._on_gizmo_mode,
-            )
-        with dpg.group(horizontal=True):
-            dpg.add_text("操作对象", wrap=96)
-            dpg.add_combo(
-                tag="kin_gizmo_target",
-                items=list(_GIZMO_TARGET_LABELS),
-                width=160,
-                callback=self._on_gizmo_target,
-            )
-            dpg.add_text("坐标系", wrap=68)
-            dpg.add_combo(
-                tag="kin_gizmo_frame",
-                items=list(_GIZMO_FRAME_LABELS),
-                width=82,
-                callback=self._on_gizmo_frame,
-            )
-        with dpg.group(horizontal=True):
-            dpg.add_button(
-                label="复位 Tracker", width=118,
-                callback=lambda: self._apply(
-                    {"kind": "object_pose_reset", "name": "tracker"}
+            self._form_row(
+                "手柄模式",
+                lambda width: dpg.add_combo(
+                    tag="kin_gizmo_mode",
+                    items=list(_GIZMO_MODE_LABELS),
+                    width=width,
+                    callback=self._on_gizmo_mode,
                 ),
             )
-            dpg.add_button(
-                label="复位工件", width=112,
-                callback=lambda: self._apply(
-                    {"kind": "object_pose_reset", "name": "workpiece"}
+            self._form_row(
+                "操作对象",
+                lambda width: dpg.add_combo(
+                    tag="kin_gizmo_target",
+                    items=list(_GIZMO_TARGET_LABELS),
+                    width=width,
+                    callback=self._on_gizmo_target,
                 ),
             )
-        dpg.add_text(
-            "拖动箭头平移 / 拖动圆环旋转 · Scanner 由 IK 反算，"
-            "Tracker/工件直接改位姿 · 右键菜单切换手柄 · W 切换世界/局部坐标系",
-            tag="kin_gizmo_hint",
-            wrap=self._wrap(),
-        )
-        dpg.add_text("轨迹：—", tag="kin_traj_status", wrap=self._wrap())
-        with dpg.group(horizontal=True):
-            dpg.add_combo(
-                tag="kin_traj_group", items=["轨迹组 1"], width=160,
-                callback=self._on_traj_group_select,
+            self._form_row(
+                "坐标系",
+                lambda width: dpg.add_combo(
+                    tag="kin_gizmo_frame",
+                    items=list(_GIZMO_FRAME_LABELS),
+                    width=width,
+                    callback=self._on_gizmo_frame,
+                ),
             )
-            dpg.add_button(label="新建组", width=80, callback=self._on_traj_group_new)
-            dpg.add_button(label="删除组", width=80, callback=self._on_traj_group_remove)
-        with dpg.group(horizontal=True):
-            dpg.add_button(
-                label="添加轨迹点", tag="btn_traj_add",
-                width=124, callback=self._on_traj_add,
+            with dpg.group(horizontal=True):
+                reset_tracker = dpg.add_button(
+                    label="复位 Tracker", width=140,
+                    callback=lambda: self._apply(
+                        {"kind": "object_pose_reset", "name": "tracker"}
+                    ),
+                )
+                self._stretch(reset_tracker, "half")
+                reset_part = dpg.add_button(
+                    label="复位工件", width=140,
+                    callback=lambda: self._apply(
+                        {"kind": "object_pose_reset", "name": "workpiece"}
+                    ),
+                )
+                self._stretch(reset_part, "half")
+            self._hint_line(
+                "拖动箭头平移 / 拖动圆环旋转 · Scanner 由 IK 反算，"
+                "Tracker/工件直接改位姿 · 右键菜单切换手柄 · W 切换世界/局部坐标系",
+                tag="kin_gizmo_hint",
             )
-            dpg.add_button(
-                label="插入轨迹点", tag="btn_traj_insert",
-                width=124, callback=self._on_traj_insert,
+        with self._section("轨迹建模", "sect_kin_traj", open_it=True):
+            dpg.add_text("轨迹：—", tag="kin_traj_status", wrap=self._wrap())
+            self._form_row(
+                "轨迹组",
+                lambda width: dpg.add_combo(
+                    tag="kin_traj_group", items=["轨迹组 1"], width=width,
+                    callback=self._on_traj_group_select,
+                ),
             )
-        dpg.add_combo(
-            tag="kin_traj_points", items=[_NO_TRAJ_POINTS], width=252,
-            callback=self._on_traj_point_select,
-        )
-        with dpg.group(horizontal=True):
-            dpg.add_button(label="回该点", width=80, callback=self._on_traj_recall)
-            dpg.add_button(label="删除点", width=80, callback=self._on_traj_remove)
-            dpg.add_button(label="清空本组", width=96, callback=self._on_traj_clear)
-        with dpg.group(horizontal=True):
-            dpg.add_button(
-                label="回放轨迹", tag="btn_traj_play",
-                width=124, callback=self._on_traj_play,
+            with dpg.group(horizontal=True):
+                new_group = dpg.add_button(
+                    label="新建组", width=120, callback=self._on_traj_group_new
+                )
+                self._stretch(new_group, "half")
+                drop_group = dpg.add_button(
+                    label="删除组", width=120, callback=self._on_traj_group_remove
+                )
+                self._stretch(drop_group, "half")
+            with dpg.group(horizontal=True):
+                add_point = dpg.add_button(
+                    label="添加轨迹点", tag="btn_traj_add",
+                    width=140, callback=self._on_traj_add,
+                )
+                self._stretch(add_point, "half")
+                insert_point = dpg.add_button(
+                    label="插入轨迹点", tag="btn_traj_insert",
+                    width=140, callback=self._on_traj_insert,
+                )
+                self._stretch(insert_point, "half")
+            self._form_row(
+                "轨迹点",
+                lambda width: dpg.add_combo(
+                    tag="kin_traj_points", items=[_NO_TRAJ_POINTS], width=width,
+                    callback=self._on_traj_point_select,
+                ),
             )
-            dpg.add_text("—", tag="kin_traj_play_hint")
+            with dpg.group(horizontal=True):
+                for label, callback in (
+                    ("回该点", self._on_traj_recall),
+                    ("删除点", self._on_traj_remove),
+                    ("清空本组", self._on_traj_clear),
+                ):
+                    cell = dpg.add_button(label=label, width=96, callback=callback)
+                    self._stretch(cell, "third")
+            with dpg.group(horizontal=True):
+                play = dpg.add_button(
+                    label="回放轨迹", tag="btn_traj_play",
+                    width=140, callback=self._on_traj_play,
+                )
+                self._stretch(play, "half")
+                self._hint_line("—", tag="kin_traj_play_hint")
 
     # -- gizmo / trajectory callbacks -----------------------------------
     def _on_gizmo_mode(self, _sender: Any, value: Any) -> None:
@@ -9249,7 +10050,7 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         dpg = self.dpg
         coverage = (self.payload.get("coverage_payload") or {}).get("global_coverage", "—")
         trajectory = self.payload.get("trajectory_payload") or {}
-        with dpg.tab(label="诊断", tag="tab_diagnostic"):
+        with self._tab_page("诊断", "tab_diagnostic"):
             # Three headline KPIs lead the tab (reference HMI: the coverage
             # readout sits above every evidence line).  The diag_* lines
             # below keep their tags and values -- same truth, two views.
@@ -11227,6 +12028,95 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                 pass
         return None
 
+    def _canvas_overlay_at(self, x: float, y: float) -> bool:
+        """True when a viewport point lands on the floating Tracker toggle bar.
+
+        The scene's double-click handler is registered at viewport scope, so a
+        double-click on a switch over the enlarged picture reaches it too.
+        Without this hit test, clicking "标志点" or "编号" twice dismisses the
+        very view the operator is trying to inspect.  The bar is a child
+        window (DPG 2.3.1 has no rect_min for those), so its viewport rect is
+        reconstructed from its parent chain; the two buttons also report exact
+        viewport rects and cover the common hit area.
+        """
+        freeze = getattr(self, "_canvas_freeze", None) or {}
+        if not bool(freeze.get("pair")):
+            return False
+        # A toggle click is never a camera gesture.  The precise rects below
+        # are authoritative, but between ``configure_item(show=True)`` and the
+        # next render DPG can still report build-time (off-canvas) rects; the
+        # click stamp is the fallback that covers that first-frame window.
+        last_toggle = float(getattr(self, "_freeze_bar_click_t", float("-inf")))
+        if time.monotonic() - last_toggle < _FREEZE_BAR_CLICK_GUARD_S:
+            return True
+        dpg = self.dpg
+        get_size = getattr(dpg, "get_item_rect_size", None)
+        if get_size is None:
+            return False
+        get_pos = getattr(dpg, "get_item_pos", None)
+        get_parent = getattr(dpg, "get_item_parent", None)
+        get_min = getattr(dpg, "get_item_rect_min", None)
+        exists = getattr(dpg, "does_item_exist", None)
+        visible = getattr(dpg, "is_item_visible", None)
+        rects: List[Tuple[float, float, float, float]] = []
+
+        def _usable(tag: str) -> bool:
+            try:
+                if exists is not None and not exists(tag):
+                    return False
+                if visible is not None and not visible(tag):
+                    return False
+            except Exception:  # pragma: no cover - partially built workspace
+                return False
+            return True
+
+        # Floating child windows report positions local to their parent;
+        # summing the chain reproduces viewport space (same as _in_scene).
+        # Both the toggle bar and the matched-ID table own their pointer: a
+        # wheel over the table scrolls the rows, it must not zoom the picture.
+        for tag in ("freeze_bar", "matched_table"):
+            if get_pos is None or not _usable(tag):
+                continue
+            try:
+                px = py = 0.0
+                node: Any = tag
+                seen: set = set()
+                while node is not None and node not in seen:
+                    seen.add(node)
+                    point = get_pos(node)
+                    if point:
+                        px += float(point[0])
+                        py += float(point[1])
+                    node = get_parent(node) if get_parent is not None else None
+                size = get_size(tag)
+                if size and float(size[0]) > 0 and float(size[1]) > 0:
+                    rects.append((px, py, float(size[0]), float(size[1])))
+            except Exception:  # pragma: no cover - DPG build dependent
+                pass
+        # Buttons are ordinary items: rect_min is exact viewport coordinates.
+        if get_min is not None:
+            for tag in ("btn_freeze_markers", "btn_freeze_ids"):
+                if not _usable(tag):
+                    continue
+                try:
+                    origin, size = get_min(tag), get_size(tag)
+                    if not origin or not size:
+                        continue
+                    width, height = float(size[0]), float(size[1])
+                    if width > 0 and height > 0:
+                        rects.append(
+                            (float(origin[0]), float(origin[1]), width, height)
+                        )
+                except Exception:  # pragma: no cover - DPG build dependent
+                    continue
+        for left, top, width, height in rects:
+            if (
+                left - 2 <= x <= left + width + 2
+                and top - 2 <= y <= top + height + 2
+            ):
+                return True
+        return False
+
     def _floating_view_at(self, x: float, y: float) -> bool:
         """True when a visible floating window covers a viewport point.
 
@@ -11278,6 +12168,15 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         # coordinates are still inside the picture. Without this guard, moving
         # the console/help window rotated the camera underneath it.
         if self._floating_view_at(x, y):
+            return False
+        # The Tracker overlay switches sit above the picture.  Press / click /
+        # drag / wheel / double-click all funnel through _in_scene() before
+        # calling _ensure_3d_scene(), which dismisses a frozen pair.  Without
+        # this guard a *single* click on「标志点」or「编号」left the enlarged
+        # view; now every camera path treats the bar as non-scene chrome and
+        # only an explicit double-click on the picture, Esc or the return
+        # button can dismiss the pair.
+        if self._canvas_overlay_at(x, y):
             return False
         margin = _SCENE_HIT_MARGIN
         rect = self._scene_widget_rect()
@@ -11632,7 +12531,15 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             return
         if not self._in_scene(x, y):
             return  # a wheel over the sliders/tree must not change the camera
-        self._ensure_3d_scene()
+        if self._canvas_is_frozen():
+            # An enlarged still / capture may only leave via double-click,
+            # Esc or the return button -- never via a camera gesture.  A
+            # Tracker pair, however, *is* zoomable: one wheel state drives
+            # both halves, centred on the cursor.
+            freeze = getattr(self, "_canvas_freeze", None) or {}
+            if freeze.get("pair"):
+                self._zoom_pair_at(delta, x, y)
+            return
         self._distance = max(
             _MIN_ORBIT_DISTANCE_MM,
             min(_MAX_ORBIT_DISTANCE_MM, self._distance - delta * 80.0),
@@ -11811,6 +12718,17 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             return
         name = self._preview_at(x, y)
         if name is None and self._in_scene(x, y):
+            if self._canvas_is_frozen():
+                # An enlarged still owns the canvas.  A press/drag on its
+                # chrome (the Tracker switches) or on the picture itself must
+                # not dismiss it: the switch callback runs on *release*, after
+                # this press edge, so a stamp set there is too late.  Only an
+                # explicit double-click, Esc or「返回 3D 场景」leaves the view.
+                # Stamp the press so the viewport-wide double-click handler
+                # (which also fires for two clicks on the switches) can be
+                # told apart from a genuine double-click on the picture.
+                self._freeze_bar_click_t = time.monotonic()
+                return
             # A frozen feed/capture still image must not swallow the gesture.
             self._ensure_3d_scene()
         if anchor or self._drag_pos is None:
@@ -11917,7 +12835,10 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             return
         if not self._in_scene(pos[0], pos[1]):
             return
-        self._ensure_3d_scene()
+        if self._canvas_is_frozen():
+            # Keep the enlarged still up: selection / cube clicks on the
+            # picture must not be a back door out of the zoomed view.
+            return
         # The navigation cube is painted into the picture, so its cells are hit
         # tested in canvas pixels before any geometry: a click on 顶 must snap
         # the camera, never select whatever box sits behind the corner.
@@ -13832,14 +14753,22 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         frame: Any,
         mode: str,
         transform: bool = True,
+        overlay: bool = True,
     ) -> np.ndarray:
         """Frame + display mode -> the exact image the operator sees.
 
         Captured results call this with ``transform=False``: the preview pane's
-        zoom/pan is a *viewing* aid, never part of the exported image.
+        zoom/pan is a *viewing* aid, never part of the exported image.  The
+        enlarged Tracker pair calls it with ``overlay=False`` so it can draw
+        the marker rings *after* zooming, at constant screen size.
         """
         image = camera_sim.apply_view_mode(frame, mode)
-        if name.startswith("tracker") and self.state.show_detections and self.detections:
+        if (
+            overlay
+            and name.startswith("tracker")
+            and self.state.show_detections
+            and self.detections
+        ):
             side = "left" if name == "tracker_left" else "right"
             image = camera_sim.overlay_detections(
                 image,
@@ -14004,9 +14933,15 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             if frame is None:
                 continue
             mode = self.state.view_modes.get(name, "rgb")
-            image = np.asarray(self._image_for_frame(name, frame, mode, transform=False))
+            # No markers here: the enlarged view draws them *after* zoom at
+            # constant screen size.  Thumbnails still use _image_for_frame's
+            # baked overlay, so they keep their familiar look.
+            image = np.asarray(
+                self._image_for_frame(name, frame, mode, transform=False, overlay=False)
+            )
             parts.append((name, mode, image))
         if not parts:
+            self._pair_layout = {}
             return None
         target_h = max(int(img.shape[0]) for _, _, img in parts)
         aligned: List[np.ndarray] = []
@@ -14018,7 +14953,8 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                 )
             else:
                 aligned.append(img)
-        gap = 6
+        self._pair_layout = pair_zoom.pair_layout(aligned)
+        gap = pair_zoom.DEFAULT_GAP
         width = sum(int(img.shape[1]) for img in aligned) + gap * (len(aligned) - 1)
         canvas = np.zeros((target_h, width, 3), dtype=np.uint8)
         x = 0
@@ -14026,6 +14962,122 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             canvas[:, x : x + int(img.shape[1])] = img
             x += int(img.shape[1]) + gap
         return canvas
+
+    def _render_pair_texture(self) -> Optional[np.ndarray]:
+        """Composes the enlarged pair with crisp markers at the current zoom.
+
+        One zoom state drives both feeds: the raw pair is zoomed as a single
+        raster, then detections are re-projected from source coordinates and
+        drawn at a constant glyph size.  Magnifying baked-in pixels would make
+        the marker IDs illegible; redrawing keeps them sharp at any zoom.
+        """
+        image = self._tracker_pair_image()
+        if image is None:
+            return None
+        fitted = self._fit_image_to_canvas(image)
+        layout = getattr(self, "_pair_layout", None) or {}
+        fit = pair_zoom.fit_layout(
+            int(image.shape[1]), int(image.shape[0]), _SCENE_W, _SCENE_H
+        )
+        self._pair_fit = fit
+        state = getattr(self, "_pair_zoom", None) or {
+            "zoom": 1.0, "pan_x": 0.0, "pan_y": 0.0,
+        }
+        zoom = float(state.get("zoom", 1.0))
+        pan_x = float(state.get("pan_x", 0.0))
+        pan_y = float(state.get("pan_y", 0.0))
+        texture = np.asarray(
+            preview_transform.apply_zoom_pan(
+                fitted, zoom, pan_x, pan_y, out_w=_SCENE_W, out_h=_SCENE_H
+            ),
+            dtype=np.uint8,
+        )
+        detections = getattr(self, "detections", {}) or {}
+        matched = detections.get("matched") or []
+        points: List[Dict[str, Any]] = []
+        # IDs stay at a fixed screen size while the picture scales.  Letting
+        # the font grow with zoom would re-create the overlap the zoom is
+        # meant to undo; collision avoidance in overlay_markers then keeps
+        # the labels that do fit readable.
+        font_size = 18
+        for side in ("left", "right"):
+            points.extend(
+                pair_zoom.overlay_points(
+                    detections.get(side) or [], matched,
+                    layout, fit, side, zoom, pan_x, pan_y,
+                )
+            )
+        if bool(getattr(self.state, "show_detections", True)):
+            texture = camera_sim.overlay_markers(
+                texture, points,
+                show_ids=bool(getattr(self.state, "show_marker_ids", True)),
+                show_markers=True, font_size=font_size,
+            )
+        # Per-feed HUD stays readable: one caption per half, no repeated
+        # matched-ID list (that now lives in the single shared table).
+        captions: List[Tuple[int, str]] = []
+        for index, name in enumerate(("tracker_left", "tracker_right")):
+            frame = self.frames.get(name)
+            if frame is None:
+                continue
+            side = "left" if index == 0 else "right"
+            detected = len(detections.get(side) or [])
+            captions.append((
+                int(_SCENE_W * index / 2) + 8,
+                f"{_display_label(_VIEW_MODE_LABELS, self.state.view_modes.get(name, 'rgb'))}"
+                f" · {side} · 检测 {detected}/{len(matched)}",
+            ))
+        texture = camera_sim.overlay_pair_banner(
+            texture, captions, font_size=max(18, min(26, 18 + int(zoom)))
+        )
+        return texture
+
+    def _zoom_pair_at(self, delta: float, x: float, y: float) -> None:
+        """Wheel-zooms the enlarged pair about the cursor, both halves at once.
+
+        Called from pump() only, so the DPG callback stays a state write.  The
+        pointer is converted from viewport to the 1440x900 canvas the texture
+        occupies; ``zoom_at_point`` keeps the pixel under the cursor fixed.
+        """
+        freeze = getattr(self, "_canvas_freeze", None)
+        if freeze is None or not freeze.get("pair"):
+            return
+        state = getattr(self, "_pair_zoom", None)
+        if state is None:
+            state = {"zoom": 1.0, "pan_x": 0.0, "pan_y": 0.0}
+            self._pair_zoom = state
+        factor = 1.1 if delta > 0 else 1.0 / 1.1
+        u, v = _SCENE_W / 2.0, _SCENE_H / 2.0
+        rect = self._scene_widget_rect()
+        if rect is not None:
+            left, top, width, height = rect
+            u = (float(x) - float(left)) / max(1.0, float(width)) * _SCENE_W
+            v = (float(y) - float(top)) / max(1.0, float(height)) * _SCENE_H
+        zoom, pan_x, pan_y = pair_zoom.zoom_at_point(
+            state["zoom"], state["pan_x"], state["pan_y"],
+            factor, u, v, _SCENE_W, _SCENE_H,
+        )
+        if (
+            abs(zoom - state["zoom"]) < 1e-9
+            and abs(pan_x - state["pan_x"]) < 1e-9
+            and abs(pan_y - state["pan_y"]) < 1e-9
+        ):
+            return
+        state.update(zoom=zoom, pan_x=pan_x, pan_y=pan_y)
+        texture = self._render_pair_texture()
+        if texture is None:
+            return
+        freeze["texture"] = texture
+        self._upload_canvas(texture)
+        self._refresh_freeze_overlay_buttons()
+        self._refresh_labels()
+        if hasattr(self, "dpg") and getattr(self.dpg, "set_value", None):
+            self.dpg.set_value(
+                "scene_hint",
+                f"Tracker 双相机 · 缩放 {zoom:.1f}x（滚轮以光标为中心） · "
+                "标志点 / 编号开关重绘 · 再次双击画面、Esc 或"
+                "「返回 3D 场景」退出放大",
+            )
 
     def _fit_image_to_canvas(self, image: np.ndarray) -> np.ndarray:
         """Letterboxes an image onto the canvas texture, aspect preserved.
@@ -14087,12 +15139,16 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
 
         resample = getattr(getattr(Image, "Resampling", Image), "LANCZOS", 3)
         if pair:
+            # Each focus starts at 1:1 -- an old zoom must never carry over
+            # into a different station's picture.
+            self._pair_zoom = {"zoom": 1.0, "pan_x": 0.0, "pan_y": 0.0}
             image = self._tracker_pair_image()
-            if image is None:
+            texture = self._render_pair_texture()
+            if texture is None:
                 # The clicked half exists but the pair composer found nothing
                 # (defensive): fall back to the single feed, never to a crash.
                 image = self._image_for_frame(name, frame, mode)
-            texture = self._fit_image_to_canvas(image)
+                texture = self._fit_image_to_canvas(image)
         else:
             image = self._image_for_frame(name, frame, mode)
             texture = np.asarray(
@@ -14143,32 +15199,76 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             return
         freeze = getattr(self, "_canvas_freeze", None) or {}
         if not bool(freeze.get("pair")):
-            if self._has_item("freeze_bar"):
-                try:
-                    configure("freeze_bar", show=False)
-                except Exception:  # pragma: no cover - depends on build
-                    pass
+            for tag in ("freeze_bar", "matched_table"):
+                if self._has_item(tag):
+                    try:
+                        configure(tag, show=False)
+                    except Exception:  # pragma: no cover - depends on build
+                        pass
             return
         if self._has_item("freeze_bar"):
             try:
                 configure("freeze_bar", show=True)
             except Exception:  # pragma: no cover - depends on build
                 pass
-        labels = {
-            "btn_freeze_markers": (
-                f"标志点高亮 {'● 开' if self.state.show_detections else '○ 关'}"
-            ),
-            "btn_freeze_ids": (
-                f"编号 {'● 开' if self.state.show_marker_ids else '○ 关'}"
-            ),
-        }
-        for tag, label in labels.items():
+        if self._has_item("matched_table"):
+            try:
+                configure("matched_table", show=True)
+            except Exception:  # pragma: no cover - depends on build
+                pass
+            self._populate_matched_table()
+        # Each button is a real switch: green "● 开" / grey "○ 关" (the same
+        # two themes the panel's switches use), not a bare label change.
+        for tag, caption, on in (
+            ("btn_freeze_markers", "标志点", bool(self.state.show_detections)),
+            ("btn_freeze_ids", "编号", bool(self.state.show_marker_ids)),
+        ):
             if not self._has_item(tag):
                 continue
             try:
-                configure(tag, label=label)
+                configure(tag, label=f"{caption} {self._switch_text(on)}")
             except Exception:  # pragma: no cover - depends on DPG build
-                pass
+                continue
+            self._apply_item_theme(
+                tag, "studio_theme_switch_on" if on else "studio_theme_switch_off"
+            )
+        # The bar is positioned absolutely, and only the layout pass used to do
+        # it -- a bar shown *between* layout passes sat at its build-time
+        # origin, i.e. below the canvas, where the viewport clips it away.
+        self._sync_canvas_overlays()
+
+    def _sync_canvas_overlays(self) -> None:
+        """Re-places every floating widget over the canvas for the current mode.
+
+        An enlarged feed or a capture result replaces the 3D picture, so the
+        cards that describe the *3D scene* (the empty-state prompt and the pose
+        score) must step aside, and the transport capsule / freeze bar must be
+        re-measured: they are absolutely positioned and the layout pass is not
+        the only moment their state changes.
+        """
+        geo = self._geometry()
+        for step in (self._sync_empty_state, self._sync_score_hud, self._sync_transport):
+            try:
+                step(geo)
+            except Exception:  # pragma: no cover - partially built workspace
+                continue
+
+    def _canvas_is_frozen(self) -> bool:
+        """True while a focused feed or a capture result owns the canvas."""
+        return bool(getattr(self, "_canvas_freeze", None)) or bool(
+            getattr(self, "_capture_view_active", False)
+        )
+
+    def _queue_freeze_bar_command(self, command: str) -> None:
+        """Queue a Tracker toggle and mark it as a button, not a scene gesture.
+
+        DPG's mouse-double-click handler is viewport-wide and cannot tell a
+        picture from a switch floating above it.  Two clicks on the same switch
+        therefore also queue ``reset_view_hit``; the timestamp lets pump()
+        discard that stray event instead of leaving the enlarged pair.
+        """
+        self._freeze_bar_click_t = time.monotonic()
+        self._queue_command(command)
 
     def _toggle_freeze_overlay(self, kind: str) -> None:
         """Marker highlight / id toggle for the frozen tracker pair.
@@ -14188,10 +15288,11 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             return
         self._apply({"kind": kind, "value": not bool(getattr(self.state, attr))})
         image = self._tracker_pair_image()
-        if image is None:
+        texture = self._render_pair_texture()
+        if image is None or texture is None:
             return
         freeze["image"] = image
-        freeze["texture"] = self._fit_image_to_canvas(image)
+        freeze["texture"] = texture
         self._canvas_scale = 1.0
         self._canvas_fast = False
         self._upload_canvas(freeze["texture"])
@@ -14779,6 +15880,15 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                 "chk_marker_ids_toolbar",
                 bool(getattr(self.state, "show_marker_ids", True)),
             )
+        # The 视图 page's Tracker switches and the canvas bar over an enlarged
+        # stereo pair edit the same two flags; whichever one was clicked, the
+        # others repaint from the state so they can never disagree.
+        for tag, attr in (
+            ("chk_detections", "show_detections"),
+            ("chk_marker_ids", "show_marker_ids"),
+        ):
+            if self._has_item(tag):
+                self._sync_switch(tag, bool(getattr(self.state, attr, True)))
         dpg.set_value("studio_hint", self._hint_text())
         if self._has_item("tree_workpiece_hint"):
             try:
@@ -16263,6 +17373,9 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         if splitter is not None:
             splitter()
         self._pump_layout()
+        fit_cards = getattr(self, "_fit_section_cards", None)
+        if fit_cards is not None:
+            fit_cards()
         self._pump_drag()
         pump_pick = getattr(self, "_pump_pick", None)
         if pump_pick is not None:

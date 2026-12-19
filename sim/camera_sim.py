@@ -26,6 +26,8 @@ __all__ = [
     "lens_effects",
     "stereo_detections",
     "overlay_detections",
+    "overlay_markers",
+    "overlay_pair_banner",
     "depth_colormap",
     "depth_to_points",
     "depth_image_from_points",
@@ -317,6 +319,143 @@ def overlay_detections(
     )
     label = "匹配: " + (",".join(short_id(value) for value in matched) if matched else "无")
     draw.text((8, height - 21), label[:100], fill=(92, 228, 196, 255), font=font)
+    result[:] = np.asarray(pil.convert("RGB"))
+    return result
+
+
+def overlay_markers(
+    image: np.ndarray,
+    points: Sequence[Mapping[str, Any]],
+    *,
+    show_ids: bool = True,
+    show_markers: bool = True,
+    font_size: int = 20,
+) -> np.ndarray:
+    """Draws re-projected markers on an already-zoomed stereo canvas.
+
+    Unlike :func:`overlay_detections`, the ``points`` here carry final canvas
+    coordinates.  That lets the enlarged Tracker view redraw rings and IDs at
+    a constant screen size after a zoom, instead of magnifying the small
+    baked-in glyphs into unreadable blocks.  Rings are always drawn for every
+    point; ID labels are placed greedily without overlap (matched points
+    first) so a dense marker cloud never becomes a pile of unreadable text.
+    No HUD strips are drawn: the matched IDs live in one shared table below
+    the picture.
+    """
+    result = np.asarray(image, dtype=np.uint8).copy()
+    if not show_markers or not points:
+        return result
+    try:
+        from PIL import Image, ImageDraw
+    except ImportError:  # pragma: no cover - Pillow is a declared dependency
+        return result
+    pil = Image.fromarray(result)
+    draw = ImageDraw.Draw(pil, "RGBA")
+    height, width = result.shape[:2]
+    font = _font(max(10, int(font_size)))
+    drawn_points: List[Tuple[Mapping[str, Any], float, float, float, Tuple[int, ...]]] = []
+    for point in points:
+        try:
+            x, y = float(point["x"]), float(point["y"])
+            radius = float(point.get("radius", 6.0))
+        except (KeyError, TypeError, ValueError):
+            continue
+        colour = (
+            (52, 226, 188, 255) if point.get("matched")
+            else (255, 176, 64, 255)
+        )
+        draw.ellipse(
+            (x - radius, y - radius, x + radius, y + radius),
+            outline=colour, width=2,
+        )
+        draw.line((x - radius - 5, y, x - radius + 5, y), fill=colour, width=1)
+        draw.line((x + radius - 5, y, x + radius + 5, y), fill=colour, width=1)
+        draw.line((x, y - radius - 5, x, y - radius + 5), fill=colour, width=1)
+        draw.line((x, y + radius - 5, x, y + radius + 5), fill=colour, width=1)
+        drawn_points.append((point, x, y, radius, colour))
+    if show_ids:
+        def overlaps(a: Tuple[int, int, int, int], b: Tuple[int, int, int, int]) -> bool:
+            return not (a[2] <= b[0] or b[2] <= a[0] or a[3] <= b[1] or b[3] <= a[1])
+
+        # Matched markers first, then lower detection indices: if space is
+        # tight, the labels an operator needs to cross-check the table win.
+        drawn_points.sort(
+            key=lambda item: (
+                0 if item[0].get("matched") else 1,
+                int(item[0].get("index", 0) or 0),
+                item[2],
+                item[1],
+            )
+        )
+        placed: List[Tuple[int, int, int, int]] = []
+        for point, x, y, radius, colour in drawn_points:
+            label = f"{point.get('label', '')}#{int(point.get('index', 0) or 0)}"
+            try:
+                bbox = draw.textbbox((0, 0), label, font=font)
+            except Exception:  # pragma: no cover - older Pillow fallback
+                bbox = (0, 0, 8 * len(label), int(font_size))
+            text_w = max(1, int(bbox[2] - bbox[0]))
+            text_h = max(1, int(bbox[3] - bbox[1]))
+            box_w, box_h = text_w + 6, text_h + 4
+            gap = 4.0
+            candidates = (
+                (x + radius + gap, y - box_h / 2.0),          # right
+                (x - radius - gap - box_w, y - box_h / 2.0),  # left
+                (x - box_w / 2.0, y - radius - gap - box_h),  # above
+                (x - box_w / 2.0, y + radius + gap),          # below
+            )
+            for lx, ly in candidates:
+                x0, y0 = int(round(lx)), int(round(ly))
+                x1, y1 = x0 + box_w, y0 + box_h
+                if x0 < 2 or y0 < 34 or x1 > width - 2 or y1 > height - 2:
+                    continue
+                padded = (x0 - 2, y0 - 2, x1 + 2, y1 + 2)
+                if any(overlaps(padded, other) for other in placed):
+                    continue
+                placed.append(padded)
+                draw.rectangle(
+                    (x0, y0, x1, y1), fill=(8, 14, 24, 215),
+                )
+                draw.text(
+                    (x0 + 3 - bbox[0], y0 + 2 - bbox[1]), label,
+                    fill=colour, font=font,
+                )
+                break
+    result[:] = np.asarray(pil.convert("RGB"))
+    return result
+
+
+def overlay_pair_banner(
+    image: np.ndarray,
+    captions: Sequence[Tuple[str, str]],
+    *,
+    font_size: int = 22,
+) -> np.ndarray:
+    """Draws one dark caption strip per feed at the top of the enlarged pair.
+
+    ``captions`` is ``[(x, text), ...]`` in final canvas pixels.  The matched
+    ID list is deliberately *not* drawn here: it belongs in the single shared
+    table below the picture, not repeated at the foot of each camera view.
+    """
+    result = np.asarray(image, dtype=np.uint8).copy()
+    if not captions:
+        return result
+    try:
+        from PIL import Image, ImageDraw
+    except ImportError:  # pragma: no cover - Pillow is a declared dependency
+        return result
+    pil = Image.fromarray(result)
+    draw = ImageDraw.Draw(pil, "RGBA")
+    font = _font(max(10, int(font_size)))
+    height = int(font_size * 1.7)
+    for x, text in captions:
+        width = int(12 * len(str(text)) + 18)
+        draw.rectangle(
+            (int(x), 0, int(x) + width, height), fill=(6, 12, 22, 205)
+        )
+        draw.text(
+            (int(x) + 8, 3), str(text), fill=(225, 238, 252, 255), font=font
+        )
     result[:] = np.asarray(pil.convert("RGB"))
     return result
 

@@ -137,7 +137,7 @@ def test_form_labels_are_fixed_width_so_controls_line_up():
     assert 'add_button(label=label, width=label_w)' in body
     assert 'add_text(label, wrap=label_w)' not in body
     toggle = GUI_SRC.split("def _toggle_row(")[1].split("@staticmethod", 1)[0]
-    assert 'add_button(label=label, width=max(120, label_w - 40))' in toggle
+    assert 'add_button(label=label, width=switch_label_w)' in toggle
 
 
 def test_numeric_fields_bind_the_monospace_face():
