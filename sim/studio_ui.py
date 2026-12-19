@@ -92,6 +92,8 @@ __all__ = [
     "score_row_caption",
     "score_tone",
     "rail_active_commands",
+    "preview_popout_grid",
+    "preview_popout_rows",
     "region_of",
     "clamp_region",
 ]
@@ -760,6 +762,34 @@ def rail_active_commands(state: Any) -> Tuple[str, ...]:
     if mode not in ("translate", "rotate"):
         return ()
     return (f"gizmo_{mode}",)
+
+
+def preview_popout_grid(count: int) -> Tuple[int, int]:
+    """``(rows, cols)`` for ``count`` feeds popped out of the dock.
+
+    One feed fills the detached window; two sit left/right; three and four
+    use a balanced 2x2 grid (three populates the second row's first cell,
+    which the renderer centres under the top pair).  Kept as pure data so the
+    builder, the pump-side reflow and the tests agree on the N-up arrangement.
+    ``count`` is clamped to 0..4.
+    """
+    count = max(0, min(4, int(count)))
+    if count == 0:
+        return (0, 0)
+    if count == 1:
+        return (1, 1)
+    if count == 2:
+        return (1, 2)
+    return (2, 2)
+
+
+def preview_popout_rows(names: Sequence[str]) -> List[List[str]]:
+    """Splits popped feed names into display rows, preserving click order."""
+    items = list(names)[:4]
+    rows, cols = preview_popout_grid(len(items))
+    if not rows or not cols:
+        return []
+    return [items[index : index + cols] for index in range(0, len(items), cols)]
 
 
 def face_glyphs() -> Sequence[Tuple[str, str]]:

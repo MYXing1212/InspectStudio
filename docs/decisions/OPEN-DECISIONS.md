@@ -2659,3 +2659,70 @@ UI 与相机修复」）以自己的分支为准重写了 `studio_gui.py`（4600
   - 点击 ◎ → 仅 `rail_select` active、`gizmo_enabled=False`、`kin_gizmo_enabled=False`；→ → `rail_move` active、手柄恢复；◌ → `rail_rotate` active、模式 rotate；再点 ◎ → 回选择模式。
   - 空状态卡实际视口 `[697,221,360,151]`，手柄尖端 `(733,415)`：卡不压手柄；在箭头尖端按下 → `_gizmo_drag=0`、状态“Gizmo · 平移 X 轴”（不再被卡吃掉）；在卡中心按下 → `_empty_drag` 正常建立（卡可拖动）。
 - 全量 pytest：**2158 passed, 4 skipped**（444.6 s）。
+
+## 预览停靠条 ⊕ 改为弹出独立窗口（2×2 多路网格，2026-12-19）
+
+### 需求
+- 用户：停靠条四路小窗口上的「弹出到主画布」按钮改为弹出一个窗口显示；点一路就在弹出窗口显示这一路，点第二路改为左右两个，依次类推，采用合适方式在弹窗内排布。
+
+### 方案
+- 保留「双击画面 → 聚焦主画布」不变；仅把每路标题栏的 ⊕ 从 `focus_preview:<name>` 改为 `popout_preview:<name>`，由 `_pump_commands` 交给 `_toggle_popout_preview`：点击在 `_popout_views` 里加入/移除该路；集合非空即显示独立窗口，空则隐藏。
+- 新顶层窗口 `preview_popout`（`_build_preview_popout`，主窗之上、帮助/日志窗之下）：窗口名「传感器预览 · 弹出」；头部显示「传感器预览 · 弹出（N/4 路）」+「关闭」按钮；主体 `preview_popout_body` 每次变化重建（`studio_ui.preview_popout_grid` / `preview_popout_rows`）：1 路单画面，2 路左右并排，3–4 路 2×2（第二行只有第三路时居中）。
+- 弹窗锚在停靠条上方：`_preview_popout_bottom_limit()` 取停靠条 ⊕ 按钮行 y 减 24 px 作为下界，`_preview_popout_cell_size` 以该高度预算和视口宽度约束 16:10 格子；窗口 `autosize=True / no_resize=True / no_collapse=True`，内容变化后自动定尺寸，仅按估算宽度水平居中设 `pos`（y=24）。实测 1–4 路窗口 777×607 / 1558×607 / 712×615 / 712×632，底边 631/631/639/656 均高于焦点按钮行 y=665，停靠条 ⊕ 可连续点。
+- 每格复用停靠条纹理 `tex_<name>`（同一帧，不额外渲染）；字幕 `preview_popout_caption_<name>` 为「标题 · HUD」，每次 `_paint_preview` 后同步，无帧时附「等待帧数据」；图像保持 16:10。
+- 状态互通：`_sync_preview_popout` 给 `focus_<name>` 绑 `studio_theme_rail_active`（已弹出）/`studio_theme_ghost`；`_pump_preview_popout` 每拍清理已从停靠条收起/未打开的路由，并在窗口被标题栏 X 关闭（show=False）时清空集合、还原按钮与提示；`_close_preview_popout` 处理窗口内「关闭」。停靠条与 3D 画布状态不变（`_canvas_freeze` / `_preview_focus` 不受影响）。
+- 提示更新：⊕ tooltip「弹出到独立窗口（再点一次收回 · 双击画面仍聚焦主画布）」；视图页预览说明与帮助窗口增补弹窗用法；`focus_preview:` 处理保留给双击聚焦与向后兼容；README 四路预览/预览分组两段同步。
+
+### 验证
+- 新增 `tests/test_t70_preview_popout.py`（11 例）：纯排布（1 路、2 路左右、3–4 路 2×2）；16:10 格子与宽度/上方高度上限、底边在 ⊕ 行上方；⊕ 入队 `popout_preview:` 且不含 `focus_preview:`；`_pump_commands` 路由；`_build_ui` 建窗；toggle 点击顺序/再次点击移除/未打开拒绝；`_sync_preview_popout` 显示 + 亮按钮 + 空集隐藏；pump 清理停靠条收起与 X 关闭；字幕复用 HUD / 等待帧。
+- 更新 `tests/test_uiux_startup_fix.py`：focus 按钮 tooltip 合约改为「独立窗口 + 双击聚焦主画布」。
+- 真实 DPG 离屏复验（1786×968，4 路预览，真实点击）：
+  - 点 `focus_scanner_camera` → 弹窗显示、`_popout_views=["scanner_camera"]`、`_canvas_freeze=None`、窗口 777×607@(494,24)、图像 757×473；
+  - 点 `focus_tracker_left` → 2 路图像 x=122/903、窗口 1558×607，左=相机、右=左目（点击顺序）；
+  - 点第 3/4 路 → 2×2：每格 334×209（窗口 712×615 / 712×632），3 路时第三格 x=724 居中于第二行，4 路时第二行为点云/右目；期间停靠条 ⊕ 在 y=683 每次都能命中（窗口底 631/631/639/656 < 665）；
+  - 移除第一路后重排为 3 路（左目 / 点云 / 右目，第三格居中）；点窗口内「关闭」→ 隐藏、`_popout_views=[]`、按钮回 ghost；再开一路后模拟标题栏 X → 下一拍清空集合、主题回 ghost；
+  - `_canvas_freeze` / `_preview_focus` 全程保持空（双击聚焦主画布路径未被破坏）。
+- 全量 pytest：见下一节最终回归。
+
+## 弹出预览改 2×2；移动弹窗不再带动主画布旋转（2026-12-19）
+
+### 需求
+- 用户：弹出窗口改成 2×2 放置；移动这个弹出窗口以后，会触发主渲染窗口的鼠标旋转（3D 视角被带着转），修复。
+
+### 修复
+- 2×2 排布：`studio_ui.preview_popout_grid` 恢复为 1→1×1、2→1×2、3/4→2×2；`preview_popout_rows` 把 3 路拆成 `[[a,b],[c]]`；`_rebuild_preview_popout_body` 中原有的尾行居中 spacer 生效（第三路居中于第二行）。1 路仍单显、2 路仍左右并排。
+- 2×2 高度预算：`_preview_popout_bottom_limit()` 取停靠条 ⊕ 按钮行 y−24；`_preview_popout_cell_size` 的 chrome 预算由 56 调到 60（2×2 下长 HUD 换行 + 窗口 chrome 实测）。实测窗口底 631/631/639/656，均 < 焦点按钮行 y=665，停靠条 ⊕ 保持可点。
+- 移动弹窗带动旋转：`_FLOATING_VIEW_TAGS` 加入 `"preview_popout"`。`_floating_view_at` 用 `get_item_pos` + `get_item_rect_size` 覆盖弹窗整窗（含标题栏与内容）；`_in_scene` 先查该函数；`_pump_drag` 按下若落在浮动窗内即置 `_ui_gesture` 并保持到释放，后续指针移到裸露画布也不 orbit、不置 `_scene_dirty`；滚轮/右键等经 `_in_scene` 一并被挡。与 console/help/error 的既有 T49 守卫同源。
+- 视图页提示、帮助窗口、README 的「3–4 路继续并排」改为「3–4 路 2×2（第三路居中）」；README 补一句「拖动弹窗标题栏不会带动 3D 主画布旋转」。
+
+### 验证
+- `tests/test_t70_preview_popout.py`：排布用例改为 3/4 路 2×2；尺寸用例改测 2×2 底边在 ⊕ 行上方、`_preview_popout_bottom_limit()==641`、3 路与 4 路共用 334×209 格（11 例总数不变）。
+- `tests/test_t49_floating_window_input.py`：`_DpgStub` 增加 `preview_popout` 浮动矩形；新增 `test_drag_started_on_the_detached_preview_window_never_orbits`（按下标题栏 → `_ui_gesture=True`；继续拖到裸露画布 → yaw/pitch 不变、`scene_dirty=False`）。
+- 真机离屏（1786×968，4 路预览，真实点击）：
+  - 3-up：图格 `(545,111)/(903,111)/(724,383)`，均 334×209；窗口 712×615@(535,24)；
+  - 4-up：2×2 `(545,111)/(903,111)/(545,383)/(903,383)`，窗口 712×632@(535,24)，底边 656 < 665；
+  - 弹窗 bounds `[535,24,712,632]`：标题栏点 `(615,36)` → `_floating_view_at=True`、`_in_scene=False`；内容点同样；裸露画布点 `(455,300)` → `in_scene=True`、floating=False；
+  - 以真实弹窗矩形模拟标题栏拖动：按下后 `_ui_gesture=True`，拖到 `(455,300)` 仍 True，yaw=-0.85 / pitch=0.42 不变、`_scene_dirty=False`；之后停靠条 ⊕ 移除与窗口「关闭」仍正常。
+- 全量 pytest：**2170 passed, 4 skipped**（435.0 s）。
+
+## 弹出窗口支持滚轮缩放 / 拖动平移 / 重置（2026-12-19）
+
+### 需求
+- 用户：弹出窗口里鼠标滚轮不能缩放，只能缩放下方停靠条的四个小窗口，不合理；弹出窗口也要能缩放。
+
+### 方案
+- 命中：新增 `_preview_popout_at(x, y)`，仅当 `_popout_open` 时按 `preview_popout_img_<name>` 的**图片实时矩形**（不含标题栏/字幕/间距）命中；`_popout_views` 的顺序即命中顺序。
+- 滚轮：`_pump_wheel` 先查 `_preview_popout_at` 再查停靠条 `_preview_at`，命中即 `_zoom_preview(name, delta)`（1.1×/档，0.5–8.0×）。弹窗与停靠条同一路共享 `_preview_transform`（同一帧纹理），HUD/弹窗字幕同步显示「缩放 N.Nx」；弹窗盖在画布上时经 `_floating_view_at` 仍不会缩 3D 相机。
+- 拖动平移：`_pump_drag` 在按下（或首帧）命中 `_preview_popout_at` 时进入 `_popout_pan`，优先于标题栏的 `_ui_gesture`（标题栏/头部仍只移动窗口，不 orbit）；移动时调用 `_pan_preview(name, dx, dy, scale=640/该图实际显示宽)` 使内容 1:1 跟手（1 路/2 路宽 757 px、2×2 宽 334 px 各自换算），拖出窗口仍持续；`_on_mouse_release` 与 `_reconcile_input_state` 清理 `_popout_pan`。
+- 重置：双击弹窗图片走既有 `reset_view_hit`，先命中 popup → `_reset_preview(popout)` 只重置该路并提示（不会聚焦主画布）；标题栏新增「重置缩放」按钮 `btn_preview_popout_reset_zoom`（tooltip 说明滚轮/拖动/双击），队列命令 `popout_reset_zoom` → `_reset_popout_previews()` 重置所有已弹出路。
+- `_pan_preview` 增加可选 `scale` 参数（停靠条原调用不变）；视图页提示、帮助窗口、状态提示、README 补弹窗内滚轮/拖动/双击重置说明。
+
+### 验证
+- `tests/test_t70_preview_popout.py` +5 例（共 16 例）：弹窗图片矩形命中（间距/字幕不算）、滚轮命中弹窗只缩该路且不缩相机（`_distance` 不变、`_scene_dirty=False`）、弹窗内拖动按图片显示宽度换算平移且不 orbit、按下→移动→释放清理 `_popout_pan`、双击只重置该路、`popout_reset_zoom` 重置全部。
+- 真实 DPG 离屏（1786×968，2 路并排，真实滚轮与点击）：
+  - scanner 图片 `[122,111,757,473]`；`WM_MOUSEMOVE` 到中心后 `WM_MOUSEWHEEL +1` → zoom 1.1、caption 出现「缩放 1.1x」、`_distance=2250` 不变、`_scene_dirty=False`；再 +1 → 1.21（tracker_left 仍 1.0）；
+  - 真实按下弹窗图片中心 → `_popout_pan={"name":"scanner_camera"}`、`_ui_gesture=False`；移动 30.5/11.5 px → pan_x=25.786、pan_y=9.723（= 位移 × 640/757），yaw=-0.85/pitch=0.42 不变、`_scene_dirty=False`；释放后 `_popout_pan=None`；
+  - 点标题栏「重置缩放」按钮 → 该路 zoom=1.0、pan=0，状态提示「已重置弹出窗口缩放…」；
+  - 合成双击不会触发 DPG 全局 double-click 回调（同一脚本在停靠条图片上也不触发，属合成输入限制）；双击重置由 `_pump_keys` 单测覆盖。
+  - 4 路 2×2 复核：图格 334×209（顶行相机/左目，底行点云/右目）；滚轮到 `tracker_right` 中心 `(1070,487.5)`，命中 `tracker_right`，仅它 zoom=1.1（其余 1.0），`_distance=2250` 不变、`_scene_dirty=False`，字幕显示「缩放 1.1x」。
+- 全量 pytest：**2175 passed, 4 skipped**（440.0 s）。
