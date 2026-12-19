@@ -277,6 +277,8 @@ def test_escape_hotkey_is_registered():
     assert "escape_frozen_view" in source
 
 
-def test_focus_button_tooltip_mentions_the_double_click_contract():
+def test_popout_button_tooltip_mentions_the_detached_window_and_double_click():
+    """⊕ now pops out into its own window; double-click still focuses the canvas."""
     source = Path(studio_gui.__file__).read_text(encoding="utf-8")
-    assert "弹出到主画布（双击画面同效" in source
+    assert "弹出到独立窗口" in source
+    assert "双击画面仍聚焦主画布" in source

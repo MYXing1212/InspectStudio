@@ -51,6 +51,8 @@ def _workspace(pointer=(100.0, 100.0)):
         {
             "console_window": ((20.0, 380.0), (700.0, 680.0)),
             "help_window": ((160.0, 120.0), (920.0, 680.0)),
+            # Detached sensor-preview window: draggable by its title bar.
+            "preview_popout": ((300.0, 60.0), (740.0, 340.0)),
         }
     )
     ws._pointer = lambda: pointer
@@ -124,6 +126,22 @@ def test_normal_canvas_drag_still_orbits():
     _pump_move(ws, (990.0, 300.0))
     assert ws._yaw != pytest.approx(-0.85)
     assert ws._scene_dirty is True
+
+
+def test_drag_started_on_the_detached_preview_window_never_orbits():
+    """Moving the 2x2 preview popup must not rotate the 3D view underneath."""
+    assert "preview_popout" in studio_gui._FLOATING_VIEW_TAGS
+    ws = _workspace((400.0, 100.0))  # inside the popup title bar and the canvas
+    assert ws._floating_view_at(400.0, 100.0) is True
+    ws._pump_drag()
+    assert ws._ui_gesture is True
+
+    # Continue the window drag over the uncovered canvas; the camera must stay.
+    _pump_move(ws, (950.0, 300.0))
+    assert ws._ui_gesture is True
+    assert ws._yaw == pytest.approx(-0.85)
+    assert ws._pitch == pytest.approx(0.42)
+    assert ws._scene_dirty is False
 
 
 def test_release_ends_ui_gesture():

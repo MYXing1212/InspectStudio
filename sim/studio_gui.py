@@ -83,6 +83,11 @@ def _resize_image(image: np.ndarray, width: int, height: int) -> np.ndarray:
 #: different scale than the geometry behind it.
 _SCENE_FOV_DEG = 50.0
 _PREVIEW_W, _PREVIEW_H = 640, 400
+#: Detached-preview window spacing.  Kept beside the feed size because every
+#: popout cell derives from the same 16:10 aspect as the dock thumbnails.
+_PREVIEW_POPOUT_GAP = 8
+_PREVIEW_POPOUT_CAPTION_H = 38
+_PREVIEW_POPOUT_HEADER_H = 26
 #: Minimum wall-clock spacing between two coverage evaluations while the arm
 #: moves. One evaluation is ~10 ms for a 5 k-vertex part; with the in-place
 #: colour swap (no full scene rebuild per evaluation) 40 ms keeps a joint drag
@@ -627,8 +632,11 @@ _ORBIT_MIN_REPAINT_S = 0.05
 #: Floating windows drawn above the canvas. Their own title bar / controls own
 #: the pointer while visible; the global scene handlers must not treat a drag
 #: of one of these windows as an orbit just because the pointer stays inside
-#: the canvas rectangle (the console is deliberately anchored over it).
-_FLOATING_VIEW_TAGS = ("console_window", "help_window", "error_drawer")
+#: the canvas rectangle (the console is deliberately anchored over it; the
+#: detached preview window is moved across it by its title bar).
+_FLOATING_VIEW_TAGS = (
+    "console_window", "help_window", "error_drawer", "preview_popout",
+)
 #: How far the orbit centre may wander from its home when panning. Bounded so
 #: a long middle-drag cannot lose the workcell entirely; F8 brings it home.
 #: The old 3200 mm limit was several times the workcell radius: a large pan
@@ -1544,6 +1552,15 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         #: One frozen image on the main canvas, from a focused preview feed.
         self._canvas_freeze: Optional[Dict[str, Any]] = None
         self._preview_focus: Optional[str] = None
+        #: Feeds currently shown in the detached preview window, in click
+        #: order.  The window has its own lifetime; the dock feeds stay open
+        #: so they keep producing frames and can be toggled back out.
+        self._popout_views: List[str] = []
+        self._popout_open: bool = False
+        self._popout_sig: Optional[Tuple[str, ...]] = None
+        #: Active left-drag pan inside a popped cell (separate from window move).
+        self._popout_pan: Optional[Dict[str, Any]] = None
+        self._popout_cell_w: int = 0
         self._capture_tool_override: Optional[np.ndarray] = None
         self._capture_frames_override: Optional[List[Any]] = None
         self._capture_group_items: Tuple[str, ...] = ()
@@ -2964,6 +2981,9 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             # ---- bottom chrome: one fixed status bar -----------------------
             self._build_status_bar(geo)
 
+        # Detached preview window: created after the workspace so it floats
+        # above it, before the help/console windows so those still open on top.
+        self._build_preview_popout()
         self._build_help_window()
         self._build_console_window()
         self._build_error_drawer()
@@ -5541,6 +5561,17 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                 pos = self._pointer()
                 if pos is None:
                     continue
+                popout = self._preview_popout_at(pos[0], pos[1])
+                if popout is not None:
+                    # Double-click in a popped-out cell resets that feed's
+                    # zoom/pan (the dock's per-feed ← button also works; the
+                    # popup header has a reset-all button).
+                    self._reset_preview(popout)
+                    self._status_hint = (
+                        f"已重置 {_PREVIEW_TITLES.get(popout, popout)} 缩放"
+                    )
+                    self._refresh_labels()
+                    continue
                 # The tracker toggle bar sits on top of the picture.  A
                 # double-click on a switch (or two quick clicks on two of
                 # them) must retoggle the overlay, not dismiss the pair.
@@ -5800,6 +5831,12 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                     self._locate_score_alert(int(str(command).split(":", 1)[1]))
                 except (TypeError, ValueError):
                     pass
+            elif str(command).startswith("popout_preview:"):
+                self._toggle_popout_preview(str(command).split(":", 1)[1])
+            elif command == "popout_close":
+                self._close_preview_popout()
+            elif command == "popout_reset_zoom":
+                self._reset_popout_previews()
             elif str(command).startswith("rail:"):
                 self._run_rail_command(str(command).split(":", 1)[1])
             elif str(command).startswith("wf:"):
@@ -8313,7 +8350,7 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                 )
             with self._section("传感器预览", "sect_feeds", open_it=True):
                 self._hint_line(
-                    "顶部停靠条可勾选任意组合（1–4 路并排）· 顶部工具栏「▽ 预览」或 视图 菜单随时重新打开 · 滚轮缩放 · 双击聚焦到主画布"
+                    "顶部停靠条可勾选任意组合（1–4 路并排）· 每路 ⊕ 弹出独立窗口（1 路单显 / 2 路左右并排 / 3–4 路 2×2，第三路居中，再点收回）· 弹窗内滚轮缩放 / 左键拖动平移 / 双击画面重置该路（与停靠条同一路缩放同步）· 顶部工具栏「▽ 预览」或 视图 菜单随时重新打开 · 停靠条内滚轮缩放 · 双击聚焦到主画布"
                 )
                 # One click per task group: four equal-weight feeds made the main
                 # canvas small and forced the operator to hunt for the pair that
@@ -10202,9 +10239,10 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                             for label, tag_prefix, tip, action in (
                                 ("←", "reset", "适应 / 重置缩放与平移",
                                  lambda _s, _v, view=name: self._reset_preview(view)),
-                                ("⊕", "focus", "弹出到主画布（双击画面同效 · Esc 返回）",
+                                ("⊕", "focus",
+                                 "弹出到独立窗口（再点一次收回 · 双击画面仍聚焦主画布）",
                                  lambda _s, _v, view=name: self._queue_command(
-                                     f"focus_preview:{view}")),
+                                     f"popout_preview:{view}")),
                                 ("×", "close", "收起这一路预览",
                                  lambda _s, _v, view=name: self._apply(
                                      {"kind": "view", "name": view, "value": False})),
@@ -10217,6 +10255,11 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                                     width=26,
                                 )
                                 self._add_tip(item, tip)
+                                if tag_prefix == "focus":
+                                    # The active theme marks the feeds that
+                                    # are currently shown in the detached
+                                    # window; _sync_preview_popout rebinds it.
+                                    self._apply_item_theme(item, "studio_theme_ghost")
                         spacer = getattr(dpg, "add_spacer", None)
                         with dpg.group(horizontal=True, tag=f"imgrow_{name}"):
                             if spacer is not None:
@@ -10260,6 +10303,468 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
     def _on_dock_view_toggle(self, _sender: Any, value: Any, name: Any) -> None:
         """Dock header checkbox: show or hide one feed (any combination)."""
         self._apply({"kind": "view", "name": str(name), "value": bool(value)})
+
+    # ------------------------------------------------------------------
+    # Detached preview window (dock ⊕)
+    # ------------------------------------------------------------------
+    def _build_preview_popout(self) -> None:
+        """Creates the separate floating window fed by the dock's ⊕ buttons.
+
+        One clicked feed fills it; a second adds the left/right pair; three or
+        four use a 2x2 grid (the third is centred in the second row).  The
+        window auto-sizes to the rebuilt grid, sits above the dock's per-feed
+        ⊕ row so feeds can still be added/removed while it is open, can be
+        moved, and is closed by its title-bar X or the header 关闭 button.  It
+        never touches the dock checkboxes, unlike the old ⊕ behaviour which
+        froze one feed onto the main 3D canvas.
+        """
+        dpg = self.dpg
+        exists = getattr(dpg, "does_item_exist", None)
+        if exists is not None and exists("preview_popout"):
+            return
+        window = getattr(dpg, "window", None)
+        add_text = getattr(dpg, "add_text", None)
+        add_button = getattr(dpg, "add_button", None)
+        add_group = getattr(dpg, "add_group", None)
+        if window is None or add_text is None or add_button is None:
+            return
+        try:
+            with window(
+                label="传感器预览 · 弹出",
+                tag="preview_popout",
+                show=False,
+                autosize=True,
+                no_resize=True,
+                no_collapse=True,
+                no_scrollbar=True,
+            ):
+                with dpg.group(horizontal=True, tag="preview_popout_header"):
+                    title = add_text("传感器预览 · 弹出", tag="preview_popout_title")
+                    self._caption_font(title)
+                    reset = add_button(
+                        label="重置缩放",
+                        tag="btn_preview_popout_reset_zoom",
+                        width=84,
+                        callback=lambda: self._queue_command("popout_reset_zoom"),
+                    )
+                    self._add_tip(
+                        reset,
+                        "重置弹出窗口内各路的缩放与平移；也可双击某一路画面重置该路",
+                    )
+                    add_button(
+                        label="关闭",
+                        tag="btn_preview_popout_close",
+                        width=64,
+                        callback=lambda: self._queue_command("popout_close"),
+                    )
+                if add_group is not None:
+                    add_group(tag="preview_popout_body")
+                else:  # pragma: no cover - old DPG
+                    with dpg.group(tag="preview_popout_body"):
+                        pass
+        except Exception:  # pragma: no cover - DPG without autosize support
+            return
+
+    def _preview_popout_viewport(self) -> Tuple[int, int]:
+        """Client size used to keep the detached grid on screen."""
+        dpg = self.dpg
+        try:
+            width = int(dpg.get_viewport_client_width())
+            height = int(dpg.get_viewport_client_height())
+        except Exception:  # pragma: no cover - bare test double
+            width = height = 0
+        if width <= 0 or height <= 0:
+            return 1536, 864
+        return width, height
+
+    def _preview_popout_dock_top(self) -> Optional[float]:
+        """Viewport y of the dock's top edge, or ``None`` when unavailable.
+
+        The detached window sits above the dock so the dock's per-feed ⊕
+        buttons stay visible and clickable while it is open.
+        """
+        getter = getattr(self.dpg, "get_item_pos", None)
+        if getter is None:
+            return None
+        try:
+            pos = getter("preview_dock")
+            if not pos:
+                return None
+            wx, wy = self._workspace_origin()
+            return float(wy) + float(pos[1])
+        except Exception:  # pragma: no cover - bare test double / first frame
+            return None
+
+    def _preview_popout_bottom_limit(self) -> Optional[float]:
+        """Lowest viewport y the detached window may reach.
+
+        The 2x2 grid needs vertical room; anchoring to the dock's *top* would
+        leave small cells.  What must stay reachable while the popup is open
+        is the dock's per-feed ⊕ row (adding/removing feeds), so the budget
+        runs to just above those buttons.  The dock header may sit behind the
+        popup; the ⊕ row stays visible.
+        """
+        getter = getattr(self.dpg, "get_item_rect_min", None)
+        if getter is not None:
+            try:
+                ys = []
+                for name in studio_state.VIEW_NAMES:
+                    tag = f"focus_{name}"
+                    if not self._has_item(tag):
+                        continue
+                    y = float(getter(tag)[1])
+                    if y > 100.0:
+                        ys.append(y)
+                if ys:
+                    # 24 px of headroom: a 2x2 row of long HUD captions wraps
+                    # to two lines and autosize grows a few px past the estimate.
+                    return min(ys) - 24.0
+            except Exception:  # pragma: no cover - fake/legacy DPG
+                pass
+        dock_top = self._preview_popout_dock_top()
+        if dock_top is not None and dock_top > 240:
+            return dock_top - 24.0
+        return None
+
+    def _preview_popout_cell_size(
+        self, count: int, rows: int, cols: int
+    ) -> Tuple[int, int]:
+        """Image size for each popout cell, capped by width and dock-⊕ space.
+
+        Cells keep the feed's 16:10 aspect.  The 2x2 grid for three/four
+        feeds is height-driven: the height budget runs from the top of the
+        screen to just above the dock's ⊕ row, then the width follows the
+        aspect; when the width would not fit, the width budget wins and the
+        height shrinks proportionally.
+        """
+        vw, vh = self._preview_popout_viewport()
+        max_w = max(480, min(1706, vw - 90))
+        top = 24
+        bottom = self._preview_popout_bottom_limit()
+        if bottom is not None and bottom - top > 240:
+            budget_h = int(bottom - top)
+        else:
+            budget_h = max(280, min(800, vh - 200))
+        # Title bar + window padding + header are not part of the image cells.
+        # 60 px covers the measured title/header chrome plus the two-line
+        # captions the 2x2 cells get at 340 px width.
+        content_budget = max(220, budget_h - 60)
+        if count <= 1:
+            cell_w = min(960, max_w)
+        else:
+            cell_w = (max_w - _PREVIEW_POPOUT_GAP * (cols - 1)) // max(1, cols)
+        row_chrome = _PREVIEW_POPOUT_CAPTION_H + 8
+        avail_h = (
+            content_budget
+            - _PREVIEW_POPOUT_HEADER_H
+            - 12
+            - rows * row_chrome
+            - max(0, rows - 1) * _PREVIEW_POPOUT_GAP
+        )
+        cell_h = int(round(cell_w * _PREVIEW_H / _PREVIEW_W))
+        max_cell_h = max(110, avail_h // max(1, rows))
+        if cell_h > max_cell_h:
+            cell_h = max_cell_h
+            cell_w = int(round(cell_h * _PREVIEW_W / _PREVIEW_H))
+        return max(140, cell_w), max(90, cell_h)
+
+    def _preview_popout_caption(self, name: str) -> str:
+        """Caption under a popped feed: short title + the dock's live HUD."""
+        short = _PREVIEW_SHORT_TITLES.get(name, name)
+        getter = getattr(self.dpg, "get_value", None)
+        hud = ""
+        if getter is not None:
+            try:
+                hud = str(getter(f"hud_{name}") or "")
+            except Exception:  # pragma: no cover - fake/legacy DPG
+                hud = ""
+        if not hud:
+            mode = self.state.view_modes.get(name, "rgb")
+            hud = f"模式 {_display_label(_VIEW_MODE_LABELS, mode)}"
+        if self.frames.get(name) is None:
+            hud += " · 等待帧数据"
+        return f"{short} · {hud}"
+
+    def _preview_popout_at(self, x: float, y: float) -> Optional[str]:
+        """Popped-out feed image under a viewport point, or ``None``.
+
+        Uses the live rectangles of ``preview_popout_img_<name>`` (the image
+        widget, not the cell incl. caption/header) so wheel zoom and drag pan
+        apply exactly on the visible picture.  The window itself is a floating
+        view: title bar / header / captions are not "over a feed".
+        """
+        if not getattr(self, "_popout_open", False):
+            return None
+        get_min = getattr(self.dpg, "get_item_rect_min", None)
+        get_size = getattr(self.dpg, "get_item_rect_size", None)
+        if get_min is None or get_size is None:
+            return None
+        for name in list(getattr(self, "_popout_views", []) or []):
+            tag = f"preview_popout_img_{name}"
+            if not self._has_item(tag):
+                continue
+            try:
+                left, top = get_min(tag)
+                width, height = get_size(tag)
+            except Exception:  # pragma: no cover - fake/legacy DPG
+                continue
+            if float(width) <= 0.0 or float(height) <= 0.0:
+                continue
+            if (
+                float(left) <= x <= float(left) + float(width)
+                and float(top) <= y <= float(top) + float(height)
+            ):
+                return str(name)
+        return None
+
+    def _preview_popout_pan_scale(self, name: str) -> float:
+        """Screen px -> preview px for panning a popped cell at its own width.
+
+        The dock's pan scale assumes its own thumbnail width; a popped cell
+        can be much wider (1-up / 2-up) or narrower (2x2), so panning must use
+        the actual image widget width for a 1:1 follow-the-cursor feel.
+        """
+        get_size = getattr(self.dpg, "get_item_rect_size", None)
+        width = 0.0
+        if get_size is not None:
+            try:
+                width = float(get_size(f"preview_popout_img_{name}")[0])
+            except Exception:  # pragma: no cover - fake/legacy DPG
+                width = 0.0
+        if width <= 1.0:
+            width = float(getattr(self, "_popout_cell_w", 0) or _PREVIEW_W)
+        return float(_PREVIEW_W) / max(1.0, width)
+
+    def _rebuild_preview_popout_body(
+        self, names: Sequence[str], cell_w: int, cell_h: int
+    ) -> None:
+        """Rebuilds the auto-sized grid for the current popped-feed list.
+
+        DPG 2.3.1 has no reorder/reparent call, so changing the N-up layout
+        (1 → 2 → 3 → 4) deletes the body children and recreates the rows.
+        The image widgets keep the *texture* tags ``tex_<name>``, so they stay
+        live with the dock; captions read the same HUD state.
+        """
+        dpg = self.dpg
+        body = "preview_popout_body"
+        if not self._has_item(body):
+            return
+        delete = getattr(dpg, "delete_item", None)
+        add_text = getattr(dpg, "add_text", None)
+        add_image = getattr(dpg, "add_image", None)
+        group = getattr(dpg, "group", None)
+        spacer = getattr(dpg, "add_spacer", None)
+        if delete is None or add_text is None or add_image is None or group is None:
+            return
+        try:
+            delete(body, children_only=True)
+        except Exception:  # pragma: no cover - depends on DPG build
+            return
+        palette = studio_ui.PALETTE
+        rows = studio_ui.preview_popout_rows(list(names))
+        _rows, cols = studio_ui.preview_popout_grid(len(names))
+        try:
+            for row_index, row_names in enumerate(rows):
+                with group(
+                    horizontal=True,
+                    tag=f"preview_popout_row_{row_index}",
+                    parent=body,
+                ):
+                    if len(row_names) == 1 and cols > 1:
+                        # 3-up: centre the lone trailing image under the pair
+                        # instead of gluing it to the left edge.
+                        if spacer is not None:
+                            spacer(width=(cell_w + _PREVIEW_POPOUT_GAP) // 2)
+                    for index, name in enumerate(row_names):
+                        if index and spacer is not None:
+                            spacer(width=_PREVIEW_POPOUT_GAP)
+                        with group(
+                            tag=f"preview_popout_cell_{name}",
+                            parent=f"preview_popout_row_{row_index}",
+                        ):
+                            add_image(
+                                f"tex_{name}",
+                                tag=f"preview_popout_img_{name}",
+                                width=cell_w,
+                                height=cell_h,
+                            )
+                            caption = add_text(
+                                self._preview_popout_caption(name),
+                                tag=f"preview_popout_caption_{name}",
+                                color=palette["text_dim"],
+                                wrap=cell_w,
+                            )
+                            self._caption_font(caption)
+        except Exception:  # pragma: no cover - depends on DPG build
+            pass
+
+    def _style_preview_popout_buttons(self, names: Sequence[str]) -> None:
+        """Lights the dock ⊕ buttons of the feeds currently popped out."""
+        binder = getattr(self.dpg, "bind_item_theme", None)
+        if binder is None:
+            return
+        active = set(names)
+        for name in studio_state.VIEW_NAMES:
+            tag = f"focus_{name}"
+            if not self._has_item(tag):
+                continue
+            try:
+                binder(
+                    tag,
+                    "studio_theme_rail_active"
+                    if name in active
+                    else "studio_theme_ghost",
+                )
+            except Exception:  # pragma: no cover - depends on DPG build
+                pass
+
+    def _sync_preview_popout(self) -> None:
+        """Shows, reflows or hides the detached window for ``_popout_views``."""
+        views = getattr(self, "_popout_views", None)
+        if not isinstance(views, list):
+            self._popout_views = views = []
+        names = [str(name) for name in views if str(name) in studio_state.VIEW_NAMES]
+        self._popout_views = names
+        self._popout_sig = tuple(names)
+        self._style_preview_popout_buttons(names)
+        if not self._has_item("preview_popout"):
+            self._popout_open = bool(names)
+            return
+        configure = getattr(self.dpg, "configure_item", None)
+        if not names:
+            if configure is not None:
+                try:
+                    configure("preview_popout", show=False)
+                except Exception:  # pragma: no cover - depends on DPG build
+                    pass
+            self._popout_open = False
+            return
+        rows, cols = studio_ui.preview_popout_grid(len(names))
+        cell_w, cell_h = self._preview_popout_cell_size(len(names), rows, cols)
+        self._popout_cell_w = int(cell_w)
+        if self._has_item("preview_popout_title"):
+            try:
+                self.dpg.set_value(
+                    "preview_popout_title",
+                    f"传感器预览 · 弹出（{len(names)}/4 路）",
+                )
+            except Exception:  # pragma: no cover - depends on DPG build
+                pass
+        self._rebuild_preview_popout_body(names, cell_w, cell_h)
+        # The window auto-sizes to the rebuilt grid; estimate its footprint
+        # only to centre it over the workspace when it opens/changes count.
+        content_w = cols * cell_w + max(0, cols - 1) * _PREVIEW_POPOUT_GAP
+        content_h = (
+            _PREVIEW_POPOUT_HEADER_H
+            + 12
+            + rows * (cell_h + _PREVIEW_POPOUT_CAPTION_H + 8)
+            + max(0, rows - 1) * _PREVIEW_POPOUT_GAP
+        )
+        est_w = content_w + 40
+        vw, _vh = self._preview_popout_viewport()
+        # Anchored at the top, centred horizontally: the space between it and
+        # the dock keeps every dock ⊕ button reachable for adding/removing
+        # feeds while the popup is open.
+        pos = [max(12, (vw - est_w) // 2), 24]
+        if configure is not None:
+            try:
+                configure("preview_popout", show=True, pos=pos)
+            except Exception:
+                try:
+                    configure("preview_popout", show=True)
+                except Exception:  # pragma: no cover - depends on DPG build
+                    pass
+        self._popout_open = True
+
+    def _pump_preview_popout(self) -> None:
+        """Keeps the detached window in step with dock/feed closes and its X."""
+        views = getattr(self, "_popout_views", None)
+        if not isinstance(views, list):
+            return
+        changed = False
+        open_feeds = getattr(self, "view_windows", None) or {}
+        for name in list(views):
+            if name not in studio_state.VIEW_NAMES or not open_feeds.get(name):
+                views.remove(name)
+                changed = True
+        if getattr(self, "_popout_open", False):
+            show = None
+            getter = getattr(self.dpg, "get_item_configuration", None)
+            if getter is not None:
+                try:
+                    show = bool(getter("preview_popout").get("show"))
+                except Exception:  # pragma: no cover - fake/legacy DPG
+                    show = None
+            if show is None:
+                visible = getattr(self.dpg, "is_item_visible", None)
+                if visible is not None:
+                    try:
+                        show = bool(visible("preview_popout"))
+                    except Exception:  # pragma: no cover - not laid out yet
+                        show = None
+            if show is False:
+                views.clear()
+                self._popout_open = False
+                changed = True
+        if changed:
+            if views:
+                self._status_hint = f"独立预览窗口：{len(views)} 路（已同步停靠条）"
+            else:
+                self._status_hint = "独立预览窗口已收起（停靠条 ⊕ 可再次弹出）"
+        if changed or tuple(views) != getattr(self, "_popout_sig", None):
+            self._sync_preview_popout()
+
+    def _toggle_popout_preview(self, name: str) -> None:
+        """Dock ⊕ payload: add/remove one feed from the detached window."""
+        name = str(name)
+        if name not in studio_state.VIEW_NAMES:
+            return
+        views = getattr(self, "_popout_views", None)
+        if not isinstance(views, list):
+            self._popout_views = views = []
+        if name in views:
+            views.remove(name)
+        else:
+            if not (getattr(self, "view_windows", {}) or {}).get(name, False):
+                self._status_hint = (
+                    f"「{_PREVIEW_TITLES[name]}」未打开，先在停靠条勾选这一路"
+                )
+                self._refresh_labels()
+                return
+            views.append(name)
+        self._sync_preview_popout()
+        if views:
+            self._status_hint = (
+                f"独立预览窗口：{len(views)} 路"
+                "（滚轮缩放 · 拖动平移 · 双击画面重置该路；"
+                "停靠条 ⊕ 增减，X /「关闭」收起）"
+            )
+        else:
+            self._status_hint = "独立预览窗口已收起（停靠条 ⊕ 可再次弹出）"
+        self._refresh_labels()
+
+    def _close_preview_popout(self) -> None:
+        """Header 关闭 button: hides the window and forgets its feed list."""
+        views = getattr(self, "_popout_views", None)
+        if isinstance(views, list):
+            views.clear()
+        self._sync_preview_popout()
+        self._status_hint = "独立预览窗口已收起（停靠条 ⊕ 可再次弹出）"
+        self._refresh_labels()
+
+    def _reset_popout_previews(self) -> None:
+        """Popup header 重置缩放: identity transform for every popped feed."""
+        names = [
+            str(name)
+            for name in (getattr(self, "_popout_views", None) or [])
+            if str(name) in studio_state.VIEW_NAMES
+        ]
+        for name in names:
+            self._reset_preview(name)
+        self._status_hint = (
+            "已重置弹出窗口缩放（滚轮缩放 · 拖动平移 · 双击画面重置该路）"
+        )
+        self._refresh_labels()
 
     # ------------------------------------------------------------------
     # Console
@@ -10756,6 +11261,8 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             for line in (
                 "3D 场景：左键旋转 · 中键拖拽平移 · 滚轮缩放 · F8 复位",
                 "传感器预览：滚轮缩放 · 左键拖拽平移 · 「重置」还原",
+                "传感器预览 ⊕：把该路弹出到独立窗口（点第二路自动左右并排，3–4 路改为 2×2，第三路居中）；再点收回；窗口 X / 「关闭」收起；双击画面仍聚焦主画布",
+                "弹出窗口内：滚轮缩放该路 · 左键拖动平移 · 双击画面重置该路缩放 · 标题栏「重置缩放」重置全部（与停靠条同一路共用缩放）",
                 "场景树：勾选框切换图层 · 组名整组开关 · 名称选中高亮",
             ):
                 dpg.add_text("· " + line, wrap=700)
@@ -12120,10 +12627,12 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
     def _floating_view_at(self, x: float, y: float) -> bool:
         """True when a visible floating window covers a viewport point.
 
-        The console, help and error drawer are drawn on top of the canvas, so a
-        coordinate-only scene test cannot tell "pointer over the 3D picture"
-        from "pointer over the window sitting on it".  DPG reports rectangles
-        in the same viewport space as ``get_mouse_pos(local=False)``.
+        The console, help, error drawer and detached preview window are drawn
+        on top of the canvas, so a coordinate-only scene test cannot tell
+        "pointer over the 3D picture" from "pointer over the window sitting on
+        it".  DPG reports rectangles in the same viewport space as
+        ``get_mouse_pos(local=False)``.  Dragging any of these title bars must
+        not orbit the camera underneath for the rest of the gesture.
         """
         dpg = self.dpg
         exists = getattr(dpg, "does_item_exist", None)
@@ -12264,6 +12773,7 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             self._mouse_middle_down = False
             self._splitter_drag = None
             self._gizmo_drag = None
+            self._popout_pan = None
             self._drag_pos = None
             self._drag_anchor_pending = False
             self._camera_drag_active = False
@@ -12290,11 +12800,13 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
                 getattr(self, "_mouse_left_down", False)
                 or getattr(self, "_splitter_drag", None) is not None
                 or getattr(self, "_gizmo_drag", None) is not None
+                or getattr(self, "_popout_pan", None) is not None
                 or getattr(self, "_drag_pos", None) is not None
             ):
                 self._mouse_left_down = False
                 self._splitter_drag = None
                 self._gizmo_drag = None
+                self._popout_pan = None
                 self._drag_pos = None
                 self._drag_anchor_pending = False
                 self._camera_drag_active = False
@@ -12309,6 +12821,7 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             self._camera_drag_active = False
             self._camera_pan_mode = False
             self._gizmo_drag = None
+            self._popout_pan = None
             self._mouse_left_down = True
         self._physical_left_down = left
         if middle is not None:
@@ -12525,7 +13038,12 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         if pos is None:
             return
         x, y = pos
-        name = self._preview_at(x, y)
+        # The detached preview window is above the dock, so test its cells
+        # first: wheel over a popped image zooms that feed (sharing the same
+        # per-feed zoom/pan transform as its dock thumbnail), never the camera.
+        name = self._preview_popout_at(x, y)
+        if name is None:
+            name = self._preview_at(x, y)
         if name is not None:
             self._zoom_preview(name, delta)
             return
@@ -12677,6 +13195,38 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         if pos is None:
             return
         x, y = pos
+        # A drag started on a popped-out preview image pans that feed; the
+        # title bar / header / caption still belong to the floating window
+        # (window move via _ui_gesture).  Keep the grab even if the pointer
+        # leaves the cell / window while the button is held.
+        pan = getattr(self, "_popout_pan", None)
+        if pan is not None:
+            name = str(pan.get("name", ""))
+            dx = x - float(pan.get("last_x", x))
+            dy = y - float(pan.get("last_y", y))
+            if dx or dy:
+                self._pan_preview(
+                    name, dx, dy, scale=self._preview_popout_pan_scale(name)
+                )
+                pan["last_x"], pan["last_y"] = x, y
+                self._drag_pos = (x, y)
+            return
+        if (anchor or getattr(self, "_drag_pos", None) is None) and not getattr(
+            self, "_mouse_middle_down", False
+        ):
+            popout_name = self._preview_popout_at(x, y)
+            if popout_name is not None:
+                self._popout_pan = {
+                    "name": popout_name,
+                    "last_x": x,
+                    "last_y": y,
+                }
+                self._press_pos = (x, y)
+                self._drag_pos = (x, y)
+                self._ui_gesture = False
+                self._camera_drag_active = False
+                self._pick_pending = False
+                return
         # A press on a floating window's title bar is owned by that window for
         # the whole gesture. The pointer can leave the window while it is being
         # moved and enter the canvas; without a gesture-wide guard the camera
@@ -12797,6 +13347,7 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         self._camera_drag_active = False
         self._camera_pan_mode = False
         self._empty_drag = None
+        self._popout_pan = None
         # A press+release delivered before the next pump never becomes a drag.
         self._splitter_press_pending = False
         # A release over a separator is a resize, never a pick. The drag state
@@ -12993,12 +13544,16 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         )
         self._previews_dirty = True
 
-    def _pan_preview(self, name: str, dx: float, dy: float) -> None:
+    def _pan_preview(
+        self, name: str, dx: float, dy: float, scale: Optional[float] = None
+    ) -> None:
         state = self._preview_state(name)
         # The image is rendered at _PREVIEW_W and shown inside a narrower
         # window, so a raw screen delta moved the content by only ~0.74x of the
-        # cursor travel (the drag felt like it lagged the mouse).
-        scale = self._preview_screen_scale()
+        # cursor travel (the drag felt like it lagged the mouse).  A popped-out
+        # cell passes its own screen scale instead of the dock's.
+        if scale is None:
+            scale = self._preview_screen_scale()
         pan_x, pan_y = preview_transform.clamp_preview_pan(
             state["zoom"],
             float(state["pan_x"]) + dx * scale,
@@ -14875,6 +15430,14 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
             f"hud_{name}",
             f"模式 {_display_label(_VIEW_MODE_LABELS, mode)}{detail}{zoom_text}",
         )
+        # The detached window shares the texture; only its caption needs the
+        # same HUD string pushed after every paint.
+        caption_tag = f"preview_popout_caption_{name}"
+        if self._has_item(caption_tag):
+            try:
+                self.dpg.set_value(caption_tag, self._preview_popout_caption(name))
+            except Exception:  # pragma: no cover - depends on DPG build
+                pass
 
     def _preview_hud_detail(self, name: str, frame: Any) -> str:
         """Feed-specific numbers: what this camera actually tells the operator.
@@ -17363,6 +17926,11 @@ class _StudioWorkspace(studio_view.StudioViewMixin):
         if pump_view is not None:
             pump_view()
         self._pump_window_state()
+        # Detached preview window: drop feeds closed in the dock, and forget
+        # the set when the operator closes the popup with its title-bar X.
+        pump_popout = getattr(self, "_pump_preview_popout", None)
+        if pump_popout is not None:
+            pump_popout()
         # Physical button edges are the authority for gesture state: DPG can
         # drop a release that ends outside the viewport, which would otherwise
         # leave a separator/gizmo grab swallowing every later camera drag.
