@@ -291,5 +291,7 @@ def test_no_duplicate_match_footer_in_enlarged_pair():
     renderer = inspect.getsource(studio_gui._StudioWorkspace._render_pair_texture)
     assert "overlay_detections(" not in renderer
     assert "overlay_markers(" in renderer and "overlay_pair_banner(" in renderer
-    composer = inspect.getsource(studio_gui._StudioWorkspace._tracker_pair_image)
+    # The composer that feeds the pair (now split so each half can be zoomed
+    # inside its own column) must never bake the per-feed match footer in.
+    composer = inspect.getsource(studio_gui._StudioWorkspace._tracker_pair_parts)
     assert "overlay=False" in composer

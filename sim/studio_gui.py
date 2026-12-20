@@ -1432,6 +1432,8 @@ class _StudioWorkspace(
         self._popout_sig: Optional[Tuple[str, ...]] = None
         #: Active left-drag pan inside a popped cell (separate from window move).
         self._popout_pan: Optional[Dict[str, Any]] = None
+        #: Active middle-drag pan of the enlarged Tracker pair.
+        self._pair_pan_grab: Optional[Tuple[float, float]] = None
         self._popout_cell_w: int = 0
         self._capture_tool_override: Optional[np.ndarray] = None
         self._capture_frames_override: Optional[List[Any]] = None
@@ -2749,6 +2751,13 @@ class _StudioWorkspace(
                             "匹配标志点 · 双目共用一份", tag="matched_table_title"
                         )
                         self._apply_item_theme(title, "studio_theme_status_dim")
+                        # Always-on total: the operator must be able to read the
+                        # matched count without counting rows (or opening the
+                        # HUD), including when the count is zero.
+                        total = dpg.add_text(
+                            "匹配点总数 0", tag="matched_table_total"
+                        )
+                        self._apply_item_theme(total, "studio_theme_status_dim")
                         with dpg.table(
                             tag="matched_table_rows",
                             header_row=True,
@@ -2757,7 +2766,7 @@ class _StudioWorkspace(
                             borders_outerH=False,
                             borders_outerV=False,
                             scrollY=True,
-                            height=_MATCHED_TABLE_H - 38,
+                            height=_MATCHED_TABLE_H - 58,
                         ):
                             dpg.add_table_column(label="序号", width_fixed=True, init_width_or_weight=58)
                             dpg.add_table_column(label="标志点", width_fixed=True, init_width_or_weight=96)
@@ -4154,6 +4163,7 @@ class _StudioWorkspace(
         self._drag_pos = None
         self._mouse_move_pending = False
         self._mouse_held_pending = False
+        self._pair_pan_grab = None
 
     # ------------------------------------------------------------------
     # Window coexistence
@@ -9143,6 +9153,12 @@ class _StudioWorkspace(
         if pos is None:
             return
         x, y = pos
+        # Floating chrome over the picture owns the wheel: scrolling the
+        # matched-marker table must scroll its rows, never zoom the Tracker
+        # pair behind it (the table is a dense list the operator scrolls while
+        # inspecting a match).
+        if self._canvas_overlay_at(x, y):
+            return
         # The detached preview window is above the dock, so test its cells
         # first: wheel over a popped image zooms that feed (sharing the same
         # per-feed zoom/pan transform as its dock thumbnail), never the camera.
@@ -9300,6 +9316,31 @@ class _StudioWorkspace(
         if pos is None:
             return
         x, y = pos
+        # Middle-drag pan of the enlarged Tracker pair.  The gesture is owned
+        # here (never by a DPG callback) and outranks every other drag route:
+        # the picture is frozen, so a middle drag can only mean "slide the
+        # stereo baseline view".
+        freeze = getattr(self, "_canvas_freeze", None) or {}
+        middle_down = bool(getattr(self, "_mouse_middle_down", False))
+        grab = getattr(self, "_pair_pan_grab", None)
+        if grab is not None and not middle_down:
+            self._pair_pan_grab = None
+            grab = None
+        if bool(freeze.get("pair")) and middle_down and self._in_scene(x, y):
+            if grab is None:
+                self._pair_pan_grab = (x, y)
+                self._drag_pos = (x, y)
+                self._press_pos = (x, y)
+                self._camera_drag_active = False
+                self._pick_pending = False
+                return
+            dx = x - float(grab[0])
+            dy = y - float(grab[1])
+            if dx or dy:
+                self._pan_pair(dx, dy)
+                self._pair_pan_grab = (x, y)
+                self._drag_pos = (x, y)
+            return
         # A drag started on a popped-out preview image pans that feed; the
         # title bar / header / caption still belong to the floating window
         # (window move via _ui_gesture).  Keep the grab even if the pointer
@@ -9453,6 +9494,7 @@ class _StudioWorkspace(
         self._camera_pan_mode = False
         self._empty_drag = None
         self._popout_pan = None
+        self._pair_pan_grab = None
         # A press+release delivered before the next pump never becomes a drag.
         self._splitter_press_pending = False
         # A release over a separator is a resize, never a pick. The drag state
@@ -11748,10 +11790,16 @@ class _StudioWorkspace(
                 cage_kwargs.get("marker_radius_mm")
                 or scene_props.DEFAULT_CAGE_MARKER_RADIUS_MM
             )
+            frame = np.asarray(frames[-1], dtype=float).reshape(4, 4)
+            centre = (
+                frame[:3, :3] @ np.asarray(scene_props._CAGE_CENTRE_LOCAL, dtype=float)
+                + frame[:3, 3]
+            )
             return (
                 {
                     "ids": [f"m{index}" for index in range(len(positions))],
                     "positions": positions,
+                    "normals": self._radial_normals(positions, centre),
                     "diameter_mm": 2.0 * radius,
                 },
                 None,
@@ -11771,14 +11819,39 @@ class _StudioWorkspace(
             visible_ids = by_station[index].get("visible_ids") or []
         else:
             visible_ids = visibility.get("visible_ids") or []
+        points = np.asarray(world, dtype=float).reshape(-1, 3)
+        # Planner marker sets carry no per-target normals; the cage is a ball
+        # sphere, so the outward radial direction is the target normal.
+        normals = stored.get("normals")
+        if not normals or len(normals) != len(points):
+            centre = points.mean(axis=0) if len(points) else np.zeros(3)
+            normals = self._radial_normals(world, centre)
         return (
             {
                 "ids": ids,
                 "positions": world,
+                "normals": normals,
                 "diameter_mm": float(stored.get("diameter_mm") or 8.0),
             },
             list(visible_ids),
         )
+
+    @staticmethod
+    def _radial_normals(
+        positions: Sequence[Any], centre: Sequence[float]
+    ) -> List[List[float]]:
+        """Outward unit normals of a spherical marker set (cage convention)."""
+        points = np.asarray(positions, dtype=float).reshape(-1, 3)
+        hub = np.asarray(centre, dtype=float).reshape(3)
+        vectors = points - hub
+        lengths = np.linalg.norm(vectors, axis=1)
+        unit = np.divide(
+            vectors,
+            np.where(lengths > 1e-9, lengths, 1.0)[:, None],
+            out=np.zeros_like(vectors),
+            where=lengths[:, None] > 1e-9,
+        )
+        return [[float(value) for value in row] for row in unit]
 
     def _preview_context(
         self,
@@ -11863,7 +11936,8 @@ class _StudioWorkspace(
             camera["fov_deg"] = float(camera.get("fov_deg") or 60.0)
             cameras_2d.append(camera)
         self.detections = camera_sim.stereo_detections(
-            cameras_2d, markers, planner_visible, _PREVIEW_W, _PREVIEW_H
+            cameras_2d, markers, planner_visible, _PREVIEW_W, _PREVIEW_H,
+            occluder=workpiece,
         )
         # The scanner measures along the sensor frame's +Z.  The camera
         # convention looks along -Z, so the pose for the renderer is the
@@ -12086,12 +12160,37 @@ class _StudioWorkspace(
                     batch.append(name)
             for name in batch:
                 self._render_preview_view(name, context)
+            _sync_table = getattr(self, "_sync_frozen_match_table", None)
+            if _sync_table is not None:
+                _sync_table()
             return
         context = self._preview_context()
         for name in studio_state.VIEW_NAMES:
             if not view_windows.get(name):
                 continue
             self._render_preview_view(name, context)
+        _sync_table = getattr(self, "_sync_frozen_match_table", None)
+        if _sync_table is not None:
+            _sync_table()
+
+    def _sync_frozen_match_table(self) -> None:
+        """Keeps the shared matched table's total live while the pair is open.
+
+        The enlarged picture itself stays frozen on purpose, but the table is
+        a *readout*: after a joint move the operator still needs to see how
+        many markers both eyes currently pair.  The row rebuild is keyed, so
+        this costs one ``set_value`` when nothing changed.
+        """
+        freeze = getattr(self, "_canvas_freeze", None) or {}
+        if not bool(freeze.get("pair")):
+            return
+        populate = getattr(self, "_populate_matched_table", None)
+        if populate is None:
+            return
+        try:
+            populate()
+        except Exception:  # pragma: no cover - partially built workspace
+            pass
 
     def refresh(self) -> None:
         self.state.last_action = "init"

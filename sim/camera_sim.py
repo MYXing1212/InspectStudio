@@ -21,9 +21,12 @@ from sim import sensor_views
 __all__ = [
     "VIEW_MODES",
     "ViewFrame",
+    "DEFAULT_MAX_INCIDENCE_DEG",
+    "MarkerDetectionModel",
     "camera_intrinsics",
     "project_with_distortion",
     "lens_effects",
+    "mesh_blocks_segment",
     "stereo_detections",
     "overlay_detections",
     "overlay_markers",
@@ -159,6 +162,121 @@ def _visible_set(visible_ids: Optional[Sequence[str]], ids: Sequence[str]) -> se
     return set(str(value) for value in visible_ids)
 
 
+#: Default maximum angle between a target normal and the line of sight.  A
+#: retro-reflective ball is still readable at a graze, but the cage/dome
+#: geometry around it is not: beyond this the detector loses the target.
+DEFAULT_MAX_INCIDENCE_DEG = 75.0
+
+
+def mesh_blocks_segment(
+    origin: Sequence[float],
+    target: Sequence[float],
+    vertices: Any,
+    triangles: Any,
+    eps: float = 1e-4,
+) -> bool:
+    """True when a triangle of the mesh intersects the open segment.
+
+    Vectorised Möller-Trumbore over the whole mesh, so a single marker test
+    costs one pass over the triangles (a few thousand) instead of a Python
+    loop.  Used to model occlusion: a ball hidden behind the workpiece must
+    not be reported as detected.
+    """
+    tris = np.asarray(triangles, dtype=int).reshape(-1, 3)
+    verts = np.asarray(vertices, dtype=float).reshape(-1, 3)
+    if len(tris) == 0 or len(verts) == 0:
+        return False
+    start = np.asarray(origin, dtype=float).reshape(3)
+    end = np.asarray(target, dtype=float).reshape(3)
+    direction = end - start
+    length = float(np.linalg.norm(direction))
+    if length <= eps:
+        return False
+    direction = direction / length
+    v0 = verts[tris[:, 0]]
+    v1 = verts[tris[:, 1]]
+    v2 = verts[tris[:, 2]]
+    edge1 = v1 - v0
+    edge2 = v2 - v0
+    pvec = np.cross(direction, edge2)
+    det = np.einsum("ij,ij->i", edge1, pvec)
+    parallel = np.abs(det) <= 1e-9
+    inv = np.where(parallel, 0.0, 1.0 / np.where(parallel, 1.0, det))
+    tvec = start - v0
+    u = np.einsum("ij,ij->i", tvec, pvec) * inv
+    qvec = np.cross(tvec, edge1)
+    v = np.einsum("j,ij->i", direction, qvec) * inv
+    t = np.einsum("ij,ij->i", edge2, qvec) * inv
+    hit = (
+        ~parallel
+        & (u >= -1e-9) & (u <= 1.0 + 1e-9)
+        & (v >= -1e-9) & (u + v <= 1.0 + 1e-9)
+        & (t > eps) & (t < length - eps)
+    )
+    return bool(np.any(hit))
+
+
+def _union_occluder(occluder: Any) -> Tuple[np.ndarray, np.ndarray]:
+    """Merges one occluder mapping or a list of them into one mesh pair."""
+    items = []
+    if isinstance(occluder, Mapping):
+        items = [occluder]
+    elif isinstance(occluder, (list, tuple)):
+        items = [item for item in occluder if isinstance(item, Mapping)]
+    verts: List[np.ndarray] = []
+    tris: List[np.ndarray] = []
+    base = 0
+    for item in items:
+        v = np.asarray(item.get("vertices") or [], dtype=float).reshape(-1, 3)
+        t = np.asarray(item.get("triangles") or [], dtype=int).reshape(-1, 3)
+        if v.size == 0 or t.size == 0:
+            continue
+        verts.append(v)
+        tris.append(t + base)
+        base += len(v)
+    if not verts:
+        return np.zeros((0, 3)), np.zeros((0, 3), dtype=int)
+    return np.vstack(verts), np.vstack(tris)
+
+
+@dataclass
+class MarkerDetectionModel:
+    """What a real stereo tracker needs before it reports a marker.
+
+    A target is accepted only when the detector would actually see a usable
+    blob: the target facing the camera closely enough to stay round (a disc
+    seen at a graze projects as a thin ellipse the blob extractor rejects),
+    big enough in the detector image to fit a sub-pixel centroid, not hidden
+    by the workpiece, and -- combining all of the above -- above a minimum
+    quality score.  Thresholds are deliberately physical, not tuned to the
+    preview raster: ``detector_width_px`` describes the real camera.
+    """
+
+    #: Geometric gate: angle between the target normal and the line of sight.
+    max_incidence_deg: float = 70.0
+    #: Apparent minor/major ratio of the blob.  cos(60°) = 0.5: a target
+    #: beyond 60° of incidence is a sliver, not a circle.
+    min_ellipse_ratio: float = 0.50
+    #: Smallest blob the centroid stage accepts, in detector pixels.
+    min_blob_px: float = 5.0
+    #: Fraction of the blob that must be unoccluded.
+    min_visible_fraction: float = 0.65
+    #: Combined score gate (incidence / size / visibility).
+    min_quality: float = 0.50
+    #: Real detector used to turn millimetres into pixels.  A modern tracker
+    #: head is ~2 kpx wide; scaling the thresholds to the 640-px preview raster
+    #: would reject every physically valid target.
+    detector_width_px: int = 2048
+    detector_fov_deg: float = 60.0
+    #: Beyond this stand-off a retro-reflective target's contrast collapses.
+    max_range_mm: float = 9000.0
+
+    def detector_focal(self) -> float:
+        return 0.5 * float(self.detector_width_px) / math.tan(
+            math.radians(float(self.detector_fov_deg)) * 0.5
+        )
+
+
 def stereo_detections(
     cameras: Sequence[Mapping[str, Any]],
     markers: Mapping[str, Any],
@@ -166,23 +284,84 @@ def stereo_detections(
     width: int = 640,
     height: int = 400,
     margin_px: int = 14,
+    max_incidence_deg: Optional[float] = None,
+    occluder: Any = None,
+    model: Optional[MarkerDetectionModel] = None,
 ) -> Dict[str, Any]:
     """Detects ball markers in both cameras and pairs them by marker ID.
 
-    Detection truth comes from the planner's visibility result and the camera
-    projection.  A marker that is visible in the world but outside one camera's
-    FOV is reported as ``left_only`` / ``right_only`` instead of being silently
-    declared a match.
+    A marker is detected by *one* camera only when a physical detector would
+    keep it (see :class:`MarkerDetectionModel`): planner-visible, inside the
+    image, facing the camera closely enough to stay round, large enough for a
+    reliable blob, and not hidden by the workpiece.  Only markers detected by
+    **both** cameras are ``matched`` -- that is the count a stereo tracker
+    reports, and it is why the two sides can legitimately differ (a target
+    near an edge is seen by one eye only).
+
+    ``markers`` may carry optional ``normals`` (one world-space unit vector per
+    marker) and ``diameters_mm``.  ``occluder`` is one ``{vertices, triangles}``
+    mapping or a list of them (workpiece, robot links, ...).  Without normals
+    the roundness gate is skipped (the target counts as facing the camera);
+    without an occluder only geometry and size are judged.
     """
     ids = [str(value) for value in (markers.get("ids") or [])]
     positions = list(markers.get("positions") or [])
+    raw_normals = list(markers.get("normals") or [])
+    diameters = list(markers.get("diameters_mm") or [])
     diameter = float(markers.get("diameter_mm") or 8.0)
     visible = _visible_set(visible_ids, ids)
+    if model is None:
+        model = MarkerDetectionModel()
+    if max_incidence_deg is not None:
+        model = MarkerDetectionModel(**{
+            **model.__dict__, "max_incidence_deg": float(max_incidence_deg),
+        })
+    normals: Optional[np.ndarray] = None
+    if raw_normals and len(raw_normals) == len(positions):
+        normals = np.asarray(raw_normals, dtype=float).reshape(-1, 3)
+        lengths = np.linalg.norm(normals, axis=1)
+        normals = np.divide(
+            normals,
+            np.where(lengths > 1e-9, lengths, 1.0)[:, None],
+            out=np.zeros_like(normals),
+            where=lengths[:, None] > 1e-9,
+        )
+    occ_vertices, occ_triangles = _union_occluder(occluder)
+    has_occluder = len(occ_vertices) > 0 and len(occ_triangles) > 0
+    min_cosine = math.cos(math.radians(float(model.max_incidence_deg)))
+    detector_focal = model.detector_focal()
     sides: Dict[str, List[Dict[str, Any]]] = {"left": [], "right": []}
+    rejected: Dict[str, int] = {
+        "normal": 0, "flat": 0, "small": 0, "occluded": 0,
+        "quality": 0, "fov": 0, "hidden": 0,
+    }
+    #: Offsets probed on each blob for partial occlusion (centre + ring).
+    probe_offsets = [(0.0, 0.0)]
+    for step in range(8):
+        angle = math.tau * step / 8.0
+        probe_offsets.append((0.65 * math.cos(angle), 0.65 * math.sin(angle)))
+    # One coarse depth buffer per camera, built once and sampled for every
+    # marker: casting a ray per probe would cost ~0.7 ms each (9 probes x 20
+    # markers x 2 cameras), while a quarter-resolution raster of the same
+    # occluders is a few milliseconds in total.
+    occlusion_size = (max(64, int(width) // 4), max(40, int(height) // 4))
     for side, camera in zip(("left", "right"), list(cameras)[:2]):
         if not ids or not positions:
             continue
         fov = float(camera.get("fov_deg") or 60.0)
+        origin = np.asarray(camera.get("position_mm", [0.0, 0.0, 0.0]), dtype=float)
+        rotation = sensor_views.quaternion_to_matrix(
+            camera.get("quaternion_wxyz", [1.0, 0.0, 0.0, 0.0])
+        )
+        occlusion_depth: Optional[np.ndarray] = None
+        if has_occluder:
+            try:
+                occlusion_depth = depth_from_geometry(
+                    {"vertices": occ_vertices, "triangles": occ_triangles},
+                    {}, camera, fov, occlusion_size[0], occlusion_size[1],
+                )
+            except Exception:  # pragma: no cover - rasteriser failure fallback
+                occlusion_depth = None
         u, v, depth = project_with_distortion(
             positions, camera, fov, width, height,
             float(camera.get("k1", 0.0)), float(camera.get("k2", 0.0)),
@@ -190,10 +369,91 @@ def stereo_detections(
         )
         _fx, fy, _cx, _cy = camera_intrinsics(fov, width, height)
         for index, marker_id in enumerate(ids):
-            if marker_id not in visible or depth[index] <= 1.0:
+            if marker_id not in visible:
+                rejected["hidden"] += 1
+                continue
+            if depth[index] <= 1.0 or depth[index] > model.max_range_mm:
+                rejected["hidden" if depth[index] <= 1.0 else "small"] += 1
                 continue
             x, y = float(u[index]), float(v[index])
             if not (margin_px <= x < width - margin_px and margin_px <= y < height - margin_px):
+                rejected["fov"] += 1
+                continue
+            point = np.asarray(positions[index], dtype=float).reshape(3)
+            marker_diameter = (
+                float(diameters[index]) if len(diameters) == len(ids) else diameter
+            )
+            # --- apparent shape -------------------------------------------------
+            ratio = 1.0
+            angle_deg = 0.0
+            incidence_deg = 0.0
+            if normals is not None:
+                to_camera = origin - point
+                distance = float(np.linalg.norm(to_camera))
+                if distance > 1e-9:
+                    view = to_camera / distance
+                    cosine = float(normals[index] @ view)
+                    incidence_deg = math.degrees(math.acos(max(-1.0, min(1.0, cosine))))
+                    if cosine < min_cosine:
+                        rejected["normal"] += 1
+                        continue
+                    # A flat disc projects with minor/major = |cos|; a target
+                    # near the silhouette becomes a sliver no centroid can use.
+                    ratio = max(0.0, abs(cosine))
+                    if ratio < model.min_ellipse_ratio:
+                        rejected["flat"] += 1
+                        continue
+                    normal_cam = rotation.T @ normals[index]
+                    # Minor axis follows the projected normal; the major axis
+                    # (what the ring is drawn along) is perpendicular to it.
+                    angle_deg = math.degrees(
+                        math.atan2(-normal_cam[1], normal_cam[0]) + math.pi / 2.0
+                    )
+            # --- blob size in the *real* detector --------------------------------
+            blob_px = detector_focal * marker_diameter / max(1.0, float(depth[index]))
+            if blob_px < model.min_blob_px:
+                rejected["small"] += 1
+                continue
+            # --- partial occlusion ----------------------------------------------
+            visible_fraction = 1.0
+            if has_occluder:
+                radius_px = max(1.5, 0.5 * fy * marker_diameter / max(1.0, float(depth[index])))
+                if occlusion_depth is not None:
+                    occ_h, occ_w = occlusion_depth.shape[:2]
+                    scale_x = occ_w / float(width)
+                    scale_y = occ_h / float(height)
+                    unblocked = 0
+                    for dx, dy in probe_offsets:
+                        sx = int(np.clip((x + dx * radius_px) * scale_x, 0, occ_w - 1))
+                        sy = int(np.clip((y + dy * radius_px) * scale_y, 0, occ_h - 1))
+                        scene_depth = float(occlusion_depth[sy, sx])
+                        # 0 = background; a nearer surface in front of the
+                        # target means that probe of the blob is hidden.
+                        if scene_depth <= 1.0 or scene_depth >= float(depth[index]) - 3.0:
+                            unblocked += 1
+                    visible_fraction = unblocked / float(len(probe_offsets))
+                elif mesh_blocks_segment(origin, point, occ_vertices, occ_triangles):
+                    visible_fraction = 0.0
+                if visible_fraction < model.min_visible_fraction:
+                    rejected["occluded"] += 1
+                    continue
+            # --- combined quality ------------------------------------------------
+            shape_score = float(np.clip(
+                (ratio - model.min_ellipse_ratio) / max(1e-6, 1.0 - model.min_ellipse_ratio),
+                0.0, 1.0,
+            ))
+            size_score = float(np.clip(
+                (blob_px - model.min_blob_px) / max(1e-6, 3.0 * model.min_blob_px),
+                0.0, 1.0,
+            ))
+            visibility_score = float(np.clip(
+                (visible_fraction - model.min_visible_fraction)
+                / max(1e-6, 1.0 - model.min_visible_fraction),
+                0.0, 1.0,
+            ))
+            quality = 0.40 * shape_score + 0.35 * size_score + 0.25 * visibility_score
+            if quality < model.min_quality:
+                rejected["quality"] += 1
                 continue
             sides[side].append(
                 {
@@ -201,20 +461,29 @@ def stereo_detections(
                     "index": index,
                     "u": x,
                     "v": y,
-                    "diameter_px": max(4.0, fy * diameter / max(1.0, depth[index])),
+                    "diameter_px": max(4.0, fy * marker_diameter / max(1.0, depth[index])),
                     "depth_mm": float(depth[index]),
+                    "blob_px": float(blob_px),
+                    "ellipse_ratio": float(ratio),
+                    "angle_deg": float(angle_deg),
+                    "incidence_deg": float(incidence_deg),
+                    "visible_fraction": float(visible_fraction),
+                    "quality": float(quality),
                 }
             )
     left_ids = [item["id"] for item in sides["left"]]
     right_ids = [item["id"] for item in sides["right"]]
-    matched = [marker_id for marker_id in left_ids if marker_id in set(right_ids)]
+    right_set = set(right_ids)
+    left_set = set(left_ids)
+    matched = [marker_id for marker_id in left_ids if marker_id in right_set]
     return {
         "left": sides["left"],
         "right": sides["right"],
         "matched": matched,
-        "left_only": [value for value in left_ids if value not in set(matched)],
-        "right_only": [value for value in right_ids if value not in set(matched)],
+        "left_only": [value for value in left_ids if value not in right_set],
+        "right_only": [value for value in right_ids if value not in left_set],
         "visible_ids": sorted(visible),
+        "rejected": rejected,
     }
 
 
@@ -256,6 +525,57 @@ def _font(size: int):
         return None
 
 
+def _draw_marker_ring(
+    draw: Any,
+    x: float,
+    y: float,
+    radius: float,
+    colour: Tuple[int, ...],
+    ratio: float = 1.0,
+    angle: float = 0.0,
+) -> None:
+    """Draws one detected blob: a circle, or the ellipse it really projects.
+
+    A retro-reflective target is a *disc*, so at an angle of incidence its
+    image is an ellipse with minor/major = cos(incidence).  Drawing that shape
+    is what shows the operator why a target reads poorly -- a nearly straight
+    sliver instead of a circular blob.  ``angle`` is the major-axis direction
+    in image space (radians).
+    """
+    if ratio >= 0.97:
+        draw.ellipse(
+            (x - radius, y - radius, x + radius, y + radius),
+            outline=colour, width=2,
+        )
+        draw.line((x - radius - 5, y, x - radius + 5, y), fill=colour, width=1)
+        draw.line((x + radius - 5, y, x + radius + 5, y), fill=colour, width=1)
+        draw.line((x, y - radius - 5, x, y - radius + 5), fill=colour, width=1)
+        draw.line((x, y + radius - 5, x, y + radius + 5), fill=colour, width=1)
+        return
+    minor = max(1.0, radius * ratio)
+    cos_a, sin_a = math.cos(angle), math.sin(angle)
+    polygon = []
+    for step in range(36):
+        theta = math.tau * step / 36.0
+        px = radius * math.cos(theta)
+        py = minor * math.sin(theta)
+        polygon.append((x + px * cos_a - py * sin_a, y + px * sin_a + py * cos_a))
+    polygon.append(polygon[0])
+    draw.line(polygon, fill=colour, width=2)
+    # Ticks follow the major axis so a flat ellipse stays readable.
+    ux, uy = cos_a, sin_a
+    draw.line(
+        (x - (radius + 5) * ux, y - (radius + 5) * uy,
+         x - (radius - 5) * ux, y - (radius - 5) * uy),
+        fill=colour, width=1,
+    )
+    draw.line(
+        (x + (radius - 5) * ux, y + (radius - 5) * uy,
+         x + (radius + 5) * ux, y + (radius + 5) * uy),
+        fill=colour, width=1,
+    )
+
+
 def overlay_detections(
     image: np.ndarray,
     detections: Sequence[Mapping[str, Any]],
@@ -294,14 +614,11 @@ def overlay_detections(
         radius = max(5.0, 0.5 * float(item["diameter_px"]))
         is_match = str(item["id"]) in matched_ids
         colour = (52, 226, 188, 255) if is_match else (255, 176, 64, 255)
-        draw.ellipse(
-            (x - radius, y - radius, x + radius, y + radius),
-            outline=colour, width=2,
+        _draw_marker_ring(
+            draw, x, y, radius, colour,
+            float(item.get("ellipse_ratio", 1.0) or 1.0),
+            math.radians(float(item.get("angle_deg", 0.0) or 0.0)),
         )
-        draw.line((x - radius - 5, y, x - radius + 5, y), fill=colour, width=1)
-        draw.line((x + radius - 5, y, x + radius + 5, y), fill=colour, width=1)
-        draw.line((x, y - radius - 5, x, y - radius + 5), fill=colour, width=1)
-        draw.line((x, y + radius - 5, x, y + radius + 5), fill=colour, width=1)
         label = f"{short_id(item['id'])}#{item['index']}"
         if show_ids:
             draw.rectangle(
@@ -364,14 +681,9 @@ def overlay_markers(
             (52, 226, 188, 255) if point.get("matched")
             else (255, 176, 64, 255)
         )
-        draw.ellipse(
-            (x - radius, y - radius, x + radius, y + radius),
-            outline=colour, width=2,
-        )
-        draw.line((x - radius - 5, y, x - radius + 5, y), fill=colour, width=1)
-        draw.line((x + radius - 5, y, x + radius + 5, y), fill=colour, width=1)
-        draw.line((x, y - radius - 5, x, y - radius + 5), fill=colour, width=1)
-        draw.line((x, y + radius - 5, x, y + radius + 5), fill=colour, width=1)
+        ratio = float(point.get("ellipse_ratio", 1.0) or 1.0)
+        angle = math.radians(float(point.get("angle_deg", 0.0) or 0.0))
+        _draw_marker_ring(draw, x, y, radius, colour, ratio, angle)
         drawn_points.append((point, x, y, radius, colour))
     if show_ids:
         def overlaps(a: Tuple[int, int, int, int], b: Tuple[int, int, int, int]) -> bool:

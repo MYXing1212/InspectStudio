@@ -209,6 +209,11 @@ def overlay_points(
             "label": label.split("_")[-1] if "_" in label else label,
             "index": int(item.get("index", 0) or 0),
             "matched": label in matched_ids,
+            # Blob shape: a disc target seen at a graze projects as an
+            # ellipse.  Passed through so the redraw shows the real shape.
+            "ellipse_ratio": float(item.get("ellipse_ratio", 1.0) or 1.0),
+            "angle_deg": float(item.get("angle_deg", 0.0) or 0.0),
+            "quality": float(item.get("quality", 1.0) or 1.0),
         })
     return result
 

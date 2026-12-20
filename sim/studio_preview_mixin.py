@@ -9,7 +9,7 @@ rely on the attributes it initialises.
 from __future__ import annotations
 
 import time
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -106,6 +106,34 @@ class StudioPreviewMixin:
         except Exception:  # pragma: no cover - depends on DPG build
             pass
 
+    @staticmethod
+    def _rejection_note(detections: Mapping[str, Any]) -> str:
+        """One-line reason why markers were dropped ('' when none were).
+
+        A tracker that silently reports fewer targets than the plan expected
+        looks like a bug; naming the dominant *image quality* reason (flat
+        blob, partial occlusion, too small, below the quality score) turns it
+        into a diagnosis.  Structural reasons -- the far side of the cage, a
+        marker outside the frame -- are always large numbers and say nothing
+        about extraction quality, so they stay in the detection record only.
+        """
+        rejected = detections.get("rejected") or {}
+        labels = (
+            ("flat", "过扁"),
+            ("occluded", "遮挡"),
+            ("small", "过小"),
+            ("quality", "质量"),
+        )
+        parts = []
+        for key, label in labels:
+            try:
+                count = int(rejected.get(key) or 0)
+            except (TypeError, ValueError):
+                continue
+            if count:
+                parts.append(f"{label}{count}")
+        return " · 剔除 " + "、".join(parts) if parts else ""
+
     def _populate_matched_table(self) -> None:
         """Rebuilds the shared matched-ID table from the frozen detections.
 
@@ -131,6 +159,23 @@ class StudioPreviewMixin:
             return
         detections = getattr(self, "detections", {}) or {}
         matched = detections.get("matched") or []
+        left_count = len(detections.get("left") or [])
+        right_count = len(detections.get("right") or [])
+        # The total is refreshed on *every* call, independent of the row cache:
+        # it is the number the operator reads at a glance and it must stay
+        # correct even when the row set happens to be unchanged.
+        set_value = getattr(dpg, "set_value", None)
+        if set_value is not None and (
+            exists is None or exists("matched_table_total")
+        ):
+            try:
+                set_value(
+                    "matched_table_total",
+                    f"匹配点总数 {len(matched)} · 左目 {left_count} · 右目 {right_count}"
+                    + self._rejection_note(detections),
+                )
+            except Exception:  # pragma: no cover - depends on DPG build
+                pass
         # Rebuilding 240 rows on every wheel notch is wasteful.  The table
         # only depends on the matched set and the two feeds' detection lists,
         # so a cheap key of those ids suppresses identical repopulations.
@@ -158,6 +203,17 @@ class StudioPreviewMixin:
         self._matched_table_key = key
         rows = pair_zoom.matched_rows(matched, detections)
         palette = studio_ui.PALETTE
+        if not rows:
+            # An empty panel with only a header reads as a broken widget; say
+            # explicitly that zero markers are seen by both eyes.
+            tag = "matched_row_empty"
+            with table_row(parent="matched_table_rows", tag=tag, height=22):
+                add_text("0", color=palette["info"])
+                add_text("双目未同时观测到标志点", color=palette["text_dim"])
+                add_text("-", color=palette["text_dim"])
+                add_text("-", color=palette["text_dim"])
+            self._matched_row_tags.append(tag)
+            return
         for row in rows:
             tag = f"matched_row_{int(row['seq'])}"
             with table_row(parent="matched_table_rows", tag=tag, height=22):
@@ -802,13 +858,12 @@ class StudioPreviewMixin:
         )
         self._refresh_labels()
 
-    def _tracker_pair_image(self) -> Optional[np.ndarray]:
-        """The tracker's left and right feeds side by side on one image.
+    def _tracker_pair_parts(self) -> List[Tuple[str, str, np.ndarray]]:
+        """The tracker feeds as height-aligned parts, left first.
 
-        The tracker is one physical sensor with two cameras: promoting only
-        the clicked half hid the other half the operator needs for stereo
-        judgement.  Both halves are rendered with their own display mode and
-        the current marker overlay, joined by a 6 px dark seam.
+        Split out of :meth:`_tracker_pair_image` so the enlarged view can
+        letterbox and zoom each half *inside its own fixed 50 % column*
+        instead of magnifying one composed raster.
         """
         parts: List[Tuple[str, str, np.ndarray]] = []
         for name in ("tracker_left", "tracker_right"):
@@ -816,86 +871,143 @@ class StudioPreviewMixin:
             if frame is None:
                 continue
             mode = self.state.view_modes.get(name, "rgb")
-            # No markers here: the enlarged view draws them *after* zoom at
-            # constant screen size.  Thumbnails still use _image_for_frame's
-            # baked overlay, so they keep their familiar look.
             image = np.asarray(
                 self._image_for_frame(name, frame, mode, transform=False, overlay=False)
             )
             parts.append((name, mode, image))
         if not parts:
             self._pair_layout = {}
-            return None
+            return []
         target_h = max(int(img.shape[0]) for _, _, img in parts)
-        aligned: List[np.ndarray] = []
-        for _name, _mode, img in parts:
+        aligned: List[Tuple[str, str, np.ndarray]] = []
+        for name, mode, img in parts:
             if int(img.shape[0]) != target_h:
                 scale = target_h / max(1, int(img.shape[0]))
-                aligned.append(
-                    _resize_image(img, max(1, int(img.shape[1] * scale)), target_h)
+                img = _resize_image(
+                    img, max(1, int(img.shape[1] * scale)), target_h
                 )
-            else:
-                aligned.append(img)
-        self._pair_layout = pair_zoom.pair_layout(aligned)
+            aligned.append((name, mode, img))
+        self._pair_layout = pair_zoom.pair_layout([img for _, _, img in aligned])
+        return aligned
+
+    def _tracker_pair_image(self) -> Optional[np.ndarray]:
+        """The tracker's left and right feeds side by side on one image.
+
+        Used for exports/captures.  The enlarged view paints two equal halves
+        (:meth:`_render_pair_texture`); this composer stays for the frozen
+        image the operator can save, where one flat raster is what is wanted.
+        """
+        aligned = self._tracker_pair_parts()
+        if not aligned:
+            return None
+        target_h = int(aligned[0][2].shape[0])
         gap = pair_zoom.DEFAULT_GAP
-        width = sum(int(img.shape[1]) for img in aligned) + gap * (len(aligned) - 1)
+        width = sum(int(img.shape[1]) for _, _, img in aligned) + gap * (len(aligned) - 1)
         canvas = np.zeros((target_h, width, 3), dtype=np.uint8)
         x = 0
-        for img in aligned:
+        for _name, _mode, img in aligned:
             canvas[:, x : x + int(img.shape[1])] = img
             x += int(img.shape[1]) + gap
         return canvas
 
+    @staticmethod
+    def _pair_half_widths() -> Tuple[int, int]:
+        """``(left_w, right_w)`` of the enlarged canvas: a strict 50/50 split.
+
+        The split is a property of the window, never of the zoom: each feed
+        always owns its own half, so magnifying cannot push one side over the
+        other.
+        """
+        left = int(_SCENE_W) // 2
+        return left, int(_SCENE_W) - left
+
+    def _pair_half_fit(self, image: np.ndarray, width: int) -> Dict[str, float]:
+        """Aspect-preserving letterbox of one feed inside its half column."""
+        return pair_zoom.fit_layout(
+            int(image.shape[1]), int(image.shape[0]), int(width), int(_SCENE_H)
+        )
+
     def _render_pair_texture(self) -> Optional[np.ndarray]:
         """Composes the enlarged pair with crisp markers at the current zoom.
 
-        One zoom state drives both feeds: the raw pair is zoomed as a single
-        raster, then detections are re-projected from source coordinates and
-        drawn at a constant glyph size.  Magnifying baked-in pixels would make
-        the marker IDs illegible; redrawing keeps them sharp at any zoom.
+        Each feed is letterboxed into its own fixed half of the canvas and
+        zoomed *inside that half*, then the two halves are joined at the exact
+        centre line.  The operator therefore always sees a 50/50 window -- a
+        deep zoom magnifies the picture in both halves instead of letting the
+        left one grow over the right.
         """
-        image = self._tracker_pair_image()
-        if image is None:
+        from PIL import Image
+
+        parts = self._tracker_pair_parts()
+        if not parts:
             return None
-        fitted = self._fit_image_to_canvas(image)
-        layout = getattr(self, "_pair_layout", None) or {}
+        left_w, right_w = self._pair_half_widths()
+        widths = [left_w, right_w]
+        canvas = np.zeros((int(_SCENE_H), int(_SCENE_W), 3), dtype=np.uint8)
         fit = pair_zoom.fit_layout(
-            int(image.shape[1]), int(image.shape[0]), _SCENE_W, _SCENE_H
+            int(self._pair_layout.get("total_width") or 1),
+            int(self._pair_layout.get("height") or 1),
+            int(_SCENE_W),
+            int(_SCENE_H),
         )
-        self._pair_fit = fit
         state = getattr(self, "_pair_zoom", None) or {
             "zoom": 1.0, "pan_x": 0.0, "pan_y": 0.0,
         }
         zoom = float(state.get("zoom", 1.0))
         pan_x = float(state.get("pan_x", 0.0))
         pan_y = float(state.get("pan_y", 0.0))
-        texture = np.asarray(
-            preview_transform.apply_zoom_pan(
-                fitted, zoom, pan_x, pan_y, out_w=_SCENE_W, out_h=_SCENE_H
-            ),
-            dtype=np.uint8,
-        )
         detections = getattr(self, "detections", {}) or {}
         matched = detections.get("matched") or []
-        points: List[Dict[str, Any]] = []
-        # IDs stay at a fixed screen size while the picture scales.  Letting
-        # the font grow with zoom would re-create the overlap the zoom is
-        # meant to undo; collision avoidance in overlay_markers then keeps
-        # the labels that do fit readable.
+        # Marker IDs stay at a fixed screen size while the picture scales;
+        # letting the font grow with zoom would re-create the overlap the zoom
+        # is meant to undo.
         font_size = 18
-        for side in ("left", "right"):
-            points.extend(
-                pair_zoom.overlay_points(
-                    detections.get(side) or [], matched,
-                    layout, fit, side, zoom, pan_x, pan_y,
+        half_fits: List[Dict[str, float]] = []
+        for index, (_name, _mode, image) in enumerate(parts[:2]):
+            half_w = widths[index]
+            half_fit = self._pair_half_fit(image, half_w)
+            half_fits.append(half_fit)
+            # Letterbox the feed into its half column, then zoom inside it.
+            scale = float(half_fit["scale"])
+            new_w = max(1, int(image.shape[1] * scale))
+            new_h = max(1, int(image.shape[0] * scale))
+            resample = getattr(getattr(Image, "Resampling", Image), "LANCZOS", 1)
+            resized = np.asarray(
+                Image.fromarray(np.asarray(image, dtype=np.uint8)).resize(
+                    (new_w, new_h), resample
                 )
+            ).astype(np.uint8)
+            half = np.zeros((int(_SCENE_H), half_w, 3), dtype=np.uint8)
+            ox = max(0, (half_w - new_w) // 2)
+            oy = max(0, (int(_SCENE_H) - new_h) // 2)
+            half[oy : oy + new_h, ox : ox + new_w] = resized
+            half = preview_transform.apply_zoom_pan(
+                half, zoom, pan_x, pan_y, out_w=half_w, out_h=int(_SCENE_H)
             )
-        if bool(getattr(self.state, "show_detections", True)):
-            texture = camera_sim.overlay_markers(
-                texture, points,
-                show_ids=bool(getattr(self.state, "show_marker_ids", True)),
-                show_markers=True, font_size=font_size,
-            )
+            # Markers and ID labels are drawn *inside their own half* so a
+            # label near the seam can never spill into the other eye's window
+            # (the feed that owns the marker owns every pixel of its glyphs).
+            dets = (getattr(self, "detections", {}) or {}).get(
+                "left" if index == 0 else "right"
+            ) or []
+            if dets and bool(getattr(self.state, "show_detections", True)):
+                layout_one = {
+                    "offsets": [0, 0],
+                    "side_scales": [1.0, 1.0],
+                    "height": int(image.shape[0]),
+                }
+                points = pair_zoom.overlay_points(
+                    dets, matched, layout_one, half_fit,
+                    "left" if index == 0 else "right",
+                    zoom, pan_x, pan_y,
+                )
+                half = camera_sim.overlay_markers(
+                    half, points,
+                    show_ids=bool(getattr(self.state, "show_marker_ids", True)),
+                    show_markers=True, font_size=font_size,
+                )
+            canvas[:, index * left_w : index * left_w + half_w] = half
+        texture = canvas
         # Per-feed HUD stays readable: one caption per half, no repeated
         # matched-ID list (that now lives in the single shared table).
         captions: List[Tuple[int, str]] = []
@@ -906,21 +1018,37 @@ class StudioPreviewMixin:
             side = "left" if index == 0 else "right"
             detected = len(detections.get(side) or [])
             captions.append((
-                int(_SCENE_W * index / 2) + 8,
+                index * left_w + 8,
                 f"{_display_label(_VIEW_MODE_LABELS, self.state.view_modes.get(name, 'rgb'))}"
-                f" · {side} · 检测 {detected}/{len(matched)}",
+                f" · {side} · 检测 {detected} · 匹配 {len(matched)}",
             ))
         texture = camera_sim.overlay_pair_banner(
             texture, captions, font_size=max(18, min(26, 18 + int(zoom)))
         )
+        # A high-contrast 4-px rule marks the stereo baseline.  A single dark
+        # pixel vanished against the dark scene; this one stays visible over
+        # bright hardware too.  It is painted *last* so neither the marker
+        # labels nor the caption strips can break it.
+        seam_dark = (16, 22, 30)
+        seam_bright = (206, 220, 238)
+        for offset, colour in (
+            (-2, seam_dark), (-1, seam_bright), (0, seam_bright), (1, seam_dark),
+        ):
+            column = left_w + offset
+            if 0 <= column < int(_SCENE_W):
+                texture[:, column] = colour
+        #: ``_pair_fit`` reports the left half's letterbox, which is the fit
+        #: the operator perceives (both halves use identical parameters).
+        self._pair_fit = half_fits[0] if half_fits else fit
         return texture
 
     def _zoom_pair_at(self, delta: float, x: float, y: float) -> None:
         """Wheel-zooms the enlarged pair about the cursor, both halves at once.
 
         Called from pump() only, so the DPG callback stays a state write.  The
-        pointer is converted from viewport to the 1440x900 canvas the texture
-        occupies; ``zoom_at_point`` keeps the pixel under the cursor fixed.
+        pointer is converted to the pixel *inside its own half*: both halves
+        share one zoom/pan state, so the same local pixel stays under the
+        cursor in the left and the right picture alike.
         """
         freeze = getattr(self, "_canvas_freeze", None)
         if freeze is None or not freeze.get("pair"):
@@ -930,15 +1058,19 @@ class StudioPreviewMixin:
             state = {"zoom": 1.0, "pan_x": 0.0, "pan_y": 0.0}
             self._pair_zoom = state
         factor = 1.1 if delta > 0 else 1.0 / 1.1
-        u, v = _SCENE_W / 2.0, _SCENE_H / 2.0
+        left_w, right_w = self._pair_half_widths()
+        u, v = left_w / 2.0, _SCENE_H / 2.0
         rect = self._scene_widget_rect()
         if rect is not None:
             left, top, width, height = rect
-            u = (float(x) - float(left)) / max(1.0, float(width)) * _SCENE_W
-            v = (float(y) - float(top)) / max(1.0, float(height)) * _SCENE_H
+            canvas_x = (float(x) - float(left)) / max(1.0, float(width)) * _SCENE_W
+            canvas_y = (float(y) - float(top)) / max(1.0, float(height)) * _SCENE_H
+            u = canvas_x - left_w if canvas_x >= left_w else canvas_x
+            u = min(max(0.0, u), float(right_w))
+            v = min(max(0.0, canvas_y), float(_SCENE_H))
         zoom, pan_x, pan_y = pair_zoom.zoom_at_point(
             state["zoom"], state["pan_x"], state["pan_y"],
-            factor, u, v, _SCENE_W, _SCENE_H,
+            factor, u, v, left_w, int(_SCENE_H),
         )
         if (
             abs(zoom - state["zoom"]) < 1e-9
@@ -947,20 +1079,50 @@ class StudioPreviewMixin:
         ):
             return
         state.update(zoom=zoom, pan_x=pan_x, pan_y=pan_y)
+        self._refresh_pair_texture(
+            f"Tracker 双相机 · 缩放 {zoom:.1f}x（滚轮以光标为中心 · 左右各占 50%） · "
+            "中键拖动平移 · 再次双击画面、Esc 或「返回 3D 场景」退出放大"
+        )
+
+    def _pan_pair(self, dx: float, dy: float) -> None:
+        """Middle-drag pan of the enlarged pair (both halves, one state)."""
+        freeze = getattr(self, "_canvas_freeze", None)
+        if freeze is None or not freeze.get("pair"):
+            return
+        state = getattr(self, "_pair_zoom", None)
+        if state is None:
+            return
+        rect = self._scene_widget_rect()
+        scale_x = _SCENE_W / max(1.0, float(rect[2])) if rect is not None else 1.0
+        scale_y = _SCENE_H / max(1.0, float(rect[3])) if rect is not None else 1.0
+        left_w, _right_w = self._pair_half_widths()
+        pan_x, pan_y = preview_transform.clamp_preview_pan(
+            float(state.get("zoom", 1.0)),
+            float(state.get("pan_x", 0.0)) + float(dx) * scale_x,
+            float(state.get("pan_y", 0.0)) + float(dy) * scale_y,
+            left_w,
+            int(_SCENE_H),
+        )
+        state["pan_x"], state["pan_y"] = pan_x, pan_y
+        self._refresh_pair_texture("Tracker 双相机 · 中键拖动平移")
+
+    def _refresh_pair_texture(self, hint: str) -> None:
+        """Re-renders the frozen pair texture and reports the interaction."""
+        freeze = getattr(self, "_canvas_freeze", None) or {}
         texture = self._render_pair_texture()
         if texture is None:
             return
         freeze["texture"] = texture
+        self._canvas_freeze = freeze
         self._upload_canvas(texture)
         self._refresh_freeze_overlay_buttons()
         self._refresh_labels()
-        if hasattr(self, "dpg") and getattr(self.dpg, "set_value", None):
-            self.dpg.set_value(
-                "scene_hint",
-                f"Tracker 双相机 · 缩放 {zoom:.1f}x（滚轮以光标为中心） · "
-                "标志点 / 编号开关重绘 · 再次双击画面、Esc 或"
-                "「返回 3D 场景」退出放大",
-            )
+        set_value = getattr(getattr(self, "dpg", None), "set_value", None)
+        if set_value is not None:
+            try:
+                set_value("scene_hint", hint)
+            except Exception:  # pragma: no cover - depends on DPG build
+                pass
 
     def _fit_image_to_canvas(self, image: np.ndarray) -> np.ndarray:
         """Letterboxes an image onto the canvas texture, aspect preserved.
