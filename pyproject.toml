@@ -40,6 +40,11 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest>=8"]
+# Optional GPU 3DGS rasteriser (sim/gsplat_scene.py).  `gsplat` is the
+# lightweight upstream wheel (pure-python + JIT CUDA) that the PyPI
+# `gaussian-splatting` package also builds on; without it the simulation uses
+# the built-in NumPy EWA rasteriser, so this extra is never mandatory.
+3dgs = ["torch>=2.4", "gsplat>=1.5"]
 
 # The console script is declared up front; the implementation module
 # `inspect_studio/cli.py` is delivered in T05. Registering an entry point does

@@ -134,6 +134,90 @@ class StudioReplanMixin:
             self.state.last_action = f"replan:rejected:{failure}"
         self._finish_replan(replacement, failure)
 
+    def _on_view_plan_clicked(self) -> None:
+        """Runs the selected viewpoint-planning method on the loaded part.
+
+        This is the switch the survey asks for: the same part, the same sensor
+        cone, five planning methods, and a visible metric for each (view count,
+        coverage, path length, rejection reasons).  It is deliberately local --
+        the kernel still owns the trajectory -- so comparing methods never
+        touches the committed plan.
+        """
+        from sim import planning_methods
+
+        workpiece = self._preview_workpiece()
+        surface = planning_methods.SurfaceModel.from_mapping(workpiece)
+        if len(surface) == 0:
+            self._set_view_plan_summary("视点规划：当前场景没有工件网格")
+            return
+        cone = self._planning_cone()
+        scene = planning_methods.PlanningScene(surface, cone)
+        bounds = surface.vertices.max(axis=0) - surface.vertices.min(axis=0)
+        diagonal = float(np.linalg.norm(bounds)) if len(bounds) else 0.0
+        spacing = float(np.clip(diagonal * 0.06, 8.0, 60.0))
+        method = str(getattr(self.state, "planning_method", "normal_raster"))
+        options = {
+            "spacing_mm": spacing,
+            "min_spacing_mm": max(3.0, spacing * 0.35),
+            "target_fraction": float(getattr(self.state, "target_coverage", 0.98)),
+        }
+        try:
+            result = planning_methods.plan(scene, method, **options)
+        except Exception as exc:  # pragma: no cover - defensive, shown to the user
+            self._set_view_plan_summary(f"视点规划失败：{type(exc).__name__}: {exc}")
+            return
+        self.view_plan = result.to_payload()
+        self._set_view_plan_summary(self._view_plan_text(result))
+
+    def _planning_cone(self):
+        """Sensor cone for the planner, taken from the live scanner geometry."""
+        from sim import planning_methods
+
+        geometry = None
+        getter = getattr(self, "_scanner_view_geometry", None)
+        if callable(getter):
+            try:
+                geometry = getter()
+            except Exception:  # pragma: no cover - geometry optional in tests
+                geometry = None
+        if geometry is None:
+            return planning_methods.ScanCone()
+        return planning_methods.ScanCone(
+            fov_width_deg=float(getattr(geometry, "fov_width_deg", 45.0)),
+            fov_height_deg=float(getattr(geometry, "fov_height_deg", 30.0)),
+            working_distance_mm=float(getattr(geometry, "working_distance_mm", 500.0)),
+            dof_min_mm=float(getattr(geometry, "dof_min_mm", 350.0)),
+            dof_max_mm=float(getattr(geometry, "dof_max_mm", 650.0)),
+        )
+
+    @staticmethod
+    def _view_plan_text(result: Any) -> str:
+        audit = "、".join(
+            f"{label}{count}" for label, count in (
+                ("遮挡", result.audit.get("occluded", 0)),
+                ("超视角", result.audit.get("incidence", 0)),
+                ("景深外", result.audit.get("dof", 0)),
+                ("GSD超限", result.audit.get("gsd", 0)),
+                ("不可达", result.audit.get("unreachable", 0)),
+            ) if count
+        )
+        label = result.to_payload().get("label") or result.method
+        return (
+            f"视点规划：{label} · {len(result.viewpoints)} 个视点"
+            f" · 覆盖率 {result.coverage_fraction * 100:.1f}%"
+            f" · 行程 {result.path_length_mm:.0f} mm"
+            + (f" · 淘汰 {audit}" if audit else "")
+        )
+
+    def _set_view_plan_summary(self, text: str) -> None:
+        dpg = self.dpg
+        set_value = getattr(dpg, "set_value", None)
+        if set_value is not None and self._has_item("view_plan_summary"):
+            try:
+                set_value("view_plan_summary", text)
+            except Exception:  # pragma: no cover - depends on DPG build
+                pass
+
     def _set_plan_progress(
         self, value: float, text: Optional[str], hide: bool = False
     ) -> None:

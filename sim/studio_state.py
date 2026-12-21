@@ -115,6 +115,16 @@ SENSOR_TYPES: Tuple[str, ...] = (
     "area_structured_light",
     "multi_line_structured_light",
 )
+#: Viewpoint-planning methods offered by the plan ribbon.  Mirrors
+#: ``sim.planning_methods.PLANNING_METHODS`` (pinned by a test so the wiring
+#: cannot drift); duplicated here to keep this module import-light.
+PLANNING_METHODS: Tuple[str, ...] = (
+    "normal_raster",
+    "visibility_cone",
+    "nbv",
+    "feature_density",
+    "gs_nbv",
+)
 #: The scene tree is a permanently visible right-hand panel, not a ribbon tab.
 RIBBON_TABS: Tuple[str, ...] = ("规划", "仿真", "视图", "取图", "URDF", "运动学", "诊断")
 VIEW_NAMES: Tuple[str, ...] = (
@@ -170,6 +180,10 @@ class StudioState:
     fidelity: str = "mid"
     sensor: str = SENSOR_TYPES[0]
     target_coverage: float = 1.0
+    #: Viewpoint-planning method (mirrors sim.planning_methods.PLANNING_METHODS).
+    #: Kept as a local tuple so this module stays import-light; a test pins the
+    #: two lists together.
+    planning_method: str = "normal_raster"
     safety_margin_mm: float = 5.0
     tracker_n_min: int = 4
     occlusion: bool = True
@@ -251,6 +265,7 @@ class StudioState:
             "fidelity": self.fidelity,
             "sensor": self.sensor,
             "target_coverage": self.target_coverage,
+            "planning_method": self.planning_method,
             "safety_margin_mm": self.safety_margin_mm,
             "tracker_n_min": self.tracker_n_min,
             "occlusion": self.occlusion,
@@ -483,6 +498,13 @@ def apply_action(state: StudioState, action: Mapping[str, Any]) -> str:
         state.target_coverage = _clamp(action.get("value", 1.0), 0.5, 1.0)
         state.dirty_parameters = True
         description = f"target_coverage:{state.target_coverage:.3f}"
+    elif kind == "planning_method":
+        method = str(action.get("value", ""))
+        if method not in PLANNING_METHODS:
+            return "ignored:planning_method"
+        state.planning_method = method
+        state.dirty_parameters = True
+        description = f"planning_method:{method}"
     elif kind == "safety_margin":
         state.safety_margin_mm = _clamp(action.get("value", 5.0), 0.0, 50.0)
         state.dirty_parameters = True

@@ -34,6 +34,7 @@ from sim import (  # noqa: E402
     camera_sim,
     capture_workflow,
     file_drop,
+    planning_methods,
     pose_probe,
     pose_score,
     score_heatmap,
@@ -386,7 +387,8 @@ _DISABLED_THEME = "studio_theme_disabled"
 #: :data:`sim.studio_view.DIRTY_KIND_DOMAINS`; a change here makes the status bar
 #: report "参数未同步" until a plan built from the new values is applied.
 _PARAM_KINDS = frozenset(
-    {"fidelity", "sensor", "target_coverage", "safety_margin", "tracker_n_min", "occlusion"}
+    {"fidelity", "sensor", "target_coverage", "planning_method", "safety_margin",
+     "tracker_n_min", "occlusion"}
 )
 
 
@@ -398,6 +400,11 @@ def _wire_value(table: Dict[str, str], label: Any) -> str:
         if shown == text:
             return value
     return text
+
+
+def _planning_method_of(label: Any) -> str:
+    """Combo label -> planning-method key (labels are the Chinese names)."""
+    return _wire_value(planning_methods.METHOD_LABELS, label)
 
 
 def _scan_reason_text(result: Any) -> str:
@@ -4164,6 +4171,8 @@ class _StudioWorkspace(
         self._mouse_move_pending = False
         self._mouse_held_pending = False
         self._pair_pan_grab = None
+        #: Last local viewpoint plan (see sim.planning_methods) for the HUD.
+        self.view_plan: Dict[str, Any] = {}
 
     # ------------------------------------------------------------------
     # Window coexistence
@@ -5175,6 +5184,41 @@ class _StudioWorkspace(
                     ),
                     mono=True,
                 )
+                self._form_row(
+                    "规划方法",
+                    lambda width: dpg.add_combo(
+                        items=[planning_methods.METHOD_LABELS[name]
+                               for name in studio_state.PLANNING_METHODS],
+                        default_value=planning_methods.METHOD_LABELS.get(
+                            state.planning_method,
+                            planning_methods.METHOD_LABELS[studio_state.PLANNING_METHODS[0]],
+                        ),
+                        width=width,
+                        tag="combo_planning_method",
+                        callback=lambda _s, v: self._apply({
+                            "kind": "planning_method",
+                            "value": _planning_method_of(v),
+                        }),
+                    ),
+                )
+                method_tip = self._form_row(
+                    "视点规划",
+                    lambda width: dpg.add_button(
+                        label="▶ 生成视点规划",
+                        tag="btn_view_plan",
+                        width=width,
+                        callback=self._on_view_plan_clicked,
+                    ),
+                )
+                self._add_tip(
+                    method_tip,
+                    "按所选方法在工件表面生成扫描视点，并给出覆盖率/行程/淘汰原因"
+                    "（法向光栅 / 可视性锥+覆盖贪心 / 贪心 NBV / 特征自适应 / 3DGS-NBV）",
+                )
+                summary = dpg.add_text(
+                    "视点规划：尚未生成", tag="view_plan_summary", wrap=340
+                )
+                self._apply_item_theme(summary, "studio_theme_status_dim")
                 # Labels must fit the fixed 110 px label column (~5 CJK glyphs
                 # at the 26 px font): "碰撞余量 (mm)" and "Tracker N_min" were
                 # cut to "碰撞余量 (r" / "Tracker N".  The unit moves into the
