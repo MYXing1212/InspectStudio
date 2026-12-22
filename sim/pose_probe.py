@@ -71,6 +71,11 @@ DEFAULT_CAMERA_SIZE: Tuple[int, int] = (640, 400)
 #: triangle CAD body would cost seconds per evaluation.
 MAX_OCCLUDER_TRIANGLES = 40000
 
+#: A marker counts as hidden when fewer than this share of its disc is seen
+#: (the same gate ``camera_sim.MarkerDetectionModel.min_visible_fraction``
+#: applies to the rings, so the score and the picture cannot disagree).
+RAY_MIN_VISIBLE_FRACTION = 0.65
+
 
 def _as_vertices(values: Any) -> np.ndarray:
     return np.asarray(values if values is not None else [], dtype=float).reshape(-1, 3)
@@ -174,6 +179,7 @@ def marker_visibility(
     height: int = DEFAULT_CAMERA_SIZE[1],
     margin_px: int = 14,
     min_diameter_px: float = 5.0,
+    ray_occluder: Optional[camera_sim.RayOccluder] = None,
 ) -> Dict[str, Any]:
     """Projects every marker into every camera and ray-casts the scene.
 
@@ -183,6 +189,11 @@ def marker_visibility(
     ``behind_camera`` / ``occluded`` / ``too_small``), because "18/20 matched"
     without a cause is exactly the kind of number this feature is meant to
     replace.
+
+    ``ray_occluder`` is the exact line-of-sight test against everything the
+    cell draws (arm, wrist, cage truss, part).  It replaces ``occluders``:
+    the mesh layers only know the part, so the score used to call a marker
+    hidden behind the wrist "visible".
     """
     ids = [str(value) for value in (markers.get("ids") or [])]
     points = _as_vertices(markers.get("positions"))
@@ -206,7 +217,7 @@ def marker_visibility(
         if len(layer_verts) and len(layer_tris):
             layers.append((layer_verts, layer_tris))
             triangle_total += len(layer_tris)
-    approximate = triangle_total > MAX_OCCLUDER_TRIANGLES
+    approximate = triangle_total > MAX_OCCLUDER_TRIANGLES and ray_occluder is None
     result["occluder_triangles"] = triangle_total
     result["approximate"] = bool(approximate)
 
@@ -236,7 +247,18 @@ def marker_visibility(
             )
         origin = np.asarray(camera.get("position_mm") or (0.0, 0.0, 0.0), dtype=float).reshape(3)
         blocked = np.zeros(len(ids), dtype=bool)
-        if not approximate:
+        if ray_occluder is not None:
+            raw_normals = markers.get("normals")
+            facing = (
+                np.asarray(raw_normals, dtype=float).reshape(-1, 3)
+                if raw_normals is not None and len(raw_normals) == len(ids)
+                else None
+            )
+            fractions = ray_occluder.visible_fractions(
+                origin, points, facing, np.full(len(ids), 0.5 * diameter)
+            )
+            blocked = fractions < RAY_MIN_VISIBLE_FRACTION
+        elif not approximate:
             for layer_verts, layer_tris in layers:
                 blocked |= occlusion_hits(origin, points, layer_verts, layer_tris)
         candidate = inside_frame & ~blocked
@@ -1382,6 +1404,8 @@ class PoseInputs:
     #: one station per tick and must not also pay for the live pose).
     collision: bool = True
     tracker: bool = True
+    #: Shared exact line-of-sight test (``camera_sim.RayOccluder``) or None.
+    occluder: Any = None
 
 
 class ScoreEngine:
@@ -1443,6 +1467,7 @@ class ScoreEngine:
         *,
         occluders: Sequence[Tuple[Any, Any]] = (),
         required: Optional[int] = None,
+        ray_occluder: Optional[camera_sim.RayOccluder] = None,
     ) -> pose_score.TrackerReport:
         expected = len(markers.get("ids") or [])
         if expected == 0:
@@ -1452,6 +1477,7 @@ class ScoreEngine:
             cameras,
             occluders,
             min_diameter_px=self.config.tracker_min_marker_px,
+            ray_occluder=ray_occluder,
         )
         visible_ids = list(visibility.get("visible") or [])
         # Recognition *geometry* comes from the same function the Tracker
@@ -1468,6 +1494,7 @@ class ScoreEngine:
             None,
             DEFAULT_CAMERA_SIZE[0],
             DEFAULT_CAMERA_SIZE[1],
+            ray_occluder=ray_occluder,
         )
         per_camera = list(visibility.get("per_camera") or [])
         candidates = [
@@ -1593,7 +1620,8 @@ class ScoreEngine:
             )
         if inputs.tracker:
             tracker = self.measure_tracker(
-                inputs.markers, inputs.cameras, required=self.config.tracker_min_matched
+                inputs.markers, inputs.cameras, required=self.config.tracker_min_matched,
+                ray_occluder=inputs.occluder,
             )
         else:
             tracker = pose_score.TrackerReport(available=False, detail="本次未评估 Tracker")

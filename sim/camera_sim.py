@@ -11,6 +11,7 @@ stereo detection/matching, lens artefacts and view-mode conversion.
 from __future__ import annotations
 
 import math
+import zlib
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
@@ -216,6 +217,58 @@ def mesh_blocks_segment(
     return bool(np.any(hit))
 
 
+def _pixel_ray(
+    camera: Mapping[str, Any], u: float, v: float, fov: float, width: int, height: int
+) -> Tuple[np.ndarray, np.ndarray]:
+    """World-space ray through a pixel (pinhole, distortion ignored).
+
+    The stereo gate only needs sub-millimetre consistency, and the tracker
+    lenses in the simulation carry no distortion by default; using the ideal
+    pinhole here matches what a calibrated tracker does before it applies its
+    undistortion map.
+    """
+    fx, fy, cx, cy = camera_intrinsics(fov, width, height)
+    rotation = sensor_views.quaternion_to_matrix(
+        camera.get("quaternion_wxyz", [1.0, 0.0, 0.0, 0.0])
+    )
+    origin = np.asarray(camera.get("position_mm", [0.0, 0.0, 0.0]), dtype=float)
+    direction = rotation @ np.array([(u - cx) / fx, -(v - cy) / fy, -1.0])
+    norm = float(np.linalg.norm(direction))
+    return origin, direction / (norm if norm > 1e-12 else 1.0)
+
+
+def _triangulate(
+    ray_a: Tuple[np.ndarray, np.ndarray], ray_b: Tuple[np.ndarray, np.ndarray]
+) -> Tuple[Optional[np.ndarray], float]:
+    """Midpoint of the closest approach of two rays + its residual."""
+    origin_a, direction_a = ray_a
+    origin_b, direction_b = ray_b
+    w = origin_a - origin_b
+    a = float(direction_a @ direction_a)
+    b = float(direction_a @ direction_b)
+    c = float(direction_b @ direction_b)
+    d = float(direction_a @ w)
+    e = float(direction_b @ w)
+    denominator = a * c - b * b
+    if abs(denominator) < 1e-12:  # parallel rays: no stereo depth
+        return None, float("inf")
+    s = (b * e - c * d) / denominator
+    t = (a * e - b * d) / denominator
+    point_a = origin_a + s * direction_a
+    point_b = origin_b + t * direction_b
+    return 0.5 * (point_a + point_b), float(np.linalg.norm(point_a - point_b))
+
+
+def _ray_point_distance(
+    ray: Tuple[np.ndarray, np.ndarray], point: np.ndarray
+) -> float:
+    """Perpendicular distance from ``point`` to a ray (reprojection residual)."""
+    origin, direction = ray
+    offset = np.asarray(point, dtype=float) - origin
+    along = float(offset @ direction)
+    return float(np.linalg.norm(offset - along * direction))
+
+
 def _union_occluder(occluder: Any) -> Tuple[np.ndarray, np.ndarray]:
     """Merges one occluder mapping or a list of them into one mesh pair."""
     items = []
@@ -237,6 +290,139 @@ def _union_occluder(occluder: Any) -> Tuple[np.ndarray, np.ndarray]:
     if not verts:
         return np.zeros((0, 3)), np.zeros((0, 3), dtype=int)
     return np.vstack(verts), np.vstack(tris)
+
+
+#: Probe points per marker for the ray-cast visibility test: the disc centre
+#: plus a ring at this fraction of the disc radius, in the disc plane.
+_RAY_PROBE_RING = 8
+_RAY_PROBE_RADIUS_FRACTION = 0.7
+#: A probe is hidden only when something is hit this far *in front of* it.
+#: The discs sit on their pod facets, so the surface right behind a probe is
+#: part of the marker's own mount, not an occluder.
+_RAY_PROBE_TOLERANCE_MM = 0.8
+
+
+class RayOccluder:
+    """Exact line-of-sight test against the geometry the cell really draws.
+
+    ``stereo_detections`` used to judge occlusion from a rendered depth buffer
+    that held only the workpiece and the marker balls (the GPU depth read-back
+    is unusable on this driver stack), so the arm, the wrist flange and the
+    cage truss never hid anything: a marker behind the wrist kept its ring.
+    This wraps every solid in **world space** in one Embree scene, so a probe
+    ray from the camera to a marker is blocked by exactly what the rasteriser
+    draws in front of it, independent of pixel size and render timing.
+    """
+
+    def __init__(self, vertices: Any, triangles: Any) -> None:
+        o3d = _import_raycast()
+        if o3d is None:
+            raise RuntimeError("Open3D raycasting is unavailable")
+        verts = np.ascontiguousarray(np.asarray(vertices, dtype=np.float32).reshape(-1, 3))
+        tris = np.asarray(triangles, dtype=np.int64).reshape(-1, 3)
+        if len(tris):
+            keep = ((tris >= 0) & (tris < len(verts))).all(axis=1)
+            tris = tris[keep]
+        if len(tris):
+            corners = verts[tris].astype(np.float64)
+            area2 = np.linalg.norm(
+                np.cross(corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0]),
+                axis=1,
+            )
+            tris = tris[area2 > 1e-12]
+        if len(tris) == 0:
+            raise ValueError("occluder has no usable triangles")
+        mesh = o3d.t.geometry.TriangleMesh(
+            o3d.core.Tensor(verts), o3d.core.Tensor(np.ascontiguousarray(tris, dtype=np.uint32))
+        )
+        self._o3d = o3d
+        self._scene = o3d.t.geometry.RaycastingScene()
+        self._scene.add_triangles(mesh)
+        self.triangle_count = int(len(tris))
+
+    @classmethod
+    def from_meshes(cls, meshes: Sequence[Tuple[Any, Any]]) -> Optional["RayOccluder"]:
+        """Builds one occluder from ``(vertices, triangles)`` pairs, or ``None``."""
+        verts: List[np.ndarray] = []
+        tris: List[np.ndarray] = []
+        base = 0
+        for vertices, triangles in meshes:
+            v = np.asarray(vertices, dtype=np.float64).reshape(-1, 3)
+            t = np.asarray(triangles, dtype=np.int64).reshape(-1, 3)
+            if len(v) == 0 or len(t) == 0:
+                continue
+            verts.append(v)
+            tris.append(t + base)
+            base += len(v)
+        if not verts:
+            return None
+        try:
+            return cls(np.vstack(verts), np.vstack(tris))
+        except Exception:  # pragma: no cover - Open3D build without raycasting
+            return None
+
+    def first_hit(self, origin: Sequence[float], targets: np.ndarray) -> np.ndarray:
+        """Distance from ``origin`` to the first surface towards each target.
+
+        ``inf`` where the ray leaves the scene.  The distance is measured along
+        the unit direction, i.e. in millimetres, so it compares directly with
+        the origin-to-target length.
+        """
+        points = np.asarray(targets, dtype=np.float64).reshape(-1, 3)
+        start = np.asarray(origin, dtype=np.float64).reshape(3)
+        delta = points - start
+        length = np.linalg.norm(delta, axis=1)
+        direction = delta / np.where(length > 1e-9, length, 1.0)[:, None]
+        rays = np.empty((len(points), 6), dtype=np.float32)
+        rays[:, :3] = start.astype(np.float32)
+        rays[:, 3:] = direction.astype(np.float32)
+        answer = self._scene.cast_rays(self._o3d.core.Tensor(rays))
+        return np.asarray(answer["t_hit"].numpy(), dtype=np.float64)
+
+    def visible_fractions(
+        self,
+        origin: Sequence[float],
+        centres: np.ndarray,
+        normals: Optional[np.ndarray],
+        radii_mm: np.ndarray,
+    ) -> np.ndarray:
+        """Fraction of each marker disc the camera sees (0..1).
+
+        Nine probes per marker -- the centre and a ring at 70 % of the disc
+        radius, laid out **in the disc plane** (the plane the target really
+        occupies), not in the image plane.  A probe counts as seen when the
+        first surface along its ray is not meaningfully in front of it.
+        """
+        count = len(centres)
+        if count == 0:
+            return np.zeros(0)
+        eye = np.asarray(origin, dtype=np.float64).reshape(3)
+        view = eye - centres
+        view_len = np.linalg.norm(view, axis=1)
+        view = view / np.where(view_len > 1e-9, view_len, 1.0)[:, None]
+        axis = view if normals is None else normals
+        helper = np.where(
+            (np.abs(axis[:, 2]) < 0.9)[:, None],
+            np.array([[0.0, 0.0, 1.0]]),
+            np.array([[1.0, 0.0, 0.0]]),
+        )
+        e1 = np.cross(helper, axis)
+        e1 /= np.maximum(np.linalg.norm(e1, axis=1), 1e-12)[:, None]
+        e2 = np.cross(axis, e1)
+        angles = np.arange(_RAY_PROBE_RING) * (2.0 * math.pi / _RAY_PROBE_RING)
+        offsets = np.vstack([
+            [0.0, 0.0],
+            _RAY_PROBE_RADIUS_FRACTION * np.stack([np.cos(angles), np.sin(angles)], axis=1),
+        ])
+        probes = (
+            centres[:, None, :]
+            + radii_mm[:, None, None]
+            * (offsets[None, :, 0:1] * e1[:, None, :] + offsets[None, :, 1:2] * e2[:, None, :])
+        ).reshape(-1, 3)
+        length = np.linalg.norm(probes - eye, axis=1)
+        hit = self.first_hit(eye, probes)
+        seen = hit >= length - _RAY_PROBE_TOLERANCE_MM - 1e-4 * length
+        return seen.reshape(count, len(offsets)).mean(axis=1)
 
 
 @dataclass
@@ -270,6 +456,14 @@ class MarkerDetectionModel:
     detector_fov_deg: float = 60.0
     #: Beyond this stand-off a retro-reflective target's contrast collapses.
     max_range_mm: float = 9000.0
+    #: Stereo gate: a left/right pair is reported as ``matched`` only when the
+    #: triangulated point lands this close to the model marker.  This is the
+    #: consistency check every optical tracker runs (epipolar + 3D residual);
+    #: it is what turns two independent blob lists into one stereo measurement.
+    max_triangulation_mm: float = 1.5
+    #: Blob-centroid measurement noise (0 = ideal projection).  Real centroids
+    #: carry ~0.2-0.5 px; a non-zero value lets the stereo gate do real work.
+    measurement_noise_px: float = 0.0
 
     def detector_focal(self) -> float:
         return 0.5 * float(self.detector_width_px) / math.tan(
@@ -287,6 +481,8 @@ def stereo_detections(
     max_incidence_deg: Optional[float] = None,
     occluder: Any = None,
     model: Optional[MarkerDetectionModel] = None,
+    depth_frames: Optional[Sequence[Any]] = None,
+    ray_occluder: Optional[RayOccluder] = None,
 ) -> Dict[str, Any]:
     """Detects ball markers in both cameras and pairs them by marker ID.
 
@@ -303,6 +499,12 @@ def stereo_detections(
     mapping or a list of them (workpiece, robot links, ...).  Without normals
     the roundness gate is skipped (the target counts as facing the camera);
     without an occluder only geometry and size are judged.
+
+    ``ray_occluder`` (:class:`RayOccluder`) is the exact line-of-sight test
+    against everything the cell draws (arm, wrist flange, cage truss, part).
+    When given it **replaces** ``occluder`` / ``depth_frames``: those are
+    approximations (a depth buffer holding only the part and the marker balls)
+    that cannot see the robot, so a marker behind the wrist kept its ring.
     """
     ids = [str(value) for value in (markers.get("ids") or [])]
     positions = list(markers.get("positions") or [])
@@ -333,7 +535,7 @@ def stereo_detections(
     sides: Dict[str, List[Dict[str, Any]]] = {"left": [], "right": []}
     rejected: Dict[str, int] = {
         "normal": 0, "flat": 0, "small": 0, "occluded": 0,
-        "quality": 0, "fov": 0, "hidden": 0,
+        "quality": 0, "fov": 0, "hidden": 0, "stereo": 0,
     }
     #: Offsets probed on each blob for partial occlusion (centre + ring).
     probe_offsets = [(0.0, 0.0)]
@@ -345,16 +547,46 @@ def stereo_detections(
     # markers x 2 cameras), while a quarter-resolution raster of the same
     # occluders is a few milliseconds in total.
     occlusion_size = (max(64, int(width) // 4), max(40, int(height) // 4))
-    for side, camera in zip(("left", "right"), list(cameras)[:2]):
+    for side_index, (side, camera) in enumerate(zip(("left", "right"), list(cameras)[:2])):
         if not ids or not positions:
             continue
+        # The rendered feed already contains every solid in front of the
+        # tracker (arm, turntable, cage truss), so its depth buffer is the most
+        # faithful occluder available.  Mesh-based occlusion only knows the
+        # workpiece and therefore used to paint markers on top of the turntable.
+        side_depth = None
+        if depth_frames is not None and side_index < len(depth_frames):
+            candidate = depth_frames[side_index]
+            if candidate is not None and np.size(candidate):
+                side_depth = np.asarray(candidate, dtype=float)
         fov = float(camera.get("fov_deg") or 60.0)
         origin = np.asarray(camera.get("position_mm", [0.0, 0.0, 0.0]), dtype=float)
         rotation = sensor_views.quaternion_to_matrix(
             camera.get("quaternion_wxyz", [1.0, 0.0, 0.0, 0.0])
         )
+        ray_fractions: Optional[np.ndarray] = None
+        if ray_occluder is not None:
+            try:
+                radii = np.asarray(
+                    [
+                        0.5 * (float(diameters[i]) if len(diameters) == len(ids) else diameter)
+                        for i in range(len(ids))
+                    ],
+                    dtype=float,
+                )
+                ray_fractions = ray_occluder.visible_fractions(
+                    origin,
+                    np.asarray(positions, dtype=float).reshape(-1, 3),
+                    normals,
+                    radii,
+                )
+            except Exception:  # pragma: no cover - raycast failure fallback
+                ray_fractions = None
+        use_rays = ray_fractions is not None
+        if use_rays:
+            side_depth = None
         occlusion_depth: Optional[np.ndarray] = None
-        if has_occluder:
+        if has_occluder and not use_rays:
             try:
                 occlusion_depth = depth_from_geometry(
                     {"vertices": occ_vertices, "triangles": occ_triangles},
@@ -379,6 +611,29 @@ def stereo_detections(
             if not (margin_px <= x < width - margin_px and margin_px <= y < height - margin_px):
                 rejected["fov"] += 1
                 continue
+            if model.measurement_noise_px > 0.0:
+                # Deterministic per (marker, camera): the blob centroid of a
+                # real detector never sits exactly on the projection, yet the
+                # same frame must always reproduce the same pixels.
+                rng = np.random.default_rng(zlib.crc32(f"{marker_id}|{side}".encode()))
+                x += float(rng.normal(0.0, model.measurement_noise_px))
+                y += float(rng.normal(0.0, model.measurement_noise_px))
+            if side_depth is not None:
+                frame_h, frame_w = side_depth.shape[:2]
+                sx = int(np.clip(round(x * frame_w / float(width)), 0, frame_w - 1))
+                sy = int(np.clip(round(y * frame_h / float(height)), 0, frame_h - 1))
+                # Nearest surface within one pixel: a ball is a *sphere*, so
+                # its silhouette sits about one radius in front of its centre.
+                window = side_depth[
+                    max(0, sy - 1):min(frame_h, sy + 2),
+                    max(0, sx - 1):min(frame_w, sx + 2),
+                ]
+                nearer = window[(window > 1.0) & (window < float(depth[index]))]
+                if nearer.size and float(np.min(nearer)) < float(depth[index]) - max(
+                    6.0, 0.75 * (float(diameters[index]) if len(diameters) == len(ids) else diameter)
+                ):
+                    rejected["occluded"] += 1
+                    continue
             point = np.asarray(positions[index], dtype=float).reshape(3)
             marker_diameter = (
                 float(diameters[index]) if len(diameters) == len(ids) else diameter
@@ -416,7 +671,12 @@ def stereo_detections(
                 continue
             # --- partial occlusion ----------------------------------------------
             visible_fraction = 1.0
-            if has_occluder:
+            if use_rays:
+                visible_fraction = float(ray_fractions[index])
+                if visible_fraction < model.min_visible_fraction:
+                    rejected["occluded"] += 1
+                    continue
+            elif has_occluder:
                 radius_px = max(1.5, 0.5 * fy * marker_diameter / max(1.0, float(depth[index])))
                 if occlusion_depth is not None:
                     occ_h, occ_w = occlusion_depth.shape[:2]
@@ -473,15 +733,50 @@ def stereo_detections(
             )
     left_ids = [item["id"] for item in sides["left"]]
     right_ids = [item["id"] for item in sides["right"]]
-    right_set = set(right_ids)
-    left_set = set(left_ids)
-    matched = [marker_id for marker_id in left_ids if marker_id in right_set]
+    right_by_id = {item["id"]: item for item in sides["right"]}
+    camera_list = list(cameras)[:2]
+    fovs = [float(camera.get("fov_deg") or 60.0) for camera in camera_list]
+    matched: List[str] = []
+    # Stereo consistency: two individually plausible blobs are only one marker
+    # when their rays intersect at the model point.  A pair whose rays miss it
+    # by more than ``max_triangulation_mm`` is a false correspondence and must
+    # not be counted (this is the gate optical trackers use after blob
+    # extraction, e.g. OpenCV triangulatePoints + reprojection residual).
+    for item in sides["left"]:
+        other = right_by_id.get(item["id"])
+        if other is None or len(camera_list) < 2:
+            continue
+        ray_left = _pixel_ray(camera_list[0], item["u"], item["v"], fovs[0], width, height)
+        ray_right = _pixel_ray(camera_list[1], other["u"], other["v"], fovs[1], width, height)
+        model_point = np.asarray(positions[item["index"]], dtype=float).reshape(3)
+        # Reprojection residual is the primary test: it stays valid for a
+        # degenerate baseline (both feeds identical) where triangulation has no
+        # unique solution.
+        miss = max(
+            _ray_point_distance(ray_left, model_point),
+            _ray_point_distance(ray_right, model_point),
+        )
+        if miss > model.max_triangulation_mm:
+            rejected["stereo"] += 1
+            continue
+        point, residual = _triangulate(ray_left, ray_right)
+        error = float(np.linalg.norm(point - model_point)) if point is not None else miss
+        if error > model.max_triangulation_mm:
+            rejected["stereo"] += 1
+            continue
+        item["triangulation_error_mm"] = error
+        other["triangulation_error_mm"] = error
+        item["ray_residual_mm"] = residual
+        other["ray_residual_mm"] = residual
+        matched.append(item["id"])
+    left_set = set(matched)
+    right_set = set(matched)
     return {
         "left": sides["left"],
         "right": sides["right"],
         "matched": matched,
-        "left_only": [value for value in left_ids if value not in right_set],
-        "right_only": [value for value in right_ids if value not in left_set],
+        "left_only": [value for value in left_ids if value not in left_set],
+        "right_only": [value for value in right_ids if value not in right_set],
         "visible_ids": sorted(visible),
         "rejected": rejected,
     }
@@ -533,6 +828,7 @@ def _draw_marker_ring(
     colour: Tuple[int, ...],
     ratio: float = 1.0,
     angle: float = 0.0,
+    width: int = 2,
 ) -> None:
     """Draws one detected blob: a circle, or the ellipse it really projects.
 
@@ -545,7 +841,7 @@ def _draw_marker_ring(
     if ratio >= 0.97:
         draw.ellipse(
             (x - radius, y - radius, x + radius, y + radius),
-            outline=colour, width=2,
+            outline=colour, width=max(1, int(width)),
         )
         draw.line((x - radius - 5, y, x - radius + 5, y), fill=colour, width=1)
         draw.line((x + radius - 5, y, x + radius + 5, y), fill=colour, width=1)
@@ -561,7 +857,7 @@ def _draw_marker_ring(
         py = minor * math.sin(theta)
         polygon.append((x + px * cos_a - py * sin_a, y + px * sin_a + py * cos_a))
     polygon.append(polygon[0])
-    draw.line(polygon, fill=colour, width=2)
+    draw.line(polygon, fill=colour, width=max(1, int(width)))
     # Ticks follow the major axis so a flat ellipse stays readable.
     ux, uy = cos_a, sin_a
     draw.line(
@@ -683,7 +979,10 @@ def overlay_markers(
         )
         ratio = float(point.get("ellipse_ratio", 1.0) or 1.0)
         angle = math.radians(float(point.get("angle_deg", 0.0) or 0.0))
-        _draw_marker_ring(draw, x, y, radius, colour, ratio, angle)
+        _draw_marker_ring(
+            draw, x, y, radius, colour, ratio, angle,
+            width=2 if point.get("matched") else 1,
+        )
         drawn_points.append((point, x, y, radius, colour))
     if show_ids:
         def overlaps(a: Tuple[int, int, int, int], b: Tuple[int, int, int, int]) -> bool:
@@ -701,7 +1000,9 @@ def overlay_markers(
         )
         placed: List[Tuple[int, int, int, int]] = []
         for point, x, y, radius, colour in drawn_points:
-            label = f"{point.get('label', '')}#{int(point.get('index', 0) or 0)}"
+            label = str(point.get("label") or point.get("id") or "")
+            if not label:
+                continue
             try:
                 bbox = draw.textbbox((0, 0), label, font=font)
             except Exception:  # pragma: no cover - older Pillow fallback
@@ -725,6 +1026,20 @@ def overlay_markers(
                 if any(overlaps(padded, other) for other in placed):
                     continue
                 placed.append(padded)
+                # A thin leader keeps a label in a dense cluster tied to its
+                # own ring instead of to whichever marker happens to be next.
+                centre_x, centre_y = (x0 + x1) / 2.0, (y0 + y1) / 2.0
+                delta_x, delta_y = x - centre_x, y - centre_y
+                length = math.hypot(delta_x, delta_y)
+                if length > 1e-6:
+                    draw.line(
+                        (
+                            centre_x, centre_y,
+                            x - delta_x / length * max(radius, 1.0),
+                            y - delta_y / length * max(radius, 1.0),
+                        ),
+                        fill=(*colour[:3], 120), width=1,
+                    )
                 draw.rectangle(
                     (x0, y0, x1, y1), fill=(8, 14, 24, 215),
                 )

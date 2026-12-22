@@ -64,6 +64,7 @@ __all__ = [
     "marker_radius_for",
     "cage_kwargs_from_dataset",
     "cage_marker_world_positions",
+    "cage_marker_world_normals",
     "pose_to_matrix",
     "camera_frustum_lines",
     "measurement_volume_lines",
@@ -364,6 +365,37 @@ def cage_marker_world_positions(
         point = frame[:3, :3] @ local + frame[:3, 3]
         world.append([float(value) for value in point])
     return world
+
+
+def cage_marker_world_normals(
+    tool_frame: Sequence[Sequence[float]],
+    radius: float | None = None,
+    count: int | None = None,
+) -> List[List[float]]:
+    """World-space **facet normals** of the target discs, seat for seat.
+
+    Same seats, same order and same frame transform as
+    :func:`cage_marker_world_positions`.  Every disc lies flat on its pod
+    facet, so its normal is the facet normal -- *not* the radial direction from
+    the cage centre: the four seats of one pod (cap + three side facets) share
+    nearly the same radial direction but face up to ~40 degrees apart.  Using
+    the radial direction made a side-facet disc that turns away from the
+    Tracker read as head-on, so its ring was drawn on a target the camera
+    cannot see.
+    """
+    cage_radius = float(radius) if radius and radius > 0 else DEFAULT_CAGE_RADIUS_MM
+    bead_count = int(count) if count and count > 0 else DEFAULT_CAGE_MARKER_COUNT
+    frame = np.asarray(tool_frame, dtype=float).reshape(4, 4)
+    seats = _marker_layout(cage_radius)[:bead_count]
+    rotation = frame[:3, :3]
+    normals: List[List[float]] = []
+    for seat in seats:
+        direction = rotation @ np.asarray(seat["normal"], dtype=float).reshape(3)
+        length = float(np.linalg.norm(direction))
+        if length > 1e-12:
+            direction = direction / length
+        normals.append([float(value) for value in direction])
+    return normals
 
 
 def tracker_pivot(cameras: Sequence[Mapping[str, Any]]) -> np.ndarray:

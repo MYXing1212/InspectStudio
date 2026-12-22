@@ -103,6 +103,18 @@ from sim.studio_preview_mixin import StudioPreviewMixin  # noqa: E402
 
 __all__ = ["run_studio", "studio_available"]
 
+#: Scene props that never hide a Tracker marker: the Tracker's own housing
+#: (the camera sits inside it), the target discs and their bezels (they are
+#: the thing being looked at), and overlays that are not solids.
+_OCCLUDER_SKIP_PREFIXES = (
+    "tracker_",
+    "scanner_cage_marker",
+    "scanner_cage_glow",
+    "scanner_fov",
+    _COLLISION_HL_PREFIX,
+)
+_OCCLUDER_SKIP_NAMES = frozenset({"__grid__", "coverage_heatmap", "markers_visible"})
+
 
 
 #: Vertical field of view handed to ``Renderer.setup_camera``. The gizmo's
@@ -11416,14 +11428,41 @@ class _StudioWorkspace(
             Image.fromarray(rgb).resize((_PREVIEW_W, _PREVIEW_H), resample)
         ).astype(np.uint8)
         geometry = geometry or {}
-        depth = camera_sim.depth_from_geometry(
-            geometry.get("workpiece") or {},
-            geometry.get("markers") or {},
-            pose,
-            fov_deg,
-            _PREVIEW_W,
-            _PREVIEW_H,
-        )
+        # Depth is taken from the *same* render as the colour image.  That
+        # buffer contains every solid the camera really sees (arm, turntable,
+        # cage truss); ``depth_from_geometry`` only knows the workpiece and the
+        # marker balls, which is why markers hidden behind the robot wrist used
+        # to stay "detected" and were painted on top of it.
+        depth = None
+        render_depth = getattr(self.renderer, "render_to_depth_image", None)
+        if callable(render_depth):
+            try:
+                raw_depth = render_depth(_NEAR_MM / 1000.0, _FAR_MM / 1000.0)
+                metres = np.asarray(raw_depth, dtype=np.float32)
+                if metres.ndim == 3:
+                    metres = metres[:, :, 0]
+                # Open3D reports metres; the preview contract is millimetres and
+                # 0 for background.  Nearest-neighbour resize keeps silhouettes
+                # from bleeding across a depth discontinuity.
+                depth = np.asarray(
+                    Image.fromarray(metres).resize(
+                        (_PREVIEW_W, _PREVIEW_H),
+                        getattr(getattr(Image, "Resampling", Image), "NEAREST", 0),
+                    )
+                ).astype(np.float32) * 1000.0
+                if not np.any(depth > 0.0):
+                    depth = None
+            except Exception:  # pragma: no cover - backend without depth readback
+                depth = None
+        if depth is None:
+            depth = camera_sim.depth_from_geometry(
+                geometry.get("workpiece") or {},
+                geometry.get("markers") or {},
+                pose,
+                fov_deg,
+                _PREVIEW_W,
+                _PREVIEW_H,
+            )
         if fringe:
             pattern = 0.78 + 0.22 * np.cos(
                 2.0 * math.pi * np.arange(_PREVIEW_W) / 18.0
@@ -11834,16 +11873,22 @@ class _StudioWorkspace(
                 cage_kwargs.get("marker_radius_mm")
                 or scene_props.DEFAULT_CAGE_MARKER_RADIUS_MM
             )
-            frame = np.asarray(frames[-1], dtype=float).reshape(4, 4)
-            centre = (
-                frame[:3, :3] @ np.asarray(scene_props._CAGE_CENTRE_LOCAL, dtype=float)
-                + frame[:3, 3]
-            )
+            # The discs lie on pod facets; their facet normals (not the radial
+            # direction from the cage centre) decide whether a disc faces the
+            # Tracker, how flat its blob is, and where its ring is drawn.
+            normals = scene_props.cage_marker_world_normals(frames[-1], **cage_kwargs)
+            if len(normals) != len(positions):
+                frame = np.asarray(frames[-1], dtype=float).reshape(4, 4)
+                centre = (
+                    frame[:3, :3] @ np.asarray(scene_props._CAGE_CENTRE_LOCAL, dtype=float)
+                    + frame[:3, 3]
+                )
+                normals = self._radial_normals(positions, centre)
             return (
                 {
                     "ids": [f"m{index}" for index in range(len(positions))],
                     "positions": positions,
-                    "normals": self._radial_normals(positions, centre),
+                    "normals": normals,
                     "diameter_mm": 2.0 * radius,
                 },
                 None,
@@ -11896,6 +11941,78 @@ class _StudioWorkspace(
             where=lengths[:, None] > 1e-9,
         )
         return [[float(value) for value in row] for row in unit]
+
+    def _scene_ray_occluder(self) -> Optional[camera_sim.RayOccluder]:
+        """Everything the Tracker can see in front of a marker, in world space.
+
+        Built from the props the renderer actually holds -- arm links, wrist
+        flange, scanner body, cage truss and pods, workpiece, turntable --
+        each moved by the transform the scene currently applies to it, so the
+        line-of-sight test sees what the picture shows.  Skipped: the Tracker
+        housing itself (the camera sits inside it), the marker discs and their
+        bezels (they *are* the targets), LED glows, the FOV wire-frame and the
+        collision highlight shells (overlays, not solids).
+
+        The Embree scene is cached on the transform table, so a static pose
+        costs nothing and a joint drag rebuilds it once per distinct pose.
+        """
+        props = getattr(self, "_added_props", None) or {}
+        scene = getattr(self, "scene", None)
+        if not props or scene is None or not hasattr(scene, "get_geometry_transform"):
+            return None
+        local_cache = getattr(self, "_occluder_local", None)
+        if local_cache is None:
+            local_cache = self._occluder_local = {}
+        parts: List[Tuple[np.ndarray, np.ndarray]] = []
+        key_parts: List[Tuple[str, int, bytes]] = []
+        for name in sorted(props):
+            if name.startswith(_OCCLUDER_SKIP_PREFIXES) or name in _OCCLUDER_SKIP_NAMES:
+                continue
+            geometry = props[name][0]
+            if not hasattr(geometry, "triangles") or not hasattr(geometry, "vertices"):
+                continue
+            try:
+                if hasattr(scene, "geometry_is_visible") and not scene.geometry_is_visible(name):
+                    continue
+                transform = np.asarray(scene.get_geometry_transform(name), dtype=float).reshape(4, 4)
+            except Exception:  # pragma: no cover - name left the scene
+                continue
+            entry = local_cache.get(name)
+            if entry is None or entry[0] != id(geometry):
+                vertices = np.asarray(geometry.vertices, dtype=float).reshape(-1, 3)
+                triangles = np.asarray(geometry.triangles, dtype=np.int64).reshape(-1, 3)
+                if len(vertices) == 0 or len(triangles) == 0:
+                    continue
+                entry = local_cache[name] = (id(geometry), vertices, triangles)
+            key_parts.append((name, entry[0], np.round(transform, 4).tobytes()))
+            parts.append((entry[1] @ transform[:3, :3].T + transform[:3, 3], entry[2]))
+        if not parts:
+            return None
+        key = tuple(key_parts)
+        cached = getattr(self, "_occluder_cache", None)
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        occluder = camera_sim.RayOccluder.from_meshes(parts)
+        self._occluder_cache = (key, occluder)
+        return occluder
+
+    def _tracker_depth_frames(self) -> List[Any]:
+        """Depth buffers of the two rendered Tracker feeds, left first.
+
+        The feeds are real renders of the whole cell, so their depth already
+        contains the arm, the turntable and the cage truss.  Handing them to
+        :func:`camera_sim.stereo_detections` replaces the workpiece-only mesh
+        test: a ball the turntable hides is no longer painted on top of it.
+        ``None`` entries appear before the first render, where detection falls
+        back to the mesh occluder.
+        """
+        frames = getattr(self, "frames", {}) or {}
+        result: List[Any] = []
+        for name in ("tracker_left", "tracker_right"):
+            frame = frames.get(name)
+            depth = getattr(frame, "depth_mm", None)
+            result.append(np.asarray(depth) if depth is not None and np.size(depth) else None)
+        return result
 
     def _preview_context(
         self,
@@ -11979,9 +12096,16 @@ class _StudioWorkspace(
             camera["quaternion_wxyz"] = camera.get("preview_quaternion_wxyz") or quaternion
             camera["fov_deg"] = float(camera.get("fov_deg") or 60.0)
             cameras_2d.append(camera)
+        try:
+            ray_occluder = self._scene_ray_occluder()
+        except Exception as exc:  # pragma: no cover - never lose the preview
+            ray_occluder = None
+            self._log_event("WARN", f"标志点遮挡几何装配失败：{exc}", source="tracker")
         self.detections = camera_sim.stereo_detections(
             cameras_2d, markers, planner_visible, _PREVIEW_W, _PREVIEW_H,
             occluder=workpiece,
+            depth_frames=self._tracker_depth_frames(),
+            ray_occluder=ray_occluder,
         )
         # The scanner measures along the sensor frame's +Z.  The camera
         # convention looks along -Z, so the pose for the renderer is the
@@ -13075,6 +13199,10 @@ class _StudioWorkspace(
                 gap = max(abs(float(a) - float(b)) for a, b in zip(station_q, q))
                 if gap <= _SCORE_SERIES_TOL_RAD:
                     series, series_index = planned, index
+        try:
+            ray_occluder = self._scene_ray_occluder()
+        except Exception:  # pragma: no cover - score falls back to geometry only
+            ray_occluder = None
         sensor = self._sensor_frame()
         tool = float(np.linalg.norm(self._flange_to_sensor_matrix()[:3, 3]))
         return pose_probe.PoseInputs(
@@ -13096,6 +13224,7 @@ class _StudioWorkspace(
             timestamp=now,
             series=series,
             series_index=series_index,
+            occluder=ray_occluder,
         )
 
     def _pump_pose_score(self, now: Optional[float] = None) -> bool:
