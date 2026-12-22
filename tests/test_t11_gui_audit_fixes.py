@@ -447,7 +447,7 @@ def test_preview_geometry_uses_imported_part_and_focus(monkeypatch):
 
     captured = {}
 
-    def fake_render(pose, fov, geometry=None, fringe=False, hide_prefix=None):
+    def fake_render(pose, fov, geometry=None, hide_prefix=None):
         captured["geometry"] = geometry
         captured["hide"] = hide_prefix
         return np.zeros((8, 8, 3), np.uint8), np.zeros((8, 8), np.float32)

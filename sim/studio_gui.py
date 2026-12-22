@@ -156,6 +156,7 @@ _SCORE_HEADLINE_METRIC: Dict[str, str] = {
     "collision": "最小距离",
     "tracker": "正确匹配",
     "coverage": "有效覆盖率",
+    "smoothness": "姿态舒适度",
     "continuity": "最大跳变",
 }
 #: Actions that change the *pose* the score describes.  Layer toggles are not
@@ -637,6 +638,16 @@ _LAYER_NODE: Dict[str, str] = {
 #: only: the two feeds report the same IDs, so repeating the row under each
 #: half was noise (and the old text row was truncated at 100 chars).
 _MATCHED_TABLE_W = 430
+#: Floating teach pendant anchored to the canvas' bottom-right corner.  It is
+#: a child of the 3D viewport (not of the right tab column) so every page --
+#: including the planning page -- keeps the joint sliders on screen.  The
+#: bottom reserve clears the centred transport capsule (12 px bottom margin +
+#: 44 px capsule + 4 px gap) so the playback pills never sit under the card.
+_JOINT_DOCK_FLOAT_W = 380
+_JOINT_DOCK_FLOAT_MARGIN = 14
+_JOINT_DOCK_BOTTOM_CLEAR = 60
+_JOINT_DOCK_STUB_W = 240
+_JOINT_DOCK_STUB_H = 36
 #: DPG's mouse-double-click handler is viewport-wide: two clicks on the same
 #: overlay switch also count as a double-click.  A switch click marks this
 #: window so the scene handler cannot mistake it for "leave enlarged view".
@@ -660,11 +671,13 @@ _ITEM_SPACING_X = 8
 #: instead of rewriting one long merged sentence.
 _STATUS_CAPSULES = (
     ("plan", "规划", 112),
-    ("coverage", "覆盖率", 96),
+    # 132 px so a four-decimal ratio ("覆盖率 0.9375") is not clipped to
+    # "0.9" -- 96 px cut the last two digits on the live 1920 build.
+    ("coverage", "覆盖率", 132),
     ("fidelity", "档位", 72),
     ("station", "站点", 78),
     ("sync", "参数", 118),
-    ("scan", "可扫面", 92),
+    ("scan", "可扫面", 100),
 )
 #: Status capsule -> what the value means.  A three-character caption cannot
 #: carry the semantics; the tooltip is where an operator who is new to the
@@ -1071,6 +1084,59 @@ def _geometry_is_empty(geometry: Any) -> bool:
     return bool(np.all(np.abs(high - low) <= 1e-9))
 
 
+def _station_sensor_matrices(
+    station_link_frames: Any,
+    flange_to_sensor: Any,
+    index: Any,
+) -> Optional[List[np.ndarray]]:
+    """Sensor poses for planned stations ``0..index`` (the target-point口径).
+
+    The payload's ``station_link_frames`` are ``scenario.link_frames(q)`` --
+    the *same* frames the planner's coverage evaluator scored.  On the URDF
+    path the kernel chain carries ``set_tool_transform(flange_to_sensor)``,
+    so the last frame already **is** the sensor pose; on the reference DH path
+    the chain tip is the sensor reference pose the evaluator was given.
+    Composing ``flange_to_sensor`` a second time shifted every station another
+    120 mm along the tool axis, which is how a 0.9375 plan graded 0.375 (and a
+    1.0 plan graded 0.0) on the HUD coverage row.  The frames are therefore
+    returned unchanged; ``flange_to_sensor`` is accepted only for call-site
+    compatibility and is deliberately not applied.
+
+    Returns ``None`` when the index is out of range or any required frame is
+    missing/malformed -- the caller then keeps its previous coverage input
+    instead of showing a fabricated zero.
+    """
+    try:
+        index = int(index)
+    except (TypeError, ValueError):
+        return None
+    if index < 0 or not station_link_frames:
+        return None
+    stations = list(station_link_frames)
+    if index >= len(stations):
+        return None
+    matrices: List[np.ndarray] = []
+    for station in range(index + 1):
+        frames = stations[station]
+        if frames is None:
+            return None
+        try:
+            if len(frames) == 0:
+                return None
+        except TypeError:  # not a sized container at all
+            return None
+        if isinstance(frames, np.ndarray) and frames.shape == (4, 4):
+            # A bare 4x4 instead of a per-station frame list: treat it as the
+            # station's single frame rather than indexing "its last row".
+            last = frames
+        else:
+            last = np.asarray(frames[-1], dtype=float)
+        if last.shape != (4, 4) or not np.all(np.isfinite(last)):
+            return None
+        matrices.append(last)
+    return matrices
+
+
 #: Provisional height of a section card before its content has been measured.
 _SECTION_CARD_FIRST_H = 96
 #: Vertical padding a card adds around its measured body (2 x window padding,
@@ -1284,10 +1350,11 @@ class _StudioWorkspace(
         self._scene_signature_cache: Optional[Tuple[Any, ...]] = None
         self._joint_slider_rows = 0   # requested teach-pendant slider count
         self._joint_slider_rows_built = -1  # rows currently built in DPG
-        #: True while the always-visible teach pendant band is expanded.  The
-        #: band sits outside the tab bar and its scroll area (see
-        #: :meth:`_build_joint_dock`), so this flag only changes how much of the
-        #: panel it claims -- the tab content gets the difference back.
+        #: True while the floating teach pendant is expanded.  The card is
+        #: anchored to the 3D canvas' bottom-right corner (see
+        #: :meth:`_build_joint_dock` / :meth:`_sync_joint_dock`) and is always
+        #: shown by default; collapsing it only swaps in the one-line stub at
+        #: the same corner, and changing pages never folds it away.
         self._joint_dock_open = True
         self._last_good_scene: Optional[np.ndarray] = None
         #: True while the canvas is showing :meth:`_placeholder_frame` because
@@ -1344,6 +1411,16 @@ class _StudioWorkspace(
         #: A press on a floating window's title bar belongs to that window for
         #: the whole gesture, even if the pointer later leaves its rectangle.
         self._ui_gesture = False
+        #: A press that started on the modal workpiece import picker owns the
+        #: whole press/release cycle.  Confirm / cancel closes the picker from
+        #: a button callback, which can run before pump() consumes the release
+        #: edge; stamping the press keeps that click from turning into a scene
+        #: pick, orbit or deselect on the canvas behind the closed picker.
+        self._press_in_import_dialog = False
+        #: Double-clicks on the picker (table rows, scrollbar, text fields)
+        #: also reach the viewport-wide double-click handler.  Stamped at
+        #: callback time for the same after-close reason as the press stamp.
+        self._reset_view_hit_in_dialog = False
         #: Physical button state sampled in pump(). ImGui dispatches the global
         # release handler only while the pointer stays inside the viewport, so
         # a separator/gizmo grab that ends outside can leave the gesture flags
@@ -1897,6 +1974,33 @@ class _StudioWorkspace(
         except Exception:  # pragma: no cover - depends on DPG build
             pass
 
+    def _bind_score_dot_theme(self) -> None:
+        """Zero-padding transparent slot for the score row's tone glyph.
+
+        The tone glyphs (● ▲ × ◎) have different advance widths in Microsoft
+        YaHei, so a bare ``add_text`` dot pushed each row's label/bar/value a
+        couple of pixels sideways -- the "控件没有对齐" report.  Wrapping the
+        dot in a fixed-width child window bound to this theme reserves exactly
+        the same column on every row regardless of the glyph, so the five bars
+        and values line up.  The slot is invisible: no border, no background,
+        no padding, no scrollbar.
+        """
+        dpg = self.dpg
+        if getattr(dpg, "theme", None) is None:
+            return
+        try:
+            with dpg.theme(tag="studio_theme_dot_slot"):
+                with dpg.theme_component(dpg.mvChildWindow):
+                    dpg.add_theme_color(dpg.mvThemeCol_ChildBg, (0, 0, 0, 0))
+                    dpg.add_theme_color(dpg.mvThemeCol_Border, (0, 0, 0, 0))
+                    dpg.add_theme_style(dpg.mvStyleVar_ChildBorderSize, 0)
+                    dpg.add_theme_style(dpg.mvStyleVar_WindowPadding, 0, 0)
+                    dpg.add_theme_style(dpg.mvStyleVar_FramePadding, 0, 0)
+                    dpg.add_theme_style(dpg.mvStyleVar_ItemSpacing, 0, 0)
+                    dpg.add_theme_style(dpg.mvStyleVar_ScrollbarSize, 0)
+        except Exception:  # pragma: no cover - depends on DPG build
+            pass
+
     def _bind_state_themes(self) -> None:
         """Per-item themes: primary action, switch on/off, disabled look.
 
@@ -2329,6 +2433,7 @@ class _StudioWorkspace(
                 continue
         self._bind_page_themes()
         self._bind_freeze_bar_theme()
+        self._bind_score_dot_theme()
         # One tinted band per subsystem group: the header row of a group is a
         # block of its own hue, which is the strongest hierarchy cue the tree
         # has -- stronger than font weight, and readable at a glance.
@@ -2796,10 +2901,16 @@ class _StudioWorkspace(
                     # Pose-score HUD: floats over the canvas' top-left corner,
                     # opposite the navigation cube, and is the *first* widget in
                     # the viewport that answers "is this pose any good".  Always
-                    # present: the headline and the four dimensions are visible
+                    # present: the headline and the five dimensions are visible
                     # without a click; the evidence lines and the alert list are
                     # one toggle away.
                     self._build_score_hud(geo)
+                    # Floating teach pendant: always visible at the canvas'
+                    # bottom-right corner, independent of the right column's
+                    # active page (a page switch no longer folds it away).
+                    # Built after the other overlays so it sits on top.
+                    self._build_joint_dock(geo)
+                    self._build_joint_dock_stub()
                 # Draggable separator: scene | controls.
                 dpg.add_child_window(
                     tag="panel_splitter",
@@ -2845,11 +2956,10 @@ class _StudioWorkspace(
                             self._build_urdf_tab()
                             self._build_kinematics_tab()
                             self._build_diagnostic_tab()
-                    # Always-visible teach pendant: outside the tab bar and
-                    # outside its scroll area, so a joint is one drag away no
-                    # matter which tab is open.
-                    self._build_joint_dock(geo)
-                    self._build_joint_dock_stub()
+                    # The teach pendant is no longer inside this column: it
+                    # floats at the 3D canvas' bottom-right corner (see the
+                    # viewport overlay above), so the tab content owns every
+                    # pixel between the selector and the pinned action bar.
                     # Pinned below the scroll area: "the action" never scrolls
                     # out of reach no matter which tab is open.
                     self._build_action_bar(geo)
@@ -3517,12 +3627,31 @@ class _StudioWorkspace(
         if exists is None:
             return
         palette = studio_ui.PALETTE
+        # DearPyGui: ``configure_item(tag, value=...)`` is NOT accepted for
+        # text items (raises "returned a result with an exception set" on the
+        # live build); the text lives behind ``set_value``.  Swallowing that
+        # error left all six bottom-bar capsules frozen at their build-time
+        # "—" (real-machine live_flange_station0.png: coverage/plan/station
+        # all "—" although payload and overlay had values).  Use set_value
+        # for the text and configure_item only for colours/visibility.
+        setter = getattr(self.dpg, "set_value", None)
 
         def update(tag: str, **kwargs: Any) -> None:
             try:
                 if not exists(tag):
                     return
                 configure(tag, **kwargs)
+            except Exception:  # pragma: no cover - depends on DPG build
+                pass
+
+        def write_text(tag: str, text: str) -> None:
+            try:
+                if not exists(tag):
+                    return
+                if setter is not None:
+                    setter(tag, text)
+                else:  # pragma: no cover - bare doubles without set_value
+                    configure(tag, value=text)
             except Exception:  # pragma: no cover - depends on DPG build
                 pass
 
@@ -3566,7 +3695,7 @@ class _StudioWorkspace(
         )
         compact = self._status_row_compact()
         for key, value, tone in rows:
-            update(f"status_cap_val_{key}", value=value)
+            write_text(f"status_cap_val_{key}", value)
             update(
                 f"status_cap_val_{key}",
                 color=palette["warn"] if tone == "warn" else palette["text_dim"],
@@ -3815,9 +3944,21 @@ class _StudioWorkspace(
                 back_shown = False
         capsule_w = 540 if back_shown else 360
         capsule_h = 44
+        capsule_dx = max(0, (image_w - capsule_w) // 2)
+        capsule_dy = max(0, image_h - capsule_h - 12)
+        # On a short canvas the floating pendant drops into the bottom-right
+        # corner; slide the capsule left so the two never cover each other.
+        if bool(getattr(self, "_joint_dock_open", True)):
+            dock_w, dock_h, dock_dx, dock_dy = self._joint_dock_placement(
+                geo, image_w, image_h
+            )
+            if dock_dy < capsule_dy + capsule_h and dock_dy + dock_h > capsule_dy:
+                room_left = dock_dx - 10
+                if room_left >= capsule_w:
+                    capsule_dx = min(capsule_dx, room_left - capsule_w)
         pos = (
-            img_origin[0] + max(0, (image_w - capsule_w) // 2),
-            img_origin[1] + max(0, image_h - capsule_h - 12),
+            img_origin[0] + capsule_dx,
+            img_origin[1] + capsule_dy,
         )
         try:
             configure(
@@ -3831,6 +3972,56 @@ class _StudioWorkspace(
         self._sync_freeze_bar(geo, img_origin, image_w)
 
     # ------------------------------------------------------------------
+    # Floating teach pendant
+    # ------------------------------------------------------------------
+    def _joint_dock_at(self, x: float, y: float) -> bool:
+        """True when a viewport point lands on the floating pendant or stub.
+
+        The card sits over the 3D picture, so every camera / selection path
+        that funnels through :meth:`_in_scene` must treat its rectangle as UI
+        chrome: dragging a slider or spinning a numeric box must never orbit,
+        pan, zoom or pick the scene behind the card.  Child windows report
+        parent-relative positions and have no ``get_item_rect_min`` in DPG
+        2.3.1, so the parent chain is summed into viewport space -- the same
+        reconstruction :meth:`_canvas_overlay_at` uses for the freeze bar.
+        """
+        dpg = self.dpg
+        exists = getattr(dpg, "does_item_exist", None)
+        visible = getattr(dpg, "is_item_visible", None)
+        get_pos = getattr(dpg, "get_item_pos", None)
+        get_size = getattr(dpg, "get_item_rect_size", None)
+        get_parent = getattr(dpg, "get_item_parent", None)
+        if get_pos is None or get_size is None:
+            return False
+        for tag in ("joint_dock", "joint_dock_stub"):
+            try:
+                if exists is not None and not exists(tag):
+                    continue
+                if visible is not None and not visible(tag):
+                    continue
+                px = py = 0.0
+                node: Any = tag
+                seen: set = set()
+                while node is not None and node not in seen:
+                    seen.add(node)
+                    point = get_pos(node)
+                    if point:
+                        px += float(point[0])
+                        py += float(point[1])
+                    node = get_parent(node) if get_parent is not None else None
+                size = get_size(tag)
+                if not size:
+                    continue
+                width, height = float(size[0]), float(size[1])
+                if width <= 0.0 or height <= 0.0:
+                    continue
+                if px <= x <= px + width and py <= y <= py + height:
+                    return True
+            except Exception:  # pragma: no cover - depends on DPG build
+                continue
+        return False
+
+    # ------------------------------------------------------------------
     # Pose-score HUD
     # ------------------------------------------------------------------
     def _build_score_hud(self, geo: Any) -> None:
@@ -3839,7 +4030,7 @@ class _StudioWorkspace(
         Visibility comes in two tiers, and the *smaller* one is the default:
 
         * headline (0-100, letter, one-word grade, blocking banner) plus the
-          four dimension rows -- visible with no interaction at all, because a
+          five dimension rows -- visible with no interaction at all, because a
           total whose parts are hidden cannot be acted on;
         * evidence lines (the metric, its threshold and the dominant cause per
           dimension) and the sorted alert list, behind the toggle.
@@ -3890,8 +4081,22 @@ class _StudioWorkspace(
             for index, key in enumerate(pose_score.DIMENSIONS):
                 label = studio_ui.score_row_caption(key)
                 with dpg.group(horizontal=True, tag=f"score_row_{key}"):
-                    dot = dpg.add_text(
-                        studio_ui.SCORE_GLYPHS["idle"], tag=f"score_dot_{key}"
+                    # Fixed-width slot: the tone glyphs have different advance
+                    # widths, so a bare text dot would shift each row's label,
+                    # bar and value sideways.  The slot reserves one column for
+                    # all five rows (see _bind_score_dot_theme).
+                    with dpg.child_window(
+                        tag=f"score_dot_slot_{key}",
+                        width=24,
+                        height=26,
+                        border=False,
+                        no_scrollbar=True,
+                    ):
+                        dot = dpg.add_text(
+                            studio_ui.SCORE_GLYPHS["idle"], tag=f"score_dot_{key}"
+                        )
+                    self._apply_item_theme(
+                        f"score_dot_slot_{key}", "studio_theme_dot_slot"
                     )
                     self._apply_item_theme(dot, studio_ui.SCORE_TEXT_THEMES["idle"])
                     self._caption_font(
@@ -4159,6 +4364,11 @@ class _StudioWorkspace(
         self._mouse_left_down = True
         self._splitter_press_pending = True
         self._drag_anchor_pending = True
+        # A click that starts on the modal import picker belongs to the picker
+        # for the whole press/release cycle (state-only read: safe in a callback).
+        self._press_in_import_dialog = bool(
+            getattr(self, "_import_dialog_open", False)
+        )
 
     def _on_mouse_move(self) -> None:
         """Queue a pointer move; pump() turns it into a camera delta."""
@@ -4172,6 +4382,11 @@ class _StudioWorkspace(
         self._drag_anchor_pending = True
         self._camera_pan_mode = True
         self._splitter_press_pending = False
+        # A middle-drag started on the modal picker must not pan the scene,
+        # even if the pointer slides off the picker while the button is held.
+        self._press_in_import_dialog = bool(
+            getattr(self, "_import_dialog_open", False)
+        )
 
     def _on_middle_release(self) -> None:
         """End a pan without turning it into a selection click."""
@@ -4183,6 +4398,7 @@ class _StudioWorkspace(
         self._mouse_move_pending = False
         self._mouse_held_pending = False
         self._pair_pan_grab = None
+        self._press_in_import_dialog = False
         #: Last local viewpoint plan (see sim.planning_methods) for the HUD.
         self.view_plan: Dict[str, Any] = {}
 
@@ -4403,6 +4619,11 @@ class _StudioWorkspace(
         if not getattr(self, "_context_menu_request", False):
             return
         self._context_menu_request = False
+        # Right-clicking inside the modal import picker belongs to the picker
+        # (its text fields have their own context menu); never open the gizmo
+        # menu or capture the pointer behind it.
+        if self._import_dialog_active():
+            return
         pos = self._pointer()
         if pos is None:
             return
@@ -4434,6 +4655,13 @@ class _StudioWorkspace(
         self, _sender: Any = None, _app_data: Any = None, _user: Any = None
     ) -> None:
         """Double-click handler: queue a *hit-tested* reset for pump()."""
+        # This handler is viewport-wide: a double-click on a picker row, its
+        # scrollbar or a text field arrives here too.  Stamp the modal state
+        # now because activating a file closes the picker before pump() drains
+        # the request (state-only read: safe in a callback).
+        self._reset_view_hit_in_dialog = bool(
+            getattr(self, "_import_dialog_open", False)
+        )
         self._pending_keys.append("reset_view_hit")
 
     def _pump_keys(self) -> None:
@@ -4482,6 +4710,15 @@ class _StudioWorkspace(
             elif action == "reset_view_hit":
                 # A double-click on a slider or the tree must not move the
                 # camera; the handler is viewport-wide, so test the pointer.
+                # The import picker owns its double-clicks too -- including
+                # the one that confirmed a file and closed the modal before
+                # this queue was drained (stamped in the callback).
+                from_import = bool(
+                    getattr(self, "_reset_view_hit_in_dialog", False)
+                )
+                self._reset_view_hit_in_dialog = False
+                if from_import or self._import_dialog_active():
+                    continue
                 pos = self._pointer()
                 if pos is None:
                     continue
@@ -5077,20 +5314,17 @@ class _StudioWorkspace(
         self._follow_pendant(str(tag))
 
     def _follow_pendant(self, tag: str) -> None:
-        """Opens the pendant on the 运动学 page and folds it away elsewhere.
+        """No-op: the pendant is a fixed viewport overlay, not page chrome.
 
-        The pendant used to be pinned open on every page; with the page
-        selector above it, the tab area was left ~320 px tall and every page
-        but the first section fell below the fold.  The sliders now follow the
-        page that needs them, and a one-line stub keeps them one click away on
-        every other page.  Once the operator toggles the pendant by hand that
-        choice wins for the rest of the session.
+        The teach pendant used to live inside the tab column and folded away
+        on every page but 运动学, which left the sliders one tab-switch away
+        exactly when the operator was dragging joints at the machine.  It now
+        floats at the main view's bottom-right corner (see
+        :meth:`_build_joint_dock`) and is always shown; switching pages never
+        changes its visibility.  The operator's manual 收起 / 展开 choice is
+        still honoured by :meth:`_toggle_joint_dock`.
         """
-        if getattr(self, "_joint_dock_pinned", False):
-            return
-        wanted = tag == "tab_kinematics"
-        if wanted != bool(getattr(self, "_joint_dock_open", True)):
-            self._toggle_joint_dock(auto=True)
+        return
 
     def _build_planning_tab(self) -> None:
         """Three folding modules: objects, parameters, plan.
@@ -6385,7 +6619,7 @@ class _StudioWorkspace(
         group = dpg.group
         # Fixed J1-J6 label column + track + editable numeric box with spin
         # arrows; the track absorbs whatever the panel can spare.
-        panel_w = int(getattr(self._geometry(), "panel_w", 380))
+        panel_w = int(self._joint_dock_width(self._geometry()))
         slider_w = max(110, min(420, panel_w - 196))
         for index in range(self._joint_dof()):
             kwargs: Dict[str, Any] = {
@@ -6495,18 +6729,26 @@ class _StudioWorkspace(
                     configure("joint_dock", height=self._joint_dock_height())
                 except Exception:  # pragma: no cover - depends on DPG build
                     pass
+            sync_dock = getattr(self, "_sync_joint_dock", None)
+            if sync_dock is not None:
+                try:
+                    sync_dock(self._geometry())
+                except Exception:  # pragma: no cover - depends on DPG build
+                    pass
         else:  # pragma: no cover - minimal fake without a widget tree
             self._joint_slider_rows = self._joint_dof()
             self._joint_slider_rows_built = self._joint_dof()
 
     def _joint_dock_chrome(self) -> int:
-        """Everything the panel pins besides the pendant and the tab area.
+        """Everything the right panel pins besides the tab scroll area.
 
-        The flow is pad + tab-scroll + spacing + pendant + spacing + action
-        bar + pad: *two* item spacings, not one -- charging one left a ~7 px
-        deficit that clipped the pinned「开始规划」button's bottom edge on a
-        CJK font.  The action bar's height is measured when it has been laid
-        out (its rows are font-dependent); the constant stays the floor.
+        The flow is pad + tab-scroll + spacing + action bar + pad: *two*
+        item spacings, not one -- charging one left a ~7 px deficit that
+        clipped the pinned「开始规划」button's bottom edge on a CJK font.
+        The action bar's height is measured when it has been laid out (its
+        rows are font-dependent); the constant stays the floor.  The teach
+        pendant is a floating viewport card now (see :meth:`_sync_joint_dock`),
+        so it claims nothing from this column -- neither expanded nor folded.
         """
         action_h = studio_ui.ACTION_BAR_H
         get_size = getattr(self.dpg, "get_item_rect_size", None)
@@ -6522,9 +6764,6 @@ class _StudioWorkspace(
         # check compares against the applied value, not a guess.
         self._action_bar_chrome_used = action_h
         selector_h = _TAB_SELECTOR_H if getattr(self, "_paged_tabs", False) else 0
-        if not getattr(self, "_joint_dock_open", True):
-            # The folded pendant leaves a 30 px stub plus its item spacing.
-            selector_h += 30 + studio_layout.ITEM_SPACING_Y
         return (
             2 * studio_layout.WINDOW_PAD_Y
             + 2 * studio_layout.ITEM_SPACING_Y
@@ -6533,67 +6772,103 @@ class _StudioWorkspace(
         )
 
     def _joint_scroll_height(self, geometry: Any = None) -> int:
-        """Height the tab scroll area gets once the pendant has its share."""
+        """Height the tab scroll area gets between selector and action bar.
+
+        The pendant no longer lives in this column, so the whole free height
+        goes to the tabs (``panel_split(joint_open=False)`` returns exactly
+        that remainder).
+        """
         geo = geometry if geometry is not None else self._geometry()
         return studio_ui.panel_split(
             getattr(geo, "body_h", 0),
             self._joint_dof(),
-            joint_open=getattr(self, "_joint_dock_open", True),
+            joint_open=False,
             chrome_h=self._joint_dock_chrome(),
         )[1]
 
-    def _joint_dock_height(self, geometry: Any = None) -> int:
-        """Height the always-visible pendant claims (0 while collapsed).
-
-        It comes out of :func:`studio_ui.panel_split`, the same function the
-        tab area's height comes out of: two separate subtractions is exactly
-        how a short panel ends up laying out more children than it has pixels.
-        """
+    def _joint_dock_width(self, geometry: Any = None) -> int:
+        """Width of the floating pendant card, bounded by the canvas width."""
         geo = geometry if geometry is not None else self._geometry()
-        return studio_ui.panel_split(
-            getattr(geo, "body_h", 0),
-            self._joint_dof(),
-            joint_open=getattr(self, "_joint_dock_open", True),
-            chrome_h=self._joint_dock_chrome(),
-        )[0]
+        image_w = int(getattr(geo, "image_w", 800))
+        return max(260, min(_JOINT_DOCK_FLOAT_W, image_w - 40))
+
+    def _joint_dock_placement(
+        self, geo: Any, image_w: int, image_h: int
+    ) -> tuple[int, int, int, int]:
+        """Image-local ``(width, height, dx, dy)`` of the floating pendant.
+
+        Normal canvases keep the card above the bottom-centre playback
+        capsule with a 14 px margin.  On a short canvas that would not fit,
+        the card drops to the bottom-right corner and the capsule shifts left
+        out of its way instead of either widget covering the other; if even
+        that side-by-side split cannot fit (very narrow picture), the card is
+        capped above the capsule and its rows scroll inside.
+        """
+        width = self._joint_dock_width(geo)
+        natural = studio_ui.joint_dock_height(self._joint_dof(), True)
+        margin = _JOINT_DOCK_FLOAT_MARGIN
+        dx = max(margin, image_w - width - margin)
+        above = image_h - _JOINT_DOCK_BOTTOM_CLEAR - margin
+        if natural <= above:
+            return width, natural, dx, image_h - _JOINT_DOCK_BOTTOM_CLEAR - natural
+        side_room = dx - 10
+        if side_room >= 540:
+            height = min(natural, max(140, image_h - 2 * margin))
+            return width, height, dx, max(8, image_h - margin - height)
+        height = max(120, min(natural, above))
+        return width, height, dx, max(8, image_h - _JOINT_DOCK_BOTTOM_CLEAR - height)
+
+    def _joint_dock_height(self, geometry: Any = None) -> int:
+        """Height the floating pendant card claims (0 while collapsed).
+
+        Natural height is one header plus one row per axis; the placement
+        helper caps it only on a canvas too short to hold the card.
+        """
+        if not bool(getattr(self, "_joint_dock_open", True)):
+            return 0
+        geo = geometry if geometry is not None else self._geometry()
+        natural = studio_ui.joint_dock_height(self._joint_dof(), True)
+        image_h = int(getattr(geo, "image_h", 400))
+        return min(natural, max(140, image_h + 60 - 2 * _JOINT_DOCK_FLOAT_MARGIN))
 
     def _build_joint_dock(self, geometry: Any) -> None:
-        """Creates the teach-pendant band that is always on screen.
+        """Creates the floating teach-pendant card at the canvas' lower right.
 
-        It is a sibling of the tab scroll area, not part of a tab: the operator
-        touches joints more than anything else while positioning the arm, and
-        reaching them used to take "switch to the 运动学 tab" first.  The band
-        is subtracted from the scroll area's height, so it can never push the
-        pinned primary action out of the panel.
+        It lives in the 3D viewport, not in the tab column: the operator
+        touches joints more than anything else while positioning the arm, so
+        the card is always on screen whichever right-panel page is open and
+        never competes with the tab scroll area or the pinned「开始规划」bar.
+        :meth:`_sync_joint_dock` keeps it anchored to the rendered image's
+        bottom-right corner with a translucent HUD surface.
         """
         dpg = self.dpg
+        width = self._joint_dock_width(geometry)
         height = self._joint_dock_height(geometry)
         with dpg.child_window(
             tag="joint_dock",
+            width=width,
             height=height,
             border=True,
             no_scrollbar=True,
             show=bool(getattr(self, "_joint_dock_open", True)),
         ):
+            self._apply_item_theme("joint_dock", "studio_theme_glass")
             with dpg.group(horizontal=True, tag="joint_dock_header"):
                 dpg.add_text("关节示教", tag="joint_dock_title")
                 self._caption_font(
                     dpg.add_text(f"{self._joint_dof()} 轴", tag="joint_dock_dof")
                 )
-                # Caption-size labels and a stretch kind ("jbtn"): the three
-                # actions share whatever the title and the axis count leave, so
-                # 「收起」 is never pushed past the panel's right edge.
                 for label, tag, callback in (
                     ("回零", "btn_joint_home", self._on_joint_home),
                     ("随机", "btn_joint_random", self._on_joint_random),
                     ("收起", "btn_joint_dock_toggle", self._toggle_joint_dock),
                 ):
                     button = dpg.add_button(
-                        label=label, tag=tag, callback=callback, width=64
+                        label=label, tag=tag, callback=callback, width=56
                     )
                     self._caption_font(button)
-            # The rows scroll *inside* the band: a 7-axis import on a short
-            # client must not grow the band past its capped share.
+            # The rows scroll *inside* the card: a 7-axis import on a short
+            # client must not grow the card past the picture it overlays.
             rows_h = max(
                 studio_ui.JOINT_DOCK_ROW_H,
                 height
@@ -6606,26 +6881,111 @@ class _StudioWorkspace(
                 self._add_joint_slider_rows()
 
     def _build_joint_dock_stub(self) -> None:
-        """One-line re-open strip shown while the pendant is folded away."""
+        """One-line re-open strip shown at the same corner while folded."""
         dpg = self.dpg
-        stub = dpg.add_button(
-            label="» 关节示教（点击展开）",
+        with dpg.child_window(
             tag="joint_dock_stub",
-            width=200,
-            height=30,
-            callback=self._toggle_joint_dock,
+            width=_JOINT_DOCK_STUB_W,
+            height=_JOINT_DOCK_STUB_H,
+            border=True,
+            no_scrollbar=True,
             show=not bool(getattr(self, "_joint_dock_open", True)),
+        ):
+            self._apply_item_theme("joint_dock_stub", "studio_theme_glass")
+            button = dpg.add_button(
+                label="» 关节示教（点击展开）",
+                tag="btn_joint_dock_stub",
+                width=_JOINT_DOCK_STUB_W - 16,
+                height=_JOINT_DOCK_STUB_H - 8,
+                callback=self._toggle_joint_dock,
+            )
+            self._caption_font(button)
+
+    def _sync_joint_dock(self, geo: Any) -> None:
+        """Anchors the floating pendant to the image's bottom-right corner.
+
+        Same measured-origin contract as :meth:`_sync_transport` /
+        :meth:`_sync_empty_state`: the image widget's live origin and size
+        are read each layout pass, with geometry as the first-frame fallback.
+        The bottom reserve keeps the card clear of the centred playback
+        capsule; the theme gives it a frosted HUD surface over the render.
+        """
+        configure = getattr(self.dpg, "configure_item", None)
+        exists = getattr(self.dpg, "does_item_exist", None)
+        if configure is None:
+            return
+        has_dock = exists is None or exists("joint_dock")
+        has_stub = exists is None or exists("joint_dock_stub")
+        if not has_dock and not has_stub:
+            return
+        get_pos = getattr(self.dpg, "get_item_pos", None)
+        get_size = getattr(self.dpg, "get_item_rect_size", None)
+        img_x, img_y = 0, 43
+        if get_pos is not None:
+            try:
+                point = list(get_pos("scene_image"))
+                img_x, img_y = int(point[0]), int(point[1])
+            except Exception:  # pragma: no cover - depends on DPG build
+                pass
+        image_w = int(getattr(geo, "image_w", 800))
+        image_h = int(getattr(geo, "image_h", 400))
+        if get_size is not None:
+            try:
+                size = list(get_size("scene_image"))
+                if int(size[0]) > 0 and int(size[1]) > 0:
+                    image_w, image_h = int(size[0]), int(size[1])
+            except Exception:  # pragma: no cover - depends on DPG build
+                pass
+        opened = bool(getattr(self, "_joint_dock_open", True))
+        margin = _JOINT_DOCK_FLOAT_MARGIN
+        dock_w, dock_h, dx, dy = self._joint_dock_placement(
+            geo, image_w, image_h
         )
-        self._apply_item_theme(stub, "studio_theme_band_kin")
-        self._stretch(stub, "full")
+        x = img_x + dx
+        y = img_y + dy
+        if has_dock:
+            try:
+                configure(
+                    "joint_dock",
+                    width=int(dock_w),
+                    height=int(dock_h),
+                    pos=[int(x), int(y)],
+                    show=opened,
+                )
+                if exists is None or exists("kin_sliders_container"):
+                    rows_h = max(
+                        studio_ui.JOINT_DOCK_ROW_H,
+                        int(dock_h)
+                        - studio_ui.JOINT_DOCK_HEADER_H
+                        - studio_ui.JOINT_DOCK_PAD_H,
+                    )
+                    configure("kin_sliders_container", height=int(rows_h))
+            except Exception:  # pragma: no cover - depends on DPG build
+                pass
+        if has_stub:
+            stub_x = img_x + max(
+                margin, image_w - _JOINT_DOCK_STUB_W - margin
+            )
+            stub_y = img_y + max(
+                margin, image_h - _JOINT_DOCK_BOTTOM_CLEAR - _JOINT_DOCK_STUB_H
+            )
+            try:
+                configure(
+                    "joint_dock_stub",
+                    pos=[int(stub_x), int(stub_y)],
+                    show=not opened,
+                )
+            except Exception:  # pragma: no cover - depends on DPG build
+                pass
 
     def _toggle_joint_dock(self, *_args: Any, auto: bool = False) -> None:
-        """Collapses / expands the pendant, handing the height to the tabs.
+        """Collapses / expands the floating pendant in place.
 
-        ``auto`` marks the page-driven toggle (see :meth:`_follow_pendant`); a
-        click by the operator pins the choice so the page no longer overrides
-        it.  DearPyGui passes ``(sender, app_data)`` to a button callback,
-        which ``*_args`` swallows.
+        The card no longer hands height to the tabs, so toggling only swaps
+        the expanded card for its one-line stub at the same corner; the
+        layout pass re-anchors whichever is shown.  ``auto`` is kept for
+        callers of the old page-following toggle; a click by the operator is
+        never overridden by page switching.
         """
         if not auto:
             self._joint_dock_pinned = True
@@ -6650,7 +7010,7 @@ class _StudioWorkspace(
                 )
             except Exception:  # pragma: no cover - depends on DPG build
                 pass
-        # Re-run the layout so the tab scroll area gets the difference back.
+        # Re-apply geometry so the corner anchor and shown/hidden state agree.
         apply_geometry = getattr(self, "_apply_geometry", None)
         if apply_geometry is not None:
             apply_geometry(self._geometry())
@@ -8835,6 +9195,24 @@ class _StudioWorkspace(
                 continue
         return False
 
+    def _import_dialog_active(self) -> bool:
+        """True while the modal workpiece import picker owns pointer input.
+
+        DearPyGui's drag / wheel / double-click / right-click handlers are
+        registered at *viewport* scope, so they keep firing while the modal
+        ``part_dialog`` window sits on top of the workspace.  Its table rows,
+        scrollbar, path/search/filename fields and confirm/cancel buttons are
+        ordinary widgets; operating them (clicking, dragging to select text or
+        scroll, spinning the wheel) must never orbit, pan or zoom the 3D view
+        underneath.  A modal window blocks item interaction behind it, so the
+        whole viewport is considered owned by the picker until it closes.
+
+        The flag is a pure state read (safe inside DPG callbacks as well as
+        ``pump()``); Esc, 取消, 导入工件 and the title-bar X (``on_close``)
+        all clear it.
+        """
+        return bool(getattr(self, "_import_dialog_open", False))
+
     def _in_scene(self, x: float, y: float) -> bool:
         """True when a viewport point belongs to the interactive 3D area.
 
@@ -8844,10 +9222,21 @@ class _StudioWorkspace(
         frame clickable.  The geometry fallback stays for the first frame and
         for bare test doubles.
         """
+        # The modal import picker sits above the whole workspace.  Its global
+        # handlers still deliver events here; without this guard a drag on
+        # its rows or a wheel over the file list transformed the view behind.
+        if self._import_dialog_active():
+            return False
         # A floating window over the canvas owns the pointer even though its
         # coordinates are still inside the picture. Without this guard, moving
         # the console/help window rotated the camera underneath it.
         if self._floating_view_at(x, y):
+            return False
+        # The floating teach pendant is a card over the picture too: its
+        # sliders, numeric boxes and buttons own the pointer while it is
+        # visible, so a drag or wheel inside the card never transforms the
+        # camera or selects geometry behind it.
+        if self._joint_dock_at(x, y):
             return False
         # The Tracker overlay switches sit above the picture.  Press / click /
         # drag / wheel / double-click all funnel through _in_scene() before
@@ -8983,6 +9372,7 @@ class _StudioWorkspace(
                 self._camera_drag_active = False
                 self._camera_pan_mode = False
                 self._mouse_held_pending = False
+            self._press_in_import_dialog = False
         elif not prev_left and left and not middle_held:
             # Authoritative press edge: always start from a fresh anchor even
             # if a stale flag claimed the button was already held.
@@ -8994,6 +9384,8 @@ class _StudioWorkspace(
             self._gizmo_drag = None
             self._popout_pan = None
             self._mouse_left_down = True
+            # Mirror the callback stamp for a press edge observed only here.
+            self._press_in_import_dialog = self._import_dialog_active()
         self._physical_left_down = left
         if middle is not None:
             prev_middle = getattr(self, "_physical_middle_down", middle)
@@ -9202,6 +9594,12 @@ class _StudioWorkspace(
         self._wheel_request = 0.0
         if not delta:
             return
+        # The modal import picker owns the wheel while it is open: scrolling
+        # its file table (or wheeling anywhere over it) must never zoom a
+        # preview or move the 3D camera behind it.  Consuming the delta here
+        # also keeps it from leaking into the first notch after closing.
+        if self._import_dialog_active():
+            return
         # A burst of wheel events queued in one frame must not teleport the
         # camera straight through the safe distance envelope.
         delta = max(-_MAX_WHEEL_NOTCHES, min(_MAX_WHEEL_NOTCHES, float(delta)))
@@ -9362,6 +9760,21 @@ class _StudioWorkspace(
             or getattr(self, "_mouse_middle_down", False)
         )
         active = bool(request) or anchor or ((move or held) and button_held)
+        # The modal import picker owns every drag while it is open -- moving
+        # it, dragging its scrollbar or selecting table rows / input text.
+        # The stamp extends that ownership to a gesture that began on the
+        # picker even after confirming a file closed it, so a drag that slides
+        # off the picker never starts orbiting or panning the view behind it.
+        if self._import_dialog_active() or bool(
+            getattr(self, "_press_in_import_dialog", False)
+        ):
+            self._ui_gesture = False
+            self._camera_drag_active = False
+            self._camera_pan_mode = False
+            self._pair_pan_grab = None
+            self._popout_pan = None
+            self._drag_pos = None
+            return
         if getattr(self, "_splitter_drag", None) is not None:
             # A separator owns the gesture; consuming the request here stops
             # the same movement from orbiting the 3D camera.
@@ -9496,7 +9909,13 @@ class _StudioWorkspace(
             # card is centred on the canvas, right over the default Scanner
             # gizmo, and letting the card swallow the press made both handle
             # tools look dead until a part was imported.
-            if name is None and not getattr(self, "_mouse_middle_down", False):
+            # A click on the floating teach pendant belongs to its widgets,
+            # never to a gizmo handle that happens to sit behind the card.
+            if (
+                name is None
+                and not getattr(self, "_mouse_middle_down", False)
+                and not self._joint_dock_at(x, y)
+            ):
                 pixel = self._canvas_pixel(x, y)
                 if pixel is not None and self._gizmo_drag_begin(pixel):
                     return
@@ -9541,6 +9960,11 @@ class _StudioWorkspace(
 
     def _on_mouse_release(self) -> None:
         """Ends any interaction that a button release must terminate."""
+        press_in_import = bool(
+            getattr(self, "_press_in_import_dialog", False)
+            or getattr(self, "_import_dialog_open", False)
+        )
+        self._press_in_import_dialog = False
         self._mouse_left_down = False
         self._ui_gesture = False
         self._mouse_held_pending = False
@@ -9563,7 +9987,9 @@ class _StudioWorkspace(
             return
         # A release that ends a gizmo grab is not a click; every other release
         # asks pump() to decide between "orbit drag" and "select object".
-        if getattr(self, "_gizmo_drag", None) is None:
+        # A press that belonged to the import picker is never a scene click,
+        # even when confirming the file closed the picker before this release.
+        if getattr(self, "_gizmo_drag", None) is None and not press_in_import:
             self._pick_pending = True
         self._drag_pos = None
         self._gizmo_drag = None
@@ -9578,6 +10004,15 @@ class _StudioWorkspace(
         if not getattr(self, "_pick_pending", False):
             return
         self._pick_pending = False
+        # A click that belonged to the import picker (selecting a row, 导入工件,
+        # 取消) must never select / deselect an object on the canvas behind
+        # it -- including the confirm click whose release is pumped after the
+        # confirming callback has already closed the modal.
+        if self._import_dialog_active() or bool(
+            getattr(self, "_press_in_import_dialog", False)
+        ):
+            self._press_pos = None
+            return
         press = getattr(self, "_press_pos", None)
         self._press_pos = None
         if press is None:
@@ -10518,6 +10953,48 @@ class _StudioWorkspace(
             file=sys.stderr,
         )
 
+    @staticmethod
+    def _frame_scan_result(frame: Any) -> Optional[scan_coverage.ScanResult]:
+        """Per-pose coverage carried by a native timeline frame's evidence.
+
+        The kernel stamps ``evidence.measurability`` only when the timeline
+        was built with a scanner capability and surface samples.  Legacy
+        compatible bundles (``compat_mode`` sensors) interpolate the planned
+        waypoint coverage instead and leave the status ``unknown``; those
+        frames cannot answer "what does this pose cover?", so the live
+        overlay must keep evaluating the current sensor frame for them.
+        """
+        if not isinstance(frame, Mapping):
+            return None
+        evidence = frame.get("evidence")
+        if not isinstance(evidence, Mapping):
+            return None
+        measurability = evidence.get("measurability")
+        if (
+            not isinstance(measurability, Mapping)
+            or str(measurability.get("status") or "") != "evaluated"
+        ):
+            return None
+        try:
+            best = int(measurability.get("best", 0) or 0)
+            degraded = int(measurability.get("degraded", 0) or 0)
+            unmeasurable = int(measurability.get("unmeasurable", 0) or 0)
+        except (TypeError, ValueError):
+            return None
+        total = best + degraded + unmeasurable
+        if total <= 0:
+            return None
+        covered = best + degraded
+        return scan_coverage.ScanResult(
+            coverage=np.zeros(0, dtype=float),
+            ratio=float(covered) / float(total),
+            covered=covered,
+            total=total,
+            reasons={},
+            available=True,
+            detail="native_timeline_frame",
+        )
+
     def _update_scan_overlay(self, now: Optional[float] = None) -> bool:
         """Re-evaluates the mask when the tool moved. Returns True on a change.
 
@@ -10526,11 +11003,34 @@ class _StudioWorkspace(
         is quantised to 0.1 mm, which keeps a drag to ~20 evaluations/s while
         the colours still track the arm.
         """
-        if getattr(self, "_timeline_frame", None) is not None:
-            # Native timeline evidence is immutable and authoritative. The
-            # legacy overlay remains compatibility-only and must not diverge.
-            self._scan_trace("native-timeline-authoritative", getattr(self, "_scan", None))
-            return False
+        timeline_frame = getattr(self, "_timeline_frame", None)
+        if isinstance(timeline_frame, Mapping):
+            native = self._frame_scan_result(timeline_frame)
+            if native is not None:
+                # Native timeline evidence is immutable and authoritative. The
+                # legacy overlay remains compatibility-only and must not
+                # diverge -- the frame's own measurability counts feed the
+                # pose score and HUD so an imported plan never reads as 0 %.
+                self._scan_trace(
+                    "native-timeline-authoritative", getattr(self, "_scan", None)
+                )
+                previous = getattr(self, "_scan_result", None)
+                if (
+                    previous is not None
+                    and bool(getattr(previous, "available", False))
+                    and int(getattr(previous, "total", -1)) == native.total
+                    and int(getattr(previous, "covered", -1)) == native.covered
+                    and str(getattr(previous, "detail", "")) == native.detail
+                ):
+                    return False
+                self._scan_result = native
+                self._notify_scan_coverage(native)
+                return True
+            # Legacy compatible timeline frames carry only interpolated plan
+            # coverage (evidence.measurability = unknown).  Skipping the
+            # overlay there left _scan_result stuck at the pre-import pose (or
+            # None), so every imported station scored coverage 0 although the
+            # scanner saw the part.  Fall through and evaluate the live pose.
         overlay = getattr(self, "_scan", None)
         if overlay is None or not self._scan_active():
             self._scan_trace("inactive", overlay)
@@ -10570,6 +11070,7 @@ class _StudioWorkspace(
                 )
         if not result.available:
             self._scan_result = result
+            self._notify_scan_coverage(result)
             if result.detail != self._scan_last_detail:
                 self._scan_last_detail = result.detail
                 print(
@@ -10581,7 +11082,35 @@ class _StudioWorkspace(
         self._scan_result = result
         self._note_scan_result(result)
         self._apply_scan_colors(result)
+        self._notify_scan_coverage(result)
         return True
+
+    def _notify_scan_coverage(self, result: Any) -> None:
+        """Pushes a changed coverage verdict into the scanner caption/status.
+
+        The overlay result used to be consumed only by the 3D colours; the
+        preview caption and the bottom-bar ``可扫面`` capsule kept whatever was
+        written when the preview image was rendered, i.e. "0.0% / —" right
+        after importing a plan whose overlay had not run yet.
+        """
+        percent = float(getattr(result, "percent", 0.0) or 0.0)
+        available = bool(getattr(result, "available", False))
+        bucket = (
+            round(percent, 1) if available else None,
+            int(getattr(result, "covered", 0) or 0),
+            int(getattr(result, "total", 0) or 0),
+        )
+        if bucket == getattr(self, "_scan_hud_bucket", None):
+            return
+        self._scan_hud_bucket = bucket
+        self._write_preview_hud("scanner_camera")
+        try:
+            pending = bool(getattr(self.state, "dirty_parameters", False)) or bool(
+                getattr(self, "_params_dirty", False)
+            )
+            self._sync_status_capsules(pending)
+        except Exception:  # pragma: no cover - bare test workspaces
+            pass
 
     def _apply_scan_colors(self, result: scan_coverage.ScanResult) -> None:
         """Writes the coverage colours onto the mesh the viewport will draw."""
@@ -11338,7 +11867,6 @@ class _StudioWorkspace(
         pose: Mapping[str, Any],
         fov_deg: float,
         geometry: Optional[Mapping[str, Any]] = None,
-        fringe: bool = False,
         hide_prefix: Optional[str] = None,
     ) -> Tuple[np.ndarray, np.ndarray]:
         """Renders the actual planner scene through one camera pose.
@@ -11417,8 +11945,8 @@ class _StudioWorkspace(
             self._restore_props(hidden)
         if rendered is None:
             # A failed read must not publish a fresh CPU depth taken at the
-            # *new* pose against a stale GPU image -- that mismatch is what
-            # tears the fringe pattern apart while the camera moves.
+            # *new* pose against a stale GPU image -- the colour/depth pair
+            # would disagree while the camera moves.
             return None
         rgb = rendered
         from PIL import Image
@@ -11463,29 +11991,10 @@ class _StudioWorkspace(
                 _PREVIEW_W,
                 _PREVIEW_H,
             )
-        if fringe:
-            pattern = 0.78 + 0.22 * np.cos(
-                2.0 * math.pi * np.arange(_PREVIEW_W) / 18.0
-            )
-            # Hard `depth > 0` gating paints stripes over pixels the GPU never
-            # drew and stops them abruptly one pixel inside the silhouette --
-            # the jagged fringe edges seen while moving the scanner.  Feather
-            # the CPU mask with a 3x3 box filter: one-pixel softness, no new
-            # dependency, and the pattern follows the rendered surface.
-            mask = (depth > 0.0).astype(np.float32)
-            if mask.any():
-                padded = np.pad(mask, 1, mode="edge")
-                soft = (
-                    padded[:-2, :-2] + padded[:-2, 1:-1] + padded[:-2, 2:]
-                    + padded[1:-1, :-2] + padded[1:-1, 1:-1] + padded[1:-1, 2:]
-                    + padded[2:, :-2] + padded[2:, 1:-1] + padded[2:, 2:]
-                ) / 9.0
-            else:
-                soft = mask
-            factor = 1.0 - soft * (1.0 - pattern[None, :])
-            rgb = np.clip(
-                rgb.astype(np.float32) * factor[:, :, None], 0.0, 255.0
-            ).astype(np.uint8)
+        # The Scanner preview is the plain camera view: no simulated fringe
+        # projection is multiplied onto it (the operator asked for the camera
+        # image only).  Coverage is communicated by the canvas highlight and
+        # the HUD, not by stripes on the feed.
         return rgb, depth
 
     def _hide_props(self, prefix: Optional[str]) -> List[str]:
@@ -11656,6 +12165,28 @@ class _StudioWorkspace(
         mode = self.state.view_modes.get(name, "rgb")
         image = self._image_for_frame(name, frame, mode)
         self.dpg.set_value(f"tex_{name}", _texture_data(image))
+        self._write_preview_hud(name)
+        # The detached window shares the texture; only its caption needs the
+        # same HUD string pushed after every paint.
+        caption_tag = f"preview_popout_caption_{name}"
+        if self._has_item(caption_tag):
+            try:
+                self.dpg.set_value(caption_tag, self._preview_popout_caption(name))
+            except Exception:  # pragma: no cover - depends on DPG build
+                pass
+
+    def _write_preview_hud(self, name: str) -> None:
+        """Updates one preview's caption text without re-rendering its frame.
+
+        The scanner caption carries the live coverage the overlay just
+        evaluated.  Repainting the GPU frame for a text-only change would cost
+        a full read-back on every drag tick, so the caption is updated in
+        place whenever ``_scan_result`` changes.
+        """
+        frame = (getattr(self, "frames", None) or {}).get(name)
+        if frame is None:
+            return
+        mode = self.state.view_modes.get(name, "rgb")
         detail = self._preview_hud_detail(name, frame)
         transform = (getattr(self, "_preview_transform", {}) or {}).get(name) or {}
         zoom = float(transform.get("zoom", 1.0))
@@ -11665,18 +12196,13 @@ class _StudioWorkspace(
             float(transform.get("pan_y", 0.0)),
         )
         zoom_text = f" | 缩放 {zoom:.1f}x" if zoomed else ""
-        self.dpg.set_value(
-            f"hud_{name}",
-            f"模式 {_display_label(_VIEW_MODE_LABELS, mode)}{detail}{zoom_text}",
-        )
-        # The detached window shares the texture; only its caption needs the
-        # same HUD string pushed after every paint.
-        caption_tag = f"preview_popout_caption_{name}"
-        if self._has_item(caption_tag):
-            try:
-                self.dpg.set_value(caption_tag, self._preview_popout_caption(name))
-            except Exception:  # pragma: no cover - depends on DPG build
-                pass
+        try:
+            self.dpg.set_value(
+                f"hud_{name}",
+                f"模式 {_display_label(_VIEW_MODE_LABELS, mode)}{detail}{zoom_text}",
+            )
+        except Exception:  # pragma: no cover - depends on DPG build
+            pass
 
     def _preview_hud_detail(self, name: str, frame: Any) -> str:
         """Feed-specific numbers: what this camera actually tells the operator.
@@ -12229,7 +12755,7 @@ class _StudioWorkspace(
         elif name == "scanner_camera":
             rendered = self._render_camera_frame(
                 scanner_pose, render_fov,
-                geometry={"workpiece": workpiece, "markers": markers}, fringe=True,
+                geometry={"workpiece": workpiece, "markers": markers},
                 hide_prefix="scanner_",
             )
             if rendered is None:
@@ -12900,7 +13426,12 @@ class _StudioWorkspace(
         if frames and len(frames) == len(times):
             # Native timeline: every interpolated frame is stamped with the
             # waypoint it has reached, so the first frame carrying this index
-            # is the moment the arm sits on the station.
+            # is the moment the arm sits on the station.  The stamp scan is
+            # preferred over waypoint_times because the cursor is frame-based:
+            # seeking between frames would land on a frame stamped with the
+            # previous waypoint, and the playback sync would revert the
+            # station index.  With a discrete frame grid the seek can be up to
+            # one frame past the exact motion-law waypoint time.
             for position, frame in enumerate(frames):
                 if isinstance(frame, Mapping) and frame.get("waypoint_index") == index:
                     return float(times[position])
@@ -13139,6 +13670,91 @@ class _StudioWorkspace(
             self._score_last_error = f"碰撞几何装配失败：{type(exc).__name__}"
         self._score_masks.clear()
 
+    def _plan_target_coverage(self, index: Any) -> Optional[scan_coverage.ScanResult]:
+        """Coverage graded on the planner's target points over stations 0..index.
+
+        ``self._scan_result`` is one station measured against the whole
+        workpiece mesh, so right after an import its ratio sits at a few
+        percent and the HUD coverage row reads as if the plan were useless.
+        The planner already asks a different question -- *after* these stations
+        have run, how much of the sampled target set has been measured? -- and
+        this method reports the same number so the score row matches the plan's
+        own success criterion.
+
+        The authoritative source is the planner's per-waypoint
+        ``cumulative_coverage``: it is footprint-based and occlusion-aware, so
+        a point whose exact normal fails the incidence test is still counted
+        when a neighbour inside its footprint is measurable.  Re-evaluating
+        per-point with ``is_measurable`` (the fallback below) under-counts for
+        that reason -- a 1.0 plan graded 0.875 -- so it is only used when the
+        payload carries no cumulative number (older bundles).
+
+        Everything is ``getattr``-guarded: the bare workspaces the tests build
+        with ``object.__new__`` carry no payload at all, and a coverage number
+        must never crash a score update.
+        """
+        payload = getattr(self, "payload", None) or {}
+        try:
+            dataset = payload.get("scene_dataset") or {}
+            targets = dataset.get("targets") or []
+        except AttributeError:  # payload is not even a mapping
+            return None
+        if not targets:
+            return None
+        points: List[np.ndarray] = []
+        normals: List[np.ndarray] = []
+        for item in targets:
+            if not isinstance(item, dict):
+                return None
+            try:
+                pts = np.asarray(item.get("positions"), dtype=float).reshape(-1, 3)
+                nrms = np.asarray(item.get("normals"), dtype=float).reshape(-1, 3)
+            except (TypeError, ValueError):
+                return None
+            points.append(pts)
+            normals.append(nrms)
+        count = len(points[0])
+        if count == 0 or any(len(p) != count or len(n) != count for p, n in zip(points, normals)):
+            return None
+        pts = np.concatenate(points) if len(points) > 1 else points[0]
+        nrms = np.concatenate(normals) if len(normals) > 1 else normals[0]
+        total = int(pts.shape[0])
+        # Authoritative path: the planner's own cumulative coverage.
+        try:
+            waypoints = (payload.get("trajectory_payload") or {}).get("waypoints") or []
+            idx = int(index)
+            if 0 <= idx < len(waypoints) and isinstance(waypoints[idx], Mapping):
+                cum = float(waypoints[idx].get("cumulative_coverage"))
+                if math.isfinite(cum):
+                    cum = max(0.0, min(1.0, cum))
+                    covered = int(round(cum * total))
+                    coverage = np.zeros(total, dtype=float)
+                    coverage[:covered] = 1.0
+                    return scan_coverage.ScanResult(
+                        coverage=coverage,
+                        ratio=cum,
+                        covered=covered,
+                        total=total,
+                        available=True,
+                        detail=f"规划累计覆盖（内核，前 {idx + 1} 站）",
+                    )
+        except (TypeError, ValueError, IndexError, AttributeError):
+            pass
+        matrices = _station_sensor_matrices(
+            payload.get("station_link_frames"),
+            payload.get("flange_to_sensor"),
+            index,
+        )
+        if not matrices:
+            return None
+        scan = getattr(self, "_scan", None)
+        if scan is None or not hasattr(scan, "evaluate_target_points"):
+            return None
+        try:
+            return scan.evaluate_target_points(pts, nrms, matrices)
+        except Exception:  # pragma: no cover - a score never crashes the HUD
+            return None
+
     def _score_inputs(self, now: float) -> Optional[pose_probe.PoseInputs]:
         """Assembles one :class:`pose_probe.PoseInputs` from the live workspace.
 
@@ -13180,6 +13796,26 @@ class _StudioWorkspace(
             occluders.append((workpiece.get("vertices"), workpiece.get("triangles")))
         index = int(getattr(state, "station_index", -1))
         result = getattr(self, "_scan_result", None)
+        series = None
+        series_index = -1
+        # On a planned station the coverage row uses the *target-point*口径:
+        # ``_scan_result`` grades one station against the whole workpiece (a
+        # few percent right after import), while the plan's own success
+        # criterion is the accumulated share of target points the stations
+        # 0..index have measured.  Off a planned station (jogged arm) there is
+        # no station sequence to accumulate, so the per-pose mesh result stays.
+        planned = engine.series_of(getattr(self, "payload", {}) or {})
+        if planned and 0 <= index < len(planned):
+            station_q = list(planned[index][0])
+            if len(station_q) == len(q) and q:
+                gap = max(abs(float(a) - float(b)) for a, b in zip(station_q, q))
+                if gap <= _SCORE_SERIES_TOL_RAD:
+                    series, series_index = planned, index
+                    payload = getattr(self, "payload", {}) or {}
+                    if payload.get("station_joint_angles"):
+                        target_result = self._plan_target_coverage(index)
+                        if target_result is not None:
+                            result = target_result
         if result is not None and bool(getattr(result, "available", False)):
             mask = getattr(result, "coverage", None)
             if mask is not None and index >= 0:
@@ -13190,15 +13826,6 @@ class _StudioWorkspace(
                 except Exception:  # pragma: no cover - defensive
                     pass
         overlap = engine.overlap_for(self._score_masks, index) if index >= 0 else 0.0
-        series = None
-        series_index = -1
-        planned = engine.series_of(getattr(self, "payload", {}) or {})
-        if planned and 0 <= index < len(planned):
-            station_q = list(planned[index][0])
-            if len(station_q) == len(q) and q:
-                gap = max(abs(float(a) - float(b)) for a, b in zip(station_q, q))
-                if gap <= _SCORE_SERIES_TOL_RAD:
-                    series, series_index = planned, index
         try:
             ray_occluder = self._scene_ray_occluder()
         except Exception:  # pragma: no cover - score falls back to geometry only
@@ -14148,6 +14775,9 @@ class _StudioWorkspace(
                 min_size=[860, 500],
                 no_collapse=True,
                 no_saved_settings=True,
+                # The title-bar X closes the window natively; clear the modal
+                # flag so camera / pick input wakes up again (state only).
+                on_close=self._on_import_dialog_closed,
             ):
                 self._apply_item_theme("part_dialog", "studio_theme_import_dialog")
                 caption = dpg.add_text(
@@ -14273,6 +14903,17 @@ class _StudioWorkspace(
                 self._caption_font(hint)
         except Exception:  # pragma: no cover - depends on DPG build
             return
+
+    def _on_import_dialog_closed(self, *_args: Any) -> None:
+        """Title-bar X / DPG-side close: clear the modal ownership flag.
+
+        State-only (no DPG calls) so it is safe as a window ``on_close``
+        callback; Esc, 取消 and 导入工件 go through :meth:`_on_import_cancel`.
+        Without this, closing the picker with the X left ``_import_dialog_open``
+        stuck true and every mouse guard would keep treating the viewport as
+        owned by an invisible picker.
+        """
+        self._import_dialog_open = False
 
     def _open_import_dialog(self) -> None:
         """Shows the custom picker and rebuilds its file list from the last path."""
@@ -15319,8 +15960,11 @@ class _StudioWorkspace(
             "empty_state_card", "empty_title", "empty_body", "btn_empty_import",
             "preview_dock", "preview_dock_bar", "preview_row",
             "control_panel", "control_scroll", "joint_dock",
-            "kin_sliders_container",
+            "joint_dock_header", "joint_dock_title", "btn_joint_home",
+            "btn_joint_random", "btn_joint_dock_toggle",
+            "kin_sliders_container", "kin_joint_row_0", "kin_joint_row_5",
             "tree_panel", "tree_body", "tree_footer", "score_hud",
+            "transport_capsule",
         ]
         for name in studio_state.VIEW_NAMES:
             tags += [f"view_panel_{name}", f"bar_{name}", f"img_{name}",

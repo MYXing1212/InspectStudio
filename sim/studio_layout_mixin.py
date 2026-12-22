@@ -518,29 +518,6 @@ class StudioLayoutMixin:
                 geo.panel_w - 24,
                 self._joint_scroll_height(geo),
             )
-            if exists is None or exists("joint_dock"):
-                # The band is capped by the same share the budget used, so its
-                # height is re-read instead of assumed: a collapsed band slides
-                # the tab content down into the space it gives back.
-                try:
-                    configure(
-                        "joint_dock",
-                        height=self._joint_dock_height(geo),
-                        show=bool(getattr(self, "_joint_dock_open", True)),
-                    )
-                except Exception:  # pragma: no cover - depends on DPG build
-                    pass
-                rows_h = max(
-                    studio_ui.JOINT_DOCK_ROW_H,
-                    self._joint_dock_height(geo)
-                    - studio_ui.JOINT_DOCK_HEADER_H
-                    - studio_ui.JOINT_DOCK_PAD_H,
-                )
-                if exists is None or exists("kin_sliders_container"):
-                    try:
-                        configure("kin_sliders_container", height=rows_h)
-                    except Exception:  # pragma: no cover - depends on DPG build
-                        pass
             bar_w = max(160, int(geo.panel_w) - 44)
             for tag in ("plan_progress", "btn_replan_primary"):
                 if exists is None or exists(tag):
@@ -573,6 +550,9 @@ class StudioLayoutMixin:
         self._sync_empty_state(geo)
         self._sync_transport(geo)
         self._sync_score_hud(geo)
+        sync_joint = getattr(self, "_sync_joint_dock", None)
+        if sync_joint is not None:
+            sync_joint(geo)
         self._sync_side_toggle(geo)
         self._geo = geo
 
@@ -928,16 +908,20 @@ class StudioLayoutMixin:
     def _pump_splitter(self) -> None:
         """Turns a press/drag on a separator into a clamped layout override."""
         pos = self._pointer()
-        self._set_splitter_hot(self._splitter_at(*pos) if pos else None)
+        picker = self._import_dialog_active() or bool(
+            getattr(self, "_press_in_import_dialog", False)
+        )
+        self._set_splitter_hot(self._splitter_at(*pos) if pos and not picker else None)
 
         if getattr(self, "_splitter_press_pending", False):
             self._splitter_press_pending = False
-            # A press on a floating window above the canvas belongs to that
-            # window, even when it lands on a separator underneath it.
+            # A press on a floating window or on the modal import picker that
+            # sits above the canvas belongs to that window, even when it lands
+            # on a separator underneath it.
             name = (
                 None
-                if pos and self._floating_view_at(*pos)
-                else (self._splitter_at(*pos) if pos else None)
+                if not pos or picker or self._floating_view_at(*pos)
+                else self._splitter_at(*pos)
             )
             if name is not None:
                 geo = self._geometry()

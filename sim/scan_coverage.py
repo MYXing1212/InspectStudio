@@ -1220,3 +1220,98 @@ class ScanOverlay:
         self.last_result = result
         return result
 
+    def evaluate_target_points(
+        self,
+        points: Any,
+        normals: Any,
+        pose_matrices: Sequence[Any],
+    ) -> Optional[ScanResult]:
+        """Cumulative coverage over the *planning* target points, several stations.
+
+        :meth:`update` grades one pose against the display mesh's probe set;
+        the planner, though, samples a set of target points on the part and
+        asks "after all N stations, how many of those targets have been
+        measured at least once?".  Grading the *current* station against the
+        whole workpiece answers a different question -- a single station only
+        ever sees a few percent of the part, which is how the HUD ended up
+        reading "覆盖率 0%" on a perfectly good plan.
+
+        This method walks the planned stations in order, unions their per-point
+        verdicts, and reports the share of target points covered at least once.
+
+        Args:
+            points: ``(N, 3)`` target points (planner target sampling).
+            normals: ``(N, 3)`` surface normals at those points.
+            pose_matrices: sequence of 4x4 sensor (tool) poses, one per station.
+
+        Returns ``None`` when the kernel objects are missing or the inputs are
+        empty -- the caller keeps its previous coverage input instead of
+        showing a fabricated zero.
+        """
+        # The kernel objects are built lazily by :meth:`update`; a caller that
+        # asks for target-point coverage *before* the first mesh evaluation
+        # (e.g. right after a plan import) must trigger the build itself, or
+        # the HUD coverage row silently falls back to the single-station mesh
+        # ratio -- the "覆盖 0 分" report on a perfectly good plan.
+        if not self._build_kernel_objects():
+            return None
+        pts = _as_vertices(points)
+        nrm = np.asarray(normals if normals is not None else [], dtype=float).reshape(
+            -1, 3
+        )
+        matrices = list(pose_matrices or [])
+        if pts.shape[0] == 0 or not matrices or nrm.shape != pts.shape:
+            return None
+        core = self._core
+        if core is None:
+            try:
+                import inspect_core as core  # type: ignore
+            except Exception:
+                return None
+            self._core = core
+        total = int(pts.shape[0])
+        covered = np.zeros(total, dtype=bool)
+        first_reason = ["other"] * total
+        for raw in matrices:
+            try:
+                matrix = np.asarray(raw, dtype=float).reshape(4, 4)
+                if not np.all(np.isfinite(matrix)):
+                    continue
+                pose = core.pose_from_matrix(matrix)
+            except Exception:
+                continue
+            # Back-face cull per station: the kernel's incidence test uses
+            # |cos|, so a face turned away from the sensor would still pass
+            # it (same reasoning as :func:`evaluate_coverage`).
+            sensor_origin = matrix[:3, 3]
+            to_sensor = sensor_origin[None, :] - pts
+            facing = np.einsum("ij,ij->i", nrm, to_sensor)
+            for index in range(total):
+                if covered[index]:
+                    continue
+                if facing[index] <= 0.0:
+                    continue
+                verdict = self._sensor.is_measurable(
+                    pts[index], nrm[index], pose, self._profile
+                )
+                if bool(getattr(verdict, "measurable", False)):
+                    covered[index] = True
+                else:
+                    first_reason[index] = str(
+                        getattr(verdict, "reason", "") or "other"
+                    )
+        covered_count = int(np.count_nonzero(covered))
+        reasons: Dict[str, int] = {}
+        for index in np.nonzero(~covered)[0]:
+            reason = first_reason[index] or "other"
+            reasons[reason] = reasons.get(reason, 0) + 1
+        return ScanResult(
+            coverage=covered.astype(float),
+            ratio=covered_count / total,
+            covered=covered_count,
+            total=total,
+            reasons=reasons,
+            available=True,
+            detail=f"规划目标点累计覆盖（前 {len(matrices)} 站）",
+        )
+

@@ -280,7 +280,13 @@ def render_scanner_image(
     fov_width_deg: Optional[float] = None,
     fov_height_deg: Optional[float] = None,
 ) -> np.ndarray:
-    """Renders a deterministic fringe-pattern view of the workpiece."""
+    """Renders a plain camera view of the workpiece (no fringe projection).
+
+    The Scanner preview shows what the camera sees; the structured-light
+    pattern is a measurement artefact, not something to paint on the feed.
+    Shading is depth-based only -- the old ``cos(mean_u)`` stripe modulation
+    read as banding on the highlight and was removed on operator request.
+    """
     image = _blank_image(width, height)
     vertices = np.asarray(workpiece.get("vertices") or [], dtype=float).reshape(-1, 3)
     triangles = np.asarray(workpiece.get("triangles") or [], dtype=int).reshape(-1, 3)
@@ -318,9 +324,8 @@ def render_scanner_image(
     for average_depth, index in ordered:
         ids = [int(value) for value in triangles[index]]
         polygon = [(float(u[value]), float(v[value])) for value in ids]
-        mean_u = sum(point[0] for point in polygon) / 3.0
-        fringe = 0.5 + 0.5 * math.cos(mean_u * 0.18)
-        shade = int(70 + 120 * fringe / max(1.0, average_depth / 500.0))
+        # Depth-only shading: nearer faces read brighter, no stripe pattern.
+        shade = int(190 - 90 * min(1.0, max(0.0, (average_depth - 200.0) / 600.0)))
         shade = max(40, min(225, shade))
         colour = (shade, int(shade * 0.88), int(shade * 0.60))
         if draw is not None:

@@ -5,7 +5,7 @@
 The panel is the only place the operator learns *why* a pose is bad, so the
 things pinned here are the failure modes that would make it lie:
 
-* the headline and the four dimensions exist with no interaction, and the
+* the headline and the five dimensions exist with no interaction, and the
   evidence/alert tier is hidden until asked for;
 * every value written on the plate comes from a snapshot, so a row can never
   show a number the probes did not measure;
@@ -203,6 +203,7 @@ def _snapshot(
     collision: float = 42.0,
     tracker: float = 78.0,
     coverage: float = 91.0,
+    smoothness: float = 95.0,
     continuity: float = 88.0,
     blocked: bool = True,
     station_index: int = 2,
@@ -221,6 +222,10 @@ def _snapshot(
         "coverage": pose_score.SubScore(
             key="coverage", label="有效覆盖", score=coverage, weight=0.30,
             tone=studio_ui.score_tone(coverage),
+        ),
+        "smoothness": pose_score.SubScore(
+            key="smoothness", label="姿态平顺", score=smoothness, weight=0.13,
+            tone=studio_ui.score_tone(smoothness),
         ),
         "continuity": pose_score.SubScore(
             key="continuity", label="姿态连贯", score=continuity, weight=0.15,
@@ -265,9 +270,9 @@ def _invoke(callback: Any, user_data: Any = None, app_data: Any = None) -> None:
 
 
 # ---------------------------------------------------------------------------
-# The plate exists, and the default tier already shows the four dimensions
+# The plate exists, and the default tier already shows the five dimensions
 # ---------------------------------------------------------------------------
-def test_hud_is_built_always_on_with_the_four_dimension_rows():
+def test_hud_is_built_always_on_with_the_five_dimension_rows():
     ws = _workspace()
     ws._build_score_hud(None)
     dpg = ws.dpg
@@ -277,7 +282,7 @@ def test_hud_is_built_always_on_with_the_four_dimension_rows():
     for key in pose_score.DIMENSIONS:
         for prefix in ("score_row_", "score_dot_", "score_bar_", "score_val_"):
             assert f"{prefix}{key}" in dpg.items
-    # The evidence / alert tier starts hidden: the total and the four bars are
+    # The evidence / alert tier starts hidden: the total and the five bars are
     # the default view, everything else is one click away.
     assert dpg.items["score_body"]["show"] is False, "the detail tier starts closed"
     assert dpg.themes["score_hud"] == "studio_theme_glass"
@@ -297,23 +302,31 @@ def test_toggle_flips_the_tier_and_the_height_follows():
 
 
 def test_the_card_grows_to_the_measured_rows_instead_of_a_summed_budget():
-    # The live card lays rows out at a 43 px pitch with a 36 px row height --
+    # The live card lays rows out at a 39 px pitch with a 32 px row height --
     # not the 20 px the first constants assumed, which cut rows three and four
-    # off the bottom.  The last row's real rect decides the height.
+    # off the bottom.  The last row's real rect decides the height.  With the
+    # fifth (smoothness) row the continuity row starts 39 px lower.  The head
+    # lays out at 52 px (display-tier headline), so the continuity row sits at
+    # 8 + 52 + 7 + 4*39 = 223.
     ws = _workspace()
     ws._build_score_hud(None)
-    ws.dpg.positions["score_row_continuity"] = [10, 180]
-    ws.dpg.rects["score_row_continuity"] = (197, 36)
+    ws.dpg.positions["score_row_continuity"] = [10, 223]
+    ws.dpg.rects["score_row_continuity"] = (197, 32)
     measured = ws._score_hud_height()
-    assert measured == 180 + 36 + studio_ui.SCORE_HUD_PAD
+    assert measured == 223 + 32 + studio_ui.SCORE_HUD_PAD
     # The seed constant and the live measurement must agree: the constant *is*
     # the measurement (the first guess, 46 + 4x20 + 10 = 136, cut the last two
     # rows off a card whose last row ends at 216).
     assert measured == studio_ui.SCORE_HUD_COLLAPSED_H
-    assert measured >= 180 + 36, "the fourth row must be inside the card"
+    assert measured >= 223 + 32, "the fifth row must be inside the card"
     # A measured height sticks even if the next frame reports nothing.
     ws.dpg.rects["score_row_continuity"] = (0, 0)
     assert ws._score_hud_height() == measured
+    # The collapsed budget itself counts five rows on the measured pitch.
+    assert studio_ui.SCORE_HUD_COLLAPSED_H == (
+        studio_ui.SCORE_HUD_PAD + studio_ui.SCORE_HUD_HEAD_H
+        + 5 * studio_ui.SCORE_HUD_ROW_H + studio_ui.SCORE_HUD_PAD
+    )
 
 
 def test_the_expanded_card_is_capped_to_the_canvas_and_scrolls():

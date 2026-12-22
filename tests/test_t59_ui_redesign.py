@@ -41,6 +41,18 @@ class _TagDpg(_RichDpg):
             self.kwargs[tag] = dict(kwargs)
         return tag
 
+    def configure_item(self, tag, **kwargs):
+        # Live DearPyGui rejects ``configure_item(text_tag, value=...)``
+        # ("returned a result with an exception set"); only set_value()
+        # updates text.  Mirror that here so a regression back to
+        # configure(value=) fails the capsule tests instead of shipping
+        # six capsules frozen at "—" (real build, 2026-12-22).
+        if "value" in kwargs:
+            raise RuntimeError(
+                "DearPyGui configure_item does not accept value for text items"
+            )
+        return super().configure_item(tag, **kwargs)
+
     def add_progress_bar(self, *_args, **kwargs):
         return self._record(kwargs)
 
@@ -288,17 +300,18 @@ def test_status_capsules_sync_values_and_semantic_dots():
     ws.payload = {"coverage_payload": {"global_coverage": "92.5%"}}
     ws._sync_status_capsules(False)
     cfg = ws.dpg.config
+    values = ws.dpg.values
     palette = studio_ui.PALETTE
-    assert cfg["status_cap_val_plan"]["value"] == "3 站"
+    assert values["status_cap_val_plan"] == "3 站"
     assert cfg["status_cap_dot_plan"]["color"] == palette["ok"]
-    assert cfg["status_cap_val_coverage"]["value"] == "92.5%"
+    assert values["status_cap_val_coverage"] == "92.5%"
     assert cfg["status_cap_dot_coverage"]["color"] == palette["ok"]
-    assert cfg["status_cap_val_station"]["value"] == "2/3"
-    assert cfg["status_cap_val_sync"]["value"] == "√ 已同步"
+    assert values["status_cap_val_station"] == "2/3"
+    assert values["status_cap_val_sync"] == "√ 已同步"
     assert cfg["status_cap_dot_sync"]["color"] == palette["ok"]
 
     ws._sync_status_capsules(True)
-    assert ws.dpg.config["status_cap_val_sync"]["value"] == "▲ 未同步"
+    assert ws.dpg.values["status_cap_val_sync"] == "▲ 未同步"
     assert ws.dpg.config["status_cap_val_sync"]["color"] == palette["warn"]
     assert ws.dpg.config["status_cap_dot_sync"]["color"] == palette["warn"]
 

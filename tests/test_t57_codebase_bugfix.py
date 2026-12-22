@@ -106,6 +106,7 @@ def test_history_keeps_unmeasured_dimensions_as_none_not_zero():
         "collision": 100.0,
         "tracker": None,
         "coverage": None,
+        "smoothness": None,
         "continuity": None,
     }
     history.put(1, 80.0, {"collision": 80.0, "tracker": None, "coverage": 60.0})

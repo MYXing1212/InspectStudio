@@ -604,7 +604,11 @@ ACTION_BAR_H = 86
 #: Row height is *measured*, not guessed: consecutive ``kin_joint_row_*`` tops
 #: sat 43 px apart while the row was a full-height slider, and budgeting 24/26
 #: clipped the last three axes of a six-axis arm.
-JOINT_DOCK_HEADER_H = 26
+#: Top offset from the pendant card's edge to its first slider row:
+#: 8 px window padding + 36 px measured header row (title + 32 px buttons)
+#: + 7 px item spacing = 51 px.  The old 26 px constant only billed the bare
+#: text line, so a six-axis pendant's last row overflowed the card edge.
+JOINT_DOCK_HEADER_H = 51
 #: 36 px slider + the 7 px item gap.  DearPyGui fixes a slider's grab height,
 #: so a row cannot be made thinner by asking for ``height``; the budget has to
 #: state what the widget tree actually measures.
@@ -733,15 +737,16 @@ SCORE_ROW_LABELS: Dict[str, str] = {
     "collision": "碰撞",
     "tracker": "标志点",
     "coverage": "覆盖",
+    "smoothness": "平顺度",
     "continuity": "连贯",
 }
 
 
 def score_row_caption(key: str) -> str:
-    """The row label padded to a common width, so the four bars line up.
+    """The row label padded to a common width, so the five bars line up.
 
     ``标志点`` is one glyph wider than the others; without the pad its bar
-    starts one character to the right and the four bars read as four different
+    starts one character to the right and the five bars read as five different
     scales.  An ideographic space keeps the columns aligned in the same CJK
     font as the labels (DPG text items have no width of their own).
     """
@@ -752,13 +757,7 @@ def score_row_caption(key: str) -> str:
 #: HUD geometry, client px at the default 26 px font.  308 px wide is the
 #: narrowest width where "正确匹配 18 / 20" plus a 92 px bar fits without the
 #: value clipping.  ``COLLAPSED`` is what the operator gets by default: the
-#: headline *and* the four dimensions, because a total without its parts is a
-#: number nobody can act on.  ``EXPANDED`` adds one evidence line per dimension
-#: plus three alert rows.
-#: HUD geometry, client px at the default 26 px font.  308 px wide is the
-#: narrowest width where "正确匹配 18 / 20" plus a 92 px bar fits without the
-#: value clipping.  ``COLLAPSED`` is what the operator gets by default: the
-#: headline *and* the four dimensions, because a total without its parts is a
+#: headline *and* the five dimensions, because a total without its parts is a
 #: number nobody can act on.  ``EXPANDED`` adds one evidence line per dimension
 #: plus three alert rows.
 #:
@@ -773,16 +772,19 @@ SCORE_HUD_W = 308
 #: fills the card instead of leaving the right quarter empty.
 SCORE_HUD_BAR_W = 140
 SCORE_HUD_PAD = 8
-SCORE_HUD_HEAD_H = 36
-SCORE_HUD_ROW_H = 43        # pitch, i.e. 36 px row + 7 px item spacing
+#: Measured head height: the display-tier headline (1.6 x body) lays out at
+#: ~52 px, not the 36 px a body-size line would.  Budgeting 36 left the first
+#: frame 16 px short until the live measurement corrected it.
+SCORE_HUD_HEAD_H = 52
+SCORE_HUD_ROW_H = 39        # pitch, i.e. 32 px row + 7 px item spacing
 SCORE_HUD_EV_H = 18
 SCORE_HUD_ALERT_H = 20
 SCORE_HUD_ALERT_ROWS = 3
 SCORE_HUD_COLLAPSED_H = (
-    SCORE_HUD_PAD + SCORE_HUD_HEAD_H + 4 * SCORE_HUD_ROW_H + SCORE_HUD_PAD
+    SCORE_HUD_PAD + SCORE_HUD_HEAD_H + 5 * SCORE_HUD_ROW_H + SCORE_HUD_PAD
 )
-#: Measured body height (four evidence lines + three alert rows + the stamp).
-SCORE_HUD_BODY_H = 422
+#: Measured body height (five evidence lines + three alert rows + the stamp).
+SCORE_HUD_BODY_H = 444
 SCORE_HUD_EXPANDED_H = SCORE_HUD_COLLAPSED_H + SCORE_HUD_BODY_H
 #: Slots pre-allocated in the timeline strip.  A fixed count keeps the picture
 #: from growing sideways while playback fills it (see ``score_heatmap``).
