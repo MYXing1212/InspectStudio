@@ -152,10 +152,19 @@ class SceneBuilder:
         joints: List[Dict[str, Any]] = []
         for joint in robot.joints:
             axis = vector3(joint.axis, [0.0, 0.0, 1.0])
-            origin_xyz = vector3(
-                joint.origin.xyz if hasattr(joint.origin, "xyz") else None,
-                [0.0, 0.0, 0.0],
-            ) if joint.origin is not None else [0.0, 0.0, 0.0]
+            origin_xyz_raw = (
+                vector3(
+                    joint.origin.xyz if hasattr(joint.origin, "xyz") else None,
+                    [0.0, 0.0, 0.0],
+                )
+                if joint.origin is not None
+                else [0.0, 0.0, 0.0]
+            )
+            # URDF `<origin xyz>` is in metres (ROS convention); the kernel
+            # chain and the visual model both work in millimetres.  Returning
+            # the raw value here scaled every robot down by 1000x, so a chain
+            # built from load_urdf() put all joints at the base origin.
+            origin_xyz = [float(v) * 1000.0 for v in origin_xyz_raw]
             origin_rpy = (
                 [float(v) for v in joint.origin.rpy]
                 if hasattr(joint.origin, "rpy") else [0.0, 0.0, 0.0]

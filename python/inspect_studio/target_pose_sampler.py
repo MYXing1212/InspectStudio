@@ -1,0 +1,718 @@
+"""Target-oriented sensor station candidates (URDF-backed planning path).
+
+Why this module exists
+----------------------
+The historical candidate set is a fixed 7x2x2 joint-space lattice
+(``scenario.candidate_joint_angles``).  It was tuned around the reference DH
+chain and mostly sends a different arm's end effector past the workpiece.  When
+planning uses a real URDF chain (rule 3: URDF is the preferred robot input),
+the lattice is kept for backward compatibility, but it cannot be relied on to
+put the scanner in front of the target at all.
+
+How candidates are produced
+---------------------------
+1. Sample the configured joint box with a fixed RNG seed (forward kinematics of
+   a sampled configuration is always reachable by construction -- there is no
+   inverse-kinematics hit-or-miss).
+2. Pre-filter samples with the same optical envelope the kernel uses (working
+   distance dof, camera FOV, projector FOV and incidence) to keep the handful
+   of configurations that face the target.
+3. Evaluate each surviving pose with the kernel's own coverage evaluator on
+   the real scene, so occlusion and projector shadow are accounted for exactly
+   as the planner will see them.
+4. Run a greedy weighted set-cover over those kernel verdicts (redundancy +
+   joint-space separation), biased towards comfortable, far-from-limit joint
+   postures and **rejecting poses whose URDF visual primitives interpenetrate**
+   (the same visual self-collision model the Studio scores and paints red).
+   Full-turn revolute joints are folded into the canonical [-pi, pi] branch
+   first, so the same physical pose is not proposed twice with a 2*pi offset.
+   If a coverable target is only covered by colliding poses, a local
+   perturbation search around those poses looks for a collision-free neighbour.
+   When no collision-free pose can be found, the colliding pose is not
+   proposed: the Studio must never import a station the planner calls
+   collision-free and the operator sees red.
+
+The sampler proposes, the kernel disposes: candidates only enter a trajectory
+if the same visibility/coverage/collision pipeline accepts them.
+"""
+
+from __future__ import annotations
+
+import math
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+
+import numpy as np
+
+import inspect_core as core
+
+#: Number of joint-space samples evaluated with forward kinematics.  FK costs a
+#: couple of microseconds per configuration, so a large sample makes the
+#: reachable view set dense without making planning slow.
+_SAMPLES = 320_000
+
+#: Samples are processed in batches so the (batch x points) arrays stay small.
+_BATCH = 8192
+
+#: Hard cap on appended candidates so planning time stays bounded.
+_MAX_EXTRA_CANDIDATES = 48
+
+#: Upper bound on poses sent to the kernel evaluator (one call per pose).
+_MAX_KERNEL_EVAL = 600
+
+#: Each target point is asked to be covered by this many distinct candidates
+#: (redundancy against occlusion, collision and tracker-visibility rejections).
+_REDUNDANCY = 2
+
+#: Minimum joint-space distance between two selected candidates, so the greedy
+#: cover does not spend its budget on near-identical arm poses.
+_MIN_JOINT_SEPARATION = 0.25
+
+#: Comfort bias: comfortable pose keeps full gain, awkward pose keeps this
+#: share.  Kept low (0.10) so a twisted wrist cannot win on coverage alone --
+#: the operator asked for poses that do not fold the arm back on itself.
+_COMFORT_FLOOR = 0.10
+
+#: Local repair around a colliding candidate.
+_REPAIR_SAMPLES = 240
+_REPAIR_SIGMA_RAD = 0.12
+_REPAIR_SEEDS = 6
+
+#: Pull towards the joint-space neighbourhood of already chosen stations: a
+#: candidate 1 rad away from every chosen pose keeps 1/(1+0.6) of its gain.
+#: This keeps one plan inside one kinematic branch instead of hopping between
+#: elbow/shoulder flips whose TCP poses happen to be close.
+_CHAIN_PULL = 1.5
+
+
+def _canonical_joints(samples: np.ndarray, limits: Sequence[Tuple[float, float]]) -> np.ndarray:
+    """Fold full-turn joints into the canonical [-pi, pi] branch.
+
+    Joints whose limits span a full turn (J4 +-pi, J6 +-2pi on the demo arm)
+    describe the same physical pose with a 2*pi offset.  Leaving that offset
+    in makes a harmless wrist turn look like a 6.28 rad jump between stations.
+    """
+    out = np.array(samples, dtype=float, copy=True)
+    for column, (low, high) in enumerate(limits):
+        span = float(high) - float(low)
+        if (
+            span >= 2.0 * math.pi - 1e-6
+            and float(low) <= -math.pi + 1e-6
+            and float(high) >= math.pi - 1e-6
+        ):
+            wrapped = (out[:, column] + math.pi) % (2.0 * math.pi) - math.pi
+            out[:, column] = np.clip(wrapped, float(low), float(high))
+    return out
+
+
+def _comfort(joints: np.ndarray, limits: Sequence[Tuple[float, float]]) -> np.ndarray:
+    """0..1 posture comfort: 1 at mid-range, 0 near the joint limits.
+
+    The cost blends the mean fourth-power travel fraction with the **worst**
+    joint's fourth power (weight 0.6), mirroring :func:`sim.pose_probe._comfort`
+    so the planner's bias and the HUD's smoothness row agree: a single wrist
+    wound to its stop must not be diluted by five comfortable joints.
+    """
+    low = np.asarray([pair[0] for pair in limits], dtype=float)
+    high = np.asarray([pair[1] for pair in limits], dtype=float)
+    center = 0.5 * (low + high)
+    half = np.maximum(0.5 * (high - low), 1e-6)
+    fraction = np.abs(np.asarray(joints, dtype=float) - center[None, :]) / half[None, :]
+    fraction = np.clip(fraction, 0.0, 1.0)
+    fourth = fraction ** 4
+    cost = fourth.mean(axis=1) + 0.6 * fourth.max(axis=1)
+    return np.exp(-4.0 * cost)
+
+
+def _collision_guard(
+    urdf_path: Optional[str],
+) -> Tuple[Optional[Callable[[Sequence[float]], bool]], Any]:
+    """Return (valid, kinematics) using the Studio's URDF visual model.
+
+    valid(q) is True when no pair of visual primitives interpenetrates at q,
+    the same criterion the Studio collision score and red highlight use.
+    Returns (None, None) when no URDF or no analytic primitives are available.
+    """
+    if not urdf_path:
+        return None, None
+    try:
+        from sim.urdf_visual import parse_urdf_visual
+        from sim.robot_kinematics import RobotKinematics
+        from sim.pose_probe import VisualSelfCollisionModel
+        robot = parse_urdf_visual(str(urdf_path))
+        kinematics = RobotKinematics(robot)
+        model = VisualSelfCollisionModel(robot)
+    except Exception:
+        return None, None
+    if not getattr(model, "available", False):
+        return None, None
+    cache: Dict[Tuple[float, ...], bool] = {}
+
+    def valid(q: Sequence[float]) -> bool:
+        key = tuple(round(float(value), 5) for value in q)
+        hit = cache.get(key)
+        if hit is not None:
+            return hit
+        try:
+            frames = kinematics.link_frames(np.asarray(q, dtype=float))
+            rows = model.measure(frames)
+        except Exception:
+            rows = None
+        verdict = rows is not None and len(rows) == 0
+        cache[key] = verdict
+        return verdict
+
+    return valid, kinematics
+
+
+def _limits_for_urdf(urdf_path: str, dof: int) -> Optional[List[Tuple[float, float]]]:
+    """URDF joint limits (revolute joints in declaration order)."""
+    try:
+        from sim.urdf_visual import parse_urdf_visual
+        robot = parse_urdf_visual(str(urdf_path))
+    except Exception:
+        return None
+    limits: List[Tuple[float, float]] = []
+    for joint in getattr(robot, "joints", ()) or ():
+        if str(getattr(joint, "joint_type", "revolute")) == "fixed":
+            continue
+        low = getattr(joint, "lower", None)
+        high = getattr(joint, "upper", None)
+        if not isinstance(low, (int, float)) or not isinstance(high, (int, float)):
+            low, high = -math.pi, math.pi
+        limits.append((float(low), float(high)))
+    return limits if len(limits) == dof else None
+
+
+def _intersect_limits(
+    first: Sequence[Tuple[float, float]], second: Sequence[Tuple[float, float]]
+) -> List[Tuple[float, float]]:
+    merged: List[Tuple[float, float]] = []
+    for (low_a, high_a), (low_b, high_b) in zip(first, second):
+        low = max(float(low_a), float(low_b))
+        high = min(float(high_a), float(high_b))
+        if low >= high:
+            low, high = float(low_a), float(high_a)
+        merged.append((low, high))
+    return merged
+
+
+def _number(mapping: Mapping[str, Any], key: str) -> Optional[float]:
+    value = mapping.get(key)
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    number = float(value)
+    return number if math.isfinite(number) else None
+
+
+def _sensor_geometry(config: Any, sensor_type: str) -> Dict[str, float]:
+    """Resolves the optical envelope used by the kernel measurability check."""
+    sensors_doc = config.documents.get("sensors", {})
+    formal = (sensors_doc.get("sensors") or {}).get(sensor_type) or {}
+    assumed = (sensors_doc.get("simulation_assumptions") or {}).get(sensor_type) or {}
+
+    def pick(key: str, default: Optional[float]) -> Optional[float]:
+        value = _number(formal, key)
+        if value is None:
+            value = _number(assumed, key)
+        return default if value is None else value
+
+    working = float(pick("working_distance_mm", 490.0) or 490.0)
+    dof_min = float(pick("dof_min_mm", 350.0) or 350.0)
+    dof_max = float(pick("dof_max_mm", 650.0) or 650.0)
+    if not (dof_min < dof_max):
+        dof_min, dof_max = 350.0, 650.0
+    fov_w = float(pick("fov_width_deg", 38.26) or 38.26)
+    fov_h = float(pick("fov_height_deg", 21.94) or 21.94)
+    max_incidence = float(pick("max_incidence_deg", 45.0) or 45.0)
+    baseline = float(pick("projector_baseline_mm", 333.0) or 0.0)
+    return {
+        "working": working,
+        "dof_min": dof_min,
+        "dof_max": dof_max,
+        "fov_w": fov_w,
+        "fov_h": fov_h,
+        "max_incidence": max_incidence,
+        "baseline": baseline,
+    }
+
+
+def _limits_for_config(config: Any, dof: int) -> List[Tuple[float, float]]:
+    """Joint limits used for sampling (simulation fallback included)."""
+    row = config.documents.get("robot", {}).get("joints", [])
+    assumed = (config.documents.get("robot", {}).get("simulation_assumptions") or {}).get(
+        "joint_limits_rad", []
+    )
+    limits: List[Tuple[float, float]] = []
+    for index in range(dof):
+        low: Optional[float] = None
+        high: Optional[float] = None
+        if isinstance(row, list) and index < len(row) and isinstance(row[index], Mapping):
+            low = row[index].get("q_min_rad") if isinstance(row[index].get("q_min_rad"), (int, float)) else None
+            high = row[index].get("q_max_rad") if isinstance(row[index].get("q_max_rad"), (int, float)) else None
+        if (low is None or high is None) and isinstance(assumed, list) and index < len(assumed):
+            pair = assumed[index]
+            if isinstance(pair, (list, tuple)) and len(pair) == 2:
+                if low is None:
+                    low = pair[0]
+                if high is None:
+                    high = pair[1]
+        if low is None or high is None or not float(low) < float(high):
+            low, high = -math.pi, math.pi
+        limits.append((float(low), float(high)))
+    return limits
+
+
+def _collect_targets(
+    target_datasets: Sequence[Mapping[str, Any]],
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Flattens target rows into world-frame point and unit-normal arrays."""
+    points: List[np.ndarray] = []
+    normals: List[np.ndarray] = []
+    for row in target_datasets:
+        positions = np.asarray(row.get("positions") or [], dtype=float)
+        if positions.ndim != 2 or positions.shape[1] != 3 or len(positions) == 0:
+            continue
+        normal = np.asarray(row.get("normals") or [], dtype=float)
+        if normal.shape != positions.shape:
+            normal = np.tile(np.array([0.0, 0.0, 1.0]), (len(positions), 1))
+        lengths = np.linalg.norm(normal, axis=1)
+        safe = np.where(lengths > 1e-9, lengths, 1.0)
+        normal = normal / safe[:, None]
+        normal[lengths <= 1e-9] = (0.0, 0.0, 1.0)
+        points.append(positions)
+        normals.append(normal)
+    if not points:
+        return np.zeros((0, 3), dtype=float), np.zeros((0, 3), dtype=float)
+    return np.concatenate(points, axis=0), np.concatenate(normals, axis=0)
+
+
+def _quality_batch(
+    poses: Sequence[Any],
+    points: np.ndarray,
+    normals: np.ndarray,
+    geometry: Mapping[str, float],
+    projector_checks: bool,
+) -> np.ndarray:
+    """Geometric pre-filter mirroring the kernel's optical envelope.
+
+    Returns a ``(batch, points)`` float32 matrix where ``0`` means outside the
+    camera/projector envelope and a positive value is the raw confidence.
+    Occlusion is deliberately not modelled here: surviving poses are scored by
+    the kernel evaluator on the real scene afterwards.
+    """
+    batch = len(poses)
+    count = len(points)
+    if batch == 0 or count == 0:
+        return np.zeros((batch, count), dtype=np.float32)
+    matrices = np.asarray([pose.to_isometry() for pose in poses], dtype=float)
+    rotation = matrices[:, :3, :3]
+    translation = matrices[:, :3, 3]
+    rotation_t = rotation.transpose(0, 2, 1)
+    local = np.einsum(
+        "bij,bpj->bpi", rotation_t, points[None, :, :] - translation[:, None, :]
+    )
+    local_normal = np.einsum("bij,pj->bpi", rotation_t, normals)
+    depth = local[..., 2]
+
+    working = float(geometry["working"])
+    dof_min = float(geometry["dof_min"])
+    dof_max = float(geometry["dof_max"])
+    tan_w = math.tan(math.radians(float(geometry["fov_w"])) * 0.5)
+    tan_h = math.tan(math.radians(float(geometry["fov_h"])) * 0.5)
+    max_inc = float(geometry["max_incidence"])
+
+    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+        ok = (depth > 0.0) & (depth >= dof_min) & (depth <= dof_max)
+        ok &= np.abs(local[..., 0]) <= depth * tan_w
+        ok &= np.abs(local[..., 1]) <= depth * tan_h
+        if projector_checks:
+            baseline = float(geometry["baseline"])
+            if baseline > 0.0:
+                length = math.hypot(baseline, working)
+                cos_theta = working / length
+                sin_theta = -baseline / length
+                offset = local - np.array([baseline, 0.0, 0.0])
+                ox = offset[..., 0]
+                oy = offset[..., 1]
+                oz = offset[..., 2]
+                qx = cos_theta * ox - sin_theta * oz
+                qy = oy
+                qz = sin_theta * ox + cos_theta * oz
+                ok &= (qz > 0.0) & (np.abs(qx) <= qz * tan_w) & (np.abs(qy) <= qz * tan_h)
+                to_x = baseline - local[..., 0]
+                to_y = -local[..., 1]
+                to_z = -local[..., 2]
+                to_norm = np.sqrt(to_x * to_x + to_y * to_y + to_z * to_z)
+                to_proj = np.stack((to_x / to_norm, to_y / to_norm, to_z / to_norm), axis=-1)
+                projector_cos = np.abs(np.sum(local_normal * to_proj, axis=-1))
+                ok &= projector_cos >= math.cos(math.radians(max_inc))
+        camera_cos = np.abs(local_normal[..., 2])
+        ok &= camera_cos >= math.cos(math.radians(max_inc))
+
+        incidence = np.degrees(np.arccos(np.clip(camera_cos, -1.0, 1.0)))
+        incidence_ratio = incidence / max_inc if max_inc > 0.0 else np.zeros_like(incidence)
+        span = max(dof_max - working, working - dof_min)
+        depth_ratio = np.abs(depth - working) / span if span > 0.0 else np.zeros_like(depth)
+        raw = 1.0 - 0.6 * incidence_ratio - 0.4 * depth_ratio
+        measurable = ok & (raw > 0.0)
+        quality = np.where(measurable, raw, 0.0).astype(np.float32)
+    return quality
+
+
+def _select_candidates(
+    quality: np.ndarray,
+    joints: np.ndarray,
+    *,
+    max_candidates: int = _MAX_EXTRA_CANDIDATES,
+    redundancy: int = _REDUNDANCY,
+    min_separation: float = _MIN_JOINT_SEPARATION,
+    comfort: Optional[np.ndarray] = None,
+    valid: Optional[Callable[[Sequence[float]], bool]] = None,
+    rejected: Optional[List[int]] = None,
+) -> Tuple[List[int], np.ndarray, np.ndarray]:
+    """Greedy weighted set-cover with joint-space separation.
+
+    Args:
+        quality: ``(candidates, points)`` positive where measurable, else 0.
+        joints: ``(candidates, dof)`` joint vectors aligned with ``quality``.
+        comfort: optional ``(candidates,)`` 0..1 posture bias multiplying the gain.
+        valid: optional collision predicate; a candidate that fails it is
+            skipped and its index recorded in ``rejected`` (rows of ``joints``).
+
+    Returns:
+        ``(chosen_indices, covered_counts, usable_rows)``; chosen indices refer
+        to ``usable_rows`` (rows with at least one measurable point).
+    """
+    usable = np.flatnonzero(quality.sum(axis=1) > 0.0)
+    if usable.size == 0:
+        return [], np.zeros(quality.shape[1], dtype=int), usable
+    q = quality[usable]
+    j = joints[usable]
+    covered = np.zeros(q.shape[1], dtype=int)
+    weights = np.ones(q.shape[1], dtype=float)
+    strength = q.sum(axis=1).astype(float)
+    bias = np.ones(len(usable), dtype=float)
+    if comfort is not None:
+        rows = np.asarray(comfort, dtype=float)
+        if rows.shape[0] == quality.shape[0]:
+            bias = _COMFORT_FLOOR + (1.0 - _COMFORT_FLOOR) * rows[usable] ** 2
+    active = np.ones(len(usable), dtype=bool)
+    chosen: List[int] = []
+    while len(chosen) < max_candidates and active.any():
+        gain = (q @ weights) * bias
+        if chosen:
+            distances = np.linalg.norm(
+                j[:, None, :] - j[chosen][None, :, :], axis=2
+            ).min(axis=1)
+            gain = gain / (1.0 + _CHAIN_PULL * distances)
+        gain = np.where(active, gain + 1e-3 * strength, -np.inf)
+        best = -1
+        while True:
+            candidate = int(np.argmax(gain))
+            if not np.isfinite(gain[candidate]) or gain[candidate] <= 1e-9:
+                break
+            if valid is not None and not valid(j[candidate]):
+                active[candidate] = False
+                gain[candidate] = -np.inf
+                if rejected is not None:
+                    rejected.append(int(usable[candidate]))
+                continue
+            best = candidate
+            break
+        if best < 0:
+            break
+        chosen.append(best)
+        covered += (q[best] > 0.0).astype(int)
+        weights = np.maximum(0.0, float(redundancy) - covered).astype(float)
+        if not weights.any():
+            break
+        distance = np.linalg.norm(j - j[best], axis=1)
+        active &= distance >= min_separation
+        active[best] = False
+    return chosen, covered, usable
+
+
+def _evaluator_for_sensor(sensor_type: str) -> Any:
+    if sensor_type == "area_structured_light":
+        evaluator = core.AreaCoverageEvaluator()
+    elif sensor_type == "multi_line_structured_light":
+        evaluator = core.MultiLineCoverageEvaluator()
+    else:
+        return None
+    evaluator.use_backend("cpu")
+    return evaluator
+
+
+def _kernel_masks(
+    scenario: Any,
+    sensor: Any,
+    evaluator: Any,
+    joints: np.ndarray,
+    expected_points: int,
+) -> np.ndarray:
+    """Runs the kernel coverage evaluator on each pose individually.
+
+    A single-pose evaluation returns that pose's measurable samples in
+    ``per_point_covered`` / ``per_point_best_quality`` -- occlusion and
+    projector shadow included, exactly as the planner's coverage report sees
+    them.
+    """
+    quality = np.zeros((len(joints), expected_points), dtype=np.float32)
+    for index, row in enumerate(joints):
+        pose = scenario.chain.forward_kinematics(np.asarray(row, dtype=float))
+        report = evaluator.evaluate(
+            scenario.targets, [pose], sensor, scenario.scene, scenario.profile
+        )
+        covered = np.asarray([bool(value) for value in report.per_point_covered])
+        if covered.size != expected_points:
+            continue
+        values = np.asarray(report.per_point_best_quality, dtype=float)
+        if values.size != expected_points:
+            continue
+        positive = covered & np.isfinite(values) & (values > 0.0)
+        quality[index] = np.where(positive, values, 0.0)
+    return quality
+
+
+def _repair_uncovered(
+    scenario: Any,
+    sensor: Any,
+    evaluator: Any,
+    points: np.ndarray,
+    normals: np.ndarray,
+    geometry: Mapping[str, float],
+    projector_checks: bool,
+    limits: Sequence[Tuple[float, float]],
+    feasible_joints: np.ndarray,
+    kernel_quality: np.ndarray,
+    uncovered: Sequence[int],
+    valid: Optional[Callable[[Sequence[float]], bool]],
+    comfort: np.ndarray,
+    seed: int,
+) -> List[Tuple[np.ndarray, int]]:
+    """Looks for a collision-free neighbour of a colliding covering pose.
+
+    A target whose only kernel-covering samples are visually self-colliding
+    keeps one station's worth of coverage missing.  Around the best such
+    samples a small Gaussian perturbation search finds a nearby pose that is
+    still inside the optical envelope, collision-free and kernel-confirmed.
+    """
+    repaired: List[Tuple[np.ndarray, int]] = []
+    if len(uncovered) == 0 or len(feasible_joints) == 0:
+        return repaired
+    rng = np.random.default_rng((int(seed) ^ 0x7A11) & 0xFFFFFFFF)
+    dof = int(feasible_joints.shape[1])
+    for target_index in uncovered:
+        rows = np.flatnonzero(kernel_quality[:, target_index] > 0.0)
+        if rows.size == 0:
+            continue
+        score = kernel_quality[rows, target_index] * np.asarray(comfort, dtype=float)[rows]
+        order = rows[np.argsort(-score, kind="stable")[:_REPAIR_SEEDS]]
+        found: Optional[np.ndarray] = None
+        for seed_row in order:
+            base = np.asarray(feasible_joints[seed_row], dtype=float)
+            noise = rng.normal(0.0, _REPAIR_SIGMA_RAD, size=(_REPAIR_SAMPLES, dof))
+            batch = _canonical_joints(base[None, :] + noise, limits)
+            poses = [scenario.chain.forward_kinematics(row) for row in batch]
+            single_point = points[target_index : target_index + 1]
+            single_normal = normals[target_index : target_index + 1]
+            geom = _quality_batch(
+                poses, single_point, single_normal, geometry, projector_checks
+            ).reshape(-1)
+            candidates = np.flatnonzero(geom > 0.0)
+            if candidates.size == 0:
+                continue
+            comfort_batch = _comfort(batch[candidates], limits)
+            ranked = candidates[np.argsort(-comfort_batch, kind="stable")][:12]
+            for index in ranked:
+                q = np.asarray(batch[index], dtype=float)
+                if valid is not None and not valid(q):
+                    continue
+                try:
+                    if not bool(scenario.chain.within_limits(q)):
+                        continue
+                except Exception:
+                    continue
+                pose = scenario.chain.forward_kinematics(q)
+                report = evaluator.evaluate(
+                    scenario.targets, [pose], sensor, scenario.scene, scenario.profile
+                )
+                values = np.asarray(report.per_point_best_quality, dtype=float)
+                covered = np.asarray([bool(value) for value in report.per_point_covered])
+                if (
+                    values.size == len(points)
+                    and covered.size == len(points)
+                    and bool(covered[target_index])
+                    and float(values[target_index]) > 0.0
+                ):
+                    found = q
+                    break
+            if found is not None:
+                break
+        if found is not None:
+            repaired.append((found, int(target_index)))
+    return repaired
+
+
+def augment_scenario_with_target_candidates(
+    scenario: Any,
+    *,
+    max_candidates: int = _MAX_EXTRA_CANDIDATES,
+) -> Dict[str, Any]:
+    """Appends reachable, target-facing candidates to a URDF-backed scenario.
+
+    The base lattice stays in place at indices ``[0, lattice_count)`` so
+    existing pose indices and provenance remain stable; the new joint vectors
+    are appended and mirrored into ``candidate_poses`` by the same forward
+    kinematics.  ``scenario.dataset["candidate_generation"]`` records the
+    sampling diagnostics.
+
+    Args:
+        scenario: Scenario built by :func:`build_scenario` with ``urdf_path``.
+        max_candidates: Cap on appended candidates.
+
+    Returns:
+        Diagnostics dictionary (also stored in the dataset mirror).
+    """
+    rows = list(scenario.dataset.get("targets") or [])
+    points, normals = _collect_targets(rows)
+    stats: Dict[str, Any] = {
+        "sample_count": 0,
+        "feasible_samples": 0,
+        "kernel_evaluated": 0,
+        "target_points": int(len(points)),
+        "coverable_points": 0,
+        "selected_candidates": 0,
+        "redundancy": int(_REDUNDANCY),
+    }
+    generation = scenario.dataset.setdefault("candidate_generation", {})
+    base_count = int(generation.get("lattice_count", len(scenario.candidate_poses)))
+    if len(points) == 0:
+        generation["target_oriented_sampling"] = dict(stats)
+        return stats
+    config = scenario.config
+    chain = scenario.chain
+    dof = int(chain.dof())
+    geometry = _sensor_geometry(config, scenario.sensor_type)
+    limits = _limits_for_config(config, dof)
+    urdf_path = generation.get("urdf_path")
+    if isinstance(urdf_path, str) and urdf_path:
+        urdf_limits = _limits_for_urdf(urdf_path, dof)
+        if urdf_limits:
+            limits = _intersect_limits(limits, urdf_limits)
+    valid, _kinematics = _collision_guard(urdf_path if isinstance(urdf_path, str) else None)
+    stats["collision_filter"] = bool(valid is not None)
+    level = str(getattr(getattr(scenario.profile, "level", ""), "name", "") or "").upper()
+    projector_checks = "LOW" not in level
+    rng = np.random.default_rng(
+        (int(getattr(config, "seed", lambda: 42)()) ^ 0x5A17C9) & 0xFFFFFFFF
+    )
+    low = np.asarray([pair[0] for pair in limits], dtype=float)
+    high = np.asarray([pair[1] for pair in limits], dtype=float)
+    samples = rng.uniform(low, high, size=(int(_SAMPLES), dof))
+    anchors = np.vstack((np.zeros((1, dof)), ((low + high) * 0.5)[None, :]))
+    samples = np.vstack((anchors, samples))
+    samples = _canonical_joints(samples, limits)
+
+    geometric = np.empty((len(samples), len(points)), dtype=np.float32)
+    for start in range(0, len(samples), _BATCH):
+        stop = min(len(samples), start + _BATCH)
+        poses = [chain.forward_kinematics(row) for row in samples[start:stop]]
+        geometric[start:stop] = _quality_batch(
+            poses, points, normals, geometry, projector_checks
+        )
+    feasible_rows = np.flatnonzero(geometric.sum(axis=1) > 0.0)
+    stats["sample_count"] = int(len(samples))
+    stats["feasible_samples"] = int(feasible_rows.size)
+    if feasible_rows.size == 0:
+        generation["target_oriented_sampling"] = dict(stats)
+        return stats
+
+    feasible_joints = samples[feasible_rows]
+    if feasible_joints.shape[0] > _MAX_KERNEL_EVAL:
+        strength = geometric[feasible_rows].sum(axis=1)
+        order = np.argsort(-strength, kind="stable")[:_MAX_KERNEL_EVAL]
+        feasible_joints = feasible_joints[order]
+    kernel_quality = _kernel_masks(
+        scenario, scenario.sensor_model(), _evaluator_for_sensor(scenario.sensor_type),
+        feasible_joints, len(points),
+    )
+    stats["kernel_evaluated"] = int(len(feasible_joints))
+    stats["coverable_points"] = int(np.count_nonzero((kernel_quality > 0.0).any(axis=0)))
+    comfort = _comfort(feasible_joints, limits)
+    rejected: List[int] = []
+    chosen, covered, usable = _select_candidates(
+        kernel_quality,
+        feasible_joints,
+        max_candidates=int(max_candidates),
+        comfort=comfort,
+        valid=valid,
+        rejected=rejected,
+    )
+    stats["collision_rejected"] = len(rejected)
+    uncovered = [
+        index
+        for index in range(len(points))
+        if bool((kernel_quality > 0.0).any(axis=0)[index]) and covered[index] == 0
+    ]
+    repaired = _repair_uncovered(
+        scenario,
+        scenario.sensor_model(),
+        _evaluator_for_sensor(scenario.sensor_type),
+        points,
+        normals,
+        geometry,
+        projector_checks,
+        limits,
+        feasible_joints,
+        kernel_quality,
+        uncovered,
+        valid,
+        comfort,
+        int(getattr(config, "seed", lambda: 42)()),
+    )
+    stats["repaired_candidates"] = len(repaired)
+    appended: List[List[float]] = []
+    for index in chosen:
+        vector = usable[index]
+        q = [float(value) for value in feasible_joints[vector]]
+        try:
+            if not bool(chain.within_limits(np.asarray(q, dtype=float))):
+                continue
+        except Exception:
+            continue
+        scenario.candidate_joint_angles.append(q)
+        scenario.candidate_poses.append(chain.forward_kinematics(np.asarray(q, dtype=float)))
+        appended.append(q)
+    for vector, _target_index in repaired:
+        if len(appended) >= int(max_candidates):
+            break
+        q = [float(value) for value in vector]
+        try:
+            if not bool(chain.within_limits(np.asarray(q, dtype=float))):
+                continue
+        except Exception:
+            continue
+        scenario.candidate_joint_angles.append(q)
+        scenario.candidate_poses.append(chain.forward_kinematics(np.asarray(q, dtype=float)))
+        appended.append(q)
+    stats["selected_candidates"] = len(appended)
+    covered_total = int(np.count_nonzero(covered > 0))
+    if repaired:
+        covered_total = int(
+            np.count_nonzero(covered > 0)
+            + len({target for _vector, target in repaired})
+        )
+    if chosen or repaired:
+        stats["covered_points_after_selection"] = min(
+            covered_total, int(stats["coverable_points"])
+        )
+    generation.update(
+        {
+            "source": "urdf_chain_with_target_oriented_candidates",
+            "lattice_count": base_count,
+            "target_oriented_count": len(appended),
+            "target_oriented_sampling": dict(stats),
+        }
+    )
+    return stats

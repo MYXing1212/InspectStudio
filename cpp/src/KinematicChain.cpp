@@ -145,7 +145,10 @@ KinematicChain KinematicChain::FromParsedUrdf(
         rpy[i] = item["origin_rpy_rad"][i].get<double>();
       }
     }
-    joint.fixedAfter = ComposeUrdfOrigin(position, rpy);
+    // Standard URDF: the joint origin is the pivot, so the static origin
+    // transform is applied before the joint rotation, not after it.
+    joint.fixedBefore = ComposeUrdfOrigin(position, rpy);
+    joint.fixedAfter = Isometry3d::Identity();
     Vec3 axis = Vec3::UnitZ();
     if (item.contains("axis") && item["axis"].is_array()) {
       for (int i = 0; i < 3 && i < static_cast<int>(item["axis"].size()); ++i) {
@@ -284,7 +287,7 @@ Isometry3d KinematicChain::AccumulateFrames(
     } else {
       motion.translation() = joint.axis * value;
     }
-    transform = transform * motion * joint.fixedAfter;
+    transform = transform * joint.fixedBefore * motion * joint.fixedAfter;
     if (frames != nullptr) frames->push_back(transform);
   }
   transform = transform * toolTransform_;

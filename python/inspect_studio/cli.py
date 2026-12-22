@@ -519,7 +519,9 @@ def build_parser() -> argparse.ArgumentParser:
         "--urdf",
         default=None,
         metavar="PATH",
-        help="URDF model to load into the Studio 3D scene (requires --studio)",
+        help="URDF robot model. Planning uses the same URDF joints/axes as "
+        "the 3D arm (target-oriented candidates are added); --studio also "
+        "loads it into the workspace",
     )
     run.add_argument(
         "--part",
@@ -2287,6 +2289,7 @@ def _plan_core(
         profile=profile,
         profile_payload=profile_payload,
         target_spec_path=getattr(args, "target_spec", None),
+        urdf_path=getattr(args, "urdf", None),
     )
     deadline.check("scenario_complete")
     # Resolve the scanner contract before coverage so the existing C++ planner
@@ -2312,6 +2315,14 @@ def _plan_core(
         )
         planned["scanner_contract"] = scanner_contract
         return _enrich_plan_with_scanner(args, config, planned, backend)
+
+    # URDF planning: append reachable target-facing candidates (verified by
+    # the kernel's own occlusion-aware evaluator) after the frozen lattice.
+    if getattr(args, "urdf", None):
+        from .target_pose_sampler import augment_scenario_with_target_candidates
+
+        augment_scenario_with_target_candidates(scenario)
+        deadline.check("target_candidates_complete")
 
     # 1. Tracker visibility hard pruning, before any coverage work.
     deadline.check("visibility_start")
@@ -2371,6 +2382,19 @@ def _plan_core(
     planner = core.Planner(scenario.scene)
     planner.set_kinematics(scenario.chain)
     planner.set_coverage_report(coverage)
+    # The target-oriented sampler produces URDF poses as FK of sampled joint
+    # vectors; hand those configurations to the planner as IK seeds so a
+    # reachable pose is never dropped as `ik_unreachable` because local IK
+    # missed its branch.  The reference DH lattice keeps the historical
+    # local-IK path: its golden trajectory and heat-map digests depend on it.
+    generation = scenario.dataset.get("candidate_generation") or {}
+    if generation.get("urdf_path"):
+        planner.set_candidate_joints(
+            [
+                [float(value) for value in scenario.candidate_joint_angles[index]]
+                for index in visible_indices
+            ]
+        )
     planner.set_collision_checker(checker_collision)
     planner.set_sensor_offset_mm(config.tool_envelope_length_mm())
     planner.set_safety_margin_mm(config.safety_margin_mm())
@@ -2885,6 +2909,9 @@ def _studio_replan(
         or _default_fidelity_level(args)
     )
     studio_args = argparse.Namespace(**vars(args))
+    loaded_urdf = params.get("urdf_path") if isinstance(params, Mapping) else None
+    if isinstance(loaded_urdf, str) and loaded_urdf.strip():
+        studio_args.urdf = loaded_urdf
     studio_args.target_coverage = float(params.get("target_coverage", args.target_coverage))
     sensor = params.get("sensor")
     if sensor in SENSOR_TYPES:
@@ -2988,6 +3015,7 @@ def _run_studio_workbench(args: argparse.Namespace, config: LoadedConfig) -> int
         profile=profile,
         profile_payload=profile_payload,
         target_spec_path=getattr(args, "target_spec", None),
+        urdf_path=getattr(args, "urdf", None),
     )
     dof = int(scenario.chain.dof())
     identity = [[1.0 if row == col else 0.0 for col in range(4)] for row in range(4)]

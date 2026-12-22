@@ -1376,6 +1376,7 @@ PYBIND11_MODULE(inspect_core, m) {
 
   py::class_<ChainJoint>(m, "ChainJoint")
       .def(py::init<>())
+      .def_readwrite("fixed_before", &ChainJoint::fixedBefore)
       .def_readwrite("fixed_after", &ChainJoint::fixedAfter)
       .def_readwrite("axis", &ChainJoint::axis)
       .def_readwrite("offset", &ChainJoint::offset)
@@ -1397,7 +1398,12 @@ PYBIND11_MODULE(inspect_core, m) {
       .def("set_joints", &KinematicChain::setJoints)
       .def("set_from_dh", &KinematicChain::setFromDH)
       .def("set_joint_limits", &KinematicChain::setJointLimits)
-      .def("set_tool_transform", &KinematicChain::setToolTransform)
+      .def("set_tool_transform",
+           [](KinematicChain& chain, const Eigen::Matrix4d& matrix) {
+             Isometry3d transform = Isometry3d::Identity();
+             transform.matrix() = matrix;
+             chain.setToolTransform(transform);
+           })
       .def("set_ik_settings", &KinematicChain::setIkSettings)
       .def_static("from_parsed_urdf_json", &ChainFromParsedUrdfJson)
       .def_static("from_simulation_config",
@@ -1829,6 +1835,21 @@ PYBIND11_MODULE(inspect_core, m) {
       .def("set_coverage_report", &Planner::setCoverageReport,
            py::arg("report"))
       .def("coverage_report_set", &Planner::coverageReportSet)
+      .def(
+          "set_candidate_joints",
+          [](Planner& self, const std::vector<std::vector<double>>& rows) {
+            std::vector<VecXd> joints;
+            joints.reserve(rows.size());
+            for (const std::vector<double>& row : rows) {
+              VecXd vector(static_cast<Eigen::Index>(row.size()));
+              for (std::size_t i = 0; i < row.size(); ++i) {
+                vector[static_cast<Eigen::Index>(i)] = row[i];
+              }
+              joints.push_back(std::move(vector));
+            }
+            self.setCandidateJoints(joints);
+          },
+          py::arg("joints"))
       .def("set_collision_checker", &Planner::setCollisionChecker,
            py::arg("checker"))
       .def("set_link_radii_mm", &Planner::setLinkRadiiMm,

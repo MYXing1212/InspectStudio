@@ -35,11 +35,18 @@ struct DhParameters {
   double thetaOffsetRad = 0.0;
 };
 
-/// Internal, backend-neutral joint representation. For DH:
+/// Internal, backend-neutral joint representation.
+/// For DH (rotation about the parent origin, then the link offset):
 ///   T_link = Rot(axis, q + offset) * fixedAfter
 /// with axis = +Z and fixedAfter = Tz(d)*Tx(a)*Rx(alpha).
-/// For URDF: axis/origin come straight from the parsed joint element.
+/// For URDF (standard convention, rotation about the joint origin's own axis):
+///   T_link = fixedBefore * Rot(axis, q) * fixedAfter
+/// with fixedBefore = the parsed <origin xyz rpy> transform and fixedAfter =
+/// identity.  Keeping the two forms explicit prevents a URDF chain from being
+/// evaluated with the DH pivot convention, which puts every joint pivot one
+/// previous link length away from where the displayed robot actually rotates.
 struct ChainJoint {
+  Isometry3d fixedBefore = Isometry3d::Identity();
   Isometry3d fixedAfter = Isometry3d::Identity();
   Vec3 axis = Vec3::UnitZ();
   double offset = 0.0;

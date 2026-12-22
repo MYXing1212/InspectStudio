@@ -598,9 +598,17 @@ def build_report(outcome: PlanningOutcome) -> Dict[str, Any]:
             "joint_space_lattice": config.candidate_pose_count(),
             "lattice_digest": _digest(scenario.candidate_joint_angles),
             "source": (
-                "seeded_joint_space_sampling"
-                if config.candidate_pose_count() is not None
-                else "reference_lattice_forward_kinematics"
+                "urdf_chain_with_target_oriented_candidates"
+                if (
+                    (getattr(scenario, "dataset", {}) or {})
+                    .get("candidate_generation", {})
+                    .get("urdf_path")
+                )
+                else (
+                    "seeded_joint_space_sampling"
+                    if config.candidate_pose_count() is not None
+                    else "reference_lattice_forward_kinematics"
+                )
             ),
         },
         "visibility": _visibility_summary(outcome),

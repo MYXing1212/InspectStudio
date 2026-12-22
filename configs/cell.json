@@ -153,7 +153,7 @@
           "fov_deg": 60.0,
           "extrinsic": {
             "translation_mm": {"x": 900.0, "y": 180.0, "z": 1000.0},
-            "rotation_quat": {"qx": 0.724150441033446, "qy": -0.444927213614171, "qz": -0.275841461708501, "qw": 0.448951446527476}
+            "rotation_quat": {"qx": 0.70747104595994, "qy": -0.543534661745877, "qz": -0.275206733567021, "qw": 0.358212289583307}
           }
         },
         {
@@ -162,7 +162,7 @@
           "fov_deg": 60.0,
           "extrinsic": {
             "translation_mm": {"x": 900.0, "y": -180.0, "z": 1000.0},
-            "rotation_quat": {"qx": 0.619472479447026, "qy": -0.599430158984389, "qz": -0.352484052708867, "qw": 0.36426957640412}
+            "rotation_quat": {"qx": 0.56201428414839, "qy": -0.694557322106608, "qz": -0.349155212181284, "qw": 0.282525589155943}
           }
         }
       ]
@@ -190,7 +190,7 @@
     "tracker.deployment": "D4 固定式双目；接口预留 arm_mounted | multi_camera，不得在本文件写成随臂。",
     "tracker.n_min": "可见标志点数下限；与 ball_cage.n_min 二选一回填，最终以 fidelity.json 对应档位为准。",
     "tracker.noncoplanarity_threshold": "非共面判据阈值（协方差最小特征值 / 四面体体积），Q5 待确认。",
-    "simulation_assumptions.tracker.cameras": "仿真假设：横杆式固定双目立于三脚架，横杆中点 (900, 0, 1000) mm —— 离机械臂基座 900 mm、相机高度 1000 mm；左右镜头 y=±180 mm（基线 360 mm，沿 Y 轴），光轴按内核 local +Z 约定 look-at 球笼世界中心 (140, -205, 577) mm。横杆轴与光轴近似垂直，两个镜筒对称朝前下方，不再像上一版基线沿 X 时那样一内一外『顺拐』。dataset 另发布 preview_quaternion_wxyz = q * Ry(pi) 供 -Z 光轴的预览渲染使用。实测 28/28 候选位姿双目可见、0 拒绝，覆盖 8/9 不变。仍是未标定假设值，实机须用标定回填。",
+    "simulation_assumptions.tracker.cameras": "仿真假设：横杆式固定双目立于三脚架，横杆中点 (900, 0, 1000) mm —— 离机械臂基座 900 mm、相机高度 1000 mm；左右镜头 y=±180 mm（基线 360 mm，沿 Y 轴），fov_deg=60。光轴按内核 local +Z 约定 look-at 作业区中心 (150, -20, 430) mm：右手系 z=normalize(target-eye)、x=normalize(cross((0,0,1), z))、y=cross(z, x)，R=[x y z]，rotation_quat=(qx,qy,qz,qw)（qw 取正）。原瞄准点 (140, -205, 577) 比规划站位球笼（传感器约在 z 370–490、x -7..315、y -190..182 mm）高 100–200 mm，四站标志点落在画面下半区；改瞄作业区中心后，flange_housing 四站 8 个规划标志点仍全部双目可见且匹配 8/8（视觉球笼 240 席 240/240），标志点画面重心由 v≈509–673 px 上移到 v≈402–542 px（1280×800 帧）。横杆轴与光轴近似垂直，两个镜筒对称朝前下方。dataset 另发布 preview_quaternion_wxyz = q * Ry(pi) 供 -Z 光轴的预览渲染使用（stereo 投影的相机字典其 quaternion_wxyz 须传该 preview 值）。仍是未标定假设值，实机须用标定回填。",
     "tracker.cameras": "恰好 2 项对应固定式双目（D4）；后续多目扩展追加元素即可，不改结构。",
     "tracker.cameras[].attached_to_arm": "D4 固定式 => false；预留随臂时置 true。",
     "tracker.cameras[].intrinsic": "fx/fy 焦距像素，cx/cy 主点像素，k1/k2 径向畸变；Q5 待确认。",

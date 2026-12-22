@@ -376,8 +376,84 @@ def _external_axes(
     return axes
 
 
-def build_kinematics(config: LoadedConfig) -> core.KinematicChain:
-    """Builds the chain from ``robot.json``, including configured external axes.
+def _flange_to_sensor_payload(config: LoadedConfig) -> Dict[str, Any]:
+    """Resolved flange -> sensor transform (formal robot fields, then assumptions).
+
+    Mirrors the payload writer in ``cli.py`` so the URDF-backed kernel chain
+    applies the exact rigid offset the Studio composes onto its URDF tool frame.
+    """
+    def _pick(section: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
+        translation = section.get("translation_mm") or {}
+        rotation = section.get("rotation_quat") or {}
+        xyz = [translation.get("x"), translation.get("y"), translation.get("z")]
+        quat = [rotation.get("qw"), rotation.get("qx"), rotation.get("qy"), rotation.get("qz")]
+        if any(value is None or isinstance(value, bool) for value in xyz + quat):
+            return None
+        return {
+            "translation_mm": [float(value) for value in xyz],
+            "quaternion_wxyz": [float(value) for value in quat],
+        }
+
+    robot = config.documents["robot"]
+    formal = _pick(robot.get("flange_to_sensor") or {})
+    if formal is not None:
+        return formal
+    assumptions = config.simulation_assumptions("robot").get("flange_to_sensor", {})
+    assumed = _pick(assumptions or {})
+    if assumed is not None:
+        return assumed
+    return {"translation_mm": [0.0, 0.0, 0.0], "quaternion_wxyz": [1.0, 0.0, 0.0, 0.0]}
+
+
+def _urdf_chain(config: LoadedConfig, urdf_path: Optional[str]) -> Optional[core.KinematicChain]:
+    """Builds the kernel chain from a URDF when one is supplied.
+
+    The kernel evaluates URDF joints with the standard convention
+    ``T_parent * T_origin * R(axis, q)``; the flange -> sensor offset from
+    robot.json is then applied as the tool transform so chain FK returns the
+    scanner frame.  Joint limits are the intersection of the URDF and the
+    configured limits so a tighter planning assumption is never widened.
+    """
+    if not urdf_path:
+        return None
+    from sim.scene_builder import SceneBuilder
+
+    parsed = SceneBuilder().load_urdf(str(urdf_path))
+    chain = core.KinematicChain.from_parsed_urdf_json(json.dumps(parsed))
+    payload = _flange_to_sensor_payload(config)
+    tool = core.Pose()
+    tool.position = payload["translation_mm"]
+    tool.orientation = payload["quaternion_wxyz"]
+    chain.set_tool_transform(tool.to_isometry())
+
+    configured = _joint_limits(config)
+    parsed_limits: List[Tuple[float, float]] = []
+    for joint in parsed.get("joints", []):
+        if str(joint.get("type", "revolute")) == "fixed":
+            continue
+        lower = joint.get("limit_lower_rad")
+        upper = joint.get("limit_upper_rad")
+        if not isinstance(lower, (int, float)) or not isinstance(upper, (int, float)):
+            lower, upper = -math.pi, math.pi
+        parsed_limits.append((float(lower), float(upper)))
+    if len(parsed_limits) == chain.dof() and len(configured) >= chain.dof():
+        lower: List[float] = []
+        upper: List[float] = []
+        for index in range(chain.dof()):
+            low = max(parsed_limits[index][0], float(configured[index][0]))
+            high = min(parsed_limits[index][1], float(configured[index][1]))
+            if low >= high:
+                low, high = parsed_limits[index]
+            lower.append(low)
+            upper.append(high)
+        chain.set_joint_limits(lower, upper)
+    return chain
+
+
+def build_kinematics(
+    config: LoadedConfig, urdf_path: Optional[str] = None
+) -> core.KinematicChain:
+    """Builds the chain from robot.json, or from a URDF when one is supplied.
 
     ``KinematicChain.from_simulation_config`` reads the formal ``dh_parameters``
     / ``joints`` fields and falls back to ``simulation_assumptions`` only for the
@@ -388,11 +464,15 @@ def build_kinematics(config: LoadedConfig) -> core.KinematicChain:
 
     Args:
         config: The loaded configuration.
+        urdf_path: Optional URDF model. When given, the chain is built from its
+            joint origins/axes/limits (development rule 3: URDF is the preferred
+            robot input) instead of the DH assumption block.
 
     Returns:
         The chain, with ``dof()`` equal to ``robot.dof``.
     """
-    chain = core.KinematicChain.from_simulation_config(config.robot_json())
+    urdf_chain = _urdf_chain(config, urdf_path)
+    chain = urdf_chain if urdf_chain is not None else core.KinematicChain.from_simulation_config(config.robot_json())
     dof = config.dof()
     if chain.dof() != dof:
         raise ConfigError(
@@ -1429,6 +1509,7 @@ def build_scenario(
     profile: Optional[core.FidelityProfile] = None,
     profile_payload: Optional[Mapping[str, Any]] = None,
     target_spec_path: Optional[str] = None,
+    urdf_path: Optional[str] = None,
 ) -> Scenario:
     """Assembles the full reference scenario from a loaded configuration.
 
@@ -1467,8 +1548,13 @@ def build_scenario(
             json.loads(core.fidelity_profile_json_of(profile))
         )
 
-    chain = build_kinematics(config)
-    lattice = candidate_joint_angles(config)
+    chain = build_kinematics(config, urdf_path)
+    # The fixed lattice belongs to the DH assumption arm; with a real URDF
+    # chain its poses were tuned for a different robot, so a URDF run starts
+    # with an empty base and lets the target-oriented sampler (called on the
+    # built scenario) fill the candidate list with reachable views.
+    lattice = [] if urdf_path else candidate_joint_angles(config)
+    lattice_count = len(lattice)
     candidate_poses: List[core.Pose] = [
         chain.forward_kinematics(np.array(angles, dtype=float)) for angles in lattice
     ]
@@ -1494,6 +1580,24 @@ def build_scenario(
     scene.axes = _external_axes(config, meta=object_axis_meta)
 
     targets, target_datasets = build_targets(config, target_spec_path)
+    if urdf_path:
+        # Target-oriented candidates need the real scene/targets and the
+        # kernel's occlusion verdict, so they are appended by
+        # ``augment_scenario_with_target_candidates`` once the scenario exists
+        # (the CLI planning path calls it right before visibility/coverage).
+        target_candidates = {
+            "urdf_path": str(urdf_path),
+            "source": "urdf_chain_forward_kinematics",
+            "lattice_count": 0,
+            "target_oriented_count": 0,
+            "target_oriented_sampling": {},
+        }
+    else:
+        target_candidates = {
+            "source": "reference_lattice_forward_kinematics",
+            "lattice_count": lattice_count,
+            "target_oriented_count": 0,
+        }
     if config.workpiece_mesh_path():
         radii = config.link_radii_mm()
         clearance = max(0.0, (radii[0] if radii else 0.0) + config.safety_margin_mm())
@@ -1513,6 +1617,7 @@ def build_scenario(
         "link_radii_mm": config.link_radii_mm(),
         "link_frames": [],
         "plate_top_z_mm": PLATE_TOP_Z_MM,
+        "candidate_generation": dict(target_candidates),
     }
 
     # Provenance is two ledgers in one dictionary, never one sum. The kernel

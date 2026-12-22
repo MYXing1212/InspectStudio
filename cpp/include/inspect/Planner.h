@@ -346,6 +346,16 @@ class Planner {
   bool coverageReportSet() const noexcept { return coverageReportSet_; }
   const CoverageReport& coverageReport() const noexcept { return report_; }
 
+  /// Optional joint solutions aligned with the `poses` passed to plan().  A
+  /// pose obtained by forward kinematics of a known configuration (for
+  /// instance the target-oriented candidate sampler) is reachable by
+  /// construction; without this hint the planner's local IK can miss that
+  /// branch and drop the station as `ik_unreachable`.  Entries are only used
+  /// as the first seed for the station IK, and the resulting configuration is
+  /// still verified against the joint limits and the pose tolerance.  The
+  /// default (empty) keeps legacy callers byte-identical.
+  void setCandidateJoints(const std::vector<VecXd>& joints);
+
   /// Injects a prepared checker (e.g. CollisionChecker::FromConfig(scene,
   /// robot_json), which carries collision.link_radii_mm). Copied by value.
   void setCollisionChecker(const CollisionChecker& checker);
@@ -387,6 +397,11 @@ class Planner {
     /// branch and silently invalidate that verdict.
     VecXd q;
     bool jointsSolved = false;
+    /// Optional candidate configuration known to reach `pose` (set by
+    /// setCandidateJoints).  Used as the first IK seed in the pre-pass; only
+    /// honoured after limits + pose tolerance verification.
+    VecXd seedQ;
+    bool hasSeedQ = false;
   };
 
   /// One configuration in the *extended* configuration space: joints plus the
@@ -640,6 +655,7 @@ class Planner {
   bool kinematicsSet_ = false;
   CoverageReport report_;
   bool coverageReportSet_ = false;
+  std::vector<VecXd> candidateJoints_;
   std::unique_ptr<CollisionChecker> checker_;
   double sensorOffsetMm_ = 0.0;
   /// Mutable because the query path is const but must accumulate counters.

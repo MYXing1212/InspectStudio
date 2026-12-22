@@ -590,6 +590,10 @@ void Planner::setCoverageReport(const CoverageReport& report) {
   coverageReportSet_ = true;
 }
 
+void Planner::setCandidateJoints(const std::vector<VecXd>& joints) {
+  candidateJoints_ = joints;
+}
+
 void Planner::setCollisionChecker(const CollisionChecker& checker) {
   checker_ = std::make_unique<CollisionChecker>(checker);
   sensorOffsetMm_ = checker.toolEnvelopeLengthMm();
@@ -788,6 +792,16 @@ std::vector<Planner::Station> Planner::BuildStationCandidates(
     station.poseIndex = report_.selectedPoseIndices[i];
     station.gain = i < report_.perPoseGain.size() ? report_.perPoseGain[i] : 0.0;
     station.pose = poses[static_cast<std::size_t>(station.poseIndex)];
+    // A caller-supplied joint solution for this exact pose (aligned by pose
+    // index) is kept as the first IK seed; it is verified in the IK pre-pass.
+    if (station.poseIndex >= 0 &&
+        static_cast<std::size_t>(station.poseIndex) < candidateJoints_.size()) {
+      const VecXd& seedQ = candidateJoints_[static_cast<std::size_t>(station.poseIndex)];
+      if (seedQ.size() == static_cast<Eigen::Index>(chain_.dof())) {
+        station.seedQ = seedQ;
+        station.hasSeedQ = true;
+      }
+    }
     base.push_back(station);
   }
 
@@ -2325,6 +2339,21 @@ Trajectory Planner::plan(const std::vector<DetectionTarget>& targets,
       // checked, which is exactly the kind of silent divergence a verification
       // tool must not introduce.
       q = station.q;
+    } else if (station.hasSeedQ && station.seedQ.size() == chain_.dof() &&
+               chain_.withinLimits(station.seedQ) &&
+               [&]() {
+                 const Pose achieved = chain_.forwardKinematics(station.seedQ);
+                 return (achieved.position - station.pose.position).norm() <=
+                            kIkPositionToleranceMm &&
+                        achieved.orientation.angularDistance(
+                            station.pose.orientation) <=
+                            kIkOrientationToleranceRad;
+               }()) {
+      // The candidate generator already knows a joint configuration that
+      // reaches this pose exactly.  Accepting it after the same limits + pose
+      // tolerance check keeps the reachability guarantee the sampler proved;
+      // without this hint local IK could miss the branch and drop the station.
+      q = station.seedQ;
     } else if (!SolveStationJoints(station.pose, seed, &ikSolveCount, &q)) {
       std::ostringstream out;
       out << "ik_unreachable: candidate_pose_index=" << station.poseIndex
