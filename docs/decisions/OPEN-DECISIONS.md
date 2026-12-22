@@ -2858,3 +2858,81 @@ UI 与相机修复」）以自己的分支为准重写了 `studio_gui.py`（4600
 - 新增 `tests/test_studio_part_planning.py`（9 例）；内核新增背面剔除与 CaptureFromRays 法向用例；`test_studio_replan_forwards_the_occlusion_switch`、`test_a_plan_finished_after_a_parameter_edit_is_discarded`、`test_empty_card_steps_beside_the_score_card_on_a_narrow_canvas` 等。
 - 内核已重新编译并替换 `.venv` 中的 `inspect_core*.pyd`（原文件备份 `build/tmp/inspect_core.pre-2026-12-20.pyd`）；黄金 SHA 不变。
 - 全量 pytest：**2204 passed, 2 skipped**（124.03 s，提交前复跑）；真实窗口导入 `flange_housing.stl` → F5：规划网格 = 导入文件，目标 `studio_part_upward_faces` 48 点，2 站；7 个页签 + Tracker 放大巡检无异常。
+
+
+## 导入工件对话框打开时鼠标操作不得变换主视图（2026-12-22）
+
+### 问题
+- 用户反馈：导入工件对话框打开时，用鼠标操作对话框（平移/拖动、滚轮滚动），主窗口的 3D 视图（及预览缩放）会跟着变换。
+- 根因：DearPyGui 的 drag / wheel / double-click / right-click 处理器注册在 viewport 级，模态窗口打开时仍会触发；`_in_scene()` 只排除了固定浮窗 `_FLOATING_VIEW_TAGS` 与画布浮层，没有排除模态 `part_dialog`，`_pump_wheel` / `_pump_drag` / `_pump_pick` / `_pump_context_menu` / `_pump_splitter` 因此继续驱动相机、预览缩放与选择。标题栏 X 关闭对话框时也从未把 `_import_dialog_open` 清回。
+
+### 方案
+- 新增 `_import_dialog_active()`（纯状态读，回调与 pump 均可安全调用）。模态导入窗口打开期间整个 viewport 归它所有：
+  - `_in_scene()` 顶部直接返回 False；
+  - `_pump_wheel` 先消费并丢弃 `_wheel_request`（含 WndProc 的 Shift+横滚路径），既不缩放相机也不缩放预览；
+  - `_pump_drag` 在消费待处理标志后直接返回：不 orbit / 中键 pan、不平移预览/Gizmo/空状态卡；
+  - `_pump_pick` / `_pump_context_menu` / `_pump_splitter`（`studio_layout_mixin.py`）同样忽略，分隔条热区也不点亮。
+- 「按下时落在对话框」的手势归属：`_on_mouse_down` / `_on_middle_down`（以及 `_reconcile_input_state` 的物理按下沿）记录 `_press_in_import_dialog`；确认/取消按钮可能在 release 被 pump 前关闭对话框，`_on_mouse_release` 据此不置 `_pick_pending`，`_pump_drag` / `_pump_pick` 也认这个印章，拖出对话框不启动相机。印章由 release 清除，reconcile 在按键松开时兜底清除。
+- 双击：`_on_scene_double_click` 回调时记 `_reset_view_hit_in_dialog`，`_pump_keys` 的 `reset_view_hit` 分支见到印章或对话框开着就跳过（含「双击确认文件后对话框已关闭」的迟到事件）。
+- 窗口构造加 `on_close=self._on_import_dialog_closed`，只清 `_import_dialog_open`（不碰手势印章，避免清掉迟到的 press/release 保护）。
+
+### 验证
+- `tests/test_uiux_import_dialog.py` 新增 11 例（共 23 例）：模态所有权与命中、滚轮（含 Shift 横滚）、左键/中键拖动（含拖出对话框）、确认后不误选、双击、右键菜单、分隔条、关闭后恢复。
+- 真机 GUI 实测（`results/verification/import_dialog_modal_input/`，Win32 真实鼠标事件，窗口置顶并置前，`WindowFromPoint` 确认坐标命中本进程；`report.json`）：
+  - 修复模式：对话框打开时在文件表格上真实滚轮 4 次、左键拖动（21 个 drag 回调）、中键拖动、双击 1 次全部到达全局处理器；相机 yaw/pitch/distance/center 与四路预览缩放完全不变（`camera_unchanged=true`），对话框保持打开可见；关闭后真实滚轮 2 档使 distance 2250 → 2090，输入恢复。
+  - 负对照（`VERIFY_LEGACY_CONTROL=1` 关闭新守卫，`report_legacy_control.json`）：同样操作下 yaw -0.85 → -1.51、pitch 0.42 → 0.66、distance 2250 → 2090，复现旧缺陷，证明该验证有区分力。
+- 全量 pytest：**2287 passed, 2 skipped**（134.38 s）。
+
+
+## 关节示教面板常驻画布右下角 + 三工件规划/导入复测留档（2026-12-22 晚）
+
+### 关节示教面板
+- `joint_dock` 不再属于右侧页签列：`scene_panel` 内新增视口浮层 `joint_dock`（磨砂卡 `studio_theme_glass`，默认展开）与右下角折叠条 `joint_dock_stub`；`_build_ui` 在 `_build_score_hud` 之后构建它们，`control_panel` 只保留 `_build_action_bar`。
+- `_follow_pendant` 改为空操作（切页签不再折叠面板）；`_toggle_joint_dock` 只切 `_joint_dock_open`、同步两个子窗口 `show` 与按钮文案并重跑 `_apply_geometry`，不再改 `control_scroll` 高度；`_joint_scroll_height` 把页签区全高让回给 `control_scroll`。
+- 新增 `_joint_dock_width` / `_joint_dock_placement` / `_joint_dock_height` / `_sync_joint_dock` / `_joint_dock_at`；`_apply_geometry` 末尾在 `_sync_score_hud` 后调用 `_sync_joint_dock`；`_rebuild_joint_sliders` 改高后同步位置。
+- 命中守卫：`_joint_dock_at(x,y)` 以父链累加得到视口矩形，`_in_scene` 返回 False，`_pump_drag` gizmo 分支跳过，因此滚轮/拖动/拾取/右键/双击面板都不会驱动相机。
+- 短画布（`image_h - 60 - natural < 14`）面板改贴画布右下角；`_sync_transport` 检测到面板与传输胶囊垂直重叠时把胶囊左移到 `dock_dx - 10 - capsule_w`；再放不下则限制卡片高并让 `kin_sliders_container` 内部滚动。
+- 实测修正：`studio_ui.JOINT_DOCK_HEADER_H` 26 → 51（8 px 窗口内边距 + 实测 header 36 px + 7 px 行距）；否则 6 轴第 6 行被裁。按钮宽 64 → 56 以在 380 px 卡片内放下「回零/随机/收起」。
+- 真机验收：`results/verification/uiux_joint_dock_three_parts/verify_layout.py` → `layout_report.json`（视口 1782×959：`joint_dock pos [551,110] 380×317`、`kin_sliders_container 360×258`、`kin_joint_row_5` 底边 251 ≤ 258、`transport_capsule pos [181,385]` 左移避让）与 `window_screenshot.png`；`verify_studio_import_live.py` 的真机全界面截图（1804×1015）确认右下角卡片三按钮与 J1–J6 完整可见。新增 `tests/test_uiux_joint_dock_corner.py` 10 例。
+
+### 三工件规划与导入复测
+- 工件与摆放：`flange_housing.stl`（回转体法兰 Ø184×100，offset `320,-130,36`，16 点向上表面规格）、`structural_bracket.stl`（结构支架 230×170×78，offset `320,-130,36`，12 点）、`bearing_608zz.stl`（608ZZ 轴承，网格 z 居中于 0 → offset `320,-130,39.5`，8 点）；规格由 `results/verification/uiux_joint_dock_three_parts/gen_specs.py` 生成（有向体积统一朝外绕向，只取外法向 `n_z ≥ 0.5` 的朝上表面，面积分层确定性采样；`position_tol_mm=0.5`、`angular_tol_rad=0.35`、`coverage_threshold=0.6`）。注意：STL 网格未被 `_is_closed` 判为闭合时 `auto_target_spec_from_mesh` 会把底面也翻成 +Z 选入，因此这里不用它。
+- 规划（`fidelity=mid`、`backend=cpu`、`target-coverage=0.6`、`time-law=trapezoidal --time-law-assume`、`--headless`）：
+  - `flange_housing`：exit 0，`plan-53e73d256663`，28 候选 → **2 站**（位姿 20/25），覆盖率 **0.6875**（11/16），路径 147.03 mm；
+  - `structural_bracket`：exit 0，`plan-03af188c2102`，28 → **1 站**（位姿 20），覆盖率 **0.75**（9/12），单站；
+  - `bearing_608zz`：exit 0，`plan-d30506876fb4`，28 → **1 站**（位姿 21），覆盖率 **1.0**（8/8），单站。
+  - 当前原生可测性贪心集覆盖（`cli._native_greedy_stations`）只收录新增覆盖 > 0 的位姿，故不再是历史记录的 28 站；三件顶层 `status=blocked`、`export_gate.code=PLAN_REQUIRED` 属仿真/未标定阶段闸门预期拒绝，轨迹 `valid=true`、`collision_free=true`。
+- 产物：`results/verification/uiux_joint_dock_three_parts/<part>_out/`（report/trajectory/coverage/uncovered_points/summary/motion_timing/timing/scene.png/plan_bundle.json）及 `exports/plan_8c539e796e0912a2`、`exports/plan_941bd7e24c60525f`、`exports/plan_0522798f12cb6be6`；重跑确定性一致（5 个确定性产物 SHA-256 不变）；`replay` 三件均 `reproduced=true`。
+- Studio 导入复测：`verify_studio_import.py` 离屏依次导入三 bundle，`verification.json` 12/12 通过（状态提示、站点数、游标、URDF 帧、q 差 0、四路预览刷新、`joint_dock` 保持展开）；`verify_studio_import_live.py` 真实窗口截图 `live_*.png`，状态栏显示「已导入规划结果：N 站 · 覆盖率 … · digest12」。复测步骤与命令见 `results/verification/uiux_joint_dock_three_parts/README.md`。
+- 相关测试与真机验收产物均在 `results/`（本地 gitignore），未提交。
+
+
+## URDF 规划路径修复：站点看不到工件、覆盖得分 0（2026-12-22/23 凌晨）
+
+### 问题
+- 用户报告 `results/verification/uiux_joint_dock_three_parts/flange_housing_out` 的规划站点完全不可用：任一站点的 scanner 视场都看不到被测物，覆盖得分全为 0。要求检查规划算法并给出更合理结果、迭代修复。
+
+### 根因（逐项定位）
+1. **内核与界面不是同一条臂**：规划内核用 `robot.json::simulation_assumptions.dh_parameters` 拼出的假想 DH 臂评估覆盖与 IK，界面按 `configs/demo_arm.urdf` 画臂；同一组 `q` 的 TCP 不一致，界面上看到的站点位姿与规划器眼里的传感器视场无关。`--urdf` 只传给显示层，`build_kinematics` 不接受 URDF。
+2. **内核 URDF 链两处约定/单位错**：`KinematicChain::from_parsed_urdf_json` 把 `<origin>` 放进 `fixedAfter`（正确应为 `T_parent * T_origin * R(axis,q)`，即 `fixedBefore`）；`SceneBuilder.load_urdf` 把 URDF `<origin xyz>`（米）原样当毫米返回，整臂缩小 1000 倍、所有关节落在基座原点。
+3. **DH 晶格候选不适配 URDF 臂**：28 个固定关节晶格围绕 DH 臂调出，对 demo_arm 无一位姿朝向工件。
+4. **可达站点被误判 `ik_unreachable`**：`Planner` 本地 IK 从默认种子未收敛到该分支，即便该位姿正是采样 `q` 的 FK。
+5. **GUI 导入后覆盖读数恒 0**：`_update_scan_overlay` 在 `_timeline_frame` 非空时直接返回；兼容模式 bundle（`compat_mode=true`、`legacy_sensors`）的帧 `evidence.measurability.status="unknown"`，`_scan_result` 停留在导入前/None，位姿得分覆盖与预览 HUD「覆盖率 0.0%」、底栏「可扫面 —」。
+6. **底栏状态胶囊永远为 `—`**：`_sync_status_capsules` 用 `configure_item(tag, value=...)` 改文本；实测 DearPyGui 对 text 项拒绝 `value`（`SystemError: returned a result with an exception set`）且异常被 `except` 吞掉，只能 `set_value`。另「覆盖率」胶囊 96 px 会把 `0.9375` 裁成 `0.9`。
+
+### 方案
+- **内核**：`ChainJoint` 新增 `fixedBefore`，累计 `transform * fixedBefore * motion * fixedAfter`；URDF 路径将 `<origin>` 放 `fixedBefore`、`fixedAfter` 取单位阵；`set_tool_transform` 改为接收 `Eigen::Matrix4d`；`Planner::set_candidate_joints(vector<vector<double>>)` 按 `poseIndex` 给候选站点 `seedQ`，IK 预遍历中先验 FK（位置 ≤ `kIkPositionToleranceMm`、姿态 ≤ `kIkOrientationToleranceRad`）通过即采用，否则回退局部 IK；`ChainJoint` 暴露 `fixed_before`。`sim/scene_builder.py` 的 `origin_xyz_mm` 乘 1000 换算毫米。
+- **Python 规划链**：`scenario._flange_to_sensor_payload` / `_urdf_chain` / `build_kinematics(config, urdf_path)`；`build_scenario(..., urdf_path)` 在 URDF 路径下 `lattice=[]`（不再混入 DH 晶格）并在 `dataset["candidate_generation"]` 记录 `urdf_path/source/lattice_count`。`cli._plan_core` 在 URDF 路径调用 `target_pose_sampler.augment_scenario_with_target_candidates`，并把 `scenario.candidate_joint_angles[visible_indices]` 交给 `planner.set_candidate_joints`；`build_scenario` 与 `_studio_replan` 都透传 `urdf_path`；`report.candidates.source` 报 `urdf_chain_with_target_oriented_candidates`。`sim/scene_builder.load_urdf` 的 `origin_xyz_mm` 已换算毫米。
+- **目标导向候选采样器** `python/inspect_studio/target_pose_sampler.py`：固定种子（`seed ^ 0x5A17C9`）在关节限位盒内前向采样 160 000 组（含零位、盒中心两锚点）→ 按与内核一致的几何光学包络（工作距、相机/投影 FOV、相机/投影入射角）批量预筛 → 每个可行位姿用内核 `AreaCoverageEvaluator`/`MultiLineCoverageEvaluator` 在真实场景（工件网格+遮挡）上逐点评估 → 加权贪心集合覆盖（每目标点最多 4 冗余、关节空间最小间隔 0.25 rad、上限 48 个、最多进入内核评估 600 个位姿），只追加、由内核再验。采样只提议，内核覆盖率与碰撞/可见性流程仍决定最终站点。
+- **GUI**（`sim/studio_gui.py`）：新增 `_frame_scan_result`（仅 `evidence.measurability.status=="evaluated"` 才给 `ScanResult`，否则 `None`）、`_notify_scan_coverage`（按 `(percent, covered, total)` 去重，刷新相机 HUD 与底栏胶囊）、`_write_preview_hud`（仅更新 `hud_<name>` 文本，不重绘 GPU 帧）；`_update_scan_overlay` 对兼容帧回退到实时 `ScanOverlay` 评估当前传感器位姿。`_sync_status_capsules` 文本改用 `set_value`，覆盖率胶囊加宽 96→132 px。
+- **测试**：新增 `tests/test_t66_urdf_target_sampler.py` 10 例（URDF 毫米换算、内核 URDF FK 与 Studio `RobotKinematics` 一致、URDF 场景不铺 DH 晶格、采样器候选可达/覆盖/确定性、`Planner.set_candidate_joints` 采用已验证种子且拒绝错种子、`_frame_scan_result` 仅接受 `evaluated`、`_update_scan_overlay` 兼容帧回退实时 overlay 与原生帧权威）；`tests/test_t59_ui_redesign.py` 的 `_TagDpg.configure_item` 对 `value` 抛错并断言胶囊走 `set_values`。真机 `verify_studio_import_live.py` 记录底栏胶囊 DPG 实读值 `status_caps`。
+
+### 新结果（`plan_three_parts.py`，阈值 0.9）
+- `flange_housing`：48 候选（全 URDF 目标采样）→ **4 站**（位姿 15、1、4、8），覆盖率 **0.9375**（15/16，仅 `pcd:…:p0014` 不可测：孔内倾面，法向 `[-0.001,-0.819,0.574]` 超入射角包络），路径 620.54 mm，`standoffDeviationMm=-0.25`，`plan-fbd449a08c7d`，bundle digest `35a96d90212e`。
+- `structural_bracket`：8 → **2 站**（位姿 0、6），覆盖率 **1.0**（12/12），322.81 mm，`plan-af070b93b229`，digest `f8cfb566ecd2`。
+- `bearing_608zz`：4 → **1 站**（位姿 1），覆盖率 **1.0**（8/8），单站，`plan-93ae0f157a1f`，digest `b0c907acf7fb`。
+- 三件均 `exit 0`、`trajectory.valid=true`、`status=blocked`（`PLAN_REQUIRED` 闸门预期）、`replay reproduced=true`（240 帧）；产物在 `results/verification/uiux_joint_dock_three_parts/<part>_out/`、`exports/plan_<digest16>/`、`README.md` 已更新。
+- GUI 导入：离屏 `verify_studio_import.py` 18/18 通过（新增每件 `scan_result` 实时可用且覆盖 >0、位姿得分 `coverage` 子分 >0；flange 切站 `q_diff=0.064 rad` ≤0.1 容差为 240 帧网格量化）；真机 `verify_studio_import_live.py`（`live_import_report.json` + `live_*.png`）底栏胶囊为 `4 站 / 0.9375 / 1/4 / √ 已同步`，相机 HUD 覆盖率 2.3%（站 1）→3.1%（站 2），structural 14.6%，bearing 20.0%。
+- 口径说明：GUI 实时覆盖是**当前单站**对工件网格顶点（3983/3885/3381 点）的覆盖率；规划报告是**多站联合**对规格目标点（16/12/8 点）的覆盖率，两者不是同一指标。GUI 位姿得分卡的碰撞/标志点仍按 URDF 视觉自碰撞与固定 Tracker 可见性扣分（`letter=D`），规划内核 `collision_scope` 不含 `robot_self_collision`（冻结的未验证边界），规划可行性以 `trajectory.valid` 与覆盖率为准。
+- 遗留：`flange_housing` 的 p0014（孔内倾面）不可测是该规格的几何上限；`--urdf` 的目标采样目前仅在 `has_object_axes` 之后/常规路径调用（两条分支都覆盖），默认 DH 参考路径保持原 28 晶格与黄金 SHA。
+- 未提交：`cpp/include/inspect/KinematicChain.h`、`cpp/src/KinematicChain.cpp`、`cpp/include/inspect/Planner.h`、`cpp/src/Planner.cpp`、`cpp/bindings/bindings.cpp`（已重建 `inspect_core*.pyd`）、`sim/scene_builder.py`、`sim/studio_gui.py`、`python/inspect_studio/{scenario,target_pose_sampler,cli,report}.py`、`tests/{test_t59_ui_redesign,test_t66_urdf_target_sampler}.py`、`results/verification/uiux_joint_dock_three_parts/`。
