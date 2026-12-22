@@ -58,7 +58,8 @@ def test_config_file_overrides_code_defaults_and_validates(tmp_path):
                 "weights": {
                     "collision": 0.5,
                     "tracker": 0.2,
-                    "coverage": 0.2,
+                    "coverage": 0.15,
+                    "smoothness": 0.05,
                     "continuity": 0.1,
                 },
                 "collision": {"ok_distance_mm": 40.0},
@@ -335,6 +336,7 @@ def _subs(
     tracker_score: float = 100.0,
     coverage_score: float = 100.0,
     continuity_score: float = 100.0,
+    smoothness_score: float = 100.0,
     *,
     blocked: str = "",
     unavailable: str = "",
@@ -342,19 +344,23 @@ def _subs(
     config = pose_score.load_config()
     rows = {
         "collision": pose_score.SubScore(
-            key="collision", label="碰撞", score=collision_score, weight=0.35,
+            key="collision", label="碰撞", score=collision_score, weight=0.30,
             tone=pose_score._tone_for(collision_score),
         ),
         "tracker": pose_score.SubScore(
-            key="tracker", label="Tracker 标志点", score=tracker_score, weight=0.20,
+            key="tracker", label="Tracker 标志点", score=tracker_score, weight=0.18,
             tone=pose_score._tone_for(tracker_score),
         ),
         "coverage": pose_score.SubScore(
-            key="coverage", label="有效覆盖", score=coverage_score, weight=0.30,
+            key="coverage", label="有效覆盖", score=coverage_score, weight=0.27,
             tone=pose_score._tone_for(coverage_score),
         ),
+        "smoothness": pose_score.SubScore(
+            key="smoothness", label="姿态平顺", score=smoothness_score, weight=0.13,
+            tone=pose_score._tone_for(smoothness_score),
+        ),
         "continuity": pose_score.SubScore(
-            key="continuity", label="姿态连贯", score=continuity_score, weight=0.15,
+            key="continuity", label="姿态连贯", score=continuity_score, weight=0.12,
             tone=pose_score._tone_for(continuity_score),
         ),
     }
@@ -387,15 +393,16 @@ def test_blocking_caps_the_total_instead_of_zeroing_it():
 
 def test_unavailable_dimension_redistributes_its_weight():
     config = pose_score.load_config()
-    full = pose_score.combine(_subs(90.0, 90.0, 90.0, 90.0), config)
+    full = pose_score.combine(_subs(90.0, 90.0, 90.0, 90.0, 90.0), config)
     assert full.total == pytest.approx(90.0)
     partial = pose_score.combine(
         _subs(100.0, 50.0, 100.0, 100.0, unavailable="coverage"), config
     )
-    weights = {"collision": 0.35, "tracker": 0.20, "continuity": 0.15}
+    weights = {"collision": 0.30, "tracker": 0.18, "smoothness": 0.13, "continuity": 0.12}
     expected = (
         100.0 * weights["collision"]
         + 50.0 * weights["tracker"]
+        + 100.0 * weights["smoothness"]
         + 100.0 * weights["continuity"]
     ) / sum(weights.values())
     assert partial.total == pytest.approx(expected, abs=0.05)

@@ -21,6 +21,10 @@ marker or a joint:
 * **coverage** -- the kernel ``SensorModel.is_measurable`` verdicts already
   computed by :class:`sim.scan_coverage.ScanOverlay` (FOV / DOF / incidence /
   self-occlusion), bucketed into the five reasons the panel lists.
+* **smoothness** -- the same pose read as a work posture: the numerical
+  Jacobian's singular-value ratio, the posture comfort over the joints' travel
+  ranges, and how much of its own travel the worst joint has spent.  A single
+  frame, so it needs no history (that is ``continuity``).
 * **continuity** -- joint-space differences over the observed pose series, with
   speed and acceleration only when the series carries real times, plus the
   numerical Jacobian's singular-value ratio at the current pose.
@@ -1325,6 +1329,59 @@ def _limit_fraction(
     return min(1.0, worst), worst_index
 
 
+def _padded_limits(
+    q: Sequence[float], limits: Optional[Sequence[Sequence[float]]]
+) -> List[Tuple[float, float]]:
+    """One ``(low, high)`` per joint, defaulting a missing row to ``[-pi, pi]``.
+
+    A pose is often scored before the URDF limits are wired in (a head-less
+    test, a payload without ``joint_limits``).  Inventing "no travel" there
+    would make every pose look like it sits on a stop, and skipping the joint
+    would silently drop it from the comfort average, so the widest symmetric
+    travel a revolute joint can have is used instead.
+    """
+    rows: List[Tuple[float, float]] = []
+    for index in range(len(q)):
+        pair: Any = limits[index] if (limits and index < len(limits)) else None
+        low, high = -math.pi, math.pi
+        if pair is not None:
+            try:
+                low, high = float(pair[0]), float(pair[1])
+            except (TypeError, IndexError, ValueError):
+                low, high = -math.pi, math.pi
+        if not (high > low):
+            low, high = -math.pi, math.pi
+        rows.append((low, high))
+    return rows
+
+
+def _comfort(q: Sequence[float], limits: Sequence[Sequence[float]]) -> float:
+    """0..1 posture comfort: 1 at mid-travel, 0 near a joint limit.
+
+    Same travel fraction the target-pose sampler uses (``fraction =
+    |q - centre| / half``), but the cost blends the mean fourth power with
+    the **worst** joint's fourth power (weight 0.6).  The mean alone dilutes
+    one twisted joint across five comfortable ones -- a wrist wound to 264°
+    still averaged 85 % comfortable, which is exactly the "别扭位姿却得高分"
+    report.  The linear knee ``1 - 3c`` hits 0 where the posture is genuinely
+    cramped, so the panel shows a percentage an operator can argue with.
+    """
+    if not len(q) or len(limits) != len(q):
+        return 0.0
+    total = 0.0
+    worst = 0.0
+    for index, value in enumerate(q):
+        low, high = float(limits[index][0]), float(limits[index][1])
+        middle = 0.5 * (low + high)
+        half = max(0.5 * (high - low), 1e-6)
+        fraction = min(1.0, abs(float(value) - middle) / half)
+        fourth = fraction ** 4
+        total += fourth
+        worst = max(worst, fourth)
+    cost = total / float(len(q)) + 0.6 * worst
+    return max(0.0, 1.0 - 3.0 * cost)
+
+
 # ---------------------------------------------------------------------------
 # Coverage mapping
 # ---------------------------------------------------------------------------
@@ -1429,7 +1486,7 @@ class ScoreEngine:
         self.continuity = ContinuityProbe()
         self.history = pose_score.ScoreHistory(capacity=96)
         self.last: Optional[pose_score.PoseStateSnapshot] = None
-        #: The four raw reports behind :attr:`last`.  The panel needs them to
+        #: The five raw reports behind :attr:`last`.  The panel needs them to
         #: turn "碰撞 0 分" into "关节 3 ↔ 工件, -25 mm" and an alert's
         #: 「定位」 into a real jump instead of a label guess.
         self.last_reports: Dict[str, Any] = {}
@@ -1604,6 +1661,37 @@ class ScoreEngine:
         report.min_singular_ratio = singular_ratio(self.forward_kinematics, current)
         return report
 
+    def measure_smoothness(
+        self,
+        q: Sequence[float],
+        *,
+        limits: Sequence[Sequence[float]] = (),
+    ) -> pose_score.SmoothnessReport:
+        """How comfortable *this pose* is, with no history involved.
+
+        Three reads off the same pose: the numerical Jacobian's singular-value
+        ratio (``None`` when there is no forward kinematics -- honestly absent
+        rather than invented as 1.0), the posture comfort over the joints'
+        travel ranges, and the largest share of its own travel any joint has
+        spent.  Limits that were not supplied fall back to ``[-pi, pi]`` per
+        joint, so a workspace without a URDF still gets a usable number.
+        """
+        values = [float(value) for value in q] if q is not None else []
+        if not values:
+            return pose_score.SmoothnessReport(
+                available=False, detail="没有关节角"
+            )
+        static_limits = _padded_limits(values, limits)
+        fraction, joint = _limit_fraction(values, static_limits)
+        return pose_score.SmoothnessReport(
+            available=True,
+            singular_ratio=singular_ratio(self.forward_kinematics, values),
+            limit_fraction=fraction,
+            limit_joint=joint,
+            comfort=_comfort(values, static_limits),
+            detail="姿态平顺度（单姿态，非时序）",
+        )
+
     # -- one snapshot --------------------------------------------------
     def observe(self, inputs: PoseInputs) -> pose_score.PoseStateSnapshot:
         """Scores one pose and records it in the history ring."""
@@ -1637,16 +1725,19 @@ class ScoreEngine:
             series_index=inputs.series_index,
             now=now,
         )
+        smoothness = self.measure_smoothness(inputs.joint_angles, limits=inputs.limits)
         subs = [
             pose_score.score_collision(collision, self.config),
             pose_score.score_tracker(tracker, self.config),
             pose_score.score_coverage(coverage, self.config),
+            pose_score.score_smoothness(smoothness, self.config),
             pose_score.score_continuity(continuity, self.config),
         ]
         self.last_reports = {
             "collision": collision,
             "tracker": tracker,
             "coverage": coverage,
+            "smoothness": smoothness,
             "continuity": continuity,
         }
         self._sequence += 1

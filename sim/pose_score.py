@@ -1,6 +1,6 @@
 # Copyright (c) 2026 InspectStudio Team. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Pose-quality scoring: thresholds, four sub-scores, the total and its alerts.
+"""Pose-quality scoring: thresholds, five sub-scores, the total and its alerts.
 
 The studio can show where the arm is; it could not say *how good that pose is*.
 This module owns that judgement as data: every threshold, weight and cut-off
@@ -13,7 +13,7 @@ a :class:`~sim.pose_probe` measurement bundle and paints the
 :class:`PoseStateSnapshot` it gets back; a test can therefore score a synthetic
 pose with no window, no GPU and no scene file.
 
-The four dimensions
+The five dimensions
 -------------------
 ``collision``
     Blocking.  A penetrating capsule is a red stop, not a percentage: the
@@ -28,16 +28,29 @@ The four dimensions
     from here, measured against the operator's target coverage.  The rejection
     histogram (out of FOV / out of depth / too oblique / occluded / low
     modulation) travels with the number so "74 %" is never a black box.
+``smoothness``
+    Whether *this single pose* is a comfortable place for the arm to stand:
+    numerical-Jacobian dexterity (distance to a singularity), posture comfort
+    (how far the joints sit from mid-travel) and joint-limit proximity.  It is
+    a still frame, not a series -- see ``continuity`` for the motion.
 ``continuity``
     Whether the pose got here smoothly: joint jumps, speed, acceleration,
     proximity to a singularity and to a joint limit.  Computed from the pose
     history (a manual jog) or from the planned station series (playback).
 
+``smoothness`` versus ``continuity``
+------------------------------------
+Both read a singularity ratio and a limit fraction, and that duplication is
+deliberate: a pose can be perfectly smooth to *reach* while standing on a
+singular wrist, and a series can be smooth while every sample of it is cramped.
+``continuity`` answers "was the motion gentle" over samples; ``smoothness``
+answers "can the arm work from here" without needing any history at all.
+
 Why the weights are not equal
 -----------------------------
 A pose that collides is unusable regardless of its coverage, and a pose the
 Tracker cannot localise produces numbers nobody can trust.  Collision and
-Tracker therefore carry more weight than the other two, and collision can cap
+Tracker therefore carry more weight than the other three, and collision can cap
 the total outright.  The exact numbers are in :data:`DEFAULT_CONFIG` and are
 documented in ``docs/design/04-位姿评分配置与阈值.md``.
 """
@@ -66,6 +79,7 @@ __all__ = [
     "PoseStateSnapshot",
     "ScoreConfig",
     "ScoreHistory",
+    "SmoothnessReport",
     "SubScore",
     "TrackerReport",
     "combine",
@@ -74,18 +88,26 @@ __all__ = [
     "score_collision",
     "score_continuity",
     "score_coverage",
+    "score_smoothness",
     "score_tracker",
 ]
 
 #: Dimension ids, in display order.  The order is also the tie-break order when
 #: two dimensions report the same severity, so the panel never re-sorts itself
 #: between two frames.
-DIMENSIONS: Tuple[str, ...] = ("collision", "tracker", "coverage", "continuity")
+DIMENSIONS: Tuple[str, ...] = (
+    "collision",
+    "tracker",
+    "coverage",
+    "smoothness",
+    "continuity",
+)
 
 DIMENSION_LABELS: Dict[str, str] = {
     "collision": "碰撞检测",
     "tracker": "Tracker 识别匹配",
     "coverage": "Scanner 有效覆盖",
+    "smoothness": "姿态平顺度",
     "continuity": "姿态连贯性",
 }
 
@@ -106,17 +128,19 @@ GRADES: Tuple[Tuple[float, str, str], ...] = (
 DEFAULT_CONFIG: Dict[str, Any] = {
     "_notes": [
         "位姿评分阈值与权重；键名与 docs/design/04-位姿评分配置与阈值.md 一致。",
-        "weight_* 四项之和必须为 1；blocked_total_cap 是阻断项对总分的封顶。",
+        "weights 五项之和必须为 1；blocked_total_cap 是阻断项对总分的封顶。",
+        "smoothness 与 continuity 的内部权重各自必须为 1。",
         "未知数值用 null，未知枚举用 TODO_CONFIRM；实机前须用标定结果回填。",
     ],
     "weights": {
-        "collision": 0.35,
-        "tracker": 0.20,
-        "coverage": 0.30,
-        "continuity": 0.15,
+        "collision": 0.30,
+        "tracker": 0.18,
+        "coverage": 0.27,
+        "smoothness": 0.13,
+        "continuity": 0.12,
     },
     #: A blocking dimension caps the total here instead of zeroing it: the
-    #: operator still needs to see the other three dimensions' numbers.
+    #: operator still needs to see the other four dimensions' numbers.
     "blocked_total_cap": 40.0,
     "collision": {
         "ok_distance_mm": 25.0,
@@ -134,6 +158,14 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "warn_ratio": 0.80,
         "max_overlap_ratio": 0.60,
         "overlap_penalty": 5.0,
+    },
+    "smoothness": {
+        "min_singular_ratio": 0.02,
+        "comfort_target": 0.75,
+        "limit_warn_fraction": 0.90,
+        "dexterity_weight": 0.35,
+        "comfort_weight": 0.40,
+        "limit_weight": 0.25,
     },
     "continuity": {
         "max_jump_deg": 12.0,
@@ -202,6 +234,13 @@ class ScoreConfig:
     accel_weight: float = 0.15
     singular_weight: float = 0.10
     limit_weight: float = 0.10
+    # smoothness (single pose; independent thresholds from continuity)
+    smoothness_min_singular_ratio: float = 0.02
+    smoothness_comfort_target: float = 0.75
+    smoothness_limit_warn_fraction: float = 0.90
+    smoothness_dexterity_weight: float = 0.35
+    smoothness_comfort_weight: float = 0.40
+    smoothness_limit_weight: float = 0.25
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -223,6 +262,14 @@ class ScoreConfig:
                 "warn_ratio": self.coverage_warn,
                 "max_overlap_ratio": self.coverage_max_overlap,
                 "overlap_penalty": self.coverage_overlap_penalty,
+            },
+            "smoothness": {
+                "min_singular_ratio": self.smoothness_min_singular_ratio,
+                "comfort_target": self.smoothness_comfort_target,
+                "limit_warn_fraction": self.smoothness_limit_warn_fraction,
+                "dexterity_weight": self.smoothness_dexterity_weight,
+                "comfort_weight": self.smoothness_comfort_weight,
+                "limit_weight": self.smoothness_limit_weight,
             },
             "continuity": {
                 "max_jump_deg": self.max_jump_deg,
@@ -277,6 +324,29 @@ class ScoreConfig:
         )
         if abs(inner - 1.0) > 1e-6:
             problems.append(f"连贯性分项权重之和为 {inner:.4f}，必须为 1")
+        if self.smoothness_min_singular_ratio <= 0.0:
+            problems.append("smoothness.min_singular_ratio 必须大于 0")
+        if self.smoothness_comfort_target <= 0.0 or self.smoothness_comfort_target > 1.0:
+            problems.append("smoothness.comfort_target 必须落在 (0, 1]")
+        if (
+            self.smoothness_limit_warn_fraction <= 0.0
+            or self.smoothness_limit_warn_fraction > 1.0
+        ):
+            problems.append("smoothness.limit_warn_fraction 必须落在 (0, 1]")
+        for label, value in (
+            ("dexterity_weight", self.smoothness_dexterity_weight),
+            ("comfort_weight", self.smoothness_comfort_weight),
+            ("limit_weight", self.smoothness_limit_weight),
+        ):
+            if float(value) < 0.0:
+                problems.append(f"smoothness.{label} 为负")
+        smooth_inner = (
+            self.smoothness_dexterity_weight
+            + self.smoothness_comfort_weight
+            + self.smoothness_limit_weight
+        )
+        if abs(smooth_inner - 1.0) > 1e-6:
+            problems.append(f"平顺度分项权重之和为 {smooth_inner:.4f}，必须为 1")
         return problems
 
 
@@ -307,6 +377,8 @@ def _config_from_mapping(raw: Mapping[str, Any], base: Mapping[str, Any]) -> Sco
     base_tracker = base.get("tracker") or {}
     coverage = sub("coverage")
     base_coverage = base.get("coverage") or {}
+    smoothness = sub("smoothness")
+    base_smoothness = base.get("smoothness") or {}
     continuity = sub("continuity")
     base_continuity = base.get("continuity") or {}
 
@@ -327,6 +399,12 @@ def _config_from_mapping(raw: Mapping[str, Any], base: Mapping[str, Any]) -> Sco
         coverage_warn=pick(coverage, base_coverage, "warn_ratio"),
         coverage_max_overlap=pick(coverage, base_coverage, "max_overlap_ratio"),
         coverage_overlap_penalty=pick(coverage, base_coverage, "overlap_penalty"),
+        smoothness_min_singular_ratio=pick(smoothness, base_smoothness, "min_singular_ratio"),
+        smoothness_comfort_target=pick(smoothness, base_smoothness, "comfort_target"),
+        smoothness_limit_warn_fraction=pick(smoothness, base_smoothness, "limit_warn_fraction"),
+        smoothness_dexterity_weight=pick(smoothness, base_smoothness, "dexterity_weight"),
+        smoothness_comfort_weight=pick(smoothness, base_smoothness, "comfort_weight"),
+        smoothness_limit_weight=pick(smoothness, base_smoothness, "limit_weight"),
         max_jump_deg=pick(continuity, base_continuity, "max_jump_deg"),
         soft_jump_deg=pick(continuity, base_continuity, "soft_jump_deg"),
         max_speed_deg_s=pick(continuity, base_continuity, "max_speed_deg_s"),
@@ -488,6 +566,28 @@ class ContinuityReport:
     limit_fraction: float = 0.0
     limit_joint: int = -1
     jumps: List[JumpEvent] = field(default_factory=list)
+    detail: str = ""
+
+
+@dataclass
+class SmoothnessReport:
+    """How comfortable *this single pose* is for the arm to stand in.
+
+    A still frame, not a series: the numerical Jacobian's singular-value ratio
+    (distance to a singularity), the posture comfort that the target-pose
+    sampler also biases with (1 at mid-travel, 0 at a joint limit) and the
+    largest share of its travel any joint has already consumed.  ``samples``
+    and time play no part here -- that is :class:`ContinuityReport`'s job.
+    """
+
+    available: bool = True
+    #: ``sigma_min / sigma_max``; ``None`` when there is no forward kinematics,
+    #: so the metric can be honestly absent instead of invented.
+    singular_ratio: Optional[float] = None
+    limit_fraction: float = 0.0
+    limit_joint: int = -1
+    #: 0..1 posture comfort, the same fraction definition the sampler uses.
+    comfort: float = 1.0
     detail: str = ""
 
 
@@ -1070,6 +1170,139 @@ def score_continuity(
     return sub
 
 
+def score_smoothness(
+    report: Optional[SmoothnessReport], config: ScoreConfig
+) -> SubScore:
+    """Posture quality of one pose, as three normalised penalties.
+
+    No history is consulted: this dimension answers "is this a comfortable
+    place for the arm to stand", which a still frame can answer on its own.
+
+    * **dexterity** -- how far ``sigma_min / sigma_max`` sits below the
+      threshold: near a singularity the wrist must spin to move the tool at
+      all, so the pose is numerically smooth but mechanically cramped.
+    * **comfort** -- how far the posture sits below ``comfort_target``; the
+      fraction of travel each joint has left its mid-range is the same
+      definition :mod:`inspect_studio.target_pose_sampler` biases with, so a
+      pose the planner prefers cannot score badly here and vice versa.
+    * **limit** -- how much of its travel the worst joint has already spent
+      beyond ``limit_warn_fraction``: the last 10 % is where a calibration
+      error puts the arm against a hard stop.
+
+    When the Jacobian could not be evaluated at all (no forward kinematics)
+    the dexterity weight is redistributed over the other two terms instead of
+    being counted as a zero penalty -- "not measured" must not read as
+    "perfect".  Nothing here blocks: a cramped pose is a warning, not a crash.
+    """
+    sub = SubScore(
+        key="smoothness",
+        label=DIMENSION_LABELS["smoothness"],
+        weight=float(config.weights.get("smoothness", 0.0)),
+    )
+    if report is None or not report.available:
+        sub.available = False
+        sub.tone = "idle"
+        sub.score = 0.0
+        sub.detail = (report.detail if report is not None else "未评估姿态平顺度")
+        sub.metrics.append(MetricRow("状态", "不可用", sub.detail or "没有关节角"))
+        sub.suggestions.append("拖动关节或切到有解的位姿后自动评估")
+        return sub
+
+    min_ratio = max(1e-6, float(config.smoothness_min_singular_ratio))
+    comfort_target = max(1e-6, min(1.0, float(config.smoothness_comfort_target)))
+    limit_warn = max(1e-6, min(1.0, float(config.smoothness_limit_warn_fraction)))
+    comfort = _clamp01(float(report.comfort))
+    limit_fraction = _clamp01(float(report.limit_fraction))
+    singular = report.singular_ratio
+    has_dexterity = singular is not None and math.isfinite(float(singular))
+
+    dexterity_term = (
+        _clamp01((min_ratio - float(singular)) / min_ratio) if has_dexterity else 0.0
+    )
+    comfort_term = _clamp01((comfort_target - comfort) / comfort_target)
+    limit_term = _clamp01((limit_fraction - limit_warn) / max(1e-6, 1.0 - limit_warn))
+
+    dexterity_weight = float(config.smoothness_dexterity_weight)
+    comfort_weight = float(config.smoothness_comfort_weight)
+    limit_weight = float(config.smoothness_limit_weight)
+    if not has_dexterity:
+        # Redistribute the unmeasurable term over the two that *were* measured,
+        # in proportion to their configured share.
+        rest = comfort_weight + limit_weight
+        if rest > 1e-9:
+            comfort_weight = comfort_weight / rest
+            limit_weight = limit_weight / rest
+        else:  # pragma: no cover - only reachable from a degenerate config
+            comfort_weight = limit_weight = 0.5
+        dexterity_weight = 0.0
+
+    penalty = (
+        dexterity_weight * dexterity_term
+        + comfort_weight * comfort_term
+        + limit_weight * limit_term
+    )
+    sub.score = 100.0 * (1.0 - _clamp01(penalty))
+    sub.tone = _tone_for(sub.score)
+
+    if has_dexterity:
+        sub.metrics.append(
+            MetricRow(
+                "奇异值比",
+                f"{float(singular):.3f}",
+                f"≥ {min_ratio:.3f}",
+                "warn" if float(singular) < min_ratio else "ok",
+            )
+        )
+    else:
+        sub.metrics.append(
+            MetricRow("奇异值比", "—", f"≥ {min_ratio:.3f}", "idle")
+        )
+    sub.metrics.append(
+        MetricRow(
+            "姿态舒适度",
+            f"{comfort * 100:.0f}%",
+            f"≥ {comfort_target * 100:.0f}%",
+            "warn" if comfort < comfort_target else "ok",
+        )
+    )
+    sub.metrics.append(
+        MetricRow(
+            "限位接近度",
+            f"{limit_fraction * 100:.0f}%",
+            f"≤ {limit_warn * 100:.0f}%",
+            "warn" if limit_fraction > limit_warn else "ok",
+        )
+    )
+    if not has_dexterity:
+        sub.metrics.append(
+            MetricRow(
+                "评分构成",
+                f"舒适 {comfort_weight * 100:.0f}% / 限位 {limit_weight * 100:.0f}%",
+                "奇异值比无法计算，权重已摊分",
+                "idle",
+            )
+        )
+
+    if comfort_term > 0.0:
+        sub.reasons.append(
+            f"姿态偏折（舒适度 {comfort * 100:.0f}%，低于 {comfort_target * 100:.0f}%）"
+        )
+        sub.suggestions.append("让各关节回到行程中段，避免把腕部/肘部拧到限位附近")
+    if dexterity_term > 0.0:
+        sub.reasons.append(f"接近奇异位形（奇异值比 {float(singular):.3f}）")
+        sub.suggestions.append("让腕部偏离轴对齐姿态，奇异点附近关节速度会急剧放大")
+    if limit_term > 0.0:
+        joint = int(report.limit_joint)
+        where = f"关节 {joint + 1}" if joint >= 0 else "某关节"
+        sub.reasons.append(
+            f"{where} 已用掉 {limit_fraction * 100:.0f}% 行程"
+        )
+        sub.suggestions.append("预留 10% 行程，避免标定误差把关节顶到硬限位")
+    if report.detail:
+        sub.detail = report.detail
+    return sub
+
+
 # ---------------------------------------------------------------------------
 # Combination
 # ---------------------------------------------------------------------------
@@ -1115,6 +1348,10 @@ def _alerts_for(subs: Sequence[SubScore], blocked: bool) -> List[Alert]:
             locate = {"kind": "marker"}
         elif sub.key == "coverage":
             locate = {"kind": "feature"}
+        elif sub.key == "smoothness":
+            # A SubScore carries no joint index, so the alert points at the arm's
+            # first joint rather than guessing one from a formatted metric row.
+            locate = {"kind": "joint", "index": 0}
         elif sub.key == "continuity":
             locate = {"kind": "segment", "index": 0}
         alerts.append(
@@ -1154,7 +1391,7 @@ def combine(
     station_index: int = -1,
     sequence: int = 0,
 ) -> PoseStateSnapshot:
-    """Weighted total, grade and alerts from the four sub-scores.
+    """Weighted total, grade and alerts from the five sub-scores.
 
     Unavailable dimensions do not silently contribute zero *weight*: their
     weight is redistributed over the available ones, and each of them raises an

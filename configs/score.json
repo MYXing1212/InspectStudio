@@ -1,6 +1,6 @@
 {
   "schema_version": "0.1",
-  "_note": "位姿状态得分（Pose Score HUD）的权重与阈值。改这里即可调分，不改代码；缺省值即 docs/design/04-位姿评分配置与阈值.md 中列出的那一张表。启动时可用 INSPECT_STUDIO_SCORE_CONFIG=<路径> 指向另一份覆盖文件。所有权重和为 1，否则 sim.pose_score.ScoreConfig.problems() 会报错。",
+  "_note": "位姿状态得分（Pose Score HUD）的权重与阈值。改这里即可调分，不改代码；缺省值即 docs/design/04-位姿评分配置与阈值.md 中列出的那一张表。启动时可用 INSPECT_STUDIO_SCORE_CONFIG=<路径> 指向另一份覆盖文件。所有权重之和为 1，否则 sim.pose_score.ScoreConfig.problems() 会报错。",
   "_units": {
     "distance": "mm",
     "angle": "deg",
@@ -9,12 +9,13 @@
     "ratio": "0..1"
   },
   "weights": {
-    "collision": 0.35,
-    "tracker": 0.2,
-    "coverage": 0.3,
-    "continuity": 0.15
+    "collision": 0.3,
+    "tracker": 0.18,
+    "coverage": 0.27,
+    "smoothness": 0.13,
+    "continuity": 0.12
   },
-  "_blocked_total_cap": "任一维度阻断时总分封顶（不清零）：40 分仍能看出其余三项的好坏，清零则什么也看不出",
+  "_blocked_total_cap": "任一维度阻断时总分封顶（不清零）：40 分仍能看出其余分项的好坏，清零则什么也看不出",
   "blocked_total_cap": 40.0,
   "collision": {
     "_note": "≥ ok 得 100；warn..ok 线性 60→100；0..warn 线性 20→60；≤0（穿透）为 0 并阻断",
@@ -35,6 +36,15 @@
     "warn_ratio": 0.8,
     "max_overlap_ratio": 0.6,
     "overlap_penalty": 5.0
+  },
+  "smoothness": {
+    "_note": "单姿态平顺度：三项惩罚（奇异值比 / 姿态舒适度 / 限位占用）加权，内部权重和必须为 1。舒适度 = max(0, 1 - 3×(mean(行程占比^4) + 0.6×max(行程占比^4)))，与 target_pose_sampler 同一占比与成本定义；奇异值比缺测时该项权重按比例摊到舒适度与限位",
+    "min_singular_ratio": 0.02,
+    "comfort_target": 0.75,
+    "limit_warn_fraction": 0.9,
+    "dexterity_weight": 0.35,
+    "comfort_weight": 0.4,
+    "limit_weight": 0.25
   },
   "continuity": {
     "_note": "五项惩罚（跳变/角速度/角加速度/奇异值比/限位占用）加权，内部权重和必须为 1",
