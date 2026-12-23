@@ -2936,3 +2936,32 @@ UI 与相机修复」）以自己的分支为准重写了 `studio_gui.py`（4600
 - 口径说明：GUI 实时覆盖是**当前单站**对工件网格顶点（3983/3885/3381 点）的覆盖率；规划报告是**多站联合**对规格目标点（16/12/8 点）的覆盖率，两者不是同一指标。GUI 位姿得分卡的碰撞/标志点仍按 URDF 视觉自碰撞与固定 Tracker 可见性扣分（`letter=D`），规划内核 `collision_scope` 不含 `robot_self_collision`（冻结的未验证边界），规划可行性以 `trajectory.valid` 与覆盖率为准。
 - 遗留：`flange_housing` 的 p0014（孔内倾面）不可测是该规格的几何上限；`--urdf` 的目标采样目前仅在 `has_object_axes` 之后/常规路径调用（两条分支都覆盖），默认 DH 参考路径保持原 28 晶格与黄金 SHA。
 - 未提交：`cpp/include/inspect/KinematicChain.h`、`cpp/src/KinematicChain.cpp`、`cpp/include/inspect/Planner.h`、`cpp/src/Planner.cpp`、`cpp/bindings/bindings.cpp`（已重建 `inspect_core*.pyd`）、`sim/scene_builder.py`、`sim/studio_gui.py`、`python/inspect_studio/{scenario,target_pose_sampler,cli,report}.py`、`tests/{test_t59_ui_redesign,test_t66_urdf_target_sampler}.py`、`results/verification/uiux_joint_dock_three_parts/`。
+
+## 导入对话框改为 Windows 原生 Explorer 样式 + 模态防鼠标穿透（2026-12-23）
+
+### 问题
+- 用户反馈「导入工件 / 导入 URDF / 导入规划结果」三个对话框都很丑，希望直接使用 Windows 资源管理器样式；
+- 且这三个对话框弹出时，鼠标交互（滚轮、拖拽、拾取、双击、右键、分隔条）不能作用到主视图的相机变换。
+
+### 方案
+- **原生对话框封装** `sim/native_file_dialog.py`（无第三方依赖，仅 `ctypes` 调 `comdlg32.GetOpenFileNameW`）：
+  - `available()`（非 Windows 或 comdlg32 不可用返回 False）、`build_filter(filters)`（生成双 NUL 结尾的 `"说明\0模式\0…\0"` 过滤器串）、`open_file(title=, filters=, initial_dir=, initial_name=, owner_hwnd=)`；
+  - `OPENFILENAME` 用 `_OpenFileNameW(ctypes.Structure)` 手工对齐（x64 下 `sizeof == 152`，测试钉住）；
+  - flags = `OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_HIDEREADONLY | OFN_ENABLESIZING`（资源管理器样式 + 可缩放）；
+  - `lpstrFilter` / `lpstrFile` / `lpstrTitle` / `lpstrInitialDir` 以 `c_void_p` + `ctypes.addressof()` 传入，正确支持嵌入 NUL 的双 NUL 过滤器；文件缓冲 `c_wchar * 32768`；`initial_dir` 仅在目录存在时传；
+  - 回调内不调用（否则 DearPyGui 重入 renderer）；用户取消或任意异常均返回 `None`。
+- **调度改为「只排队，不在回调里模态」**（`sim/studio_gui.py`）：
+  - `_on_import_part/_on_import_plan/_on_import_urdf` 只调 `_queue_file_dialog("part"|"plan"|"urdf")`，设置 `_pending_file_dialog`；
+  - `pump()` 在 `_pump_commands()` 之后、`_pump_layout()` 之前调 `_pump_file_dialog()`；每个 `pump` 至多消费一个请求；
+  - `_pump_file_dialog()`：取 `find_viewport_handle()` 作 owner（`_dialog_owner_hwnd()`），清空视口手势 → 置 `_native_dialog_open=True` → 调 `native_file_dialog.open_file(...)`（Windows 模态消息循环，天然屏蔽主窗口鼠标）→ `finally` 清标志 → 再次 `_discard_view_gesture_after_dialog()` → 取消静默返回；确认则更新 `_import_dialog_dir` 并写入既有槽位 `_pending_part_path` / `_pending_plan_import`，URDF 走 `_load_urdf`；
+  - 非 Windows 回退：`_build_part_import_dialog` 保留为隐藏的 DearPyGui 原生 file_dialog（`.stl` 等），`_import_dialog_open=True` + 显示回退 picker，`_on_import_cancel` 仅隐藏回退 picker；
+  - 标题/过滤器常量：`_FILE_DIALOG_TITLES` / `_FILE_DIALOG_FILTERS`（part：stl/obj/ply/step/stp/iges/igs + 全部文件；urdf：`*.urdf` + 全部；plan：`*.json` + 全部）；plan 初始目录优先 `_last_plan_export` 所在目录；
+  - `_import_dialog_dir` 记住上次选择目录作为下次 `initial_dir`。
+- **鼠标不穿透**：`_import_dialog_active()` = `_import_dialog_open or _native_dialog_open or _pending_file_dialog`。`_in_scene`、`_pump_wheel`、`_pump_drag`、`_pump_pick`、`_pump_context_menu`、`_pump_splitter`（`sim/studio_layout_mixin.py`）、`_on_mouse_down`/`_on_middle_down`/`_on_mouse_release`/`_on_scene_double_click`、`_reconcile_input_state` 全部改读这个统一谓词；对话框关闭后 `_discard_view_gesture_after_dialog()` 清空残留的 wheel/drag/pick/splitter/context 状态；Esc 冻结视口的 `escape_frozen_view` 也清理 `_pending_file_dialog`。
+- **删除自绘对话框全部代码**：`_import_dialog_rows/_import_dialog_filter/_import_size_label/_import_time_label/_open_import_dialog/_refresh_import_dialog/_on_import_row_click/_on_import_row_activate/_on_import_confirm/_on_import_path_enter/_on_import_path_up/_on_import_path_home/_on_import_filter_change/_on_import_dialog_closed`、主题 `studio_theme_import_dialog` / `studio_theme_import_row`、键位 `mvKey_Return → import_dialog_enter` 及其 `_pump_keys` 分支、启动钩子 `INSPECT_STUDIO_IMPORT_DIALOG`。
+
+### 验证
+- 新 `tests/test_t68_native_file_dialog.py`：flags 位、结构体 152 字节（x64 Windows）、`build_filter` 双 NUL、`available=False → None`、fake `GetOpenFileNameW` 校验 title/filter/initial_dir/预填名/owner/nFilterIndex/nMaxFile/flags 并回写路径、取消返回 None、异常吞掉、目录不存在不传 `lpstrInitialDir`。
+- 重写 `tests/test_uiux_import_dialog.py`（33 项）：三个入口只排队不碰 DPG；`_pump_file_dialog` 正确传参并分派；取消清手势不导入；native 不可用走 `part_dialog` 回退；`_pending_file_dialog`/`_native_dialog_open`/`_import_dialog_open` 任一打开即锁定视口；滚轮/Shift 滚轮/拖拽/拾取/双击/右键/分隔条在对话框期间全部不生效；Esc 取消排队；`pump` 中 `_pump_file_dialog` 先于 `_pump_layout`；源码契约（旧自绘符号不存在、`_queue_file_dialog("part"/"urdf"/"plan")` 存在、`native_file_dialog.open_file(` 存在）。
+- 实机冒烟：线程 1.5 s 后 `FindWindowW("#32770", "测试对话框")` 命中真实 Explorer 样式对话框再 `PostMessageW(WM_CLOSE)`，`open_file` 返回 `None`（取消路径正常）。
+- 相关 GUI/契约聚焦 12 个文件 292 passed；全量回归 `results/full_regression_native_dialog_2026-12-23.log`：**2328 passed / 2 skipped，EXIT=0**（基线 2318，新增 10 例）；stderr 的 `reg.exe` 沙箱提示为已知噪音。
