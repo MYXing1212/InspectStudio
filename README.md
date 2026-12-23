@@ -14,8 +14,8 @@
 
 ### 1.1 场景与建模
 
-- **机械臂**：按标准 URDF 语义解算（`child = parent @ origin @ R(axis, q)`）；内置 6 轴演示模型 `configs/demo_arm.urdf`（示意几何，非型号参数）。
-- **外部轴**：工件侧转台 / 导轨，`robot.json.external_axes` 显式 opt-in；工件轴不进运动链，由 Python 分片编排（逐轴角规划后合并），规划器零改动。
+- **机械臂**：按标准 URDF 语义解算（`child = parent @ origin @ R(axis, q)`）；内置 6 轴演示模型 `configs/demo_arm.urdf`（示意几何，非型号参数）；`resources/URDF/` 附带 AUBO i3 / i5 / i7 / i10 / i16 六轴 URDF，可直接导入替换演示臂（自动去掉 `world` 锚点并以 `wrist3_Link` 为末端）。
+- **外部轴**：规划侧转台 / 导轨由 `robot.json.external_axes` 显式 opt-in（工件轴不进运动链，由 Python 分片编排，规划器零改动）；Studio 侧可导入转台 / 平移轴 / 夹具模型（`resources/models/` 附带常用模型），组成负载森林（工件与其他轴可挂接为负载），实时显示状态转轴，并按当前世界位姿参与碰撞检测、Scanner 覆盖遮挡、Tracker 标志点遮挡与重规划。
 - **工件导入**：STL / OBJ / PLY 走三角网格；STEP / IGES 经 OCP / OCCT 精确 B-rep + 0.02 mm 弦高三角化。
 - **检测目标归一**：`cad_face` / `point_cloud_region` / `parametric_feature` 三类输入由内核统一，同一 spec 内可混用多个目标。
 

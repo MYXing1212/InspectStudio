@@ -25,6 +25,7 @@ __all__ = [
     "build_link_meshes",
     "build_link_highlight_meshes",
     "clear_mesh_cache",
+    "default_tip_link",
     "demo_urdf_text",
 ]
 
@@ -47,7 +48,13 @@ def clear_mesh_cache() -> None:
 
 
 def _cached_mesh(o3d: Any, path: str, scale: Sequence[float]) -> Any:
-    """Returns a fresh, scaled copy of a disk mesh, reusing a cached source."""
+    """Returns a fresh, scaled copy of a disk mesh, reusing a cached source.
+
+    Returns ``None`` when the file yields no geometry (Open3D silently returns
+    an empty mesh for unsupported formats such as Collada).  Open3D's
+    ``scale`` is uniform-only, so non-uniform URDF scales are applied to the
+    vertex array directly.
+    """
     absolute = os.path.abspath(path)
     try:
         mtime = float(os.path.getmtime(absolute))
@@ -60,9 +67,27 @@ def _cached_mesh(o3d: Any, path: str, scale: Sequence[float]) -> Any:
     else:
         base = o3d.io.read_triangle_mesh(path)
         _MESH_CACHE[key] = (mtime, base)
+    if base is None:
+        return None
     clone = getattr(base, "clone", None)
     geometry = clone() if callable(clone) else base
-    geometry.scale([max(1e-6, float(v)) for v in scale], [0.0, 0.0, 0.0])
+    factors = [max(1e-6, float(v)) for v in scale]
+    try:
+        if len(geometry.vertices) == 0:
+            return None
+    except Exception:  # pragma: no cover - exotic geometry double
+        pass
+    if all(abs(value - factors[0]) <= 1e-12 for value in factors):
+        geometry.scale(factors[0], np.array([0.0, 0.0, 0.0], dtype=float))
+        return geometry
+    try:
+        vertices = np.asarray(geometry.vertices, dtype=float)
+        if vertices.size:
+            geometry.vertices = o3d.utility.Vector3dVector(vertices * np.asarray(factors))
+            return geometry
+    except Exception:  # pragma: no cover - non-numeric fake mesh in tests
+        pass
+    geometry.scale(factors[0], np.array([0.0, 0.0, 0.0], dtype=float))
     return geometry
 
 
@@ -172,7 +197,14 @@ def parse_urdf_visual(source: str) -> UrdfRobotVisual:
             if rgba:
                 parts = rgba.replace(",", " ").split()
                 if len(parts) >= 3:
-                    colour = [float(value) for value in parts[:3]]
+                    candidate = [float(value) for value in parts[:3]]
+                    # A plain white <color rgba="1 1 1 1"/> is the vendor
+                    # placeholder in ROS descriptions (AUBO ships it on every
+                    # link).  Treating it as a real colour paints the whole
+                    # robot flat white; leave it unset so the per-link palette
+                    # distinguishes the joints.
+                    if min(candidate) < 0.999:
+                        colour = candidate
             link.visuals.append(
                 UrdfVisual(
                     kind, params, origin_xyz_mm=xyz, origin_rpy_rad=rpy,
@@ -203,6 +235,29 @@ def parse_urdf_visual(source: str) -> UrdfRobotVisual:
                 upper=upper,
             )
         )
+    # ROS descriptions (AUBO, many vendor exports) prepend a massless
+    # `world` link joined to the real base by a fixed identity joint.  It is
+    # an anchor for scene placement, not a robot link: keeping it would make
+    # `links[-1]`/`frames[-1]` point at the world origin instead of the
+    # flange and hide every moving link from the tool frame.  Drop only the
+    # unambiguous wrapper (no visuals, single fixed joint to another link, no
+    # movable joint at all), never a real link that merely happens to be
+    # called something else.
+    link_by_name = {link.name: link for link in links}
+    if "world" in link_by_name:
+        world_joints = [joint for joint in joints if joint.parent == "world"]
+        incoming = [joint for joint in joints if joint.child == "world"]
+        if (
+            len(links) > 1
+            and not link_by_name["world"].visuals
+            and len(world_joints) == 1
+            and world_joints[0].joint_type == "fixed"
+            and not incoming
+            and world_joints[0].child in link_by_name
+            and world_joints[0].child != "world"
+        ):
+            links = [link for link in links if link.name != "world"]
+            joints = [joint for joint in joints if joint is not world_joints[0]]
     return UrdfRobotVisual(
         name=root.get("name", "robot"),
         source=resolved_source,
@@ -233,16 +288,76 @@ def _visual_origin_matrix(visual: UrdfVisual) -> np.ndarray:
     return matrix
 
 
-def _resolve_mesh_path(filename: str, urdf_source: str) -> Optional[str]:
+def _resolve_mesh_path(
+    filename: str, urdf_source: str, *, allow_collision_fallback: bool = True
+) -> Optional[str]:
+    """Resolves a URDF ``<mesh filename>`` to a readable local file.
+
+    Handles absolute paths, paths relative to the URDF directory, and
+    ``package://<pkg>/...`` URLs.  A ROS package usually keeps its URDF under
+    ``<pkg>/urdf`` and its meshes under ``<pkg>/meshes``, so both the URDF
+    directory and its parent are searched for the package-relative suffix.
+
+    When the referenced file is a Collada ``.DAE`` (which Open3D cannot read),
+    the matching collision ``.STL`` shipped by common robot descriptions
+    (``.../visual/linkN.DAE`` -> ``.../collision/linkN.STL``) is used
+    instead when present.  The authoritative conversion belongs in the
+    resource files (see ``scripts/normalize_aubo_urdf.py``); this fallback is
+    only for URDFs dropped in from elsewhere.
+    """
     if not filename:
         return None
-    candidate = filename
-    if candidate.startswith("package://"):
-        candidate = candidate[len("package://") :]
-        candidate = candidate.split("/", 1)[-1]
-    if not os.path.isabs(candidate) and urdf_source != "<inline>":
-        candidate = os.path.join(os.path.dirname(urdf_source), candidate)
-    return candidate if os.path.isfile(candidate) else None
+    raw = filename.replace("\\", "/")
+    candidates: List[Tuple[str, bool]] = []  # (path, came_from_dae)
+    if raw.startswith("package://"):
+        suffix = raw[len("package://") :]
+        suffix = suffix.split("/", 1)[-1] if "/" in suffix else suffix
+        bases: List[str] = []
+        if urdf_source != "<inline>":
+            directory = os.path.dirname(urdf_source)
+            bases = [directory, os.path.join(directory, os.pardir)]
+        for base in bases:
+            candidates.append((os.path.normpath(os.path.join(base, suffix)), suffix.lower().endswith(".dae")))
+        # Inline XML has no directory to search; fall back to CWD-relative.
+        if urdf_source == "<inline>":
+            candidates.append((suffix, suffix.lower().endswith(".dae")))
+    else:
+        is_dae = raw.lower().endswith(".dae")
+        if os.path.isabs(raw):
+            candidates.append((raw, is_dae))
+        else:
+            if urdf_source != "<inline>":
+                candidates.append((os.path.join(os.path.dirname(urdf_source), raw), is_dae))
+            candidates.append((raw, is_dae))
+    for candidate, came_from_dae in candidates:
+        if came_from_dae or candidate.lower().endswith(".dae"):
+            # Open3D cannot read DAE: prefer the sibling collision STL.
+            replaced = candidate.replace("/visual/", "/collision/").replace("\\visual\\", "\\collision\\")
+            replaced = os.path.splitext(replaced)[0] + ".STL"
+            if replaced != candidate and os.path.isfile(replaced):
+                return os.path.normpath(replaced)
+            if came_from_dae or candidate.lower().endswith(".dae"):
+                continue
+        if os.path.isfile(candidate):
+            return os.path.normpath(candidate)
+    if allow_collision_fallback and raw.lower().endswith(".dae"):
+        return None
+    return None
+
+
+def default_tip_link(robot: UrdfRobotVisual) -> str:
+    """Last link carrying visual geometry, else the last declared link.
+
+    ROS robot descriptions often append a massless ``world`` link after the
+    real flange (removed during parsing) or keep a trailing fixed tool frame;
+    ``links[-1]`` is not a reliable TCP.  The last *visual* link is the
+    physical tool flange in both the demo arm (``tool0``) and vendor URDFs
+    such as AUBO (``wrist3_Link``).
+    """
+    for link in reversed(robot.links):
+        if link.visuals:
+            return link.name
+    return robot.links[-1].name if robot.links else ""
 
 
 _PALETTE: Tuple[Tuple[float, float, float], ...] = (

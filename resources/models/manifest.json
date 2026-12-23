@@ -1,0 +1,103 @@
+{
+  "schema": 1,
+  "units": "mm",
+  "assets": [
+    {
+      "file": "inspection_turntable_320mm.stl",
+      "title": "Ø320 工业检测转台（原创，顶面 z=36 mm）",
+      "license": "Apache-2.0",
+      "source": "scripts/generate_resource_models.py（InspectStudio 原创）",
+      "sha256": "dc0bb51b645320f6c925470f4a6c7d799fe51a7d41ff9272352fdb9491525dee",
+      "bytes": 377684,
+      "triangles": 7552,
+      "bbox_mm": [
+        367.97,
+        320.0,
+        36.0
+      ],
+      "min_mm": [
+        -166.4,
+        -160.0,
+        0.0
+      ],
+      "max_mm": [
+        201.57,
+        160.0,
+        36.0
+      ]
+    },
+    {
+      "file": "inspection_turntable_220mm.stl",
+      "title": "Ø220 紧凑型检测转台（原创，顶面 z=30 mm）",
+      "license": "Apache-2.0",
+      "source": "scripts/generate_resource_models.py（InspectStudio 原创）",
+      "sha256": "62e795bd5ea78dba644fac85af267890ee409ff479a1401af42007a83bf28163",
+      "bytes": 377684,
+      "triangles": 7552,
+      "bbox_mm": [
+        252.98,
+        220.0,
+        30.0
+      ],
+      "min_mm": [
+        -114.4,
+        -110.0,
+        0.0
+      ],
+      "max_mm": [
+        138.58,
+        110.0,
+        30.0
+      ]
+    },
+    {
+      "file": "motorized_turntable_100mm.stl",
+      "title": "Ø100 电动转台（M5Stack Roller485Lite 开源模型，装配合并）",
+      "license": "MIT",
+      "source": "https://github.com/misetteichan/motorized-turntable（bottom/top/upper.stl 合并，见 motorized_turntable_100mm/）",
+      "author": "misetteichan",
+      "sha256": "72f4cf5d8d5fb6d3ec6ff2841a1291a46c98b1102dab28b4f2f3612df29e713c",
+      "bytes": 273684,
+      "triangles": 5472,
+      "bbox_mm": [
+        100.0,
+        100.0,
+        35.7
+      ],
+      "min_mm": [
+        -50.0,
+        -50.0,
+        -1.0
+      ],
+      "max_mm": [
+        50.0,
+        50.0,
+        34.7
+      ]
+    },
+    {
+      "file": "linear_axis_rail_600mm.stl",
+      "title": "600 mm 直线导轨平移轴（原创，滑台行程中心 x=0）",
+      "license": "Apache-2.0",
+      "source": "scripts/generate_resource_models.py（InspectStudio 原创）",
+      "sha256": "9da3dd13fd2f72e63bd2d8e16aec489de49e8f838562a430c53b0b195b294eb8",
+      "bytes": 47284,
+      "triangles": 944,
+      "bbox_mm": [
+        600.0,
+        150.0,
+        53.0
+      ],
+      "min_mm": [
+        -300.0,
+        -67.0,
+        0.0
+      ],
+      "max_mm": [
+        300.0,
+        83.0,
+        53.0
+      ]
+    }
+  ]
+}

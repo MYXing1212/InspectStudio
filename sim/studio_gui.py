@@ -33,6 +33,7 @@ if _ROOT not in sys.path:
 from sim import (  # noqa: E402
     camera_sim,
     capture_workflow,
+    external_axes,
     file_drop,
     native_file_dialog,
     planning_methods,
@@ -112,6 +113,7 @@ _OCCLUDER_SKIP_PREFIXES = (
     "scanner_cage_marker",
     "scanner_cage_glow",
     "scanner_fov",
+    "extaxis_",
     _COLLISION_HL_PREFIX,
 )
 _OCCLUDER_SKIP_NAMES = frozenset({"__grid__", "coverage_heatmap", "markers_visible"})
@@ -298,8 +300,22 @@ _FILE_DIALOG_TITLES: Dict[str, str] = {
     "part": "导入工件 · 选择模型文件",
     "urdf": "导入 URDF · 选择机器人描述文件",
     "plan": "导入规划结果 · 选择 plan_bundle.json",
+    "turntable": "导入转台 · 选择三维模型",
+    "linear_axis": "导入平移轴 · 选择导轨模型",
+    "fixture": "导入夹具 · 选择夹具模型",
+}
+#: External-object kinds handled by the model import path.
+_EXTERNAL_IMPORT_KINDS: Dict[str, str] = {
+    "turntable": "turntable",
+    "linear_axis": "linear",
+    "fixture": "fixture",
 }
 #: Filters passed to GetOpenFileNameW: (label, semicolon-separated patterns).
+_EXTERNAL_MODEL_FILTERS: Tuple[Tuple[str, str], ...] = (
+    ("三维模型 (*.stl;*.obj;*.ply)", "*.stl;*.obj;*.ply"),
+    ("STL 网格 (*.stl)", "*.stl"),
+    ("所有文件 (*.*)", "*.*"),
+)
 _FILE_DIALOG_FILTERS: Dict[str, Tuple[Tuple[str, str], ...]] = {
     "part": (
         ("支持的模型 (*.stl;*.obj;*.ply;*.step;*.stp;*.iges;*.igs)",
@@ -319,6 +335,9 @@ _FILE_DIALOG_FILTERS: Dict[str, Tuple[Tuple[str, str], ...]] = {
         ("规划结果包 (*.json)", "*.json"),
         ("所有文件 (*.*)", "*.*"),
     ),
+    "turntable": _EXTERNAL_MODEL_FILTERS,
+    "linear_axis": _EXTERNAL_MODEL_FILTERS,
+    "fixture": _EXTERNAL_MODEL_FILTERS,
 }
 _NEAR_MM, _FAR_MM = 10.0, 20000.0
 #: Pitch limits shared by drag, presets and programmatic set_view(). The range
@@ -2585,6 +2604,7 @@ class _StudioWorkspace(
         # Workpiece picker: hidden stock fallback only; Windows opens the
         # native Explorer dialog from pump() via sim.native_file_dialog.
         self._build_part_import_dialog()
+        self._build_external_dialog()
         # Root-scope value registry for the active right-panel page; must exist
         # before any page is built (a window child cannot own a registry).
         self._init_paged_tabs()
@@ -6985,6 +7005,94 @@ class _StudioWorkspace(
                         callback=lambda: self._apply({"kind": "turntable", "value": 0.0}),
                     )
                     self._stretch(zero, "third")
+                dpg.add_separator()
+                self._hint_line(
+                    "导入外部轴 / 夹具：可显示状态转轴、互相挂载为负载，并参与碰撞与遮挡判定"
+                )
+                with dpg.group(horizontal=True):
+                    for label, handler in (
+                        ("导入转台", self._on_import_turntable),
+                        ("导入平移轴", self._on_import_linear_axis),
+                        ("导入夹具", self._on_import_fixture),
+                    ):
+                        button = dpg.add_button(label=label, callback=handler)
+                        self._stretch(button, "third")
+                self._form_row(
+                    "外部对象",
+                    lambda width: dpg.add_combo(
+                        tag="ext_object_combo",
+                        items=["（无外部对象）"],
+                        width=width,
+                        callback=self._on_external_select,
+                    ),
+                )
+                self._form_row(
+                    "所属负载",
+                    lambda width: dpg.add_combo(
+                        tag="ext_parent_combo",
+                        items=["（独立 / 地面）"],
+                        width=width,
+                        callback=self._on_external_parent_change,
+                    ),
+                )
+                self._form_row(
+                    "添加负载",
+                    lambda width: dpg.add_combo(
+                        tag="ext_load_combo",
+                        items=["（待测零件 / 工件）"],
+                        width=width,
+                    ),
+                )
+                with dpg.group(horizontal=True):
+                    attach = dpg.add_button(
+                        label="设为负载",
+                        tag="btn_ext_attach_load",
+                        callback=self._on_external_attach_load,
+                    )
+                    self._stretch(attach, "half")
+                    detach = dpg.add_button(
+                        label="解除负载",
+                        tag="btn_ext_detach_load",
+                        callback=self._on_external_detach_loads,
+                    )
+                    self._stretch(detach, "half")
+                self._form_row(
+                    "运动量",
+                    lambda width: dpg.add_slider_float(
+                        tag="ext_motion",
+                        min_value=-180.0,
+                        max_value=180.0,
+                        default_value=0.0,
+                        width=width,
+                        format="%.1f",
+                        callback=self._on_external_motion_change,
+                    ),
+                    mono=True,
+                )
+                dpg.add_text("—", tag="ext_motion_text")
+                with dpg.group(horizontal=True):
+                    zero_ext = dpg.add_button(
+                        label="外部轴回零",
+                        tag="btn_ext_zero",
+                        callback=self._on_external_zero,
+                    )
+                    self._stretch(zero_ext, "half")
+                    remove_ext = dpg.add_button(
+                        label="移除对象",
+                        tag="btn_ext_remove",
+                        callback=self._on_external_remove,
+                    )
+                    self._stretch(remove_ext, "half")
+                dpg.add_checkbox(
+                    label="显示状态转轴",
+                    tag="ext_show_axis",
+                    default_value=bool(getattr(self.state, "show_external_axes", True)),
+                    callback=self._on_external_show_axes,
+                )
+                try:
+                    self._rebuild_external_controls()
+                except Exception:  # pragma: no cover - synthetic DPG / partial build
+                    pass
             with self._section("笛卡尔 IK 目标", "sect_kin_ik", open_it=True):
                 self._hint_line("目标位姿（mm / deg）；先加载 URDF，再观察 3D 实时联动。")
                 # Six stacked rows rather than two rows of three: three
@@ -8719,8 +8827,199 @@ class _StudioWorkspace(
         )
 
     def _workpiece_transform(self) -> np.ndarray:
-        """Turntable rotation followed by the operator's part pose delta."""
+        """World rigid transform of the workpiece.
+
+        A part attached to an external object follows that object's world
+        chain (including e.g. a turntable's rotation or a rail's travel); the
+        standalone path keeps the historical turntable rotation followed by
+        the operator's part pose delta.
+        """
+        attached = external_axes.workpiece_world_matrix(
+            self._external_objects(),
+            getattr(self.state, "workpiece_load", None),
+        )
+        if attached is not None:
+            return attached @ self._object_transform("workpiece")
         return self._object_transform("workpiece") @ self._turntable_transform()
+
+    # ------------------------------------------------------------------
+    # External axes / fixtures (turntable, linear rail, fixture) and loads
+    # ------------------------------------------------------------------
+    def _external_objects(self) -> List[Dict[str, Any]]:
+        state = getattr(self, "state", None)
+        objects = getattr(state, "external_objects", None)
+        return list(objects) if isinstance(objects, list) else []
+
+    def _external_mesh(self, path: str) -> Optional[Tuple[np.ndarray, np.ndarray]]:
+        """Cached ``(vertices, triangles)`` of an imported external model."""
+        if not path:
+            return None
+        absolute = os.path.abspath(str(path))
+        try:
+            mtime = float(os.path.getmtime(absolute))
+        except OSError:
+            return None
+        cache = getattr(self, "_external_mesh_cache", None)
+        if cache is None:
+            cache = self._external_mesh_cache = {}
+        entry = cache.get(absolute)
+        if entry is not None and entry[0] == mtime:
+            return entry[1]
+        try:
+            data = scene_builder.SceneBuilder().load_mesh(absolute)
+            vertices = np.asarray(data.vertices, dtype=float).reshape(-1, 3)
+            triangles = np.asarray(data.triangles, dtype=np.int64).reshape(-1, 3)
+        except Exception:
+            cache[absolute] = (mtime, None)
+            return None
+        if len(vertices) == 0 or len(triangles) == 0:
+            cache[absolute] = (mtime, None)
+            return None
+        geometry = (vertices, triangles)
+        cache[absolute] = (mtime, geometry)
+        return geometry
+
+    def _external_mesh_sources(self) -> Dict[str, Tuple[np.ndarray, np.ndarray]]:
+        sources: Dict[str, Tuple[np.ndarray, np.ndarray]] = {}
+        for obj in self._external_objects():
+            path = str(obj.get("model_path", "") or "")
+            if not path or path in sources:
+                continue
+            geometry = self._external_mesh(path)
+            if geometry is not None:
+                sources[path] = geometry
+        return sources
+
+    def _external_world_matrices(self) -> Dict[str, np.ndarray]:
+        return external_axes.world_transforms(self._external_objects())
+
+    def _external_solid_obstacles(self) -> List[Dict[str, Any]]:
+        """World-space meshes of all external objects (collision + occlusion).
+
+        The returned dicts follow the payload obstacle contract, so the same
+        geometry feeds the collision probe, the scan-coverage overlay and the
+        planner override without a second transform path.
+        """
+        objects = self._external_objects()
+        if not objects:
+            return []
+        sources = self._external_mesh_sources()
+        if not sources:
+            return []
+        return external_axes.world_solid_obstacles(objects, sources)
+
+    def _update_external_transforms(self, setter: Callable[[str, Any], Any]) -> int:
+        """Moves external bodies, state-axis guides and fixtures to their pose."""
+        bindings = getattr(self, "_external_bindings", None) or []
+        if not bindings:
+            return 0
+        objects = self._external_objects()
+        by_id = {str(obj.get("id", "")): obj for obj in objects}
+        world = external_axes.world_transforms(objects)
+        identity = np.eye(4, dtype=float)
+        moved = 0
+        for name, object_id, mode in bindings:
+            obj = by_id.get(str(object_id))
+            if obj is None:
+                continue
+            if str(mode) == "mount":
+                parent_id = str(obj.get("parent", "") or "")
+                parent_world = world.get(parent_id, identity) if parent_id else identity
+                matrix = parent_world @ external_axes.static_local_matrix(obj)
+            else:
+                matrix = world.get(str(object_id), identity)
+            try:
+                setter(name, matrix)
+            except Exception:  # pragma: no cover - geometry left the scene
+                continue
+            moved += 1
+        return moved
+
+    def _external_scene_props(
+        self,
+    ) -> List[Tuple[str, Any, Tuple[float, float, float], str, str, str]]:
+        """Builds body meshes + state-axis overlays for all external objects.
+
+        Returns ``(name, geometry, colour, shader, object_id, binding_mode)``.
+        ``binding_mode`` is ``body`` (full world transform including motion)
+        or ``mount`` (static mount inside the parent frame, used for a linear
+        rail's travel guide so it stays put while the carriage moves).
+        """
+        objects = self._external_objects()
+        o3d = getattr(self, "o3d", None)
+        if not objects or o3d is None:
+            return []
+        props: List[Tuple[str, Any, Tuple[float, float, float], str, str, str]] = []
+        show_axes = bool(getattr(self.state, "show_external_axes", True))
+        body_colours = {
+            "turntable": (0.32, 0.46, 0.60),
+            "linear": (0.46, 0.50, 0.55),
+            "fixture": (0.58, 0.46, 0.32),
+        }
+        axis_colour = (1.0, 0.74, 0.22)
+        for obj in objects:
+            object_id = str(obj.get("id", ""))
+            kind = str(obj.get("kind", "fixture"))
+            path = str(obj.get("model_path", "") or "")
+            geometry_data = self._external_mesh(path)
+            if geometry_data is None:
+                continue
+            vertices, triangles = geometry_data
+            colour = body_colours.get(kind, (0.5, 0.5, 0.5))
+            mesh = o3d.geometry.TriangleMesh()
+            mesh.vertices = o3d.utility.Vector3dVector(vertices)
+            mesh.triangles = o3d.utility.Vector3iVector(triangles.astype(np.int32))
+            mesh.compute_vertex_normals()
+            mesh.paint_uniform_color(list(colour))
+            props.append((f"ext:{object_id}:body", mesh, colour, "defaultLit", object_id, "body"))
+            if not show_axes or kind not in external_axes.AXIS_KINDS:
+                continue
+            points, lines = external_axes.axis_line_geometry(obj)
+            if len(points) and len(lines):
+                line_set = o3d.geometry.LineSet()
+                line_set.points = o3d.utility.Vector3dVector(points)
+                line_set.lines = o3d.utility.Vector2iVector(lines.astype(np.int32))
+                line_set.paint_uniform_color(list(axis_colour))
+                # A turntable's radial pointer must rotate with the table, so
+                # its guide rides the object frame; a linear guide spans the
+                # whole travel and stays on the static mount.
+                mode = "body" if kind == "turntable" else "mount"
+                props.append(
+                    (f"extaxis_{object_id}_line", line_set, axis_colour, "unlitLine", object_id, mode)
+                )
+            cursor_points, cursor_lines = external_axes.axis_cursor_geometry(obj)
+            if len(cursor_points) and len(cursor_lines):
+                cursor = o3d.geometry.LineSet()
+                cursor.points = o3d.utility.Vector3dVector(cursor_points)
+                cursor.lines = o3d.utility.Vector2iVector(cursor_lines.astype(np.int32))
+                cursor.paint_uniform_color([0.95, 0.30, 0.22])
+                props.append(
+                    (f"extaxis_{object_id}_cursor", cursor, (0.95, 0.30, 0.22), "unlitLine", object_id, "body")
+                )
+        return props
+
+    def _external_signature_part(self) -> Tuple[Any, ...]:
+        """Structural part of the scene signature for external objects.
+
+        Motion is deliberately excluded so dragging an axis slider only moves
+        existing geometry via transforms; adding/removing objects, changing
+        their model or re-parenting rebuilds the scene.
+        """
+        parts = []
+        for obj in self._external_objects():
+            parts.append(
+                (
+                    str(obj.get("id", "")),
+                    str(obj.get("kind", "")),
+                    str(obj.get("model_path", "")),
+                    str(obj.get("parent", "")),
+                    tuple(round(float(v), 4) for v in (obj.get("position_mm") or (0.0, 0.0, 0.0))),
+                    round(float(obj.get("yaw_deg", 0.0)), 4),
+                    round(float(obj.get("travel_min", 0.0)), 4),
+                    round(float(obj.get("travel_max", 0.0)), 4),
+                )
+            )
+        return (bool(getattr(self.state, "show_external_axes", True)), tuple(parts))
 
     def _rotate_surface_points(self, vertices: Any) -> List[List[float]]:
         """Applies the turntable + workpiece pose to raw world-space vertices."""
@@ -10246,9 +10545,27 @@ class _StudioWorkspace(
         index = names.index(link)
         if index == 0:
             return "arm_base"
-        if index >= len(names) - 1:
+        # Only the demo arm's tool0 carries the parallel gripper that the
+        # mounted Scanner replaces.  An imported vendor arm's last link is
+        # the real wrist/flange housing and must follow the "关节连杆" row.
+        if index >= len(names) - 1 and link == "tool0":
             return "arm_tool"
         return "arm_links"
+
+    def _urdf_demo_tip_link(self) -> str:
+        """Tip link name only when its visuals are the demo gripper.
+
+        The demo arm's ``tool0`` carries a parallel gripper that is hidden
+        because the mounted Scanner is the tool; an imported arm (AUBO) keeps
+        its flange link mesh visible.
+        """
+        urdf = getattr(self, "_urdf", None)
+        links = list(getattr(urdf, "links", None) or [])
+        if not links:
+            return ""
+        kinetic = getattr(self, "_robot_kin", None)
+        tip = str(getattr(kinetic, "tip_link", "") or links[-1].name)
+        return tip if tip == "tool0" else ""
 
     def _scene_signature(self) -> Tuple[Any, ...]:
         """Identity of everything ``_populate_scene`` has to *rebuild*.
@@ -10290,6 +10607,10 @@ class _StudioWorkspace(
         pose_key: Tuple[Any, ...] = ()
         if getattr(self, "_urdf", None) is None:
             pose_key = tuple(float(v) for v in self.state.joint_angles)
+        external_part_fn = getattr(self, "_external_signature_part", None)
+        external_part = (
+            external_part_fn() if callable(external_part_fn) else (True, ())
+        )
         return (
             id(self.payload),
             pose_key,
@@ -10302,6 +10623,7 @@ class _StudioWorkspace(
             urdf_source,
             bool(getattr(self.state, "turntable_enabled", False)),
             float(getattr(self.state, "turntable_angle_deg", 0.0)),
+            external_part,
             # The hand-built trajectory is real geometry, so adding/removing a
             # point has to rebuild. Its ``revision`` bumps on exactly those
             # edits -- selecting a point or switching groups does not, which is
@@ -10350,6 +10672,7 @@ class _StudioWorkspace(
         tracker_names: List[str] = []
         workpiece_names: List[str] = []
         bindings: List[Tuple[str, int]] = []
+        external_bindings: List[Tuple[str, str, str]] = []
         for name, geometry, shader in layers:
             # An imported CAD part replaces the stand-in box from the frozen
             # planning payload; showing both would be a duplicate workpiece.
@@ -10400,10 +10723,10 @@ class _StudioWorkspace(
                 for index, link in enumerate(self._urdf.links)
                 for part in range(len(link.visuals))
             }
-            tip_tag = (
-                f"urdf:{self._urdf.links[-1].name}:"
-                if self._urdf.links
-                else ""
+            demo_tip = self._urdf_demo_tip_link()
+            tip_tag = f"urdf:{demo_tip}:" if demo_tip else ""
+            tip_index = (
+                len(self._urdf.links) - 1 if demo_tip and self._urdf.links else -1
             )
             selected = str(getattr(self.state, "selected", "") or "")
             for name, geometry, _colour in urdf_visual.build_link_meshes(self.o3d, self._urdf, frames):
@@ -10416,7 +10739,7 @@ class _StudioWorkspace(
                 if tip_tag and name.startswith(tip_tag):
                     continue
                 owner = owner_of.get(name)
-                if owner is not None and owner >= len(self._urdf.links) - 1:
+                if tip_index >= 0 and owner is not None and owner >= tip_index:
                     continue
                 # Base and joint-link rows have independent switches on top of
                 # the shared "arm" layer.  Hiding one row must not hide the
@@ -10526,6 +10849,19 @@ class _StudioWorkspace(
                     line_width=1.5,
                     matte=(shader == "defaultLit"),
                 )
+        # Imported external axes / fixtures: body meshes + state-axis guides.
+        # Geometry is uploaded in the object's local frame; every paint moves
+        # it by the world matrix from the load forest (see
+        # _update_external_transforms), so motion never rebuilds the scene.
+        for name, geometry, colour, shader, object_id, mode in self._external_scene_props():
+            try:
+                if shader == "unlitLine":
+                    self._add_material(name, geometry, shader, line_width=2.0)
+                else:
+                    self._add_material(name, geometry, shader, matte=True)
+            except Exception:  # pragma: no cover - degenerate external mesh
+                continue
+            external_bindings.append((name, object_id, mode))
         # Hand-built trajectory (points + polylines). Real geometry rather than
         # an overlay: these live in the world, must be occluded by the machine
         # and must stay put while the camera orbits. Drawn after the machine so
@@ -10556,6 +10892,7 @@ class _StudioWorkspace(
         # a pose change is ``frame_now @ inv(frame_built)`` per object -- no
         # tessellation, no material creation, no scene clearing.
         self._pose_bindings = bindings
+        self._external_bindings = external_bindings
         self._tracker_prop_names = tracker_names
         self._workpiece_prop_names = workpiece_names
         try:
@@ -10613,7 +10950,14 @@ class _StudioWorkspace(
             ("tracker", getattr(self, "_tracker_prop_names", None) or ()),
             ("workpiece", getattr(self, "_workpiece_prop_names", None) or ()),
         ):
-            matrix = self._object_transform(target)
+            # The workpiece uses its full world transform (built-in turntable
+            # plus any external axis it is attached to), matching the scan
+            # surface and the collision/preview geometry.
+            matrix = (
+                self._workpiece_transform()
+                if target == "workpiece"
+                else self._object_transform(target)
+            )
             if np.allclose(matrix, np.eye(4), atol=1e-12) and not names:
                 continue
             for name in names:
@@ -10649,6 +10993,8 @@ class _StudioWorkspace(
         # even before any frames/bindings exist (and after a preview restores
         # geometry that had been temporarily hidden).
         moved = self._update_object_transforms(setter)
+        external_moved = self._update_external_transforms(setter)
+        moved += external_moved
         reference = getattr(self, "_pose_ref_frames", None)
         inverse = getattr(self, "_pose_ref_inverse", None)
         bindings = getattr(self, "_pose_bindings", None) or []
@@ -10731,13 +11077,23 @@ class _StudioWorkspace(
                 source="scan",
             )
         obstacles = (self.payload.get("scene_dataset") or {}).get("obstacles") or []
-        overlay.set_occluders(
-            [
-                (obstacle.get("vertices") or [], obstacle.get("triangles") or [])
-                for obstacle in obstacles
-                if obstacle.get("triangles")
-            ]
-        )
+        # ``_size_of`` instead of truthiness: external obstacle meshes are numpy
+        # arrays and ``array or ()`` raises "truth value is ambiguous".
+        occluders = [
+            (
+                obstacle.get("vertices") if _size_of(obstacle.get("vertices")) else [],
+                obstacle.get("triangles") if _size_of(obstacle.get("triangles")) else [],
+            )
+            for obstacle in obstacles
+            if _size_of(obstacle.get("triangles"))
+        ]
+        # Imported turntables, rails and fixtures are real bodies in front of
+        # the scanner: hand their world-space meshes to the coverage overlay so
+        # a measured point behind a rail or fixture is rejected as occluded.
+        for external in self._external_solid_obstacles():
+            if _size_of(external.get("triangles")):
+                occluders.append((external.get("vertices"), external.get("triangles")))
+        overlay.set_occluders(occluders)
         self._scan_mesh = None
         self._scan_mesh_key = (0, 0)
         self._scan_last_pose = None
@@ -13119,6 +13475,37 @@ class _StudioWorkspace(
                 self._pose_drag_until = self._interact_until
         if kind in ("turntable", "turntable_toggle"):
             self._sync_kinematics(sync_sliders=False)
+        if isinstance(kind, str) and kind.startswith("external_"):
+            # External axes / fixtures / loads change the scene graph, the
+            # workpiece world pose, the occlusion set and the collision BVH.
+            # Geometry rebuilds only on structure changes (the signature
+            # excludes motion); motion moves existing props by transform.
+            self._scene_dirty = True
+            self._turntable_geometry_stale = True
+            self._score_final_dirty = True
+            if kind in ("external_add", "external_remove", "external_attach_workpiece", "external_motion"):
+                self.state.dirty_parameters = True
+                self._params_dirty = True
+            try:
+                self._queue_previews()
+            except Exception:  # pragma: no cover - bare test workspace
+                pass
+            if kind in (
+                "external_add",
+                "external_remove",
+                "external_parent",
+                "external_attach_workpiece",
+                "external_show_axes",
+            ):
+                try:
+                    self._rebuild_external_controls()
+                except Exception:  # pragma: no cover - UI not built
+                    pass
+            else:
+                try:
+                    self._sync_external_controls()
+                except Exception:  # pragma: no cover - UI not built
+                    pass
         if kind in (
             "turntable", "turntable_toggle", "object_pose", "object_pose_reset",
         ):
@@ -13242,6 +13629,21 @@ class _StudioWorkspace(
                 else "被测物位姿已更新"
             ),
             "object_pose_reset": "位姿已复位到配置姿态",
+            "external_add": "已导入外部轴 / 夹具模型",
+            "external_remove": "已移除外部轴 / 夹具",
+            "external_motion": "外部轴已运动",
+            "external_position": "外部对象位置已更新",
+            "external_parent": "负载归属已更新",
+            "external_attach_workpiece": (
+                "工件已作为负载挂接"
+                if getattr(self.state, "workpiece_load", None)
+                else "工件已解除负载"
+            ),
+            "external_show_axes": (
+                "状态转轴已显示"
+                if getattr(self.state, "show_external_axes", True)
+                else "状态转轴已隐藏"
+            ),
             "traj_add": f"已添加轨迹点（本组 {len(self.state.trajectory.group().points)} 点）",
             "traj_insert": f"已插入轨迹点（本组 {len(self.state.trajectory.group().points)} 点）",
             "traj_recall": "已回到所选轨迹点",
@@ -13502,6 +13904,12 @@ class _StudioWorkspace(
             _size_of(dataset.get("link_radii_mm")),
             str(getattr(state, "fidelity", "mid")),
             id(getattr(self, "_urdf", None)),
+            # External axes / fixtures: id, kind, model, parent, mount pose and
+            # current motion all matter, so moving one rebuilds the BVH.
+            external_axes.signature(
+                getattr(state, "external_objects", None),
+                getattr(state, "workpiece_load", None),
+            ),
         )
 
     def _configure_score_scene(self, engine: Any) -> None:
@@ -13519,6 +13927,9 @@ class _StudioWorkspace(
         except Exception:  # a partially built workspace: fall back to the payload
             workpiece = dict(dataset.get("workpiece") or {})
         obstacles = [dict(item) for item in (dataset.get("obstacles") or [])]
+        # Rails, turntables and fixtures participate in collision detection
+        # exactly like configured obstacles, at their current world pose.
+        obstacles.extend(self._external_solid_obstacles())
         radii = [
             float(value)
             for value in (dataset.get("link_radii_mm") or [])
@@ -13662,6 +14073,13 @@ class _StudioWorkspace(
         workpiece = context.get("workpiece") or {}
         if _size_of(workpiece.get("vertices")) and _size_of(workpiece.get("triangles")):
             occluders.append((workpiece.get("vertices"), workpiece.get("triangles")))
+        # Mesh fallback for Tracker visibility: imported rails, turntables and
+        # fixtures hide markers exactly like the workpiece does.  When the
+        # drawable scene exists its RayOccluder is authoritative and already
+        # contains them; this list keeps the score honest when it does not.
+        for external in self._external_solid_obstacles():
+            if _size_of(external.get("vertices")) and _size_of(external.get("triangles")):
+                occluders.append((external.get("vertices"), external.get("triangles")))
         index = int(getattr(state, "station_index", -1))
         result = getattr(self, "_scan_result", None)
         series = None
@@ -13720,6 +14138,7 @@ class _StudioWorkspace(
             series=series,
             series_index=series_index,
             occluder=ray_occluder,
+            occluders=tuple(occluders),
         )
 
     def _pump_pose_score(self, now: Optional[float] = None) -> bool:
@@ -14007,11 +14426,14 @@ class _StudioWorkspace(
         links = {index for index in links if 0 <= index < len(urdf.links)}
         # Only paint shells for links the operator still shows: hiding the
         # joint-link row must not re-add red copies of the hidden links.  The
-        # tip link is replaced by the mounted Scanner, so it never has a shell.
+        # demo arm's tip link is replaced by the mounted Scanner, so it never
+        # has a shell; an imported arm's flange link is real metal.
+        demo_tip = self._urdf_demo_tip_link() if hasattr(self, "_urdf_demo_tip_link") else ""
+        tip_index = len(urdf.links) - 1 if demo_tip else -1
         links = {
             index
             for index in links
-            if index < len(urdf.links) - 1
+            if (index < len(urdf.links) - 1 or tip_index < 0)
             and self._arm_part_visible(
                 "arm_base" if index == 0 else "arm_links"
             )
@@ -14029,7 +14451,9 @@ class _StudioWorkspace(
             )
         except Exception:  # pragma: no cover - malformed URDF visuals
             return False
-        tip_tag = f"urdf:{urdf.links[-1].name}:" if urdf.links else ""
+        demo_tip = self._urdf_demo_tip_link() if hasattr(self, "_urdf_demo_tip_link") else ""
+        tip_index = len(urdf.links) - 1 if demo_tip else -1
+        tip_tag = f"urdf:{urdf.links[-1].name}:" if (demo_tip and urdf.links) else ""
         added: List[str] = []
         for name, geometry, owner in shells:
             # Mirrors _populate_scene: the tip link's gripper is replaced by
@@ -14390,6 +14814,15 @@ class _StudioWorkspace(
         if pending_plan:
             self._pending_plan_import = None
             self._apply_imported_plan(pending_plan)
+        pending_external = getattr(self, "_pending_external_import", None)
+        if pending_external:
+            self._pending_external_import = None
+            try:
+                external_kind, external_path = pending_external
+                self._import_external_model(str(external_kind), str(external_path))
+            except Exception as exc:  # pragma: no cover - never take pump down
+                self._status_hint = f"外部轴模型导入失败：{type(exc).__name__}: {exc}"
+                self._refresh_labels()
         if getattr(self, "_kin_demo", False):
             self._kin_demo_step()
         # Guarded: the pump tests drive a bare object with the steps they need
@@ -14634,6 +15067,31 @@ class _StudioWorkspace(
                 for pattern in _PART_EXTENSIONS:
                     dpg.add_file_extension(pattern, color=(120, 200, 255, 255))
 
+    def _build_external_dialog(self) -> None:
+        """Stock DearPyGui fallback picker for external model imports."""
+        dpg = self.dpg
+        exists = getattr(dpg, "does_item_exist", None)
+        if exists is not None and exists("ext_dialog"):
+            return
+        with dpg.file_dialog(
+            directory_selector=False,
+            show=False,
+            callback=self._on_external_selected,
+            tag="ext_dialog",
+            width=760,
+            height=480,
+        ):
+            if hasattr(dpg, "add_file_extension"):
+                for pattern in (".stl", ".obj", ".ply"):
+                    dpg.add_file_extension(pattern, color=(120, 200, 255, 255))
+
+    def _on_external_selected(self, _sender: Any, app_data: Any) -> None:
+        self._import_dialog_open = False
+        path = _dialog_path(app_data)
+        kind = str(getattr(self, "_pending_external_kind", "") or "")
+        if path and kind:
+            self._pending_external_import = (kind, path)
+
     def _dialog_owner_hwnd(self) -> Optional[int]:
         """HWND that owns (and is disabled by) the native modal dialog."""
         try:
@@ -14705,10 +15163,17 @@ class _StudioWorkspace(
             "part": "part_dialog",
             "urdf": "urdf_dialog",
             "plan": "plan_dialog",
+            "turntable": "ext_dialog",
+            "linear_axis": "ext_dialog",
+            "fixture": "ext_dialog",
         }
         if not native_file_dialog.available():
             # Non-Windows / comdlg32 unavailable: keep the DearPyGui picker.
             self._import_dialog_open = True
+            if kind not in fallback_tags:
+                return
+            if kind in _EXTERNAL_IMPORT_KINDS:
+                self._pending_external_kind = _EXTERNAL_IMPORT_KINDS[kind]
             self._show_dialog(fallback_tags[kind])
             return
         self._discard_view_gesture_after_dialog()
@@ -14738,6 +15203,11 @@ class _StudioWorkspace(
             self._pending_plan_import = path
         elif kind == "urdf":
             self._load_urdf(path)
+        elif kind in _EXTERNAL_IMPORT_KINDS:
+            self._pending_external_import = (
+                _EXTERNAL_IMPORT_KINDS[kind],
+                path,
+            )
 
     def _on_import_cancel(self, *_args: Any) -> None:
         """Closes the legacy DearPyGui fallback picker (Esc / cancel)."""
@@ -14755,6 +15225,374 @@ class _StudioWorkspace(
         self._status_hint = "选择工件文件（STL / OBJ / PLY / STEP / IGES）"
         self._refresh_labels()
         self._queue_file_dialog("part")
+
+    def _on_import_turntable(self) -> None:
+        self._status_hint = "选择转台模型（STL / OBJ / PLY）"
+        self._refresh_labels()
+        self._queue_file_dialog("turntable")
+
+    def _on_import_linear_axis(self) -> None:
+        self._status_hint = "选择平移轴导轨模型（STL / OBJ / PLY）"
+        self._refresh_labels()
+        self._queue_file_dialog("linear_axis")
+
+    def _on_import_fixture(self) -> None:
+        self._status_hint = "选择夹具模型（STL / OBJ / PLY）"
+        self._refresh_labels()
+        self._queue_file_dialog("fixture")
+
+    def _external_default_position(self, kind: str) -> Tuple[float, float, float]:
+        """Floor placement for a freshly imported external object.
+
+        Defaults under the current workpiece/turntable pivot so a turntable
+        dropped in is immediately where the part sits and attaching the part
+        as its load does not teleport it across the cell.
+        """
+        px, py = self._turntable_pivot()
+        return (float(px), float(py), 0.0)
+
+    def _import_external_model(self, kind: str, path: str) -> Optional[str]:
+        """Loads a mesh and registers it as a turntable / linear axis / fixture."""
+        kind = str(kind)
+        if kind == "linear_axis":
+            kind = "linear"
+        if kind not in external_axes.KINDS:
+            self._status_hint = f"未知外部对象类型：{kind}"
+            self._refresh_labels()
+            return None
+        if not os.path.isfile(path):
+            self._status_hint = f"模型文件不存在：{path}"
+            self._refresh_labels()
+            return None
+        geometry = self._external_mesh(path)
+        if geometry is None:
+            self._status_hint = f"外部模型无法读取：{os.path.basename(path)}"
+            self._refresh_labels()
+            return None
+        vertices, triangles = geometry
+        title_base = {"turntable": "转台", "linear": "平移轴", "fixture": "夹具"}[kind]
+        spec = external_axes.new_object_spec(
+            kind,
+            path,
+            vertices,
+            triangles,
+            title=f"{title_base} · {os.path.basename(path)}",
+            position_mm=self._external_default_position(kind),
+        )
+        description = studio_state.apply_action(
+            self.state, {"kind": "external_add", "object": spec}
+        )
+        if not description.startswith("external_add:"):
+            self._status_hint = "外部对象添加失败"
+            self._refresh_labels()
+            return None
+        object_id = description.rsplit(":", 1)[-1]
+        self._external_selected = object_id
+        self._scene_signature_cache = None
+        self._scene_dirty = True
+        self._turntable_geometry_stale = True
+        self._score_final_dirty = True
+        self.state.dirty_parameters = True
+        self._params_dirty = True
+        try:
+            self._sync_scan_geometry()
+        except Exception:  # pragma: no cover - overlay not built yet
+            pass
+        try:
+            self._queue_previews()
+        except Exception:  # pragma: no cover - bare test workspace
+            pass
+        self._rebuild_external_controls()
+        self._refresh_labels()
+        self._status_hint = f"已导入{title_base}：{os.path.basename(path)}（已显示状态转轴）"
+        self._log_event("INFO", f"外部对象 {object_id} 导入自 {path}", source="external")
+        return object_id
+
+    def _attach_workpiece_to(self, parent_id: str) -> bool:
+        """Attaches the workpiece to ``parent_id`` keeping its world pose."""
+        objects = self._external_objects()
+        if external_axes.find_object(objects, parent_id) is None:
+            return False
+        try:
+            current = np.asarray(self._workpiece_transform(), dtype=float)
+            parent_world = external_axes.world_matrix(objects, parent_id)
+            local = np.linalg.inv(parent_world) @ current
+        except np.linalg.LinAlgError:  # pragma: no cover - rigid only
+            return False
+        # The attach bakes the operator's current part pose into the local
+        # matrix; reset the delta so it is not applied twice on the next frame.
+        pose = getattr(self.state, "workpiece_pose", None)
+        if isinstance(pose, dict):
+            pose["position_mm"] = [0.0, 0.0, 0.0]
+            pose["rpy_deg"] = [0.0, 0.0, 0.0]
+        description = studio_state.apply_action(
+            self.state,
+            {
+                "kind": "external_attach_workpiece",
+                "parent": str(parent_id),
+                "local_matrix": [float(v) for v in local.reshape(-1)],
+            },
+        )
+        self._apply_external_side_effects()
+        self._rebuild_external_controls()
+        return description.startswith("external_attach_workpiece")
+
+    def _detach_workpiece(self) -> None:
+        studio_state.apply_action(
+            self.state, {"kind": "external_attach_workpiece", "parent": ""}
+        )
+        self._apply_external_side_effects()
+        self._rebuild_external_controls()
+
+    def _apply_external_side_effects(self) -> None:
+        """Flags and repaint hooks shared by external-object GUI commands."""
+        self._scene_dirty = True
+        self._turntable_geometry_stale = True
+        self._score_final_dirty = True
+        self.state.dirty_parameters = True
+        self._params_dirty = True
+        try:
+            self._queue_previews()
+        except Exception:  # pragma: no cover - bare test workspace
+            pass
+        try:
+            self._refresh_labels()
+        except Exception:  # pragma: no cover - bare test workspace
+            pass
+
+    def _on_external_select(self, _sender: Any, value: Any) -> None:
+        mapping = getattr(self, "_external_combo_labels", None) or {}
+        object_id = mapping.get(str(value), "")
+        if object_id:
+            self._external_selected = object_id
+        self._rebuild_external_controls()
+
+    def _on_external_parent_change(self, _sender: Any, value: Any) -> None:
+        selected = str(getattr(self, "_external_selected", "") or "")
+        if not selected:
+            return
+        mapping = getattr(self, "_external_parent_labels", None) or {}
+        parent_id = mapping.get(str(value), None)
+        if parent_id is None:
+            return
+        studio_state.apply_action(
+            self.state,
+            {"kind": "external_parent", "id": selected, "parent": parent_id},
+        )
+        self._apply_external_side_effects()
+        self._rebuild_external_controls()
+
+    def _on_external_motion_change(self, _sender: Any, value: Any) -> None:
+        selected = str(getattr(self, "_external_selected", "") or "")
+        if not selected:
+            return
+        studio_state.apply_action(
+            self.state,
+            {"kind": "external_motion", "id": selected, "value": float(value)},
+        )
+        self._apply_external_side_effects()
+        self._sync_external_controls()
+
+    def _on_external_zero(self) -> None:
+        selected = str(getattr(self, "_external_selected", "") or "")
+        if not selected:
+            return
+        studio_state.apply_action(
+            self.state, {"kind": "external_motion", "id": selected, "value": 0.0}
+        )
+        self._apply_external_side_effects()
+        self._sync_external_controls()
+
+    def _on_external_attach_load(self) -> None:
+        selected = str(getattr(self, "_external_selected", "") or "")
+        if not selected:
+            return
+        labels = getattr(self, "_external_load_labels", None) or {}
+        tokens = getattr(self, "_external_load_tokens", None) or {}
+        getter = getattr(self.dpg, "get_value", None)
+        current = str(getter("ext_load_combo")) if getter is not None and self._has_item("ext_load_combo") else ""
+        token = tokens.get(current, labels.get(current, ""))
+        if not token:
+            return
+        if token == "workpiece":
+            self._attach_workpiece_to(selected)
+            return
+        studio_state.apply_action(
+            self.state,
+            {"kind": "external_parent", "id": token, "parent": selected},
+        )
+        self._apply_external_side_effects()
+        self._rebuild_external_controls()
+
+    def _on_external_detach_loads(self) -> None:
+        selected = str(getattr(self, "_external_selected", "") or "")
+        if not selected:
+            return
+        load = getattr(self.state, "workpiece_load", None)
+        if isinstance(load, Mapping) and str(load.get("parent", "")) == selected:
+            studio_state.apply_action(
+                self.state, {"kind": "external_attach_workpiece", "parent": ""}
+            )
+        for obj in self._external_objects():
+            if str(obj.get("parent", "")) == selected:
+                studio_state.apply_action(
+                    self.state,
+                    {"kind": "external_parent", "id": str(obj.get("id", "")), "parent": ""},
+                )
+        self._apply_external_side_effects()
+        self._rebuild_external_controls()
+
+    def _on_external_remove(self) -> None:
+        selected = str(getattr(self, "_external_selected", "") or "")
+        if not selected:
+            return
+        studio_state.apply_action(
+            self.state, {"kind": "external_remove", "id": selected}
+        )
+        self._external_selected = ""
+        self._scene_signature_cache = None
+        self._apply_external_side_effects()
+        try:
+            self._sync_scan_geometry()
+        except Exception:  # pragma: no cover - overlay not built yet
+            pass
+        self._rebuild_external_controls()
+
+    def _on_external_show_axes(self, _sender: Any, value: Any) -> None:
+        studio_state.apply_action(
+            self.state, {"kind": "external_show_axes", "value": bool(value)}
+        )
+        self._scene_signature_cache = None
+        self._scene_dirty = True
+        self._rebuild_external_controls()
+
+    def _external_control_state(self) -> Dict[str, Any]:
+        objects = self._external_objects()
+        ids = [str(obj.get("id", "")) for obj in objects]
+        selected = str(getattr(self, "_external_selected", "") or "")
+        if selected not in ids:
+            selected = ids[0] if ids else ""
+            self._external_selected = selected
+        chosen = external_axes.find_object(objects, selected) if selected else None
+        return {"objects": objects, "ids": ids, "selected": selected, "chosen": chosen}
+
+    def _sync_external_controls(self) -> None:
+        """Light per-tick refresh: motion slider/text and axis checkbox."""
+        if not self._has_item("ext_motion"):
+            return
+        info = self._external_control_state()
+        chosen = info["chosen"]
+        self._update_external_motion_widgets(chosen)
+
+    def _update_external_motion_widgets(self, chosen: Optional[Dict[str, Any]]) -> None:
+        dpg = self.dpg
+        has_item = getattr(self, "does_item_exist", None)
+        def present(tag: str) -> bool:
+            return has_item is None or bool(has_item(tag))
+        if not present("ext_motion"):
+            return
+        if chosen is None or chosen.get("kind") not in external_axes.AXIS_KINDS:
+            if present("ext_motion_text"):
+                dpg.set_value("ext_motion_text", "—")
+            return
+        configure = getattr(dpg, "configure_item", None)
+        low = float(chosen.get("travel_min", 0.0))
+        high = float(chosen.get("travel_max", 0.0))
+        if configure is not None:
+            try:
+                configure("ext_motion", min_value=low, max_value=high)
+            except Exception:  # pragma: no cover - synthetic DPG
+                pass
+        dpg.set_value("ext_motion", float(chosen.get("motion", 0.0)))
+        unit = "°" if chosen.get("kind") == "turntable" else " mm"
+        if present("ext_motion_text"):
+            dpg.set_value(
+                "ext_motion_text", f"{float(chosen.get('motion', 0.0)):.1f}{unit}"
+            )
+
+    def _rebuild_external_controls(self) -> None:
+        """Recomputes combo items and slider bounds from the live object list."""
+        if not self._has_item("ext_object_combo"):
+            return
+        info = self._external_control_state()
+        objects, selected, chosen = info["objects"], info["selected"], info["chosen"]
+        dpg = self.dpg
+        kind_labels = {"turntable": "转台", "linear": "平移轴", "fixture": "夹具"}
+        labels = ["（无外部对象）"]
+        combo_labels: Dict[str, str] = {}
+        for obj in objects:
+            oid = str(obj.get("id", ""))
+            label = f"{obj.get('title') or oid} · {kind_labels.get(str(obj.get('kind')), '')} [{oid}]"
+            combo_labels[label] = oid
+            labels.append(label)
+        self._external_combo_labels = combo_labels
+        configure = getattr(dpg, "configure_item", None)
+        if configure is not None:
+            try:
+                configure("ext_object_combo", items=labels)
+            except Exception:  # pragma: no cover - synthetic DPG
+                pass
+        selected_label = next((label for label, oid in combo_labels.items() if oid == selected), labels[0])
+        dpg.set_value("ext_object_combo", selected_label)
+
+        parent_labels_list = ["（独立 / 地面）"]
+        parent_map: Dict[str, str] = {"（独立 / 地面）": ""}
+        for obj in objects:
+            oid = str(obj.get("id", ""))
+            if oid == selected:
+                continue
+            if selected and oid in external_axes.descendants(objects, selected):
+                continue
+            label = f"{obj.get('title') or oid} [{oid}]"
+            parent_map[label] = oid
+            parent_labels_list.append(label)
+        self._external_parent_labels = parent_map
+        if self._has_item("ext_parent_combo"):
+            if configure is not None:
+                try:
+                    configure("ext_parent_combo", items=parent_labels_list)
+                except Exception:  # pragma: no cover - synthetic DPG
+                    pass
+            current_parent = str((chosen or {}).get("parent", "") or "")
+            parent_label = next(
+                (label for label, oid in parent_map.items() if oid == current_parent),
+                parent_labels_list[0],
+            )
+            dpg.set_value("ext_parent_combo", parent_label)
+
+        load_labels_list = ["（待测零件 / 工件）"]
+        load_map: Dict[str, str] = {"（待测零件 / 工件）": "workpiece"}
+        if selected:
+            excluded = {selected, *external_axes.descendants(objects, selected)}
+            load = getattr(self.state, "workpiece_load", None)
+            load_parent = str(load.get("parent", "")) if isinstance(load, Mapping) else ""
+            for obj in objects:
+                oid = str(obj.get("id", ""))
+                if oid in excluded or (oid == selected):
+                    continue
+                if str(obj.get("parent", "")) == selected:
+                    continue  # already a load of the selected object
+                if oid == load_parent:
+                    continue
+                label = f"{obj.get('title') or oid} [{oid}]"
+                load_map[label] = oid
+                load_labels_list.append(label)
+        self._external_load_labels = load_map
+        self._external_load_tokens = load_map
+        if self._has_item("ext_load_combo"):
+            if configure is not None:
+                try:
+                    configure("ext_load_combo", items=load_labels_list)
+                except Exception:  # pragma: no cover - synthetic DPG
+                    pass
+            dpg.set_value("ext_load_combo", load_labels_list[0])
+
+        self._update_external_motion_widgets(chosen)
+        if self._has_item("ext_show_axis"):
+            dpg.set_value(
+                "ext_show_axis",
+                bool(getattr(self.state, "show_external_axes", True)),
+            )
 
     def _on_part_selected(self, _sender: Any, app_data: Any) -> None:
         # File dialogs run on DPG's callbacks: only stash the path, the actual
@@ -15137,7 +15975,13 @@ class _StudioWorkspace(
         # link otherwise.
         self._sync_collision_highlight(None)
         try:
-            self._robot_kin = robot_kinematics.RobotKinematics(robot)
+            # ROS descriptions (AUBO and friends) may append a massless world
+            # anchor after the flange; the parser drops that wrapper, and the
+            # tip is resolved from real visual geometry rather than links[-1].
+            tip_link = urdf_visual.default_tip_link(robot)
+            self._robot_kin = robot_kinematics.RobotKinematics(
+                robot, tip_link=tip_link
+            )
             urdf_limits = [
                 [float(joint.lower_rad), float(joint.upper_rad)]
                 for joint in self._robot_kin.joints

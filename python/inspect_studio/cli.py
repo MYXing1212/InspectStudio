@@ -2788,6 +2788,50 @@ def _write_binary_stl(path: Path, vertices: Any, triangles: Any) -> None:
         handle.write(record.tobytes())
 
 
+#: Keys owned by the Studio's external axes/fixtures once they are planned.
+_STUDIO_EXTERNAL_OBSTACLE_KEY = "cell.scene.obstacle_mesh_paths"
+
+
+def _route_studio_external(
+    args: argparse.Namespace, params: Mapping[str, Any]
+) -> List[str]:
+    """Bakes Studio external axes/fixtures into planner obstacle files.
+
+    The Studio scene graph resolves every turntable / linear rail / fixture to
+    a world-space mesh for its collision probe and occlusion tests.  Planning
+    must see the same bodies: each mesh is written as a binary STL under
+    ``<out>/studio_external`` and passed to the planner through the existing
+    ``cell.scene.obstacle_mesh_paths`` override (world coordinates are already
+    baked in, so no translation override is needed).
+    """
+    raw = params.get("external_obstacles")
+    if not isinstance(raw, (list, tuple)) or not raw:
+        return []
+    out_dir = Path(getattr(args, "out", None) or "results/studio") / "studio_external"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    paths: List[str] = []
+    for index, item in enumerate(raw):
+        if not isinstance(item, Mapping):
+            continue
+        try:
+            vertices = np.asarray(item.get("vertices"), dtype=float).reshape(-1, 3)
+            triangles = np.asarray(item.get("triangles"), dtype=np.int64).reshape(-1, 3)
+        except (TypeError, ValueError):
+            continue
+        if len(vertices) == 0 or len(triangles) == 0:
+            continue
+        raw_id = str(item.get("id") or f"external_{index}")
+        safe_id = "".join(
+            char if (char.isalnum() or char in "_.-") else "_" for char in raw_id
+        ) or f"external_{index}"
+        path = out_dir / f"{safe_id}.stl"
+        _write_binary_stl(path, vertices, triangles)
+        paths.append(path.resolve().as_posix())
+    if not paths:
+        return []
+    return [f"{_STUDIO_EXTERNAL_OBSTACLE_KEY}={json.dumps(paths)}"]
+
+
 def _route_studio_part(
     args: argparse.Namespace,
     part_plan: Mapping[str, Any],
@@ -2933,6 +2977,14 @@ def _studio_replan(
         )
         base_overrides += part_overrides
         studio_args.target_spec = spec_path
+    external_overrides = _route_studio_external(studio_args, params)
+    if external_overrides:
+        base_overrides = [
+            item
+            for item in base_overrides
+            if not item.startswith(_STUDIO_EXTERNAL_OBSTACLE_KEY + "=")
+        ]
+        base_overrides += external_overrides
     safety_override = f"robot.collision.safety_margin_mm={safety}"
     tracker_override = f"fidelity.levels.{level}.tracker_n_min={n_min}"
     # The ribbon's 「启用遮挡判据」 switch marks the plan dirty and promises

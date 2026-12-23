@@ -795,6 +795,22 @@ class CollisionProbe:
             self.detail = "工件网格缺失，碰撞评分不可用"
             self._checker = None
             return False
+        # Obstacles include moving external axes/fixtures whose count stays the
+        # same while their world vertices change; hashing only ``len`` would
+        # reuse a stale BVH for the old carriage/rail pose.
+        obstacle_signature = []
+        for obstacle in obstacles:
+            overts = _as_vertices(obstacle.get("vertices"))
+            otris = _as_triangles(obstacle.get("triangles"))
+            if len(overts) and len(otris):
+                obstacle_signature.append(
+                    (
+                        len(overts),
+                        len(otris),
+                        tuple(np.round(overts[0], 2).tolist()),
+                        tuple(np.round(overts[-1], 2).tolist()),
+                    )
+                )
         signature = (
             int(len(verts)),
             int(len(tris)),
@@ -802,6 +818,7 @@ class CollisionProbe:
             tuple(np.round(verts[-1], 3).tolist()),
             tuple(round(float(value), 3) for value in radii_mm),
             len(obstacles),
+            tuple(obstacle_signature),
             id(urdf) if urdf is not None else 0,
         )
         if signature == self._signature and self._checker is not None:
@@ -1463,6 +1480,12 @@ class PoseInputs:
     tracker: bool = True
     #: Shared exact line-of-sight test (``camera_sim.RayOccluder``) or None.
     occluder: Any = None
+    #: Mesh occluder layers ``[(vertices, triangles), ...]`` used only when
+    #: ``occluder`` is None (head-less workspaces without a drawable scene).
+    #: The workspace fills this with the workpiece *and* the imported turntable /
+    #: rail / fixture bodies so a marker hidden behind a rail is still blocked
+    #: on the mesh-only fallback path.
+    occluders: Sequence[Tuple[Any, Any]] = ()
 
 
 class ScoreEngine:
@@ -1709,6 +1732,7 @@ class ScoreEngine:
         if inputs.tracker:
             tracker = self.measure_tracker(
                 inputs.markers, inputs.cameras, required=self.config.tracker_min_matched,
+                occluders=inputs.occluders,
                 ray_occluder=inputs.occluder,
             )
         else:

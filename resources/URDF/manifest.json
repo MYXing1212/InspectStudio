@@ -1,0 +1,117 @@
+{
+  "upstream": "https://github.com/AuboRobot/aubo_description",
+  "commit": "47fa5e02fa873f27f7e812d31f31e3f4cf5e56b1",
+  "license": "BSD (package.xml <license>BSD</license>)",
+  "models": [
+    {
+      "id": "aubo_i3",
+      "urdf": "aubo_i3/aubo_i3.urdf",
+      "files": [
+        "aubo_i3/aubo_i3.urdf",
+        "aubo_i3/meshes/aubo_i3/collision/link0.STL",
+        "aubo_i3/meshes/aubo_i3/collision/link1.STL",
+        "aubo_i3/meshes/aubo_i3/collision/link2.STL",
+        "aubo_i3/meshes/aubo_i3/collision/link3.STL",
+        "aubo_i3/meshes/aubo_i3/collision/link4.STL",
+        "aubo_i3/meshes/aubo_i3/collision/link5.STL",
+        "aubo_i3/meshes/aubo_i3/collision/link6.STL",
+        "aubo_i3/meshes/aubo_i3/visual/link0.DAE",
+        "aubo_i3/meshes/aubo_i3/visual/link1.DAE",
+        "aubo_i3/meshes/aubo_i3/visual/link2.DAE",
+        "aubo_i3/meshes/aubo_i3/visual/link3.DAE",
+        "aubo_i3/meshes/aubo_i3/visual/link4.DAE",
+        "aubo_i3/meshes/aubo_i3/visual/link5.DAE",
+        "aubo_i3/meshes/aubo_i3/visual/link6.DAE"
+      ]
+    },
+    {
+      "id": "aubo_i5",
+      "urdf": "aubo_i5/aubo_i5.urdf",
+      "files": [
+        "aubo_i5/aubo_i5.urdf",
+        "aubo_i5/meshes/aubo_i5/collision/link0.STL",
+        "aubo_i5/meshes/aubo_i5/collision/link1.STL",
+        "aubo_i5/meshes/aubo_i5/collision/link2.STL",
+        "aubo_i5/meshes/aubo_i5/collision/link3.STL",
+        "aubo_i5/meshes/aubo_i5/collision/link4.STL",
+        "aubo_i5/meshes/aubo_i5/collision/link5.STL",
+        "aubo_i5/meshes/aubo_i5/collision/link6.STL",
+        "aubo_i5/meshes/aubo_i5/visual/link0.DAE",
+        "aubo_i5/meshes/aubo_i5/visual/link1.DAE",
+        "aubo_i5/meshes/aubo_i5/visual/link2.DAE",
+        "aubo_i5/meshes/aubo_i5/visual/link3.DAE",
+        "aubo_i5/meshes/aubo_i5/visual/link4.DAE",
+        "aubo_i5/meshes/aubo_i5/visual/link5.DAE",
+        "aubo_i5/meshes/aubo_i5/visual/link6.DAE"
+      ]
+    },
+    {
+      "id": "aubo_i7",
+      "urdf": "aubo_i7/aubo_i7.urdf",
+      "files": [
+        "aubo_i7/aubo_i7.urdf",
+        "aubo_i7/meshes/aubo_i7/collision/link0.STL",
+        "aubo_i7/meshes/aubo_i7/collision/link1.STL",
+        "aubo_i7/meshes/aubo_i7/collision/link2.STL",
+        "aubo_i7/meshes/aubo_i7/collision/link3.STL",
+        "aubo_i7/meshes/aubo_i7/collision/link4.STL",
+        "aubo_i7/meshes/aubo_i7/collision/link5.STL",
+        "aubo_i7/meshes/aubo_i7/collision/link6.STL",
+        "aubo_i7/meshes/aubo_i7/visual/link0.DAE",
+        "aubo_i7/meshes/aubo_i7/visual/link1.DAE",
+        "aubo_i7/meshes/aubo_i7/visual/link2.DAE",
+        "aubo_i7/meshes/aubo_i7/visual/link3.DAE",
+        "aubo_i7/meshes/aubo_i7/visual/link4.DAE",
+        "aubo_i7/meshes/aubo_i7/visual/link5.DAE",
+        "aubo_i7/meshes/aubo_i7/visual/link6.DAE"
+      ]
+    },
+    {
+      "id": "aubo_i10",
+      "urdf": "aubo_i10/aubo_i10.urdf",
+      "files": [
+        "aubo_i10/aubo_i10.urdf",
+        "aubo_i10/meshes/aubo_i10/collision/link0.STL",
+        "aubo_i10/meshes/aubo_i10/collision/link1.STL",
+        "aubo_i10/meshes/aubo_i10/collision/link2.STL",
+        "aubo_i10/meshes/aubo_i10/collision/link3.STL",
+        "aubo_i10/meshes/aubo_i10/collision/link4.STL",
+        "aubo_i10/meshes/aubo_i10/collision/link5.STL",
+        "aubo_i10/meshes/aubo_i10/collision/link6.STL",
+        "aubo_i10/meshes/aubo_i10/visual/link0.DAE",
+        "aubo_i10/meshes/aubo_i10/visual/link1.DAE",
+        "aubo_i10/meshes/aubo_i10/visual/link2.DAE",
+        "aubo_i10/meshes/aubo_i10/visual/link3.DAE",
+        "aubo_i10/meshes/aubo_i10/visual/link4.DAE",
+        "aubo_i10/meshes/aubo_i10/visual/link5.DAE",
+        "aubo_i10/meshes/aubo_i10/visual/link6.DAE"
+      ]
+    },
+    {
+      "id": "aubo_i16",
+      "urdf": "aubo_i16/aubo_i16.urdf",
+      "files": [
+        "aubo_i16/aubo_i16.urdf",
+        "aubo_i16/meshes/aubo_i16/collision/link0.STL",
+        "aubo_i16/meshes/aubo_i16/collision/link1.STL",
+        "aubo_i16/meshes/aubo_i16/collision/link2.STL",
+        "aubo_i16/meshes/aubo_i16/collision/link3.STL",
+        "aubo_i16/meshes/aubo_i16/collision/link4.STL",
+        "aubo_i16/meshes/aubo_i16/collision/link5.STL",
+        "aubo_i16/meshes/aubo_i16/collision/link6.STL",
+        "aubo_i16/meshes/aubo_i16/visual/link0.DAE",
+        "aubo_i16/meshes/aubo_i16/visual/link1.DAE",
+        "aubo_i16/meshes/aubo_i16/visual/link2.DAE",
+        "aubo_i16/meshes/aubo_i16/visual/link3.DAE",
+        "aubo_i16/meshes/aubo_i16/visual/link4.DAE",
+        "aubo_i16/meshes/aubo_i16/visual/link5.DAE",
+        "aubo_i16/meshes/aubo_i16/visual/link6.DAE"
+      ]
+    }
+  ],
+  "mesh_normalisation": {
+    "script": "scripts/normalize_aubo_urdf.py",
+    "visual": "collision STL, path relative to URDF, scale=1000 (m -> mm)",
+    "collision": "path relative to URDF, scale=1000 (m -> mm)"
+  }
+}

@@ -12,6 +12,7 @@ import math
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 
+from sim import external_axes
 from sim.camera_sim import VIEW_MODES
 from sim.trajectory_model import TrajectoryBook
 
@@ -240,6 +241,12 @@ class StudioState:
     # config keeps ``external_axes: []`` until a real axis is calibrated).
     turntable_enabled: bool = False
     turntable_angle_deg: float = 0.0
+    # Imported external objects (turntables, linear rails, fixtures) form a
+    # small load forest rooted at the world; see ``sim.external_axes``.  The
+    # workpiece itself can be attached as a load via ``workpiece_load``.
+    external_objects: List[Dict[str, Any]] = field(default_factory=list)
+    workpiece_load: Optional[Dict[str, Any]] = None
+    show_external_axes: bool = True
     # Tool-frame gizmo and the operator's hand-built trajectory.  ``trajectory``
     # is *not* the planner's ``Trajectory``: it is a list of poses the operator
     # captured by hand, and it never reaches the planner.
@@ -295,6 +302,25 @@ class StudioState:
             "kinematics_mode": self.kinematics_mode,
             "turntable_enabled": self.turntable_enabled,
             "turntable_angle_deg": self.turntable_angle_deg,
+            "external_objects": [
+                {
+                    key: (list(value) if isinstance(value, list) else value)
+                    for key, value in item.items()
+                }
+                for item in (self.external_objects or [])
+            ],
+            "workpiece_load": (
+                None
+                if not isinstance(self.workpiece_load, Mapping)
+                else {
+                    "parent": str(self.workpiece_load.get("parent", "") or ""),
+                    "local_matrix": [
+                        float(value)
+                        for value in (self.workpiece_load.get("local_matrix") or [])
+                    ],
+                }
+            ),
+            "show_external_axes": bool(self.show_external_axes),
             "gizmo_mode": self.gizmo_mode,
             "gizmo_enabled": self.gizmo_enabled,
             "gizmo_target": self.gizmo_target,
@@ -671,6 +697,97 @@ def apply_action(state: StudioState, action: Mapping[str, Any]) -> str:
             action.get("value", not state.turntable_enabled)
         )
         description = f"turntable:{'on' if state.turntable_enabled else 'off'}"
+    elif kind == "external_add":
+        entry = external_axes.add_object(
+            state.external_objects, action.get("object") or {}
+        )
+        if entry is None:
+            return "ignored:external_add"
+        if entry.get("parent") and external_axes.find_object(
+            state.external_objects, entry["parent"]
+        ) is None:
+            entry["parent"] = ""
+        description = f"external_add:{entry['kind']}:{entry['id']}"
+    elif kind == "external_remove":
+        object_id = str(action.get("id", "") or "")
+        if external_axes.find_object(state.external_objects, object_id) is None:
+            return "ignored:external_remove"
+        load = state.workpiece_load
+        if isinstance(load, Mapping):
+            parent = str(load.get("parent", "") or "")
+            if parent == object_id or parent in external_axes.descendants(
+                state.external_objects, object_id
+            ):
+                state.workpiece_load = None
+        external_axes.remove_object(state.external_objects, object_id)
+        description = f"external_remove:{object_id}"
+    elif kind == "external_motion":
+        object_id = str(action.get("id", "") or "")
+        target = external_axes.find_object(state.external_objects, object_id)
+        if target is None or target.get("kind") not in external_axes.AXIS_KINDS:
+            return "ignored:external_motion"
+        try:
+            value = float(action.get("value", 0.0))
+        except (TypeError, ValueError):
+            return "ignored:external_motion"
+        if not math.isfinite(value):
+            return "ignored:external_motion"
+        low = float(target.get("travel_min", 0.0))
+        high = float(target.get("travel_max", 0.0))
+        target["motion"] = max(low, min(high, value))
+        description = f"external_motion:{object_id}:{target['motion']:.2f}"
+    elif kind == "external_position":
+        object_id = str(action.get("id", "") or "")
+        target = external_axes.find_object(state.external_objects, object_id)
+        if target is None:
+            return "ignored:external_position"
+        if "position_mm" in action and action.get("position_mm") is not None:
+            try:
+                position = [float(value) for value in action.get("position_mm")]
+            except (TypeError, ValueError):
+                return "ignored:external_position"
+            if len(position) != 3 or not all(math.isfinite(v) for v in position):
+                return "ignored:external_position"
+            target["position_mm"] = position
+        if "yaw_deg" in action and action.get("yaw_deg") is not None:
+            try:
+                yaw = float(action.get("yaw_deg"))
+            except (TypeError, ValueError):
+                return "ignored:external_position"
+            if not math.isfinite(yaw):
+                return "ignored:external_position"
+            target["yaw_deg"] = yaw
+        description = f"external_position:{object_id}"
+    elif kind == "external_parent":
+        object_id = str(action.get("id", "") or "")
+        parent = str(action.get("parent", "") or "")
+        if not external_axes.set_parent(state.external_objects, object_id, parent):
+            return "ignored:external_parent"
+        description = f"external_parent:{object_id}:{parent or 'world'}"
+    elif kind == "external_attach_workpiece":
+        parent = str(action.get("parent", "") or "")
+        if not parent:
+            state.workpiece_load = None
+            description = "external_attach_workpiece:none"
+        else:
+            if external_axes.find_object(state.external_objects, parent) is None:
+                return "ignored:external_attach_workpiece"
+            raw = action.get("local_matrix")
+            try:
+                matrix = [float(value) for value in (raw or [])]
+            except (TypeError, ValueError):
+                return "ignored:external_attach_workpiece"
+            if len(matrix) != 16 or not all(math.isfinite(v) for v in matrix):
+                return "ignored:external_attach_workpiece"
+            state.workpiece_load = {"parent": parent, "local_matrix": matrix}
+            description = f"external_attach_workpiece:{parent}"
+    elif kind == "external_show_axes":
+        state.show_external_axes = bool(
+            action.get("value", not state.show_external_axes)
+        )
+        description = (
+            f"external_show_axes:{'on' if state.show_external_axes else 'off'}"
+        )
     elif kind == "teach_save":
         point = [float(value) for value in state.joint_angles]
         if point in state.teach_points:

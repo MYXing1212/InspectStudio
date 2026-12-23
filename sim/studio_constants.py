@@ -237,6 +237,8 @@ _PLAN_INPUT_KEYS = (
     "occlusion",
     # The imported part and its placement are planned (cli._route_studio_part).
     "part_plan",
+    # External axes / fixtures change part placement and obstacle geometry.
+    "external_plan_signature",
 )
 
 def _plan_inputs(snapshot: Mapping[str, Any]) -> Dict[str, Any]:

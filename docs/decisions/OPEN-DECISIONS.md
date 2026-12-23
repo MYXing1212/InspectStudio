@@ -2965,3 +2965,27 @@ UI 与相机修复」）以自己的分支为准重写了 `studio_gui.py`（4600
 - 重写 `tests/test_uiux_import_dialog.py`（33 项）：三个入口只排队不碰 DPG；`_pump_file_dialog` 正确传参并分派；取消清手势不导入；native 不可用走 `part_dialog` 回退；`_pending_file_dialog`/`_native_dialog_open`/`_import_dialog_open` 任一打开即锁定视口；滚轮/Shift 滚轮/拖拽/拾取/双击/右键/分隔条在对话框期间全部不生效；Esc 取消排队；`pump` 中 `_pump_file_dialog` 先于 `_pump_layout`；源码契约（旧自绘符号不存在、`_queue_file_dialog("part"/"urdf"/"plan")` 存在、`native_file_dialog.open_file(` 存在）。
 - 实机冒烟：线程 1.5 s 后 `FindWindowW("#32770", "测试对话框")` 命中真实 Explorer 样式对话框再 `PostMessageW(WM_CLOSE)`，`open_file` 返回 `None`（取消路径正常）。
 - 相关 GUI/契约聚焦 12 个文件 292 passed；全量回归 `results/full_regression_native_dialog_2026-12-23.log`：**2328 passed / 2 skipped，EXIT=0**（基线 2318，新增 10 例）；stderr 的 `reg.exe` 沙箱提示为已知噪音。
+
+## 资源库 + 外部轴/负载/碰撞/遮挡（2026-12-23）
+
+### 需求
+- 在 `resources/URDF` 放置常见 AUBO 机械臂 URDF，验证能正确导入替换默认演示臂；
+- 在 `resources/models` 放置工业检测常用转台三维模型，支持在场景中导入转台并额外显示状态转轴；
+- 进一步支持导入平移轴；平移轴 / 转台等对象支持把其他平移轴 / 旋转轴 / 待测零件 / 夹具作为负载；导轨、转台、夹具都要参与碰撞检测，并考虑对标志点、Scanner、Tracker 等的遮挡。
+
+### 设计
+- **URDF 资源**（`resources/URDF`，BSD，见许可证审查记录 §十）：AUBO i3/i5/i7/i10/i16 各含 URDF + `meshes/<型号>/{visual/*.DAE, collision/*.STL}`。`scripts/normalize_aubo_urdf.py` 将 URDF 中 `package://…/visual/linkN.DAE` 改写为本地 `collision/linkN.STL` 并加 `scale="1000 1000 1000"`（上游 STL 米制）。`sim/urdf_visual.py`：`_resolve_mesh_path` 增加 `package://` 父目录搜索、DAE→同名 collision STL 回退；空网格返回 `None`；`parse_urdf_visual` 剔除末尾无视觉几何的 `world` 锚点 link/joint；新增 `default_tip_link()` 取最后带视觉的连杆；`_load_urdf` 用 `default_tip_link` 作为 `tip_link`，6 轴限位与既有规划限位求交不扩宽。`_arm_part_of` / `_show_collision_highlight` 只对演示臂 `tool0` 隐藏/跳过末端网格；AUBO 保留法兰网格可见。`_cached_mesh` 均匀缩放补 `center` 参数，非均匀缩放直接缩放顶点。
+- **外部轴数据模型** `sim/external_axes.py`（纯 numpy）：森林结构（`parent` 为空=世界）；`local = T(position_mm) @ Rz(yaw_deg) @ motion`；种类 `turntable`（绕局部 +Z，行程 ±180°，单位 °）、`linear`（沿 `axis` 默认 +X，行程默认 ±250 mm 或按模型长度收缩）、`fixture`（无运动）。`normalise_objects` 清洗字段、去重 id、断环、缺失父级落地、motion 夹紧；`add_object` 保留指向既有对象的父级并分配唯一 id；`remove_object` 将子对象保持世界位姿 re-root；`set_parent` 仅做绕 Z 刚体分解并保持世界位姿；`workpiece_world_matrix` 计算挂接工件（`StudioState.workpiece_load = {parent, local_matrix}`）的世界变换；`world_solid_obstacles` 输出世界坐标网格（`id="external:<id>"`，同 payload obstacle 契约）；`signature` 指纹含 motion 与负载；`axis_line_geometry` / `axis_cursor_geometry` 生成状态转轴与运动指针；`new_object_spec` 由网格包围盒推算 `size_mm` / `top_z_mm` / 行程。
+- **状态** `sim/studio_state.py`：新增 `external_objects` / `workpiece_load` / `show_external_axes` 与动作 `external_add/remove/motion/position/parent/attach_workpiece/show_axes`；删除对象时清理挂在其（含后代）下的 `workpiece_load` 并 re-root 子对象；`to_dict()` 输出三字段供快照与重规划使用。
+- **导入与面板**（`sim/studio_gui.py`）：新增对话框 kind `turntable` / `linear_axis` / `fixture`（沿用原生 Explorer 对话框与模态锁视口），`pump()` 消费 `_pending_external_import` → `_import_external_model()`。右栏「外部轴 · 工件转台」section 新增「导入转台 / 导入平移轴 / 导入夹具」三个入口，以及对象下拉、所属负载下拉、「设为负载 / 解除负载」、运动量滑块与读数、回零、移除、「显示状态转轴」复选框；控件增删在结构与对象变化时重建，motion 只同步数值。
+- **场景与变换**：`_external_scene_props()` 为每个对象生成 `ext:<id>:body`（三角网格、按类型着色、`defaultLit`）以及 `extaxis_<id>_line`（`unlitLine`，转台径向指针随 body 旋转、平移轴导轨固定于 `mount`）、`extaxis_<id>_cursor`（平移轴滑台十字随 body 移动）；`_update_external_transforms` 在 `_update_pose_transforms()` 中按 `body`（完整世界矩阵）或 `mount`（父级世界矩阵 @ 静态安装矩阵）逐帧设变换。`_scene_signature()` 嵌入 `_external_signature_part()`（**不含 motion**）：增删 / 换模型 / 改父级 / 移安装位姿触发重建；拖运动轴只更新变换不重建。`_workpiece_transform()` 优先使用挂接负载的世界矩阵。
+- **碰撞**：`_external_solid_obstacles()` 世界坐标网格加入 `_configure_score_scene()` 的 obstacles 与 `collision._names`；`_score_geometry_key()` 追加 `external_axes.signature(...)`；`pose_probe.CollisionProbe.configure` 的签名追加每个障碍的顶点数量 / 首尾坐标，使障碍数量不变而运动（导轨滑台 / 转台旋转）时也会重建 BVH。
+- **遮挡**：
+  - Scanner 覆盖：`_sync_scan_geometry()` 将外部实体网格追加到 `overlay.set_occluders`（与 payload obstacles 同列表）；`_apply` 的 `external_*` 动作置 `_turntable_geometry_stale` 并在 pump 中重建遮挡层。
+  - Tracker / 标志点：`_scene_ray_occluder()` 自动包含 `ext:<id>:body`（`_OCCLUDER_SKIP_PREFIXES` 增 `extaxis_`，跳过轴线段）；`_score_inputs()` 新增把外部实体网格加入 `PoseInputs.occluders`，`ScoreEngine.observe` 将 `occluders` 传给 `measure_tracker`，作为无 RayOccluder 时的网格回退（`marker_visibility(..., occluders=...)`）。
+  - 规划：`_replan_snapshot()` 写入 `external_obstacles` 与 `external_plan_signature`，`_PLAN_INPUT_KEYS` 加入签名；`cli._route_studio_external` 将 `external_obstacles` 写成 `<out>/studio_external/<safe_id>.stl` 并通过 `cell.scene.obstacle_mesh_paths` override 送入规划器（`_studio_replan` 覆盖旧的同名 override）。
+- 修复：`_sync_scan_geometry` 对 payload/外部障碍网格使用 `_size_of()` 而非真值判断（numpy 数组 `or []` 会抛 truth-value ambiguous，导致导入时同步被 try/except 吞掉、下次 pump 可能崩溃）；`add_object` 保留指向既有对象的父级。
+
+### 验证
+- 新增 `tests/test_t69_external_axes_aubo.py`（45 项）：AUBO 资源清单/规范化/解析/7 网格非空且毫米尺度/`_resolve_mesh_path` 回退/`SceneBuilder.load_urdf`/Studio `_load_urdf` 切换 `wrist3_Link` 与限位求交/演示臂 `tool0` 规则；`external_axes` 归一化、环检测、世界矩阵、`set_parent` 保持位姿、负载世界矩阵、实体障碍、签名、状态转轴、`new_object_spec`；`studio_state` 全部外部动作与非法输入、`to_dict`；GUI 三类导入、文件对话框排队与分派、负载跟随转台/导轨运动、`_apply` 标志与提示；场景属性与 `_populate_scene`（body + 状态转轴 + motion 不重建 + 隐藏转轴重建删线）、`_scene_ray_occluder` 含 body 不含 `extaxis_`、网格回退遮挡、`_score_inputs` 传入 occluders、`_sync_scan_geometry` 遮挡随旋转更新、`_configure_score_scene` 障碍与 key 随运动变化、`CollisionProbe` 障碍顶点变化重建、重规划快照与 `cli._route_studio_external` 写出二进制 STL override。
+- 聚焦回归 350 passed；全量回归（`results/pytest_full_t69.log`）：**2373 passed / 2 skipped，EXIT=0**（基线 2328，新增 45 例，142.84 s）。实机离屏快照 `results/verification/external_axes/aubo_i5_studio.png`（`--studio --urdf resources/URDF/aubo_i5/aubo_i5.urdf`）可见 AUBO 五色连杆与腕部 Scanner 球笼，无异常；stderr 的 urdf_parser_py「Unknown attribute start_stop / Unknown tag property」为上游 URDF 扩展标签警告（非致命）。

@@ -58,7 +58,17 @@ class StudioReplanMixin:
         part = str(getattr(self.state, "part_path", "") or "")
         if part and getattr(self, "_imported_mesh", None) is not None:
             try:
-                pose = np.asarray(self._object_transform("workpiece"), dtype=float)
+                # A part attached to an external axis follows that axis in the
+                # plan as well; the standalone path keeps the historical
+                # placement delta (the built-in turntable is a jog, not a
+                # placement).
+                posed = bool(getattr(self.state, "workpiece_load", None))
+                pose = np.asarray(
+                    self._workpiece_transform()
+                    if posed and hasattr(self, "_workpiece_transform")
+                    else self._object_transform("workpiece"),
+                    dtype=float,
+                )
             except Exception:  # pragma: no cover - no geometry yet
                 pose = np.eye(4, dtype=float)
             snapshot["part_plan"] = {
@@ -68,6 +78,19 @@ class StudioReplanMixin:
             }
         else:
             snapshot["part_plan"] = None
+        from sim import external_axes
+
+        snapshot["external_plan_signature"] = external_axes.signature(
+            getattr(self.state, "external_objects", None),
+            getattr(self.state, "workpiece_load", None),
+        )
+        builder = getattr(self, "_external_solid_obstacles", None)
+        try:
+            snapshot["external_obstacles"] = (
+                builder() if builder is not None else []
+            )
+        except Exception:  # pragma: no cover - partially built workspace
+            snapshot["external_obstacles"] = []
         return snapshot
 
     def _request_replan(self) -> None:
