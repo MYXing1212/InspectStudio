@@ -603,6 +603,11 @@ _JOINT_DOCK_STUB_H = 36
 #: overlay switch also count as a double-click.  A switch click marks this
 #: window so the scene handler cannot mistake it for "leave enlarged view".
 _FREEZE_BAR_CLICK_GUARD_S = 0.45
+#: A slider / numeric-box edit in the floating teach pendant stamps this
+#: window: while the stamp is live the whole drag gesture belongs to the
+#: pendant, even when a fast slider drag carries the pointer outside the card
+#: rectangle or a synthetic event arrives before the press edge is anchored.
+_JOINT_CONTROL_HOLD_S = 0.45
 #: Page selector rows: tag -> (row index, weights of that row).  Every page
 #: button stretches to an equal share of the row, so the selector always spans
 #: the panel instead of hugging the left edge.
@@ -1315,6 +1320,14 @@ class _StudioWorkspace(
         #: shown by default; collapsing it only swaps in the one-line stub at
         #: the same corner, and changing pages never folds it away.
         self._joint_dock_open = True
+        #: Active top Ribbon tab key (see ``studio_ui.RIBBON_PAGES``).  Empty
+        #: until the builder resolves the env deep link / default.
+        self._active_ribbon_tab: str = ""
+        #: Wall-clock guard set by the teach-pendant slider / numeric-box
+        #: callbacks.  While it is live the pointer belongs to the pendant
+        #: even if a fast slider drag leaves the card rectangle: pump() must
+        #: not orbit, pan, zoom or pick through the gesture.
+        self._joint_control_until = 0.0
         self._last_good_scene: Optional[np.ndarray] = None
         #: True while the canvas is showing :meth:`_placeholder_frame` because
         #: no complete read-back exists yet.  The gizmo is skipped then: its
@@ -2074,6 +2087,22 @@ class _StudioWorkspace(
                 dpg.mvButton,
                 (palette["bg_panel_alt"], palette["bg_hover"], palette["bg_active"]),
                 palette["text"],
+            ),
+            (
+                # Ribbon tab strip: the open page is a quiet accent-tinted
+                # surface with a bright label, the rest recede as neutral tabs.
+                # The active fill never uses the full primary accent -- that
+                # stays reserved for the single primary action.
+                "studio_theme_ribbon_tab_on",
+                dpg.mvButton,
+                (palette["accent_soft"], palette["accent_soft"], palette["accent_soft"]),
+                palette["text"],
+            ),
+            (
+                "studio_theme_ribbon_tab_off",
+                dpg.mvButton,
+                (palette["bg_panel"], palette["bg_hover"], palette["bg_active"]),
+                palette["text_dim"],
             ),
             (
                 # A switch is not the primary action: neutral surface, the
@@ -3010,89 +3039,271 @@ class _StudioWorkspace(
         return item
 
     def _build_toolbar(self) -> None:
-        """Global commands only, grouped with hairline dividers.
+        """Builds the top Ribbon: tab strip + the active page's groups.
 
-        The toolbar carries what applies to the whole session -- file, view,
-        playback and auxiliary overlays.  Workflow verbs (replan, capture)
-        live in the right panel so the top row never duplicates the panel.
+        The old single flat toolbar row could not grow past ~10 verbs before
+        clipping and hid every file/export/assembly command in dropdown
+        menus.  The Ribbon keeps the same global commands, organised into
+        task tabs (``studio_ui.RIBBON_PAGES``): the tab strip selects a page,
+        the page below lays its command groups out horizontally with a
+        caption under each group.  Commands are pure data; this builder only
+        creates widgets and routes clicks through the deferred command queue,
+        never executing a query in a DPG callback.
         """
         dpg = self.dpg
-        with dpg.group(horizontal=True, tag="studio_toolbar"):
-            # -- file group ------------------------------------------------
-            self._toolbar_button(
-                "↑ 导入工件", "btn_tb_import", self._on_import_part,
-                "导入 STL / OBJ / PLY / STEP / IGES 工件（F7）",
-            )
-            self._toolbar_divider()  # file | view
+        pages = studio_ui.RIBBON_PAGES
+        active = str(getattr(self, "_active_ribbon_tab", "") or "")
+        if active not in studio_ui.RIBBON_KEYS:
+            active = str(
+                os.environ.get("INSPECT_STUDIO_RIBBON_TAB", "file") or "file"
+            ).strip().lower()
+        if active not in studio_ui.RIBBON_KEYS:
+            active = studio_ui.RIBBON_KEYS[0]
+        self._active_ribbon_tab = active
+        with dpg.group(tag="studio_toolbar"):
+            with dpg.group(horizontal=True, tag="ribbon_tab_row"):
+                for page in pages:
+                    self._toolbar_button(
+                        page.label,
+                        f"ribbon_tab_{page.key}",
+                        self._ribbon_tab_callback(page.key),
+                        f"Ribbon 页：{page.label}",
+                        theme=(
+                            "studio_theme_ribbon_tab_on"
+                            if page.key == active
+                            else "studio_theme_ribbon_tab_off"
+                        ),
+                    )
+            with dpg.group(horizontal=True, tag="ribbon_body"):
+                for page in pages:
+                    self._build_ribbon_page(page, active=page.key == active)
 
-            def preset_callback(name: str) -> Callable[[], Any]:
-                """Zero-argument callback bound to one preset.
+    def _ribbon_tab_callback(self, key: str) -> Callable[[], Any]:
+        """Zero-arg closure for one Ribbon tab button (see t48 DPG rule)."""
+        tab_key = str(key)
 
-                DearPyGui inspects a callback's signature and passes ``sender``
-                to any callable that declares a positional parameter -- even
-                one with a default.  A ``lambda p=preset: ...`` therefore got
-                the button tag as ``p``, silently falling back to iso: 顶视 /
-                正视 looked dead.  A closure with no parameters receives no
-                sender and keeps the bound name.
-                """
-                def callback() -> None:
-                    self._preset(name)
-                return callback
+        def callback() -> None:
+            self._queue_command(f"ribbon_tab:{tab_key}")
 
-            # -- view group: cube presets with glyph + label ---------------
-            for glyph, label, preset in (
-                ("◇", "等轴", "iso"), ("□", "顶视", "top"), ("◆", "正视", "front")
-            ):
-                self._toolbar_button(
-                    f"{glyph} {label}", f"btn_tb_view_{preset}",
-                    preset_callback(preset),
-                    f"{label}视角（标准 ViewCube 方向，F8 复位为等轴）", width=78,
-                )
-            # The dock hides itself when the last feed is unchecked; this
-            # always-visible dropdown is the way back to it.  No tooltip here:
-            # the button owns a popup, and two popup kinds on one item fight
-            # for the same ImGui popup id.
-            self._toolbar_button(
-                "▽ 预览", "btn_tb_previews", lambda: None, "", width=78,
-            )
-            self._build_preview_picker("btn_tb_previews")
-            self._toolbar_divider()  # view | playback
+        return callback
 
-            # -- simulation playback group (mirrors the canvas capsule) ----
-            self._toolbar_button(
-                "‹", "btn_tb_prev",
-                lambda: self._apply({"kind": "station", "value": -1}),
-                "上一测量站（同步 3D 视口播放条）", width=38,
-            )
-            self._toolbar_button(
-                "» 播放", "btn_tb_play", self._toggle_playback,
-                "播放 / 暂停站点轨迹（F9）", width=76,
-            )
-            self._toolbar_button(
-                "›", "btn_tb_next",
-                lambda: self._apply({"kind": "station", "value": 1}),
-                "下一测量站（同步 3D 视口播放条）", width=38,
-            )
-            self._toolbar_divider()  # playback | auxiliary
+    def _ribbon_button_callback(self, command: str) -> Callable[[], Any]:
+        """Zero-arg closure for one Ribbon command button.
 
-            # -- auxiliary group ------------------------------------------
-            # Marker-ID overlay switch. It stays in this row: the view tab
-            # documents it, and T29 pins the placement.
-            dpg.add_checkbox(
-                label="标志点编号",
-                tag="chk_marker_ids_toolbar",
-                default_value=self.state.show_marker_ids,
-                callback=lambda _s, v: self._apply(
-                    {"kind": "marker_ids", "value": bool(v)}
-                ),
+        DearPyGui passes its sender as the first positional argument to any
+        callback that declares one -- a ``lambda command=...:`` default gets
+        overwritten by the tag.  Keeping these closures parameterless makes
+        every Ribbon button keep the command it was built with.
+        """
+        token = str(command)
+        if token.startswith("preset:"):
+            preset = token.split(":", 1)[1]
+
+            def preset_callback() -> None:
+                self._preset(preset)
+
+            return preset_callback
+        if token == "noop":
+
+            def noop() -> None:
+                return None
+
+            return noop
+
+        def callback() -> None:
+            self._queue_command(f"ribbon:{token}")
+
+        return callback
+
+    def _ribbon_check_callback(self, command: str) -> Callable[..., None]:
+        """Checkbox callback: applies the matching display flag."""
+        token = str(command)
+        if token == "marker_ids":
+
+            def on_marker_ids(_sender: Any = None, value: Any = None) -> None:
+                self._apply({"kind": "marker_ids", "value": bool(value)})
+
+            return on_marker_ids
+        if token == "external_show_axes":
+
+            def on_show_axes(_sender: Any = None, value: Any = None) -> None:
+                self._apply({"kind": "external_show_axes", "value": bool(value)})
+
+            return on_show_axes
+
+        def noop_check(_sender: Any = None, value: Any = None) -> None:
+            return None
+
+        return noop_check
+
+    def _ribbon_group_divider(self) -> None:
+        """Vertical hairline between two Ribbon command groups."""
+        dpg = self.dpg
+        spacer = getattr(dpg, "add_spacer", None)
+        if spacer is not None:
+            spacer(width=10)
+        line = dpg.add_button(label="", width=1, height=studio_ui.RIBBON_DIVIDER_H)
+        self._apply_item_theme(line, "studio_theme_divider")
+        if spacer is not None:
+            spacer(width=10)
+
+    def _build_ribbon_item(self, item: studio_ui.RibbonItem) -> Any:
+        """One Ribbon control (button or check) from its pure-data spec."""
+        dpg = self.dpg
+        if item.kind == "check":
+            default = False
+            if item.command == "marker_ids":
+                default = bool(getattr(self.state, "show_marker_ids", True))
+            elif item.command == "external_show_axes":
+                default = bool(getattr(self.state, "show_external_axes", True))
+            handle = dpg.add_checkbox(
+                label=item.label,
+                tag=item.tag,
+                default_value=default,
+                callback=self._ribbon_check_callback(item.command),
             )
-            self._toolbar_button(
-                "日志", "btn_tb_console", lambda: self._toggle_console(),
-                "Console 运行日志（F2）", width=64,
+            if item.tip:
+                self._add_tip(handle if handle is not None else item.tag, item.tip)
+            return handle
+        self._toolbar_button(
+            item.label,
+            item.tag,
+            self._ribbon_button_callback(item.command),
+            item.tip,
+            width=item.width,
+            theme=item.theme or None,
+        )
+        if item.tag == "btn_tb_previews":
+            self._build_preview_picker(item.tag)
+        return item.tag
+
+    def _build_ribbon_page(self, page: studio_ui.RibbonPage, active: bool) -> None:
+        """Builds one Ribbon page as horizontal command groups with captions."""
+        dpg = self.dpg
+        with dpg.group(
+            horizontal=True,
+            tag=f"ribbon_page_{page.key}",
+            show=bool(active),
+        ):
+            for index, group in enumerate(page.groups):
+                if index:
+                    self._ribbon_group_divider()
+                with dpg.group(tag=f"ribbon_group_{page.key}_{index}"):
+                    with dpg.group(
+                        horizontal=True, tag=f"ribbon_group_row_{page.key}_{index}"
+                    ):
+                        for item in group.items:
+                            self._build_ribbon_item(item)
+                    maker = getattr(dpg, "add_text", None)
+                    if maker is not None:
+                        try:
+                            caption = maker(
+                                group.caption,
+                                tag=f"ribbon_caption_{page.key}_{index}",
+                            )
+                        except Exception:  # pragma: no cover - minimal fake DPG
+                            caption = None
+                        self._caption_font(caption)
+                        self._apply_item_theme(caption, "studio_theme_status_dim")
+
+    def _set_ribbon_tab(self, key: str, *, hint: bool = True) -> None:
+        """Switches the visible Ribbon page (pump thread only)."""
+        wanted = str(key or "")
+        if wanted not in studio_ui.RIBBON_KEYS:
+            return
+        self._active_ribbon_tab = wanted
+        configure = getattr(self.dpg, "configure_item", None)
+        if configure is not None:
+            for page_key in studio_ui.RIBBON_KEYS:
+                try:
+                    configure(
+                        f"ribbon_page_{page_key}", show=(page_key == wanted)
+                    )
+                except Exception:  # pragma: no cover - page not built
+                    continue
+        binder = getattr(self.dpg, "bind_item_theme", None)
+        if binder is not None:
+            for page_key in studio_ui.RIBBON_KEYS:
+                try:
+                    binder(
+                        f"ribbon_tab_{page_key}",
+                        "studio_theme_ribbon_tab_on"
+                        if page_key == wanted
+                        else "studio_theme_ribbon_tab_off",
+                    )
+                except Exception:  # pragma: no cover - tab not built
+                    continue
+        if hint:
+            page = studio_ui.ribbon_page(wanted)
+            if page is not None:
+                self._status_hint = f"Ribbon：{page.label}"
+                refresh = getattr(self, "_refresh_labels", None)
+                if refresh is not None:
+                    try:
+                        refresh()
+                    except Exception:  # pragma: no cover - bare test workspace
+                        pass
+
+    def _run_ribbon_command(self, token: str) -> None:
+        """Executes one Ribbon command token (called from pump only)."""
+        token = str(token)
+        if token == "import_part":
+            self._on_import_part()
+        elif token == "import_plan":
+            self._on_import_plan()
+        elif token == "export":
+            self._on_export_clicked()
+        elif token == "plan_video":
+            self._on_generate_plan_video()
+        elif token == "play_video":
+            self._on_play_plan_video()
+        elif token == "error_report":
+            self._on_export_error_report()
+        elif token == "import_urdf":
+            self._on_import_urdf()
+        elif token == "load_demo_urdf":
+            self._on_load_demo_urdf()
+        elif token == "import_turntable":
+            self._on_import_turntable()
+        elif token == "import_linear_axis":
+            self._on_import_linear_axis()
+        elif token == "import_fixture":
+            self._on_import_fixture()
+        elif token.startswith("preset:"):
+            self._preset(token.split(":", 1)[1])
+        elif token == "reset_view":
+            self._ensure_3d_scene()
+            self._on_reset_view()
+        elif token == "all_layers":
+            self._on_show_all_layers()
+        elif token == "replan":
+            self._request_replan()
+        elif token == "play":
+            self._toggle_playback()
+        elif token == "prev_station":
+            self._apply({"kind": "station", "value": -1})
+        elif token == "next_station":
+            self._apply({"kind": "station", "value": 1})
+        elif token == "capture_tab":
+            self._open_tab(
+                "取图", "取图工作台：选来源 → 定位 → 选视图 → 捕获"
             )
-            self._toolbar_button(
-                "帮助", "btn_tb_help", self._show_help, "帮助与快捷键（F1）", width=64,
-            )
+        elif token == "joint_home":
+            self._on_joint_home()
+        elif token == "joint_random":
+            self._on_joint_random()
+        elif token == "joint_dock_toggle":
+            self._toggle_joint_dock()
+        elif token == "side_tree":
+            self._toggle_side("tree")
+        elif token == "side_panel":
+            self._toggle_side("panel")
+        elif token == "console":
+            self._toggle_console()
+        elif token == "errors":
+            self._toggle_error_drawer()
+        elif token == "help":
+            self._show_help()
 
     def _build_preview_picker(self, parent: Any) -> None:
         """Popup attached to the toolbar 预览 button.
@@ -3871,52 +4082,132 @@ class _StudioWorkspace(
     # ------------------------------------------------------------------
     # Floating teach pendant
     # ------------------------------------------------------------------
+    def _item_viewport_rect(
+        self, tag: Any
+    ) -> Optional[Tuple[float, float, float, float]]:
+        """Live viewport-space ``(left, top, width, height)`` of one DPG item.
+
+        DPG 2.3.1 has no ``rect_min`` for window items (``KeyError``), so a
+        child window's rectangle has to be rebuilt from ``get_item_pos``.  The
+        naive "sum every ancestor's pos" over-counts plain layout groups:
+        measured on DPG 2.3.1, a widget's/child-window's pos is relative to
+        the *enclosing window* coordinate space, so the pos of a group that
+        already carried that offset must NOT be added again.  Only window
+        ancestors (``mvWindowAppItem`` / ``mvChildWindow``) contribute their
+        own pos.  Without ``get_item_type`` (minimal test doubles) the legacy
+        full-chain sum is kept so fake-geometry tests stay valid.
+        """
+        dpg = self.dpg
+        get_pos = getattr(dpg, "get_item_pos", None)
+        get_size = getattr(dpg, "get_item_rect_size", None)
+        if get_pos is None or get_size is None:
+            return None
+        try:
+            size = get_size(tag)
+            if not size:
+                return None
+            width, height = float(size[0]), float(size[1])
+        except Exception:  # pragma: no cover - depends on DPG build
+            return None
+        if width <= 0.0 or height <= 0.0:
+            return None
+        get_parent = getattr(dpg, "get_item_parent", None)
+        get_type = getattr(dpg, "get_item_type", None)
+        left = top = 0.0
+        node: Any = tag
+        first = True
+        seen: set = set()
+        while node is not None and node not in seen:
+            seen.add(node)
+            include = first
+            if not first:
+                if get_type is None:
+                    include = True
+                else:
+                    try:
+                        kind = str(get_type(node) or "")
+                    except Exception:  # pragma: no cover - DPG build dependent
+                        kind = ""
+                    include = kind.endswith("mvWindowAppItem") or kind.endswith(
+                        "mvChildWindow"
+                    )
+            if include:
+                try:
+                    point = get_pos(node)
+                except Exception:  # pragma: no cover - DPG build dependent
+                    point = None
+                if point:
+                    left += float(point[0])
+                    top += float(point[1])
+            first = False
+            if get_parent is None:
+                break
+            try:
+                node = get_parent(node)
+            except Exception:  # pragma: no cover - DPG build dependent
+                break
+        return (left, top, width, height)
+
     def _joint_dock_at(self, x: float, y: float) -> bool:
         """True when a viewport point lands on the floating pendant or stub.
 
         The card sits over the 3D picture, so every camera / selection path
         that funnels through :meth:`_in_scene` must treat its rectangle as UI
         chrome: dragging a slider or spinning a numeric box must never orbit,
-        pan, zoom or pick the scene behind the card.  Child windows report
-        parent-relative positions and have no ``get_item_rect_min`` in DPG
-        2.3.1, so the parent chain is summed into viewport space -- the same
-        reconstruction :meth:`_canvas_overlay_at` uses for the freeze bar.
+        pan, zoom or pick the scene behind the card.  DPG 2.3.1 reports no
+        ``rect_min`` for child windows, so :meth:`_item_viewport_rect`
+        reconstructs the live viewport rectangle from the window ancestors
+        (skipping layout groups, which are already folded into the child's
+        pos -- summing them shifted the hit box below the real card, which is
+        why sliding a joint slider used to orbit the camera).
         """
-        dpg = self.dpg
+        dpg = getattr(self, "dpg", None)
+        if dpg is None:
+            return False
         exists = getattr(dpg, "does_item_exist", None)
         visible = getattr(dpg, "is_item_visible", None)
-        get_pos = getattr(dpg, "get_item_pos", None)
-        get_size = getattr(dpg, "get_item_rect_size", None)
-        get_parent = getattr(dpg, "get_item_parent", None)
-        if get_pos is None or get_size is None:
-            return False
         for tag in ("joint_dock", "joint_dock_stub"):
             try:
                 if exists is not None and not exists(tag):
                     continue
                 if visible is not None and not visible(tag):
                     continue
-                px = py = 0.0
-                node: Any = tag
-                seen: set = set()
-                while node is not None and node not in seen:
-                    seen.add(node)
-                    point = get_pos(node)
-                    if point:
-                        px += float(point[0])
-                        py += float(point[1])
-                    node = get_parent(node) if get_parent is not None else None
-                size = get_size(tag)
-                if not size:
+                rect = self._item_viewport_rect(tag)
+                if rect is None:
                     continue
-                width, height = float(size[0]), float(size[1])
-                if width <= 0.0 or height <= 0.0:
-                    continue
-                if px <= x <= px + width and py <= y <= py + height:
+                left, top, width, height = rect
+                if left <= x <= left + width and top <= y <= top + height:
                     return True
             except Exception:  # pragma: no cover - depends on DPG build
                 continue
         return False
+
+    def _joint_control_active(self) -> bool:
+        """True while a pendant slider / numeric-box edit owns the pointer."""
+        return time.monotonic() < float(
+            getattr(self, "_joint_control_until", 0.0) or 0.0
+        )
+
+    def _pendant_owns_pointer(self, x: float, y: float) -> bool:
+        """True when the pointer / active edit belongs to the teach pendant."""
+        return self._joint_dock_at(x, y) or self._joint_control_active()
+
+    def _on_joint_edit(self, index: int, value_deg: Any) -> None:
+        """Teach-pendant slider / numeric-box edit: stamp + move one joint.
+
+        The stamp is read in pump() so the whole drag gesture (including a
+        fast drag that leaves the card rectangle) never leaks into camera
+        orbit, pan or scene picking.  Only state + wall clock are touched here
+        -- no DPG query, no render.
+        """
+        self._joint_control_until = time.monotonic() + _JOINT_CONTROL_HOLD_S
+        self._apply(
+            {
+                "kind": "joint",
+                "index": int(index),
+                "value": math.radians(float(value_deg)),
+            }
+        )
 
     # ------------------------------------------------------------------
     # Pose-score HUD
@@ -4900,6 +5191,10 @@ class _StudioWorkspace(
                 handler = getattr(self, "_handle_trajectory_command", None)
                 if handler is not None:
                     handler(str(command))
+            elif str(command).startswith("ribbon_tab:"):
+                self._set_ribbon_tab(str(command).split(":", 1)[1])
+            elif str(command).startswith("ribbon:"):
+                self._run_ribbon_command(str(command).split(":", 1)[1])
             else:
                 # Key-style UI actions (``views:*``, ``focus_preview:*``,
                 # ``console``, ``errors``, …) are dispatched by ``_pump_keys``.
@@ -6542,13 +6837,7 @@ class _StudioWorkspace(
                     # top of each other and read as "0(". The numeric box at
                     # the end of the row is the single, always-legible source.
                     format="",
-                    callback=lambda _s, value, idx: self._apply(
-                        {
-                            "kind": "joint",
-                            "index": idx,
-                            "value": math.radians(float(value)),
-                        }
-                    ),
+                    callback=lambda _s, value, idx: self._on_joint_edit(idx, value),
                     # P0: without explicit user_data DPG overwrites idx with
                     # None, int(None) raises and the joint action is silently
                     # swallowed -- the arm never moves.
@@ -6563,13 +6852,7 @@ class _StudioWorkspace(
                         width=78,
                         format="%.1f°",
                         step=0.5,
-                        callback=lambda _s, value, idx: self._apply(
-                            {
-                                "kind": "joint",
-                                "index": idx,
-                                "value": math.radians(float(value)),
-                            }
-                        ),
+                        callback=lambda _s, value, idx: self._on_joint_edit(idx, value),
                         user_data=index,
                     )
                 else:  # pragma: no cover - minimal test double
@@ -6895,6 +7178,11 @@ class _StudioWorkspace(
                     "btn_joint_dock_toggle",
                     label="收起" if self._joint_dock_open else "展开",
                 )
+                if exists is None or exists("btn_ribbon_joint_dock"):
+                    configure(
+                        "btn_ribbon_joint_dock",
+                        label="收起示教" if self._joint_dock_open else "展开示教",
+                    )
             except Exception:  # pragma: no cover - depends on DPG build
                 pass
         # Re-apply geometry so the corner anchor and shown/hidden state agree.
@@ -9216,6 +9504,10 @@ class _StudioWorkspace(
                     )
             except Exception:  # pragma: no cover - item not laid out yet
                 pass
+        if getattr(self.dpg, "get_item_parent", None) is not None:
+            return self._item_viewport_rect("scene_image")
+        # Minimal doubles without get_item_parent still expose the fixed
+        # workspace -> scene panel -> image chain; keep summing those.
         get_pos = getattr(self.dpg, "get_item_pos", None)
         if get_pos is not None and get_size is not None:
             try:
@@ -9279,24 +9571,11 @@ class _StudioWorkspace(
         # Both the toggle bar and the matched-ID table own their pointer: a
         # wheel over the table scrolls the rows, it must not zoom the picture.
         for tag in ("freeze_bar", "matched_table"):
-            if get_pos is None or not _usable(tag):
+            if not _usable(tag):
                 continue
-            try:
-                px = py = 0.0
-                node: Any = tag
-                seen: set = set()
-                while node is not None and node not in seen:
-                    seen.add(node)
-                    point = get_pos(node)
-                    if point:
-                        px += float(point[0])
-                        py += float(point[1])
-                    node = get_parent(node) if get_parent is not None else None
-                size = get_size(tag)
-                if size and float(size[0]) > 0 and float(size[1]) > 0:
-                    rects.append((px, py, float(size[0]), float(size[1])))
-            except Exception:  # pragma: no cover - DPG build dependent
-                pass
+            rect = self._item_viewport_rect(tag)
+            if rect is not None:
+                rects.append(rect)
         # Buttons are ordinary items: rect_min is exact viewport coordinates.
         if get_min is not None:
             for tag in ("btn_freeze_markers", "btn_freeze_ids"):
@@ -9333,13 +9612,8 @@ class _StudioWorkspace(
         """
         dpg = self.dpg
         exists = getattr(dpg, "does_item_exist", None)
-        # DPG 2.3.1 has no rect_min/rect_max for windows (KeyError); get_item_pos
-        # plus get_item_rect_size are the supported pair and both are in the
-        # same viewport space as get_mouse_pos(local=False).
-        get_pos = getattr(dpg, "get_item_pos", None)
-        get_size = getattr(dpg, "get_item_rect_size", None)
         visible = getattr(dpg, "is_item_visible", None)
-        if exists is None or get_pos is None or get_size is None:
+        if exists is None or getattr(dpg, "get_item_pos", None) is None:
             return False
         for tag in _FLOATING_VIEW_TAGS:
             try:
@@ -9347,13 +9621,10 @@ class _StudioWorkspace(
                     continue
                 if visible is not None and not visible(tag):
                     continue
-                pos, size = get_pos(tag), get_size(tag)
-                if not pos or not size:
+                rect = self._item_viewport_rect(tag)
+                if rect is None:
                     continue
-                left, top = float(pos[0]), float(pos[1])
-                width, height = float(size[0]), float(size[1])
-                if width <= 0.0 or height <= 0.0:
-                    continue
+                left, top, width, height = rect
                 if (left <= x <= left + width
                         and top <= y <= top + height):
                     return True
@@ -9774,6 +10045,12 @@ class _StudioWorkspace(
         if pos is None:
             return
         x, y = pos
+        # The floating teach pendant owns the wheel over its card (sliders /
+        # numeric boxes consume it) and a just-finished slider drag's stamp
+        # must not leak one notch into the camera zoom either.
+        if self._pendant_owns_pointer(x, y):
+            self._joint_control_until = 0.0
+            return
         # Floating chrome over the picture owns the wheel: scrolling the
         # matched-marker table must scroll its rows, never zoom the Tracker
         # pair behind it (the table is a dense list the operator scrolls while
@@ -9952,6 +10229,23 @@ class _StudioWorkspace(
         if pos is None:
             return
         x, y = pos
+        # A live pendant edit (slider drag / numeric box) owns the whole
+        # gesture: even if the pointer has already left the card rectangle
+        # or the press edge was not seen yet, this frame must not orbit/pan,
+        # grab a gizmo or arm a pick behind the card.
+        if (
+            button_held
+            and self._joint_control_active()
+            and not getattr(self, "_ui_gesture", False)
+        ):
+            self._press_pos = (x, y)
+            self._drag_pos = (x, y)
+            self._ui_gesture = True
+            self._camera_drag_active = False
+            self._camera_pan_mode = False
+            self._pick_pending = False
+            self._gizmo_drag = None
+            return
         # Middle-drag pan of the enlarged Tracker pair.  The gesture is owned
         # here (never by a DPG callback) and outranks every other drag route:
         # the picture is frozen, so a middle drag can only mean "slide the
@@ -10009,6 +10303,19 @@ class _StudioWorkspace(
                 self._camera_drag_active = False
                 self._pick_pending = False
                 return
+        # A press on the floating teach pendant belongs to its widgets for
+        # the whole gesture -- slider drags routinely carry the pointer
+        # outside the card rectangle while the button is still held.  Claim
+        # it here (once, on the press edge) so the gesture-wide `_ui_gesture`
+        # guard below consumes every later frame of the same drag.
+        if anchor and self._pendant_owns_pointer(x, y):
+            self._press_pos = (x, y)
+            self._drag_pos = (x, y)
+            self._ui_gesture = True
+            self._camera_drag_active = False
+            self._camera_pan_mode = False
+            self._pick_pending = False
+            return
         # A press on a floating window's title bar is owned by that window for
         # the whole gesture. The pointer can leave the window while it is being
         # moved and enter the canvas; without a gesture-wide guard the camera
@@ -10112,7 +10419,13 @@ class _StudioWorkspace(
         step_y = max(-_MAX_GESTURE_DELTA_PX, min(_MAX_GESTURE_DELTA_PX, dy))
         if name is not None:
             self._pan_preview(name, dx, dy)
-        elif getattr(self, "_camera_drag_active", False) or self._in_scene(x, y):
+        elif (
+            getattr(self, "_camera_drag_active", None) is True
+            or (
+                getattr(self, "_camera_drag_active", None) is None
+                and self._in_scene(x, y)
+            )
+        ):
             if getattr(self, "_camera_pan_mode", False):
                 self._pan_camera(step_x, step_y)
             else:
@@ -10131,6 +10444,10 @@ class _StudioWorkspace(
             getattr(self, "_press_in_import_dialog", False)
             or self._import_dialog_active()
         )
+        was_ui_gesture = bool(getattr(self, "_ui_gesture", False)) or (
+            self._joint_control_active()
+        )
+        self._joint_control_until = 0.0
         self._press_in_import_dialog = False
         self._mouse_left_down = False
         self._ui_gesture = False
@@ -10156,7 +10473,11 @@ class _StudioWorkspace(
         # asks pump() to decide between "orbit drag" and "select object".
         # A press that belonged to the import picker is never a scene click,
         # even when confirming the file closed the picker before this release.
-        if getattr(self, "_gizmo_drag", None) is None and not press_in_import:
+        if (
+            getattr(self, "_gizmo_drag", None) is None
+            and not press_in_import
+            and not was_ui_gesture
+        ):
             self._pick_pending = True
         self._drag_pos = None
         self._gizmo_drag = None
@@ -10183,6 +10504,10 @@ class _StudioWorkspace(
         press = getattr(self, "_press_pos", None)
         self._press_pos = None
         if press is None:
+            return
+        if self._joint_dock_at(press[0], press[1]):
+            # A click that began on the floating pendant belongs to its
+            # widgets, never to the geometry behind the card.
             return
         pos = self._pointer()
         if pos is None:
@@ -13166,6 +13491,25 @@ class _StudioWorkspace(
                 "chk_marker_ids_toolbar",
                 bool(getattr(self.state, "show_marker_ids", True)),
             )
+        if self._has_item("chk_ribbon_external_axes"):
+            dpg.set_value(
+                "chk_ribbon_external_axes",
+                bool(getattr(self.state, "show_external_axes", True)),
+            )
+        if self._has_item("btn_ribbon_joint_dock"):
+            configure = getattr(dpg, "configure_item", None)
+            if configure is not None:
+                try:
+                    configure(
+                        "btn_ribbon_joint_dock",
+                        label=(
+                            "收起示教"
+                            if getattr(self, "_joint_dock_open", True)
+                            else "展开示教"
+                        ),
+                    )
+                except Exception:  # pragma: no cover - depends on DPG build
+                    pass
         # The 视图 page's Tracker switches and the canvas bar over an enlarged
         # stereo pair edit the same two flags; whichever one was clicked, the
         # others repaint from the state so they can never disagree.

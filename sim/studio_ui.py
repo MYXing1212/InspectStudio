@@ -21,7 +21,7 @@ testable) on a headless box.
 
 from __future__ import annotations
 
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Dict, List, NamedTuple, Optional, Sequence, Tuple
 
 __all__ = [
     "PALETTE",
@@ -39,6 +39,14 @@ __all__ = [
     "workflow_lamp_states",
     "workflow_step_for_tab",
     "telemetry_text",
+    "RibbonItem",
+    "RibbonGroup",
+    "RibbonPage",
+    "RIBBON_PAGES",
+    "RIBBON_KEYS",
+    "ribbon_page",
+    "ribbon_commands",
+    "RIBBON_DIVIDER_H",
     "LAYER_GROUPS",
     "TREE_ICONS",
     "TREE_GUIDE",
@@ -305,6 +313,379 @@ WORKFLOW_LAMPS: Tuple[Tuple[str, str], ...] = (
     ("plan", "规划"),
     ("gate", "轨迹"),
 )
+
+
+# ---------------------------------------------------------------------------
+# Ribbon menu (top chrome): tabs -> command groups -> controls, as pure data
+# ---------------------------------------------------------------------------
+#: One Ribbon control.  ``kind`` is ``"button"`` or ``"check"``; ``command``
+#: is a token drained by ``_StudioWorkspace._run_ribbon_command`` in pump(),
+#: never executed inside a DPG callback.  ``tag`` is the stable widget id the
+#: workspace's sync/state helpers address; existing toolbar tags
+#: (``btn_tb_import``, ``btn_tb_view_iso``, ``btn_tb_play`` …) are kept so the
+#: state mirrors and regression tests do not fork into a second vocabulary.
+class RibbonItem(NamedTuple):
+    kind: str
+    tag: str
+    label: str
+    command: str
+    tip: str = ""
+    width: int = 0
+    theme: str = ""
+
+
+class RibbonGroup(NamedTuple):
+    caption: str
+    items: Tuple[RibbonItem, ...]
+
+
+class RibbonPage(NamedTuple):
+    key: str
+    label: str
+    groups: Tuple[RibbonGroup, ...]
+
+
+#: Ribbon tabs.  Five task-oriented tabs instead of one flat row: file and
+#: result verbs, robot/axis assembly, viewing and overlays, planning/playback,
+#: and teach/panel/system tools.  Everyday page is ``file``.
+RIBBON_PAGES: Tuple[RibbonPage, ...] = (
+    RibbonPage(
+        "file",
+        "文件",
+        (
+            RibbonGroup(
+                "文件与结果",
+                (
+                    RibbonItem(
+                        "button",
+                        "btn_tb_import",
+                        "↑ 导入工件",
+                        "import_part",
+                        "导入 STL / OBJ / PLY / STEP / IGES 工件（F7）",
+                    ),
+                    RibbonItem(
+                        "button",
+                        "btn_ribbon_import_plan",
+                        "导入规划…",
+                        "import_plan",
+                        "导入已有规划结果文件",
+                    ),
+                    RibbonItem(
+                        "button",
+                        "btn_ribbon_export",
+                        "导出结果…",
+                        "export",
+                        "导出当前规划与覆盖率结果",
+                    ),
+                    RibbonItem(
+                        "button",
+                        "btn_ribbon_plan_video",
+                        "规划视频",
+                        "plan_video",
+                        "生成规划轨迹演示视频",
+                    ),
+                    RibbonItem(
+                        "button",
+                        "btn_ribbon_play_video",
+                        "播放视频",
+                        "play_video",
+                        "播放最近生成的规划视频",
+                    ),
+                    RibbonItem(
+                        "button",
+                        "btn_ribbon_error_report",
+                        "错误报告…",
+                        "error_report",
+                        "导出错误报告与诊断信息",
+                    ),
+                ),
+            ),
+        ),
+    ),
+    RibbonPage(
+        "assembly",
+        "装配",
+        (
+            RibbonGroup(
+                "机器人模型",
+                (
+                    RibbonItem(
+                        "button",
+                        "btn_ribbon_import_urdf",
+                        "导入 URDF…",
+                        "import_urdf",
+                        "导入机械臂 URDF 并替换当前运动学链",
+                    ),
+                    RibbonItem(
+                        "button",
+                        "btn_ribbon_demo_urdf",
+                        "演示臂",
+                        "load_demo_urdf",
+                        "载入内置演示 URDF",
+                    ),
+                ),
+            ),
+            RibbonGroup(
+                "外部轴与夹具",
+                (
+                    RibbonItem(
+                        "button",
+                        "btn_ribbon_import_turntable",
+                        "导入转台",
+                        "import_turntable",
+                        "导入转台模型并显示状态转轴",
+                    ),
+                    RibbonItem(
+                        "button",
+                        "btn_ribbon_import_linear",
+                        "导入平移轴",
+                        "import_linear_axis",
+                        "导入平移轴 / 导轨模型（可挂载负载）",
+                    ),
+                    RibbonItem(
+                        "button",
+                        "btn_ribbon_import_fixture",
+                        "导入夹具",
+                        "import_fixture",
+                        "导入夹具模型并参与碰撞与遮挡判定",
+                    ),
+                    RibbonItem(
+                        "check",
+                        "chk_ribbon_external_axes",
+                        "状态转轴",
+                        "external_show_axes",
+                        "显示 / 隐藏外部轴的状态转轴",
+                    ),
+                ),
+            ),
+        ),
+    ),
+    RibbonPage(
+        "view",
+        "视图",
+        (
+            RibbonGroup(
+                "视角",
+                (
+                    RibbonItem(
+                        "button",
+                        "btn_tb_view_iso",
+                        "◇ 等轴",
+                        "preset:iso",
+                        "等轴视角（F8 复位为等轴）",
+                    ),
+                    RibbonItem(
+                        "button",
+                        "btn_tb_view_top",
+                        "□ 顶视",
+                        "preset:top",
+                        "顶视视角（标准 ViewCube 方向）",
+                    ),
+                    RibbonItem(
+                        "button",
+                        "btn_tb_view_front",
+                        "◆ 正视",
+                        "preset:front",
+                        "正视视角（标准 ViewCube 方向）",
+                    ),
+                    RibbonItem(
+                        "button",
+                        "btn_ribbon_reset_view",
+                        "↺ 复位",
+                        "reset_view",
+                        "复位相机到等轴视角（F8）",
+                    ),
+                ),
+            ),
+            RibbonGroup(
+                "显示与叠加",
+                (
+                    RibbonItem(
+                        "button",
+                        "btn_tb_previews",
+                        "▽ 预览",
+                        "noop",
+                        "",
+                    ),
+                    RibbonItem(
+                        "check",
+                        "chk_marker_ids_toolbar",
+                        "标志点编号",
+                        "marker_ids",
+                        "在 3D 视图叠加标志点编号",
+                    ),
+                    RibbonItem(
+                        "button",
+                        "btn_ribbon_all_layers",
+                        "全部可见",
+                        "all_layers",
+                        "把所有图层恢复为可见",
+                    ),
+                ),
+            ),
+        ),
+    ),
+    RibbonPage(
+        "plan",
+        "规划与仿真",
+        (
+            RibbonGroup(
+                "规划与播放",
+                (
+                    RibbonItem(
+                        "button",
+                        "btn_tb_replan",
+                        "▶ 重新规划并应用",
+                        "replan",
+                        "按当前参数重新规划并应用（F5）",
+                        0,
+                        "studio_theme_primary",
+                    ),
+                    RibbonItem(
+                        "button",
+                        "btn_tb_prev",
+                        "‹",
+                        "prev_station",
+                        "上一测量站（同步 3D 视口播放条）",
+                        44,
+                    ),
+                    RibbonItem(
+                        "button",
+                        "btn_tb_play",
+                        "» 播放",
+                        "play",
+                        "播放 / 暂停站点轨迹（F9）",
+                        92,
+                    ),
+                    RibbonItem(
+                        "button",
+                        "btn_tb_next",
+                        "›",
+                        "next_station",
+                        "下一测量站（同步 3D 视口播放条）",
+                        44,
+                    ),
+                ),
+            ),
+            RibbonGroup(
+                "工作台",
+                (
+                    RibbonItem(
+                        "button",
+                        "btn_ribbon_capture_tab",
+                        "取图工作台",
+                        "capture_tab",
+                        "切到取图页：选来源 → 定位 → 选视图 → 捕获（F6）",
+                    ),
+                ),
+            ),
+        ),
+    ),
+    RibbonPage(
+        "tools",
+        "工具",
+        (
+            RibbonGroup(
+                "关节示教",
+                (
+                    RibbonItem(
+                        "button",
+                        "btn_ribbon_joint_home",
+                        "回零",
+                        "joint_home",
+                        "全部关节回到零位",
+                    ),
+                    RibbonItem(
+                        "button",
+                        "btn_ribbon_joint_random",
+                        "随机",
+                        "joint_random",
+                        "随机生成一组无碰撞关节姿态",
+                    ),
+                    RibbonItem(
+                        "button",
+                        "btn_ribbon_joint_dock",
+                        "收起示教",
+                        "joint_dock_toggle",
+                        "收起 / 展开画布右下角的关节示教卡",
+                    ),
+                ),
+            ),
+            RibbonGroup(
+                "面板",
+                (
+                    RibbonItem(
+                        "button",
+                        "btn_ribbon_side_tree",
+                        "场景树",
+                        "side_tree",
+                        "显示 / 隐藏场景树列",
+                    ),
+                    RibbonItem(
+                        "button",
+                        "btn_ribbon_side_panel",
+                        "控制面板",
+                        "side_panel",
+                        "显示 / 隐藏控制面板列",
+                    ),
+                ),
+            ),
+            RibbonGroup(
+                "系统",
+                (
+                    RibbonItem(
+                        "button",
+                        "btn_ribbon_console",
+                        "运行日志",
+                        "console",
+                        "Console 运行日志（F2）",
+                    ),
+                    RibbonItem(
+                        "button",
+                        "btn_ribbon_errors",
+                        "错误抽屉",
+                        "errors",
+                        "诊断错误抽屉",
+                    ),
+                    RibbonItem(
+                        "button",
+                        "btn_ribbon_help",
+                        "帮助",
+                        "help",
+                        "帮助与快捷键（F1）",
+                    ),
+                ),
+            ),
+        ),
+    ),
+)
+
+#: Ordered tab keys (used to validate navigation / deep links).
+RIBBON_KEYS: Tuple[str, ...] = tuple(page.key for page in RIBBON_PAGES)
+
+#: Divider height between Ribbon command groups.
+RIBBON_DIVIDER_H = 44
+
+
+def ribbon_page(key: str) -> Optional[RibbonPage]:
+    """Returns the Ribbon page with ``key`` or ``None``."""
+    for page in RIBBON_PAGES:
+        if page.key == key:
+            return page
+    return None
+
+
+def ribbon_commands() -> List[str]:
+    """All dispatcher tokens referenced by Ribbon *button* controls."""
+    return sorted(
+        {
+            item.command
+            for page in RIBBON_PAGES
+            for group in page.groups
+            for item in group.items
+            if item.kind == "button" and item.command != "noop"
+        }
+    )
 
 
 def telemetry_text(

@@ -16,7 +16,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from sim import studio_gui, studio_state  # noqa: E402
+from sim import studio_gui, studio_state, studio_ui  # noqa: E402
 
 
 _POSE = {
@@ -91,17 +91,21 @@ def test_scanner_feed_keeps_its_own_measurement_volume():
 def test_marker_id_switch_sits_in_the_canvas_toolbar():
     """Regression guard for the requested control placement.
 
-    The switch is one of the canvas' own toolbar verbs (next to 播放 and 日志),
-    not a row buried in the view tab.
+    The switch is a Ribbon control on the 视图 page「显示与叠加」group (the top
+    chrome that replaced the flat toolbar), never a row buried in the right
+    panel's view tab.
     """
-    source = Path(studio_gui.__file__).read_text(encoding="utf-8")
-    start = source.index('tag="studio_toolbar"')
-    end = source.index("def _build_tool_rail", start)
-    toolbar = source[start:end]
-    assert "chk_marker_ids_toolbar" in toolbar
+    placed = {
+        item.tag: (page.key, item.command)
+        for page in studio_ui.RIBBON_PAGES
+        for group in page.groups
+        for item in group.items
+    }
+    assert placed["chk_marker_ids_toolbar"] == ("view", "marker_ids")
 
     # ... and it must not reappear inside the view section (a diagnostics
     # drawer since the 2026-12-07 audit).
+    source = Path(studio_gui.__file__).read_text(encoding="utf-8")
     view_start = source.index("def _build_view_tab")
     view_end = source.index("def _build_capture_tab", view_start)
     assert "chk_marker_ids_toolbar" not in source[view_start:view_end]

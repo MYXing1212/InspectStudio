@@ -2989,3 +2989,37 @@ UI 与相机修复」）以自己的分支为准重写了 `studio_gui.py`（4600
 ### 验证
 - 新增 `tests/test_t69_external_axes_aubo.py`（45 项）：AUBO 资源清单/规范化/解析/7 网格非空且毫米尺度/`_resolve_mesh_path` 回退/`SceneBuilder.load_urdf`/Studio `_load_urdf` 切换 `wrist3_Link` 与限位求交/演示臂 `tool0` 规则；`external_axes` 归一化、环检测、世界矩阵、`set_parent` 保持位姿、负载世界矩阵、实体障碍、签名、状态转轴、`new_object_spec`；`studio_state` 全部外部动作与非法输入、`to_dict`；GUI 三类导入、文件对话框排队与分派、负载跟随转台/导轨运动、`_apply` 标志与提示；场景属性与 `_populate_scene`（body + 状态转轴 + motion 不重建 + 隐藏转轴重建删线）、`_scene_ray_occluder` 含 body 不含 `extaxis_`、网格回退遮挡、`_score_inputs` 传入 occluders、`_sync_scan_geometry` 遮挡随旋转更新、`_configure_score_scene` 障碍与 key 随运动变化、`CollisionProbe` 障碍顶点变化重建、重规划快照与 `cli._route_studio_external` 写出二进制 STL override。
 - 聚焦回归 350 passed；全量回归（`results/pytest_full_t69.log`）：**2373 passed / 2 skipped，EXIT=0**（基线 2328，新增 45 例，142.84 s）。实机离屏快照 `results/verification/external_axes/aubo_i5_studio.png`（`--studio --urdf resources/URDF/aubo_i5/aubo_i5.urdf`）可见 AUBO 五色连杆与腕部 Scanner 球笼，无异常；stderr 的 urdf_parser_py「Unknown attribute start_stop / Unknown tag property」为上游 URDF 扩展标签警告（非致命）。
+
+## Ribbon 菜单 + 关节示教滑块拖动不再旋转预览（2026-12-23）
+
+### 需求
+1. 拖动关节角滑块（浮动示教卡 `joint_dock` 内的 `kin_joint_i` 滑块或 `kin_value_i` 数值框）时，3D 预览相机被带着转（`_yaw/_pitch/_center` 变化），且滚轮/拾取也会穿透到卡后的视口。
+2. 给软件界面加 Ribbon 风格菜单：合理的页签 + 每页签分组按钮与控件。
+
+### 根因（已用真机 DearPyGui 2.3.1 探针实测）
+- **DPG 2.3.1 几何语义**：`get_item_pos` 返回相对**所属窗口坐标空间**的坐标，普通 `group` 祖先的位置已经折叠进子项坐标（不能再累加）；`child_window` / `window` 的 pos 必须加到其后代上。例：`studio_main(0,78)` → `body_row group pos(8,40)` → `scene_panel child_window pos(8,40)`（相对 studio_main）→ `joint_dock child_window pos(50,300)`（相对 scene_panel）。非窗口项（按钮/文本/滑块）有 `get_item_state(tag)["rect_min"]`；`child_window/tab_bar/tab` 没有 `rect_min`（`get_item_rect_min` 抛 `KeyError('rect_min')`）。`is_item_hovered(tag)` 存在。
+- 旧 `_joint_dock_at` 沿父链累加**所有**祖先（含 `body_row`/`studio_main` 等 group）的 `get_item_pos`，把示教卡矩形推偏了 `body_row` 的 pos；真实视口里按住卡内滑块时判定为“不在卡内”，`_pump_drag` 的 anchor 帧 `_camera_drag_active = _in_scene(x, y)` 置 True → 拖动滑块旋转相机。另外 `_pump_drag` 移动帧 `or self._in_scene(x, y)` 会在指针滑出卡外时触发旋转；`_pump_wheel/_pump_pick/_on_mouse_release` 也没有把示教卡手势与画布手势分开。
+
+### 修复（`sim/studio_gui.py`）
+- 新增通用 `_item_viewport_rect(tag)`：从 `tag` 自身上溯，只累加 `tag` 自身与 `get_item_type ∈ {mvWindowAppItem, mvChildWindow}` 祖先的 `get_item_pos`，跳过 group；若 dpg **没有** `get_item_type`（测试假体）则回退旧的全链累加，保持 `test_t17/_RichDpg` 语义。`_joint_dock_at` 改为用它（开头 `dpg = getattr(self, "dpg", None); if dpg is None: return False`，兼容 `object.__new__` 无 dpg 的 t24 假体）。`_scene_widget_rect` 第二回退在有 `get_item_parent` 时改用 `_item_viewport_rect("scene_image")`；`_canvas_overlay_at` 的 `freeze_bar/matched_table` 与 `_floating_view_at` 同样改用 `_item_viewport_rect`。
+- **示教卡手势归属**：新增 `_JOINT_CONTROL_HOLD_S = 0.45`、`_joint_control_until`（`__init__` 初始化 0.0）、`_joint_control_active()`、`_pendant_owns_pointer(x,y) = _joint_dock_at(x,y) or _joint_control_active()`；`_on_joint_edit(index, value_deg)` 在滑块/数值框回调里打时间戳并 `_apply({"kind":"joint","index":idx,"value":radians(v)})`（`_add_joint_slider_rows` 两处回调改为它）。
+- `_pump_drag`：① 取到指针后，若 `button_held and _joint_control_active() and not _ui_gesture`（滑块编辑没有经过 anchor 帧）→ 置 `_press_pos/_drag_pos`、`_ui_gesture=True`、`_camera_drag_active=False/_camera_pan_mode=False/_pick_pending=False/_gizmo_drag=None` 后 return；② anchor 帧 `if anchor and _pendant_owns_pointer(x, y)` 认领手势（同上清零）后 return；③ 移动帧条件改为 `elif _camera_drag_active is True or (_camera_drag_active is None and self._in_scene(x, y))`——有 `_camera_drag_active` 属性时只由 anchor 帧决定是否旋转，旧假体未设该属性（None）仍按 `_in_scene` 回退以兼容 t11 等。
+- `_pump_wheel`：`_pendant_owns_pointer(x, y)` 时清 `_joint_control_until` 并 return（卡内滚轮或刚拖过滑块后的滚轮都不缩放）。
+- `_pump_pick`：press 在 `_joint_dock_at(press)` 内直接 return（不取指针、不选中卡后几何）。
+- `_on_mouse_release`：`was_ui_gesture = _ui_gesture or _joint_control_active()`，重置 `_joint_control_until = 0.0`；`_pick_pending` 仅在 `_gizmo_drag is None and not press_in_import and not was_ui_gesture` 时置 True。
+
+### Ribbon 菜单
+- **纯数据模型**（`sim/studio_ui.py`）：`RibbonItem(NamedTuple)`（`kind`=button/check、`tag`、`label`、`command`、`tip`、`width`、`theme`）、`RibbonGroup(caption, items)`、`RibbonPage(key, label, groups)`；`RIBBON_PAGES` 5 页 11 组，沿用既有控件 tag（`btn_tb_import`、`btn_tb_view_iso/top/front`、`btn_tb_replan/prev/play/next`、`chk_marker_ids_toolbar` …）避免状态镜像出现两套词汇；`RIBBON_KEYS`、`ribbon_page(key)`、`ribbon_commands()`（仅 `kind=="button"` 且 `command!="noop"` 的 token，排序去重）、`RIBBON_DIVIDER_H = 44`：
+  - **文件**「文件与结果」：导入工件、导入规划…、导出结果…、规划视频、播放视频、错误报告…。
+  - **装配**「机器人模型」：导入 URDF…、演示臂；「外部轴与夹具」：导入转台、导入平移轴、导入夹具、☑ 状态转轴。
+  - **视图**「视角」：等轴/顶视/正视/复位；「显示与叠加」：▽ 预览（`_build_preview_picker`）、☑ 标志点编号、全部可见。
+  - **规划与仿真**「规划与播放」：▶ 重新规划并应用（`studio_theme_primary`）、‹ 上一站、» 播放、› 下一站；「工作台」：取图工作台。
+  - **工具**「关节示教」：回零、随机、收起/展开示教；「面板」：场景树、控制面板；「系统」：运行日志、错误抽屉、帮助。
+- **构建**（`sim/studio_gui.py::_build_toolbar` 重写，保留方法名与 `studio_toolbar` tag 以兼容源码断言）：`ribbon_tab_row` 一行页签按钮 `ribbon_tab_<key>`（激活页 `studio_theme_ribbon_tab_on`，其余 `off`），`ribbon_body` 内 5 个 `ribbon_page_<key>`（仅激活页 show）；每页各组 `ribbon_group_<page>_<i>`（组间 1 px 竖分隔线 `_ribbon_group_divider`），组内水平行 `ribbon_group_row_*` 放控件，下方 `ribbon_caption_*` 组标题（`_caption_font` + `studio_theme_status_dim`）。check 项 `_ribbon_check_callback(command)` 两参回调按 `marker_ids`/`external_show_axes` 直接 `_apply`（布尔显示开关无副作用）；按钮/页签回调**零参闭包只入队**命令 `ribbon:<token>` / `ribbon_tab:<key>`（`preset:` 前缀直接在回调内调 `_preset`，`noop` 空函数），由 `_pump_commands` 在 pump 线程分派 `_run_ribbon_command` / `_set_ribbon_tab`。
+- **状态同步**：`_bind_state_themes` 新增 `studio_theme_ribbon_tab_on`（accent_soft 三态 + text）/`studio_theme_ribbon_tab_off`（bg_panel/bg_hover/bg_active + text_dim）；`_refresh_labels` 同步 `chk_ribbon_external_axes ← state.show_external_axes`、`btn_ribbon_joint_dock` 文案（收起示教/展开示教）；`_toggle_joint_dock` 同步配置按钮 label。
+- **深链**：`INSPECT_STUDIO_RIBBON_TAB=<file|assembly|view|plan|tools>` 选择启动页，缺省/无效为 `file`。`_measure_top_chrome` 读 `body_row` 实位自动吸收 Ribbon 高度（`studio_layout.TOP_CHROME_H = 142` 常量未改，仅作首帧估计）。
+
+### 验证
+- 新增 `tests/test_t70_ribbon_and_joint_drag.py`（14 项）：页签/分组/控件唯一性与关键 command/preset/theme；`ribbon_commands()` 排除 noop；5 页所有控件实际构建、按钮回调零参、preset 回调 `_preset("iso"/"top"/"front")`、页签/按钮回调只入队不执行；check 回调写状态；`ribbon_tab:view` 切页只显示一页并切主题、未知 key 忽略；`INSPECT_STUDIO_RIBBON_TAB=plan` 深链；每个 command token 在 `_pump_commands` 有真实分派；模拟真实 DPG 2.3.1 几何（group 折叠 pos、child_window 累加）断言 `_item_viewport_rect("joint_dock") == (608, 498, 300, 200)` 与 `_joint_dock_at` 边界；滑块拖动 anchor 在卡内、指针滑出卡外移动帧不转相机、release 后 `_pump_pick` 不选中；卡内滚轮不缩放、滑块编辑时间戳期间画布滚轮被消费、之后恢复；无 anchor 帧的滑块编辑也认领手势；普通画布拖动仍旋转；`_on_joint_edit` 打时间戳并按弧度写入。
+- 更新 `tests/test_t29_ui_fixes.py`（标志点开关归属 Ribbon view 页）与 `tests/test_t59_ui_redesign.py`（全局工具栏 Ribbon 页签/分组断言）。t48/t43/t44/t45/t49/t11/t17/t24/t_uiux_* 未改全部通过（`_RichDpg`/`_DpgStub` 等无 `get_item_type` 假体回退旧语义）。
+- 全量回归（忽略需 Native 对话框的 t68）：**2378 passed / 2 skipped，EXIT=0**（`results/pytest_full_t70.log`，148.14 s；基线 2373，新增 t70 14 例）。离屏 `--studio`（`INSPECT_STUDIO_RIBBON_TAB=view`）无异常，实测 `body_row pos y=176`、`scene_panel (348,176) 746x224`、`status_bar y=701`，布局未裁切；`results/verification/ribbon/layout.json`/`ribbon_view.png` 本地留档（快照仅捕获 3D 帧）。

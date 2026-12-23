@@ -136,24 +136,47 @@ def test_form_label_column_is_fixed_110px():
 # 二、toolbar: global commands only, grouped with dividers
 # ---------------------------------------------------------------------------
 def test_toolbar_is_grouped_and_global_only():
+    """The top chrome is a Ribbon: tab strip + active page command groups.
+
+    Commands are pure data (``studio_ui.RIBBON_PAGES``); the builder reads
+    that single description, so the widget tags and the spec cannot drift.
+    """
     src = _source_between("def _build_toolbar", "def _build_tool_rail")
+    assert "studio_ui.RIBBON_PAGES" in src
+    assert "ribbon_tab_row" in src and "ribbon_page_" in src
+    assert "self._build_ribbon_page" in src
+    tags = {
+        item.tag
+        for page in studio_ui.RIBBON_PAGES
+        for group in page.groups
+        for item in group.items
+    }
     for tag in (
         "btn_tb_import",
-        "btn_tb_view_{preset}",
+        "btn_tb_view_iso",
+        "btn_tb_view_top",
+        "btn_tb_view_front",
         "btn_tb_prev",
         "btn_tb_play",
         "btn_tb_next",
         "chk_marker_ids_toolbar",
-        "btn_tb_console",
-        "btn_tb_help",
+        "btn_ribbon_console",
+        "btn_ribbon_help",
     ):
-        assert tag in src, f"toolbar lost global control {tag}"
-    for preset in ("iso", "top", "front"):
-        assert f'"{preset}"' in src
-    # Workflow verbs belong to the right panel, never duplicated up top.
-    assert "btn_tb_replan" not in src
-    assert "btn_tb_capture" not in src
-    assert src.count("self._toolbar_divider()") == 3
+        assert tag in tags, f"Ribbon lost control {tag}"
+    # Workflow verbs live in the right panel; capture stays a Ribbon page
+    # command without duplicating the old toolbar tag.
+    assert "btn_tb_capture" not in tags
+    # Every page has captioned groups with non-empty items and unique tags.
+    assert len(tags) == sum(
+        len(group.items)
+        for page in studio_ui.RIBBON_PAGES
+        for group in page.groups
+    )
+    for page in studio_ui.RIBBON_PAGES:
+        assert page.label and page.groups, page.key
+        for group in page.groups:
+            assert group.caption and group.items, (page.key, group.caption)
 
 
 def test_toolbar_playback_mirrors_canvas_transport_state():
