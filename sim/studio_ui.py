@@ -10,8 +10,12 @@ Everything visual that can be expressed as data lives here instead:
   A widget never invents a colour; it asks for a role.
 * :data:`STATUS_TONES` -- severity -> (colour, glyph).  Colour is never the
   only carrier: the glyph changes with it.
-* :data:`TOOL_RAIL` -- the left vertical tool strip, as data, so the builder
-  and the tests agree on what each rail button does.
+* :data:`RIBBON_PAGES` -- the Ribbon (Qt shell) command spec: tabs ->
+  captioned groups -> buttons / checks / read-only readiness labels.  The
+  interaction tools, workflow steps, view presets and preview checks that
+  used to live on the DearPyGui main window are all described here, so the
+  shell and the tests read one description.
+* :func:`rail_active_commands` -- which interaction tool is armed (pure data).
 * :func:`cube_zones` / :func:`cube_hit` -- the viewport navigation cube.  Pure
   geometry, so a click zone can be unit-tested without a GPU or a window.
 
@@ -34,7 +38,6 @@ __all__ = [
     "tone_text",
     "FONT_UI",
     "FONT_MONO",
-    "TOOL_RAIL",
     "WORKFLOW_STEPS",
     "workflow_lamp_states",
     "workflow_step_for_tab",
@@ -77,7 +80,6 @@ __all__ = [
     "Rect",
     "cube_zones",
     "cube_hit",
-    "RAIL_W",
     "STATUS_BAR_H",
     "ACTION_BAR_H",
     "JOINT_DOCK_HEADER_H",
@@ -252,32 +254,6 @@ FONT_TIERS: Dict[str, float] = {
     "mono": 0.95,      # numeric readouts
 }
 
-# ---------------------------------------------------------------------------
-# Left tool rail (data, so builder + tests share one description)
-# ---------------------------------------------------------------------------
-#: Rail button width.  One CJK glyph plus padding stays legible at 26 px; a
-#: two-glyph label gets clipped, so labels are single characters with tooltips.
-RAIL_W = 48
-
-#: ``(id, glyph, tooltip, command)``.  ``command`` is drained by
-#: :meth:`_StudioWorkspace._run_rail_command`, never executed in a callback.
-TOOL_RAIL: Tuple[Tuple[str, str, str, str], ...] = (
-    # Symbols, not CJK words: a vertical stack of "选/移/转" reads as a line
-    # of prose turned sideways.  Every glyph here is verified against the
-    # actual UI font by tests/test_t38_ui_design_system.py -- notdef glyphs
-    # silently render as "?".  The full name lives in the tooltip.
-    ("select", "◎", "选择：点模型选中（收起 Gizmo 手柄）", "select_mode"),
-    ("move", "→", "平移手柄：拖动末端工具坐标系", "gizmo_translate"),
-    ("rotate", "◌", "旋转手柄：绕轴旋转当前目标", "gizmo_rotate"),
-    ("focus", "⊕", "聚焦选中对象（双击模型同效）", "focus_selection"),
-    ("iso", "◇", "等轴视角（F8 复位）", "preset_iso"),
-    ("top", "□", "顶视", "preset_top"),
-    ("front", "◆", "正视", "preset_front"),
-    ("play", "»", "播放 / 暂停轨迹（F9）", "play"),
-    ("prev", "‹", "上一测量站点", "prev_station"),
-    ("next", "›", "下一测量站点", "next_station"),
-)
-
 #: View-tab layer checkboxes, grouped the way an industrial metrology shell
 #: groups its model tree: *what is measured*, *what moves*, and *what only
 #: annotates the scene*.  The union must cover every ``state.layers`` key
@@ -291,13 +267,13 @@ LAYER_GROUPS: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
     ("标注与辅助", ("markers", "obstacles", "path", "stations", "grid")),
 )
 
-#: Workflow band under the toolbar, in the style of an industrial HMI process
-#: rail (the reference shell runs ``01 加电启动 → 10 任务交付``): numbered
-#: steps, the operator always sees where he is in the process, and one click
-#: jumps to the tab that owns the step.  ``tab`` is a key of the workspace's
-#: ``_TAB_TAGS``; several steps may share a tab (a tab holds several stages),
-#: in which case the *first* matching step is the one highlighted
-#: (see :func:`workflow_step_for_tab`).
+#: Workflow steps on the Ribbon「工作流」page, in the style of an industrial
+#: HMI process rail (the reference shell runs ``01 加电启动 → 10 任务交付``):
+#: numbered steps, the operator always sees where he is in the process, and
+#: one click jumps to the tab that owns the step.  ``tab`` is a key of the
+#: workspace's ``_TAB_TAGS``; several steps may share a tab (a tab holds
+#: several stages), in which case the *first* matching step is the one
+#: highlighted (see :func:`workflow_step_for_tab`).
 WORKFLOW_STEPS: Tuple[Tuple[str, str, str, str], ...] = (
     ("setup", "01", "系统装配", "URDF"),
     ("part", "02", "工件导入", "规划"),
@@ -306,7 +282,7 @@ WORKFLOW_STEPS: Tuple[Tuple[str, str, str, str], ...] = (
     ("review", "05", "诊断评审", "诊断"),
 )
 
-#: Readiness lamps at the right end of the workflow band: (key, label).
+#: Readiness lamps in the Ribbon「工作流」page: (key, label).
 #: The tone is computed by :func:`workflow_lamp_states` from live state +
 #: payload, never stored here -- a lamp that has to be maintained by hand
 #: lies within one session.
@@ -321,9 +297,11 @@ WORKFLOW_LAMPS: Tuple[Tuple[str, str], ...] = (
 # ---------------------------------------------------------------------------
 # Ribbon menu (top chrome): tabs -> command groups -> controls, as pure data
 # ---------------------------------------------------------------------------
-#: One Ribbon control.  ``kind`` is ``"button"`` or ``"check"``; ``command``
-#: is a token drained by ``_StudioWorkspace._run_ribbon_command`` in pump(),
-#: never executed inside a DPG callback.  ``tag`` is the stable widget id the
+#: One Ribbon control.  ``kind`` is ``"button"``, ``"check"`` (checkable
+#: toggle: emits ``checkToggled(command, checked)``), or ``"status"`` (a
+#: read-only readiness label with a semantic tone).  ``command`` is a token
+#: drained by ``_StudioWorkspace._run_ribbon_command`` / ``_apply_ribbon_check``
+#: in pump(), never executed inside a UI callback.  ``tag`` is the stable widget id the
 #: workspace's sync/state helpers address; existing toolbar tags
 #: (``btn_tb_import``, ``btn_tb_view_iso``, ``btn_tb_play`` …) are kept so the
 #: state mirrors and regression tests do not fork into a second vocabulary.
@@ -355,9 +333,10 @@ class RibbonPage(NamedTuple):
     groups: Tuple[RibbonGroup, ...]
 
 
-#: Ribbon tabs.  Five task-oriented tabs instead of one flat row: file and
-#: result verbs, robot/axis assembly, viewing and overlays, planning/playback,
-#: and teach/panel/system tools.  Everyday page is ``file``.
+#: Ribbon tabs.  Six task-oriented tabs: file and result verbs, the process
+#: workflow (steps + readiness lamps migrated from the main window's workflow
+#: band), robot/axis assembly, viewing/overlays/tools, planning/playback, and
+#: teach/panel/system tools.  Everyday page is ``file``.
 RIBBON_PAGES: Tuple[RibbonPage, ...] = (
     RibbonPage(
         "file",
@@ -392,30 +371,95 @@ RIBBON_PAGES: Tuple[RibbonPage, ...] = (
                     ),
                     RibbonItem(
                         "button",
-                        "btn_ribbon_plan_video",
-                        "规划视频",
-                        "plan_video",
-                        "生成规划轨迹演示视频",
-                        icon="video",
-                        size="small",
-                    ),
-                    RibbonItem(
-                        "button",
-                        "btn_ribbon_play_video",
-                        "播放视频",
-                        "play_video",
-                        "播放最近生成的规划视频",
-                        icon="play",
-                        size="small",
-                    ),
-                    RibbonItem(
-                        "button",
                         "btn_ribbon_error_report",
                         "错误报告",
                         "error_report",
                         "导出错误报告与诊断信息",
                         icon="report",
-                        size="small",
+                    ),
+                ),
+            ),
+        ),
+    ),
+    RibbonPage(
+        "workflow",
+        "工作流",
+        (
+            RibbonGroup(
+                "流程步骤",
+                (
+                    RibbonItem(
+                        "check",
+                        "btn_ribbon_wf_setup",
+                        "01 系统装配",
+                        "wf:setup",
+                        "步骤 01 系统装配：URDF / 机械臂模型",
+                        icon="robot",
+                    ),
+                    RibbonItem(
+                        "check",
+                        "btn_ribbon_wf_part",
+                        "02 工件导入",
+                        "wf:part",
+                        "步骤 02 工件导入：工件网格与规划参数",
+                        icon="import_part",
+                    ),
+                    RibbonItem(
+                        "check",
+                        "btn_ribbon_wf_simulate",
+                        "03 规划与仿真",
+                        "wf:simulate",
+                        "步骤 03 规划与仿真：路径规划与播放",
+                        icon="replan",
+                    ),
+                    RibbonItem(
+                        "check",
+                        "btn_ribbon_wf_capture",
+                        "04 取图验证",
+                        "wf:capture",
+                        "步骤 04 取图验证：取图工作台",
+                        icon="camera",
+                    ),
+                    RibbonItem(
+                        "check",
+                        "btn_ribbon_wf_review",
+                        "05 诊断评审",
+                        "wf:review",
+                        "步骤 05 诊断评审：覆盖率与门禁",
+                        icon="report",
+                    ),
+                ),
+            ),
+            RibbonGroup(
+                "就绪状态",
+                (
+                    RibbonItem(
+                        "status",
+                        "ribbon_lamp_arm",
+                        "机械臂",
+                        "noop",
+                        "机械臂就绪：URDF 已载入（有连杆）",
+                    ),
+                    RibbonItem(
+                        "status",
+                        "ribbon_lamp_part",
+                        "工件",
+                        "noop",
+                        "工件就绪：已导入工件网格（三角形数 > 0）",
+                    ),
+                    RibbonItem(
+                        "status",
+                        "ribbon_lamp_plan",
+                        "规划",
+                        "noop",
+                        "规划就绪：最近一次规划已给出覆盖率",
+                    ),
+                    RibbonItem(
+                        "status",
+                        "ribbon_lamp_gate",
+                        "轨迹",
+                        "noop",
+                        "轨迹门禁：仿真轨迹有效性（红=无效）",
                     ),
                 ),
             ),
@@ -527,16 +571,104 @@ RIBBON_PAGES: Tuple[RibbonPage, ...] = (
                 ),
             ),
             RibbonGroup(
-                "显示与叠加",
+                "交互工具",
                 (
                     RibbonItem(
-                        "button",
-                        "btn_tb_previews",
-                        "预览",
-                        "noop",
-                        "传感器预览：勾选要显示的视图",
-                        icon="eye",
+                        "check",
+                        "chk_ribbon_tool_select",
+                        "选择",
+                        "select_mode",
+                        "选择模式：点模型选中（收起 Gizmo 手柄）",
+                        icon="select",
                     ),
+                    RibbonItem(
+                        "check",
+                        "chk_ribbon_tool_move",
+                        "平移手柄",
+                        "gizmo_translate",
+                        "平移手柄：拖动末端工具坐标系",
+                        icon="move",
+                    ),
+                    RibbonItem(
+                        "check",
+                        "chk_ribbon_tool_rotate",
+                        "旋转手柄",
+                        "gizmo_rotate",
+                        "旋转手柄：绕轴旋转当前目标",
+                        icon="rotate",
+                    ),
+                    RibbonItem(
+                        "button",
+                        "btn_ribbon_focus",
+                        "聚焦",
+                        "focus_selection",
+                        "聚焦选中对象（F3 / 双击模型）",
+                        icon="focus",
+                    ),
+                ),
+            ),
+            RibbonGroup(
+                "传感器预览",
+                (
+                    RibbonItem(
+                        "check",
+                        "chk_ribbon_view_tracker_left",
+                        "左目",
+                        "view:tracker_left",
+                        "在底部停靠条显示 Tracker 左目预览",
+                        icon="eye",
+                        size="small",
+                    ),
+                    RibbonItem(
+                        "check",
+                        "chk_ribbon_view_tracker_right",
+                        "右目",
+                        "view:tracker_right",
+                        "在底部停靠条显示 Tracker 右目预览",
+                        icon="eye",
+                        size="small",
+                    ),
+                    RibbonItem(
+                        "check",
+                        "chk_ribbon_view_scanner_camera",
+                        "相机",
+                        "view:scanner_camera",
+                        "显示 Scanner 相机预览（彩色 / 深度）",
+                        icon="camera",
+                        size="small",
+                    ),
+                    RibbonItem(
+                        "check",
+                        "chk_ribbon_view_scanner_pointcloud",
+                        "视场点云",
+                        "view:scanner_pointcloud",
+                        "显示 Scanner 视场点云预览",
+                        icon="points",
+                        size="small",
+                    ),
+                    RibbonItem(
+                        "button",
+                        "btn_ribbon_views_all",
+                        "全开",
+                        "views:all",
+                        "勾选全部四路预览（并排显示）",
+                        icon="layers",
+                        size="small",
+                    ),
+                    RibbonItem(
+                        "button",
+                        "btn_ribbon_views_none",
+                        "收起",
+                        "views:none",
+                        "取消全部预览，停靠条收起并把高度还给画布",
+                        icon="dock",
+                        size="small",
+                    ),
+                ),
+            ),
+            RibbonGroup(
+                "显示与叠加",
+                (
                     RibbonItem(
                         "check",
                         "chk_marker_ids_toolbar",
@@ -612,6 +744,29 @@ RIBBON_PAGES: Tuple[RibbonPage, ...] = (
                     ),
                 ),
             ),
+            RibbonGroup(
+                "视频",
+                (
+                    RibbonItem(
+                        "button",
+                        "btn_ribbon_plan_video",
+                        "规划视频",
+                        "plan_video",
+                        "生成规划轨迹演示视频",
+                        icon="video",
+                        size="small",
+                    ),
+                    RibbonItem(
+                        "button",
+                        "btn_ribbon_play_video",
+                        "播放视频",
+                        "play_video",
+                        "播放最近生成的规划视频",
+                        icon="play",
+                        size="small",
+                    ),
+                ),
+            ),
         ),
     ),
     RibbonPage(
@@ -648,6 +803,29 @@ RIBBON_PAGES: Tuple[RibbonPage, ...] = (
                 ),
             ),
             RibbonGroup(
+                "场景树",
+                (
+                    RibbonItem(
+                        "button",
+                        "btn_ribbon_tree_expand",
+                        "展开全部",
+                        "tree_expand_all",
+                        "展开场景树的全部分组（原场景树头「展开」）",
+                        icon="chevron_down",
+                        size="small",
+                    ),
+                    RibbonItem(
+                        "button",
+                        "btn_ribbon_tree_collapse",
+                        "收起全部",
+                        "tree_collapse_all",
+                        "收起场景树的全部分组（原场景树头「收起」）",
+                        icon="chevron_up",
+                        size="small",
+                    ),
+                ),
+            ),
+            RibbonGroup(
                 "面板",
                 (
                     RibbonItem(
@@ -655,7 +833,7 @@ RIBBON_PAGES: Tuple[RibbonPage, ...] = (
                         "btn_ribbon_side_tree",
                         "场景树",
                         "side_tree",
-                        "显示 / 隐藏场景树列",
+                        "显示 / 隐藏场景树列（窄屏布局）",
                         icon="tree",
                     ),
                     RibbonItem(
@@ -663,7 +841,7 @@ RIBBON_PAGES: Tuple[RibbonPage, ...] = (
                         "btn_ribbon_side_panel",
                         "控制面板",
                         "side_panel",
-                        "显示 / 隐藏控制面板列",
+                        "显示 / 隐藏控制面板列（窄屏布局）",
                         icon="panel",
                     ),
                 ),
@@ -1244,15 +1422,11 @@ def score_tone(score: Any, blocked: bool = False) -> str:
     return "error"
 
 
-def rail_commands() -> List[str]:
-    """Command ids of the tool rail, in display order."""
-    return [entry[3] for entry in TOOL_RAIL]
-
-
 def rail_active_commands(state: Any) -> Tuple[str, ...]:
-    """Rail commands whose button should read as the *active* tool.
+    """Interaction-tool Ribbon checks that should read as *active*.
 
-    The three interaction tools on the rail are an exclusive group:
+    The three interaction tools (Ribbon 视图 page「交互工具」, formerly the
+    left tool rail) are an exclusive group:
 
     * **选择** (``select_mode``) is the ambient tool and is active while the
       manipulator handles are switched off;
@@ -1260,9 +1434,9 @@ def rail_active_commands(state: Any) -> Tuple[str, ...]:
       active while the gizmo is enabled in that mode.
 
     Before this the select button could never light up and clicking it left
-    the gizmo armed, so operators read the rail as broken.  State objects
-    without gizmo attributes (bare test doubles) light nothing.  Pure
-    state -> data, so the builder, the refresh path and the tests share one
+    the gizmo armed, so operators read the tool group as broken.  State
+    objects without gizmo attributes (bare test doubles) light nothing.
+    Pure state -> data, so the Ribbon sync path and the tests share one
     definition of "which tool is on".
     """
     try:

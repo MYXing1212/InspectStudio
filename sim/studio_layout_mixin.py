@@ -458,7 +458,6 @@ class StudioLayoutMixin:
                 kwargs["height"] = int(height)
             configure(tag, **kwargs)
 
-        resize("tool_rail", geo.rail_w, geo.body_h)
         resize("scene_panel", geo.scene_w, geo.body_h)
         if geo.tree_visible:
             resize("tree_panel", geo.tree_w, geo.body_h)
@@ -472,7 +471,7 @@ class StudioLayoutMixin:
             for group_id in studio_state.TREE_GROUPS:
                 resize(f"tree_sel_{group_id}", name_w)
                 resize(f"tree_band_{group_id}", inner)
-            resize("tree_filter", max(80, inner - 116))
+            resize("tree_filter", max(80, inner - 8))
             # Trajectory-point rows are rebuilt after every plan edit; keep the
             # name width so new rows line up with the static tree rows.
             self._tree_name_width = name_w
@@ -1319,9 +1318,8 @@ class StudioLayoutMixin:
         self._preview_panel_w = panel_w
         if was_open and not names:
             # The last feed was just unchecked and the dock collapsed.  Point
-            # at the permanent toolbar entry so the operator does not have to
-            # hunt through the 视图 menu / tab to get the strip back.
-            self._status_hint = "传感器预览已全部收起 · 顶部「▽ 预览」可重新打开"
+            # at the Ribbon 视图 page where the preview checks live.
+            self._status_hint = "传感器预览已全部收起 · Ribbon「视图」页可重新打开"
         tabs_shown = getattr(self, "view_tabs_shown", None)
         if tabs_shown is None:  # bare test doubles skip __init__
             tabs_shown = self.view_tabs_shown = {}
@@ -1344,7 +1342,6 @@ class StudioLayoutMixin:
             for name in studio_state.VIEW_NAMES:
                 shown = name in names
                 for tag in (
-                    f"view_toggle_{name}",
                     f"chk_{name}",
                     f"menu_view_{name}",
                     f"pick_view_{name}",

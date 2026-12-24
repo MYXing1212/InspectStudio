@@ -232,50 +232,29 @@ class StudioPreviewMixin:
             self._matched_row_tags.append(tag)
 
     def _build_preview_windows(self) -> None:
-        """Builds the bottom feed dock: a checkable header plus four panels.
+        """Builds the bottom feed dock: a compact count band plus four panels.
 
-        The dock used to be a tab bar (one feed on screen at a time).  An
-        operator comparing a Tracker pair against the scanner camera needs two
-        pictures in the same glance, so the header now carries one checkbox per
-        feed (``view_toggle_<name>``) and every checked feed is laid out side
-        by side in one horizontal row by :meth:`_arrange_previews`.  Closing a
-        feed is still one click (its panel close button or the checkbox), and
-        with no feed checked the dock collapses and the 3D canvas takes the
-        height back.
+        Feed visibility is switched from the Ribbon 视图 page「传感器预览」
+        group (four checks + 全开/收起), so the dock header only states which
+        feeds are on screen; ``_arrange_previews`` lays every checked feed
+        side by side in one horizontal row.  With no feed checked the dock
+        collapses and the 3D canvas takes the height back.
         """
         dpg = self.dpg
         palette = studio_ui.PALETTE
         width, height = self._preview_size()
         inner_w = max(200, width - 2 * studio_layout.WINDOW_PAD)
-        # ---- header band: title + four checkable feeds + live count ------
+        # ---- header band: title + live count + where to switch feeds -----
         with dpg.group(horizontal=True, tag="preview_dock_bar"):
             dpg.add_text("传感器预览", tag="preview_dock_title")
-            # Compact filter controls only; the long per-feed titles live in
-            # the unified title bar of each subview, not duplicated up here.
-            for name in studio_state.VIEW_NAMES:
-                box = dpg.add_checkbox(
-                    label=_PREVIEW_SHORT_TITLES[name],
-                    tag=f"view_toggle_{name}",
-                    default_value=bool(self.state.views.get(name, False)),
-                    callback=self._on_dock_view_toggle,
-                    user_data=name,
-                )
-                self._caption_font(box)
-                self._add_tip(box, f"勾选后在底部停靠条并排显示「{_PREVIEW_TITLES[name]}」")
             summary = dpg.add_text("0/4 路", tag="preview_dock_summary")
             self._caption_font(summary)
-            for label, tag, group, tip in (
-                ("全开", "btn_dock_all", "all", "勾选全部四路预览（并排显示）"),
-                ("收起", "btn_dock_none", "none", "取消全部勾选，停靠条收起并把高度还给画布"),
-            ):
-                item = dpg.add_button(
-                    label=label,
-                    tag=tag,
-                    width=52,
-                    callback=lambda _s, _v, target: self._queue_command(f"views:{target}"),
-                    user_data=group,
-                )
-                self._add_tip(item, tip)
+            hint = dpg.add_text(
+                "· Ribbon「视图」页可切换 1–4 路",
+                tag="preview_dock_hint",
+                color=studio_ui.PALETTE["text_muted"],
+            )
+            self._caption_font(hint)
         # ---- feed panels: one child window per feed, shown on demand -----
         with dpg.group(horizontal=True, tag="preview_row"):
             for name in studio_state.VIEW_NAMES:
@@ -396,7 +375,7 @@ class StudioPreviewMixin:
                 self.view_tabs_shown[name] = False
 
     def _on_dock_view_toggle(self, _sender: Any, value: Any, name: Any) -> None:
-        """Dock header checkbox: show or hide one feed (any combination)."""
+        """Applies one feed visibility (same path as the Ribbon view checks)."""
         self._apply({"kind": "view", "name": str(name), "value": bool(value)})
 
     def _build_preview_popout(self) -> None:
@@ -1367,7 +1346,7 @@ class StudioPreviewMixin:
             "tracker": "已切到 Tracker 双目预览",
             "scanner": "已切到 Scanner 预览",
             "all": "已打开全部四路预览",
-            "none": "预览已全部收起（停靠条收起，画布取回高度）· 顶部「▽ 预览」可重新打开",
+            "none": "预览已全部收起（停靠条收起，画布取回高度）· Ribbon「视图」页可重新打开",
             "default": "预览已恢复默认分组",
         }.get(str(group), "预览分组已切换")
         self._refresh_labels()

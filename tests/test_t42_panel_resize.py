@@ -36,10 +36,9 @@ LAYOUT_SRC = (ROOT / "sim" / "studio_layout.py").read_text(encoding="utf-8-sig")
 def test_separator_width_is_billed_in_full_including_item_spacing():
     geo = studio_layout.compute_geometry(1600, 1000, splitter_w=studio_layout.SPLITTER_W)
     inner = geo.window_w - 2 * studio_layout.WINDOW_PAD
-    # rail | gap | tree | gap | splitter | gap | scene | gap | splitter | gap | panel
+    # tree | gap | splitter | gap | scene | gap | splitter | gap | panel
     used = (
-        geo.rail_w
-        + 5 * studio_layout.GAP
+        4 * studio_layout.GAP
         + 2 * studio_layout.SPLITTER_W
         + geo.tree_w
         + geo.scene_w
@@ -50,8 +49,6 @@ def test_separator_width_is_billed_in_full_including_item_spacing():
     # The 3D area still starts after the tree *and* its separator.
     assert geo.scene_rect()[0] == (
         studio_layout.WINDOW_PAD
-        + geo.rail_w
-        + studio_layout.GAP
         + geo.tree_w
         + studio_layout.GAP
         + studio_layout.SPLITTER_W

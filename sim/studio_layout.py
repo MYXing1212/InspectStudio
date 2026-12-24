@@ -62,7 +62,6 @@ __all__ = [
     "DOCK_CHROME_H",
     "PREVIEW_ASPECT",
     "multiview_dock_geometry",
-    "TOOL_RAIL_W",
     "TOP_CHROME_H",
     "STATUS_BAR_H",
     "chrome_budget",
@@ -110,13 +109,12 @@ MENU_ALLOWANCE = 40      # viewport menu bar + slack above the workspace
 #: y=0 has its first row *covered* by the menu bar -- the caller must offset the
 #: workspace down by this band (see :func:`arrange_workspace`'s ``reserve_top``).
 MENU_BAR_HEIGHT = 34
-#: Fixed rows inside the workspace window, above the scrolling body: the icon
-#: toolbar, the numbered workflow band (01–05 process rail + readiness lamps,
-#: ~34 px) and the two-line plan banner.  They are chrome, not content, so the
-#: body height is reduced by them before any column is sized.  The live
-#: workspace measures the real offset instead of trusting this constant --
-#: it is only the fallback before the first layout.
-TOP_CHROME_H = 142
+#: Fixed rows inside the workspace window, above the scrolling body: the plan
+#: banner only -- the Ribbon (Qt shell) owns the tab strip / command bands and
+#: the numbered workflow steps moved onto its 工作流 page.  The live workspace
+#: measures the real offset instead of trusting this constant; it is only the
+#: fallback before the first layout.
+TOP_CHROME_H = 108
 #: The single status bar at the very bottom (was a two-line block).  Tall
 #: enough for one 26 px line plus the theme's vertical window padding; at 34 px
 #: the row did not fit and DearPyGui clipped it to zero height.
@@ -136,17 +134,12 @@ SCENE_ASPECT = 1440.0 / 900.0
 #: close to the measured value on a stock font.
 SCENE_CHROME_H = 96
 
-#: Left tool rail.  A fixed narrow strip of glyph buttons that never grows with
-#: the window: it is the primary interaction surface (select / gizmo / views),
-#: and a rail that scales with the client would read as a second side panel.
-TOOL_RAIL_W = 48
-
 MIN_SCENE_W = 500
 MIN_TREE_W = 260
 MIN_PANEL_W = 300
 MIN_BODY_H = 460
 MIN_WINDOW_W = (
-    TOOL_RAIL_W + MIN_SCENE_W + MIN_TREE_W + MIN_PANEL_W + 2 * WINDOW_PAD + 3 * GAP
+    MIN_SCENE_W + MIN_TREE_W + MIN_PANEL_W + 2 * WINDOW_PAD + 3 * GAP
 )
 #: Client-inner width at which the third column appears.  Kept at the historical
 #: breakpoint (1302 + padding) so shrinking the side columns does not silently
@@ -156,10 +149,10 @@ WIDE_MIN_INNER = 1302 + WINDOW_PAD
 #: Width at which the scene tree stops fitting next to the canvas + controls.
 #: Below this the tree collapses and the operator gets canvas + controls.
 COMPACT_MIN_W = (
-    TOOL_RAIL_W + MIN_SCENE_W + MIN_PANEL_W + 2 * WINDOW_PAD + 2 * GAP
+    MIN_SCENE_W + MIN_PANEL_W + 2 * WINDOW_PAD + 2 * GAP
 )
-#: Below this even the control panel does not fit; rail + 3D canvas stay.
-NARROW_MIN_W = TOOL_RAIL_W + MIN_SCENE_W + 2 * WINDOW_PAD + GAP
+#: Below this even the control panel does not fit; the 3D canvas stays.
+NARROW_MIN_W = MIN_SCENE_W + 2 * WINDOW_PAD + GAP
 #: A side panel forced open by the narrow-screen toggle never shrinks past
 #: this, otherwise its rows become unreadable.
 MIN_SIDE_W = 260
@@ -219,8 +212,6 @@ class StudioGeometry:
     panel_w: int
     image_w: int
     image_h: int
-    #: Fixed width of the left tool rail (0 when the layout has no rail).
-    rail_w: int = TOOL_RAIL_W
     preview_size: Tuple[int, int] = PREVIEW_WINDOW
     #: Texture sub-rectangle ``(u0, v0, u1, v1)`` for the 3D image.
     uv: Tuple[float, float, float, float] = (0.0, 0.0, 1.0, 1.0)
@@ -243,12 +234,12 @@ class StudioGeometry:
     def scene_rect(self) -> Tuple[float, float, float, float]:
         """Interactive 3D area ``(left, top, width, height)``.
 
-        The rail (and, when shown, the tree) sits to the left of the canvas, so
-        the horizontal origin walks past both columns.  The button rows live at
+        The tree (when shown) sits to the left of the canvas, so the
+        horizontal origin walks past that column.  The button rows live at
         the bottom of the panel and are excluded so a drag that starts on a
         button never orbits the camera.
         """
-        left = WINDOW_PAD + self.rail_w + GAP
+        left = WINDOW_PAD
         if self.tree_visible and self.tree_w > 0:
             # tree -> splitter -> scene: with a real separator, DPG also puts
             # an item-spacing gap on either side of it. Geometry-only callers
@@ -358,10 +349,8 @@ def compute_geometry(
     inner_w = max(1, window_w - 2 * WINDOW_PAD)
     body_h = max(1, window_h - chrome - preview_dock_h)
 
-    # The rail is the leftmost column and is always present; one gap separates
-    # it from whatever comes next.
-    rail_w = min(TOOL_RAIL_W, inner_w)
-
+    # The tree is the leftmost column; it sits directly at the window padding
+    # (no leading tool rail: the interaction tools live on the Ribbon).
     mode = layout_mode_for(inner_w)
     requested = str(side or "auto")
     if mode == "wide":
@@ -381,7 +370,7 @@ def compute_geometry(
     # the column budget loses ``splitter_w + GAP`` per separator.
     n_splitters = int(show_tree) + int(show_panel)
     separator_cost = n_splitters * (max(0, int(splitter_w)) + GAP)
-    usable_w = max(1, inner_w - rail_w - GAP - separator_cost)
+    usable_w = max(1, inner_w - separator_cost)
 
     tree_w = 0
     panel_w = 0
@@ -434,7 +423,6 @@ def compute_geometry(
         panel_w=panel_w,
         image_w=image_w,
         image_h=image_h,
-        rail_w=rail_w,
         preview_size=preview_size,
         scene_chrome_h=scene_chrome,
         uv=fit_uv(image_w, image_h),
@@ -469,7 +457,7 @@ def apply_split_overrides(
     n_splitters = len(sides)
     usable_w = max(
         1,
-        inner_w - geo.rail_w - GAP
+        inner_w
         - n_splitters * (max(0, int(geo.splitter_w)) + GAP),
     )
     available = max(1, usable_w - GAP * n_splitters)

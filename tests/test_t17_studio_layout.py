@@ -74,7 +74,7 @@ def test_columns_never_overflow_the_client_area(client):
         ((1920, 1080), "wide", True, True),
         ((1280, 800), "compact", False, True),
         ((1024, 576), "compact", False, True),
-        ((900, 600), "narrow", False, False),
+        ((900, 600), "compact", False, True),
         ((700, 500), "narrow", False, False),
     ],
 )
@@ -193,9 +193,9 @@ def test_larger_client_gives_a_larger_scene_but_capped_side_columns():
 def test_scene_rect_excludes_the_button_rows():
     geo = studio_layout.compute_geometry(2200, 1300)
     left, top, width, height = geo.scene_rect()
-    # The rail (and, on a wide layout, the tree) sits left of the canvas, so the
-    # rect starts past both columns instead of at the window padding.
-    expected_left = float(studio_layout.WINDOW_PAD + geo.rail_w + studio_layout.GAP)
+    # The tree (on a wide layout) sits left of the canvas, so the rect starts
+    # past it instead of at the window padding; the old left rail is gone.
+    expected_left = float(studio_layout.WINDOW_PAD)
     if geo.tree_visible:
         expected_left += float(geo.tree_w + studio_layout.GAP)
     assert (left, top) == (expected_left, float(studio_layout.WINDOW_PAD))
@@ -815,15 +815,13 @@ def test_tree_filter_clear_restores_rows_and_the_collapsed_groups():
 def test_expand_and_collapse_all_reach_every_group():
     ws = _workspace()
     ws._build_tree_panel()
-    callback, user_data = ws.dpg.callbacks["btn_tree_collapse_all"]
-    _invoke(callback, user_data)
+    ws._run_ribbon_command("tree_collapse_all")
     for group_id in studio_state.TREE_GROUPS:
         assert ws.dpg.config[f"tree_children_{group_id}"]["show"] is False
         assert ws.dpg.config[f"tree_expand_{group_id}"]["label"] == (
             studio_gui.studio_ui.TREE_CHEVRON_CLOSED
         )
-    callback, user_data = ws.dpg.callbacks["btn_tree_expand_all"]
-    _invoke(callback, user_data)
+    ws._run_ribbon_command("tree_expand_all")
     for group_id in studio_state.TREE_GROUPS:
         assert ws.dpg.config[f"tree_children_{group_id}"]["show"] is True
         assert ws.dpg.config[f"tree_expand_{group_id}"]["label"] == (
@@ -866,9 +864,9 @@ def test_station_buttons_are_disabled_without_measurement_stations():
     ws = _workspace()
     ws.state.station_count = 0
     ws._refresh_labels()
-    for tag in ("btn_prev_station", "btn_next_station", "btn_play"):
+    for tag in ("btn_tb_prev", "btn_tb_next", "btn_tb_play"):
         assert ws.dpg.themes[tag] == studio_gui._DISABLED_THEME
-    assert ws.dpg.config["btn_play"]["label"] == "» 播放"
+    assert ws.dpg.config["btn_tb_play"]["label"] == "» 播放"
 
 
 def test_play_button_mirrors_the_playback_state():
@@ -877,11 +875,11 @@ def test_play_button_mirrors_the_playback_state():
     ws.state.station_index = 0
     ws._playing = True
     ws._refresh_labels()
-    assert ws.dpg.themes["btn_play"] == 0, "a live button must not look disabled"
-    assert ws.dpg.config["btn_play"]["label"] == "‖ 暂停"
+    assert ws.dpg.themes["btn_tb_play"] == 0, "a live button must not look disabled"
+    assert ws.dpg.config["btn_tb_play"]["label"] == "‖ 暂停"
     ws._playing = False
     ws._refresh_labels()
-    assert ws.dpg.config["btn_play"]["label"] == "» 播放"
+    assert ws.dpg.config["btn_tb_play"]["label"] == "» 播放"
 
 
 def test_view_toggle_syncs_checkbox_and_menu_entry():
@@ -891,14 +889,15 @@ def test_view_toggle_syncs_checkbox_and_menu_entry():
     # Opening a feed makes it the primary panel and keeps its control in sync.
     assert ws._preview_tab == "tracker_left"
     assert ws.dpg.values["chk_tracker_left"] is True
-    assert ws.dpg.values["view_toggle_tracker_left"] is True
     assert ws.dpg.values["menu_view_tracker_left"] is True
+    assert ws.dpg.values["pick_view_tracker_left"] is True
+    assert "view_toggle_tracker_left" not in ws.dpg.values
 
     ws._apply({"kind": "view", "name": "tracker_left", "value": False})
     ws._arrange_previews()
     assert ws.dpg.config["view_panel_tracker_left"]["show"] is False
     assert ws.dpg.values["chk_tracker_left"] is False
-    assert ws.dpg.values["view_toggle_tracker_left"] is False
+    assert ws.dpg.values["menu_view_tracker_left"] is False
 
 
 def test_preview_routing_follows_every_checked_panel():
@@ -1186,7 +1185,7 @@ def test_no_station_greys_transport_and_playback_refuses_to_start():
     ws.state.station_count = 0
     ws.state.station_index = -1
     ws._sync_action_states()
-    for tag in ("btn_prev_station", "btn_next_station", "btn_play"):
+    for tag in ("btn_tb_prev", "btn_tb_next", "btn_tb_play"):
         assert ws.dpg.themes[tag] == studio_gui._DISABLED_THEME
     # The grey look has to be backed by a real guard, because DearPyGui cannot
     # render an item theme on a disabled widget.
@@ -1198,7 +1197,7 @@ def test_no_station_greys_transport_and_playback_refuses_to_start():
     ws.state.station_count = 2
     ws.state.station_index = 0
     ws._sync_action_states()
-    assert ws.dpg.themes["btn_play"] == 0
+    assert ws.dpg.themes["btn_tb_play"] == 0
     ws._toggle_playback()
     assert ws._playing is True
 

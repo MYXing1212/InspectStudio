@@ -284,7 +284,7 @@ def test_collapsing_the_dock_leaves_a_visible_reopen_hint():
     ws._arrange_previews()
     assert ws._preview_dock_h == 0
     # The last uncheck must tell the operator where the way back is.
-    assert "▽ 预览" in ws._status_hint
+    assert "Ribbon" in ws._status_hint and "视图" in ws._status_hint
     assert "收起" in ws._status_hint
     for name in studio_state.VIEW_NAMES:
         assert ws.dpg.values[f"pick_view_{name}"] is False
@@ -293,7 +293,7 @@ def test_collapsing_the_dock_leaves_a_visible_reopen_hint():
 def test_unchecking_the_last_dock_box_points_at_the_toolbar_entry():
     ws = _workspace(views=("tracker_left",))
     ws._on_dock_view_toggle(None, False, "tracker_left")
-    assert "▽ 预览" in ws._status_hint
+    assert "Ribbon" in ws._status_hint and "视图" in ws._status_hint
     assert "收起" in ws._status_hint
 
 

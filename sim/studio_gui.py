@@ -1695,10 +1695,7 @@ class _StudioWorkspace(
                 self._preview_tab = name
                 self.dpg.configure_item(f"view_panel_{name}", show=True)
                 self.dpg.set_value(f"chk_{name}", True)
-                self.dpg.set_value(f"view_toggle_{name}", True)
                 # The menu checkbox is a second entry point to the same state.
-                # Leaving it unchecked made the first click look like a no-op
-                # (it only re-enabled what `--views` had already enabled).
                 if self._has_item(f"menu_view_{name}"):
                     self.dpg.set_value(f"menu_view_{name}", True)
                 if self._has_item(f"pick_view_{name}"):
@@ -2646,22 +2643,13 @@ class _StudioWorkspace(
             # every command in the menu bar, so the two things an operator does
             # all day (import a part, replan) were both a dropdown away.
             self._build_toolbar()
-            # Numbered workflow band (reference-HMI process rail): the second
-            # fixed row of the top chrome; the live chrome measurement reads
-            # body_row's offset, so the extra 34 px are absorbed automatically.
-            self._build_workflow_bar()
+            # The numbered workflow band and the tool rail moved into the
+            # Ribbon (工作流 / 视图 pages), so the DPG window keeps only the
+            # plan banner, the three columns and the dock/status bars.
             self._build_status_banner()
             self._build_side_toggle()
             with dpg.group(horizontal=True, tag="body_row"):
-                # ---- left: fixed tool rail, then the scene tree -----------
-                with dpg.child_window(
-                    tag="tool_rail",
-                    width=geo.rail_w,
-                    height=geo.body_h,
-                    border=False,
-                    no_scrollbar=True,
-                ):
-                    self._build_tool_rail(geo.body_h)
+                # ---- left: scene tree (tree actions live on the Ribbon) ---
                 self._build_tree_panel(width=geo.tree_w, height=geo.body_h)
                 # Draggable separator: tree | scene. It replaces the bare
                 # item-spacing gap, so the pure layout bills one ``GAP`` plus
@@ -2714,37 +2702,22 @@ class _StudioWorkspace(
                     # a side panel.  A child window is the only DPG container
                     # that can be positioned absolutely inside another one.
                     self._build_empty_state(geo)
-                    # Transport floats over the bottom centre of the render:
-                    # a capsule, not four loose buttons glued to the grid.  It
-                    # is absolutely positioned by _sync_transport so the canvas
-                    # keeps every pixel the old in-flow footer consumed.
+                    # Return-to-3D capsule: only a frozen capture result needs
+                    # it.  Playback / station stepping moved to the Ribbon
+                    # 规划与仿真 page, so on the normal page this floats hidden
+                    # and the canvas bottom stays clear.
                     with dpg.child_window(
                         tag="transport_capsule",
                         width=360,
                         height=44,
                         border=False,
                         no_scrollbar=True,
+                        show=False,
                     ):
                         self._apply_item_theme(
                             "transport_capsule", "studio_theme_capsule"
                         )
                         with dpg.group(horizontal=True, tag="scene_footer"):
-                            dpg.add_button(
-                                label="‹", tag="btn_prev_station",
-                                callback=lambda: self._apply(
-                                    {"kind": "station", "value": -1}
-                                ), width=44,
-                            )
-                            dpg.add_button(
-                                label="» 播放", tag="btn_play",
-                                callback=self._toggle_playback, width=92,
-                            )
-                            dpg.add_button(
-                                label="›", tag="btn_next_station",
-                                callback=lambda: self._apply(
-                                    {"kind": "station", "value": 1}
-                                ), width=44,
-                            )
                             self._caption_font(
                                 dpg.add_text("站点 —", tag="scene_station_text")
                             )
@@ -3078,6 +3051,25 @@ class _StudioWorkspace(
                         refresh()
                     except Exception:  # pragma: no cover - bare test workspace
                         pass
+        else:
+            self._sync_ribbon_state()
+
+    def _apply_workflow_step(self, step_id: str) -> bool:
+        """Opens the tab owning workflow step ``step_id`` (pump thread)."""
+        step = next(
+            (item for item in studio_ui.WORKFLOW_STEPS if item[0] == str(step_id)),
+            None,
+        )
+        if step is None:
+            return False
+        self._open_tab(step[3], f"工作流 {step[1]} {step[2]}：已切到「{step[3]}」页")
+        refresh = getattr(self, "_refresh_labels", None)
+        if refresh is not None:
+            try:
+                refresh()
+            except Exception:  # pragma: no cover - bare test workspace
+                pass
+        return True
 
     def _run_ribbon_command(self, token: str) -> None:
         """Executes one Ribbon command token (called from pump only)."""
@@ -3141,6 +3133,16 @@ class _StudioWorkspace(
             self._toggle_error_drawer()
         elif token == "help":
             self._show_help()
+        elif token == "focus_selection":
+            self._run_rail_command("focus_selection")
+        elif token == "tree_expand_all":
+            self._set_all_tree_groups(True)
+            self._status_hint = "场景树：已展开全部分组"
+            self._refresh_labels()
+        elif token == "tree_collapse_all":
+            self._set_all_tree_groups(False)
+            self._status_hint = "场景树：已收起全部分组"
+            self._refresh_labels()
 
     def _apply_ribbon_check(self, token: str, value: bool) -> None:
         """Applies a Ribbon check-box toggle queued by the Qt shell."""
@@ -3149,6 +3151,24 @@ class _StudioWorkspace(
             self._apply({"kind": "marker_ids", "value": bool(value)})
         elif token == "external_show_axes":
             self._apply({"kind": "external_show_axes", "value": bool(value)})
+        elif token.startswith("wf:"):
+            self._apply_workflow_step(token.split(":", 1)[1])
+        elif token.startswith("view:"):
+            self._apply(
+                {
+                    "kind": "view",
+                    "name": token.split(":", 1)[1],
+                    "value": bool(value),
+                }
+            )
+        elif token in ("select_mode", "gizmo_translate", "gizmo_rotate"):
+            # The three interaction tools are an exclusive radio group: a
+            # click on an already active tool asks to uncheck it, which must
+            # keep the tool armed instead of turning all handles off.
+            if value:
+                self._run_rail_command(token)
+            else:
+                self._refresh_labels()
 
     def _sync_ribbon_state(self) -> None:
         """Mirrors workspace state into the Qt Ribbon (pump/render thread).
@@ -3166,78 +3186,66 @@ class _StudioWorkspace(
         has_stations = bool(getattr(self.state, "station_count", 0) > 0)
         playing = bool(getattr(self, "_playing", False))
         dock_open = bool(getattr(self, "_joint_dock_open", True))
-        try:
-            apply_states(
-                {
-                    "chk_ribbon_external_axes": {
-                        "checked": bool(
-                            getattr(self.state, "show_external_axes", True)
-                        )
-                    },
-                    "chk_marker_ids_toolbar": {
-                        "checked": bool(
-                            getattr(self.state, "show_marker_ids", True)
-                        )
-                    },
-                    "btn_ribbon_joint_dock": {
-                        "text": "收起示教" if dock_open else "展开示教"
-                    },
-                    "btn_tb_prev": {"enabled": has_stations},
-                    "btn_tb_next": {"enabled": has_stations},
-                    "btn_tb_play": {
-                        "enabled": has_stations,
-                        "text": "暂停" if playing else "播放",
-                        "icon": "pause" if playing else "play",
-                    },
-                    "btn_tb_replan": {"enabled": bool(has_part and not busy)},
-                }
+        states: Dict[str, Dict[str, Any]] = {
+            "chk_ribbon_external_axes": {
+                "checked": bool(
+                    getattr(self.state, "show_external_axes", True)
+                )
+            },
+            "chk_marker_ids_toolbar": {
+                "checked": bool(getattr(self.state, "show_marker_ids", True))
+            },
+            "btn_ribbon_joint_dock": {
+                "text": "收起示教" if dock_open else "展开示教"
+            },
+            "btn_tb_prev": {"enabled": has_stations},
+            "btn_tb_next": {"enabled": has_stations},
+            "btn_tb_play": {
+                "enabled": has_stations,
+                "text": "暂停" if playing else "播放",
+                "icon": "pause" if playing else "play",
+            },
+            "btn_tb_replan": {"enabled": bool(has_part and not busy)},
+        }
+        # Workflow page: one active numbered step + four readiness lamps
+        # (glyph + tone colour, never colour alone).
+        active_step = studio_ui.workflow_step_for_tab(
+            str(getattr(self.state, "active_tab", "") or "")
+        )
+        for step_id, _number, _label, _tab in studio_ui.WORKFLOW_STEPS:
+            states[f"btn_ribbon_wf_{step_id}"] = {
+                "checked": step_id == active_step
+            }
+        tones = dict(
+            studio_ui.workflow_lamp_states(
+                self.state, getattr(self, "payload", {}) or {}
             )
-            set_preview = getattr(shell, "set_preview_state", None)
-            if set_preview is not None:
-                set_preview(dict(getattr(self.state, "views", {}) or {}))
+        )
+        for lamp_key, lamp_label in studio_ui.WORKFLOW_LAMPS:
+            tone = tones.get(lamp_key, "idle")
+            glyph = studio_ui.STATUS_TONES.get(tone, ("", "○"))[1]
+            states[f"ribbon_lamp_{lamp_key}"] = {
+                "text": f"{glyph} {lamp_label}",
+                "tone": tone,
+            }
+        # View page: interaction tools mirror the gizmo (same exclusive group
+        # as the former rail), preview checks mirror ``state.views``.
+        active_tools = set(studio_ui.rail_active_commands(self.state))
+        for tag, command in (
+            ("chk_ribbon_tool_select", "select_mode"),
+            ("chk_ribbon_tool_move", "gizmo_translate"),
+            ("chk_ribbon_tool_rotate", "gizmo_rotate"),
+        ):
+            states[tag] = {"checked": command in active_tools}
+        views = getattr(self.state, "views", None) or {}
+        for name in studio_state.VIEW_NAMES:
+            states[f"chk_ribbon_view_{name}"] = {
+                "checked": bool(views.get(name, False))
+            }
+        try:
+            apply_states(states)
         except Exception:  # pragma: no cover - cosmetic mirror only
             pass
-
-    def _build_workflow_bar(self) -> None:
-        """Numbered process rail under the toolbar, plus readiness lamps.
-
-        Modeled on the reference industrial HMI shell (``01 加电启动 → 10
-        任务交付`` across the top): the operator always sees where he is in
-        the process, and one click jumps to the tab that owns the step.  The
-        four lamps at the right end answer "is the system ready to plan"
-        without opening the diagnostics tab.  Buttons only queue (``wf:``);
-        pump() owns the tab switch, and :meth:`_sync_workflow_bar` repaints
-        the active step + lamp tones once per frame.
-        """
-        dpg = self.dpg
-        with dpg.group(horizontal=True, tag="workflow_bar"):
-            for step_id, number, label, tab in studio_ui.WORKFLOW_STEPS:
-                btn = dpg.add_button(
-                    label=f"{number} {label}",
-                    tag=f"btn_wf_{step_id}",
-                    callback=lambda _s, _v, s=step_id: self._queue_command(
-                        f"wf:{s}"
-                    ),
-                )
-                self._apply_item_theme(btn, "studio_theme_ghost")
-                self._add_tip(btn, f"打开「{tab}」页：{label}")
-            add_spacer = getattr(dpg, "add_spacer", None)
-            if add_spacer is not None:
-                add_spacer(tag="workflow_lamp_gap", width=0)
-            lamp_tips = {
-                "arm": "机械臂就绪：URDF 已载入（有连杆）",
-                "part": "工件就绪：已导入工件网格",
-                "plan": "规划就绪：最近一次规划已给出覆盖率",
-                "gate": "轨迹门禁：仿真轨迹有效性（红=无效）",
-            }
-            for lamp_key, lamp_label in studio_ui.WORKFLOW_LAMPS:
-                lamp = dpg.add_text(
-                    f"● {lamp_label}",
-                    tag=f"wf_lamp_{lamp_key}",
-                    color=studio_ui.PALETTE["text_muted"],
-                )
-                self._caption_font(lamp)
-                self._add_tip(lamp, lamp_tips.get(lamp_key, lamp_label))
 
     def _open_tab(self, label: str, hint: str = "") -> None:
         """Switches the visible tab and records it (pump thread only)."""
@@ -3247,81 +3255,6 @@ class _StudioWorkspace(
         self.state.active_tab = str(label)
         if hint:
             self._status_hint = hint
-
-    def _sync_workflow_bar(self) -> None:
-        """Marks the active workflow step and repaints the readiness lamps.
-
-        The active step uses the same accent-tinted fill as the active rail
-        tool (no new hue); the step numbers carry the process, the fill only
-        confirms it.  Lamp tones come from
-        :func:`studio_ui.workflow_lamp_states` (pure state -> data).
-        """
-        binder = getattr(self.dpg, "bind_item_theme", None)
-        configure = getattr(self.dpg, "configure_item", None)
-        if binder is None:
-            return
-        active = studio_ui.workflow_step_for_tab(
-            str(getattr(self.state, "active_tab", "") or "")
-        )
-        for step_id, _number, _label, _tab in studio_ui.WORKFLOW_STEPS:
-            theme = (
-                "studio_theme_rail_active"
-                if step_id == active
-                else "studio_theme_ghost"
-            )
-            try:
-                binder(f"btn_wf_{step_id}", theme)
-            except Exception:  # pragma: no cover - band not built
-                pass
-        tone_colors = {
-            "ok": "ok",
-            "warn": "warn",
-            "error": "error",
-            "idle": "text_muted",
-        }
-        tones = dict(
-            studio_ui.workflow_lamp_states(self.state, getattr(self, "payload", {}))
-        )
-        for lamp_key, _label in studio_ui.WORKFLOW_LAMPS:
-            tone = tones.get(lamp_key, "idle")
-            if configure is None:
-                continue
-            try:
-                configure(
-                    f"wf_lamp_{lamp_key}",
-                    color=studio_ui.PALETTE[tone_colors.get(tone, "text_muted")],
-                )
-            except Exception:  # pragma: no cover - band not built
-                pass
-
-    def _build_tool_rail(self, height: int) -> None:
-        """Vertical tool strip: the primary interaction surface.
-
-        Selection, the two gizmo modes and the view presets used to be scattered
-        between the canvas footer and the control panel's tabs; on the rail they
-        are one glance and one click away, and they never scroll out of view.
-        Labels are single glyphs with tooltips -- two CJK glyphs clip at this
-        width.
-        """
-        dpg = self.dpg
-        dpg.add_text("工具", tag="rail_title")
-        for ident, glyph, tip, command in studio_ui.TOOL_RAIL:
-            item = dpg.add_button(
-                label=glyph,
-                tag=f"rail_{ident}",
-                width=studio_ui.RAIL_W - 16,
-                height=34,
-                callback=self._on_rail_click,
-                user_data=command,
-            )
-            self._apply_item_theme(item, "studio_theme_rail")
-            self._add_tip(item, tip)
-
-    def _on_rail_click(self, _sender: Any = None, _app_data: Any = None, command: Any = None) -> None:
-        """Rail buttons only queue; the pump runs the command."""
-        if not command:
-            return
-        self._queue_command(f"rail:{command}")
 
     def _ensure_gizmo_target_visible(self) -> None:
         """Restores the layer of the current gizmo target when it is hidden.
@@ -3347,13 +3280,11 @@ class _StudioWorkspace(
         self._status_hint = f"已恢复被隐藏的 {label} 图层并启用 Gizmo 手柄"
 
     def _run_rail_command(self, command: str) -> None:
-        """Executes one rail command (called from pump only)."""
+        """Executes one interaction-tool command (called from pump only)."""
         if command == "select_mode":
-            # The rail's three interaction tools are exclusive: 选择 puts the
-            # manipulator handles away and lights the select button, → / ◌
-            # bring the handles back in the wanted mode.  (Previously this
-            # only cleared the selection while the gizmo stayed armed, so the
-            # select button could never be "selected" and → looked stuck.)
+            # The three interaction tools are exclusive: 选择 puts the
+            # manipulator handles away and lights the select button, while
+            # 平移 / 旋转 bring the handles back in the wanted mode.
             self._apply({"kind": "gizmo_toggle", "value": False})
             self._status_hint = "选择模式：点击模型选中（Gizmo 手柄已收起）"
         elif command == "gizmo_translate":
@@ -3397,34 +3328,6 @@ class _StudioWorkspace(
                 {"kind": "station", "value": -1 if command == "prev_station" else 1}
             )
         self._refresh_labels()
-
-    def _sync_rail_modes(self) -> None:
-        """Lights up the rail button of the active tool.
-
-        The rail is an exclusive tool group: 选择 while the gizmo is off,
-        otherwise 平移手柄 / 旋转手柄 for the armed mode.  A tool button that
-        never changes when its mode changes forces the operator to watch the
-        canvas to know which tool is armed.  The active fill is decided by
-        :func:`studio_ui.rail_active_commands` (pure data), so builder and
-        refresh path cannot drift apart.
-        """
-        binder = getattr(self.dpg, "bind_item_theme", None)
-        if binder is None:
-            return
-        try:
-            active = set(studio_ui.rail_active_commands(self.state))
-        except Exception:  # pragma: no cover - state not ready yet
-            return
-        for ident, _glyph, _tip, command in studio_ui.TOOL_RAIL:
-            theme = (
-                "studio_theme_rail_active"
-                if command in active
-                else "studio_theme_rail"
-            )
-            try:
-                binder(f"rail_{ident}", theme)
-            except Exception:  # pragma: no cover - rail not built
-                pass
 
     def _build_action_bar(self, geo: Any) -> None:
         """Pinned primary action: progress strip + the one accent button.
@@ -3921,6 +3824,9 @@ class _StudioWorkspace(
                 width=capsule_w,
                 height=capsule_h,
                 pos=[int(pos[0]), int(pos[1])],
+                # Only the frozen capture result needs this floating bar;
+                # the normal page keeps the canvas bottom unobstructed.
+                show=bool(back_shown),
             )
         except Exception:  # pragma: no cover - depends on DPG build
             pass
@@ -4948,7 +4854,6 @@ class _StudioWorkspace(
             for tag in (
                 f"chk_{name}",
                 f"menu_view_{name}",
-                f"view_toggle_{name}",
                 f"pick_view_{name}",
             ):
                 if self._has_item(tag):
@@ -5026,33 +4931,19 @@ class _StudioWorkspace(
             elif str(command).startswith("rail:"):
                 self._run_rail_command(str(command).split(":", 1)[1])
             elif str(command).startswith("wf:"):
-                step_id = str(command).split(":", 1)[1]
-                step = next(
-                    (s for s in studio_ui.WORKFLOW_STEPS if s[0] == step_id), None
-                )
-                if step is not None:
-                    self._open_tab(
-                        step[3], f"工作流 {step[1]} {step[2]}：已切到「{step[3]}」页"
-                    )
+                self._apply_workflow_step(str(command).split(":", 1)[1])
             elif str(command).startswith("tp_"):
                 handler = getattr(self, "_handle_trajectory_command", None)
                 if handler is not None:
                     handler(str(command))
             elif str(command).startswith("ribbon_check:"):
-                parts = str(command).split(":", 2)
-                if len(parts) == 3:
+                # Token may itself contain colons (``wf:part`` / ``view:...``),
+                # so split the trailing flag from the right.
+                body, _sep, flag = str(command).rpartition(":")
+                if body.startswith("ribbon_check:"):
                     self._apply_ribbon_check(
-                        parts[1], parts[2] in ("1", "true", "True")
-                    )
-            elif str(command).startswith("view_toggle:"):
-                parts = str(command).split(":", 2)
-                if len(parts) == 3:
-                    self._apply(
-                        {
-                            "kind": "view",
-                            "name": parts[1],
-                            "value": parts[2] in ("1", "true", "True"),
-                        }
+                        body[len("ribbon_check:"):],
+                        flag in ("1", "true", "True"),
                     )
             elif str(command).startswith("ribbon_tab:"):
                 self._set_ribbon_tab(str(command).split(":", 1)[1])
@@ -5634,7 +5525,7 @@ class _StudioWorkspace(
                 )
             with self._section("传感器预览", "sect_feeds", open_it=True):
                 self._hint_line(
-                    "顶部停靠条可勾选任意组合（1–4 路并排）· 每路 ⊕ 弹出独立窗口（1 路单显 / 2 路左右并排 / 3–4 路 2×2，第三路居中，再点收回）· 弹窗内滚轮缩放 / 左键拖动平移 / 双击画面重置该路（与停靠条同一路缩放同步）· 顶部工具栏「▽ 预览」或 视图 菜单随时重新打开 · 停靠条内滚轮缩放 · 双击聚焦到主画布"
+                    "在 Ribbon「视图」页勾选 1–4 路预览（并排显示）· 每路 ⊕ 弹出独立窗口（1 路单显 / 2 路左右并排 / 3–4 路 2×2，第三路居中，再点收回）· 弹窗内滚轮缩放 / 左键拖动平移 / 双击画面重置该路（与停靠条同一路缩放同步）· 停靠条内滚轮缩放 · 双击聚焦到主画布"
                 )
                 # One click per task group: four equal-weight feeds made the main
                 # canvas small and forced the operator to hunt for the pair that
@@ -6547,6 +6438,9 @@ class _StudioWorkspace(
         self.dpg.set_value(
             "scene_station_text", f"取图结果：{result['source']}"
         )
+        # The return capsule is shown for a frozen result; re-place it now
+        # (and hide the pose HUD / empty-state card behind the picture).
+        self._sync_canvas_overlays()
 
     def _return_to_3d_scene(self) -> None:
         self._capture_view_active = False
@@ -13321,8 +13215,6 @@ class _StudioWorkspace(
 
     def _refresh_labels(self) -> None:
         dpg = self.dpg
-        self._sync_rail_modes()
-        self._sync_workflow_bar()
         self._sync_diag_kpis()
         self._sync_scene_telemetry()
         self._note_hint_change()
@@ -13570,14 +13462,14 @@ class _StudioWorkspace(
                 return
             configure(tag, **kwargs)
 
-        for tag in ("btn_prev_station", "btn_next_station", "btn_tb_prev", "btn_tb_next"):
+        for tag in ("btn_tb_prev", "btn_tb_next"):
             update(tag)
             self._set_disabled_look(tag, not has_stations)
         playing = bool(getattr(self, "_playing", False))
         play_label = "‖ 暂停" if playing else "» 播放"
-        # The toolbar playback group mirrors the canvas transport capsule:
-        # same live state, same disabled look when there are no stations.
-        for tag in ("btn_play", "btn_tb_play"):
+        # The Ribbon playback group mirrors the playback state and carries
+        # the same disabled look when there are no measurement stations.
+        for tag in ("btn_tb_play",):
             update(tag, label=play_label)
             self._set_disabled_look(tag, not has_stations)
         self._sync_ribbon_state()
@@ -13763,7 +13655,6 @@ class _StudioWorkspace(
             for tag in (
                 f"chk_{name}",
                 f"menu_view_{name}",
-                f"view_toggle_{name}",
                 f"pick_view_{name}",
             ):
                 exists = getattr(self.dpg, "does_item_exist", None)
@@ -13877,9 +13768,8 @@ class _StudioWorkspace(
                 for enabled in (getattr(self.state, "views", None) or {}).values()
             ):
                 # The last feed was closed and the dock is about to collapse;
-                # name the always-visible toolbar entry instead of a generic
-                # "preview bar updated".
-                hint = "传感器预览已全部收起 · 顶部「▽ 预览」可重新打开"
+                # point at the Ribbon 视图 page where the preview checks live.
+                hint = "传感器预览已全部收起 · Ribbon「视图」页可重新打开"
             self._status_hint = hint
         self._refresh_labels()
 
@@ -16822,17 +16712,12 @@ def _start_ribbon_shell(
             queue(f"ribbon_check:{token}:{1 if checked else 0}")
             _focus_later()
 
-        def _on_view(name: str, checked: bool) -> None:
-            queue(f"view_toggle:{name}:{1 if checked else 0}")
-            _focus_later()
-
         def _on_tab(key: str) -> None:
             queue(f"ribbon_tab:{key}")
             _focus_later()
 
         shell.command.connect(_on_command)
         shell.checkToggled.connect(_on_check)
-        shell.viewToggled.connect(_on_view)
         shell.tabChanged.connect(_on_tab)
         workspace._ribbon_shell = shell
         embedder = studio_ribbon_qt.ViewportEmbedder(shell, title=viewport_title)

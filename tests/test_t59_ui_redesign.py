@@ -101,9 +101,7 @@ def test_wide_three_column_proportions_are_pinned(width: int, height: int):
         geo.window_w
         - geo.tree_w
         - geo.panel_w
-        - geo.rail_w
         - 2 * studio_layout.WINDOW_PAD
-        - studio_layout.GAP
         - 2 * (geo.splitter_w + studio_layout.GAP)
         - 2 * studio_layout.GAP
     )

@@ -77,9 +77,9 @@ def test_workflow_lamp_states_follow_state_and_payload():
     assert lamps["gate"] == "ok"
 
 
-def test_top_chrome_reserves_the_workflow_band():
-    """垂直预算常量必须包含 34 px 工作流条（实测路径会覆盖该值）。"""
-    assert studio_layout.TOP_CHROME_H == 142
+def test_top_chrome_reserves_the_ribbon_band():
+    """工作流步骤条已迁入 Ribbon 工作流页，顶部只保留 Ribbon 命令带宽。"""
+    assert studio_layout.TOP_CHROME_H == 108
     budget = studio_layout.chrome_budget()
     assert budget == (
         studio_layout.MENU_ALLOWANCE
@@ -91,11 +91,22 @@ def test_top_chrome_reserves_the_workflow_band():
 
 
 def test_workflow_band_is_built_between_toolbar_and_banner():
+    """主窗口不再自带工作流条：步骤与就绪灯都在 Ribbon「工作流」页。"""
     source = inspect.getsource(studio_gui._StudioWorkspace._build_ui)
     toolbar_at = source.index("self._build_toolbar()")
-    band_at = source.index("self._build_workflow_bar()")
     banner_at = source.index("self._build_status_banner()")
-    assert toolbar_at < band_at < banner_at
+    assert toolbar_at < banner_at
+    assert "_build_workflow_bar" not in source
+    assert "_build_tool_rail" not in source
+    workflow = studio_ui.ribbon_page("workflow")
+    assert workflow is not None
+    items = [item for group in workflow.groups for item in group.items]
+    step_commands = {item.command for item in items if item.kind == "check"}
+    assert {f"wf:{step_id}" for step_id, *_ in studio_ui.WORKFLOW_STEPS} <= step_commands
+    lamps = [item for item in items if item.kind == "status"]
+    assert {item.tag for item in lamps} == {
+        f"ribbon_lamp_{key}" for key, _label in studio_ui.WORKFLOW_LAMPS
+    }
 
 
 def test_workflow_step_click_switches_the_tab_via_pump():
@@ -110,29 +121,48 @@ def test_workflow_step_click_switches_the_tab_via_pump():
 
 def test_workflow_sync_marks_one_active_step_and_paints_lamps():
     ws = object.__new__(studio_gui._StudioWorkspace)
-    bound: list = []
-    configured: list = []
-    ws.dpg = types.SimpleNamespace(
-        bind_item_theme=lambda item, theme: bound.append((item, theme)),
-        configure_item=lambda tag, **kw: configured.append((tag, kw)),
-    )
+    applied: list = []
+
+    class _Shell:
+        def set_item_states(self, states):
+            applied.append(dict(states))
+
+    ws._ribbon_shell = _Shell()
     ws.state = types.SimpleNamespace(
-        urdf_link_count=6, part_triangles=120000, active_tab="取图"
+        urdf_link_count=6,
+        part_triangles=120000,
+        active_tab="取图",
+        views={},
+        gizmo_enabled=True,
+        gizmo_mode="translate",
+        show_external_axes=True,
+        show_marker_ids=True,
+        station_count=1,
     )
     ws.payload = {
         "coverage_payload": {"global_coverage": 0.9},
         "trajectory_payload": {"valid": True},
     }
-    studio_gui._StudioWorkspace._sync_workflow_bar(ws)
-    active = [item for item, theme in bound if theme == "studio_theme_rail_active"]
-    assert active == ["btn_wf_capture"]
-    rest = [theme for item, theme in bound if item != "btn_wf_capture"]
-    assert rest and all(theme == "studio_theme_ghost" for theme in rest)
-    lamp_colors = {tag: kw.get("color") for tag, kw in configured if "wf_lamp_" in tag}
-    assert set(lamp_colors) == {f"wf_lamp_{key}" for key, _l in studio_ui.WORKFLOW_LAMPS}
-    assert all(
-        color == studio_ui.PALETTE["ok"] for color in lamp_colors.values()
-    ), lamp_colors
+    studio_gui._StudioWorkspace._sync_ribbon_state(ws)
+    assert len(applied) == 1
+    states = applied[0]
+    checked_steps = [
+        tag for tag, patch in states.items()
+        if tag.startswith("btn_ribbon_wf_") and patch.get("checked")
+    ]
+    assert checked_steps == ["btn_ribbon_wf_capture"]
+    for step_id, *_ in studio_ui.WORKFLOW_STEPS:
+        patch = states[f"btn_ribbon_wf_{step_id}"]
+        assert patch["checked"] is (step_id == "capture")
+    for key, label in studio_ui.WORKFLOW_LAMPS:
+        patch = states[f"ribbon_lamp_{key}"]
+        glyph = studio_ui.STATUS_TONES["ok"][1]
+        assert patch == {"text": f"{glyph} {label}", "tone": "ok"}
+    # The interaction tool / preview checks are mirrored on the same pass.
+    assert states["chk_ribbon_tool_move"]["checked"] is True
+    assert states["chk_ribbon_tool_select"]["checked"] is False
+    assert states["chk_ribbon_tool_rotate"]["checked"] is False
+    assert states["chk_ribbon_view_tracker_left"]["checked"] is False
 
 
 # ---------------------------------------------------------------------------

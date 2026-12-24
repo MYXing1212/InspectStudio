@@ -88,10 +88,14 @@ class StudioTreeMixin:
                 )
                 self._caption_font(summary)
             with dpg.group(horizontal=True, tag="tree_filter_row"):
+                # The expand/collapse-all and import/reveal verbs live on the
+                # Ribbon (工具 > 场景树 / 文件 / 视图), so the tree header keeps
+                # only the live filter box; the hierarchy gets its vertical
+                # room back.
                 filter_box = dpg.add_input_text(
                     tag="tree_filter",
                     hint="筛选对象 / 图层…",
-                    width=max(80, inner - 116),
+                    width=max(80, inner - 8),
                     callback=lambda _s, text, _u: self._apply_tree_filter(
                         str(text or "")
                     ),
@@ -101,47 +105,12 @@ class StudioTreeMixin:
                 self._add_tip(
                     filter_box, "按名称 / 图层 / 节点 id 筛选，命中分组自动展开"
                 )
-                expand_all = dpg.add_button(
-                    label="展开",
-                    tag="btn_tree_expand_all",
-                    width=52,
-                    callback=lambda _s, _v, u: self._set_all_tree_groups(True),
-                    user_data="expand_all",
-                )
-                self._caption_font(expand_all)
-                self._add_tip(expand_all, "展开全部子分组")
-                collapse_all = dpg.add_button(
-                    label="收起",
-                    tag="btn_tree_collapse_all",
-                    width=52,
-                    callback=lambda _s, _v, u: self._set_all_tree_groups(False),
-                    user_data="collapse_all",
-                )
-                self._caption_font(collapse_all)
-                self._add_tip(collapse_all, "收起全部子分组")
-            with dpg.group(horizontal=True, tag="tree_actions"):
-                import_btn = dpg.add_button(
-                    label="＋ 导入工件",
-                    tag="btn_tree_import",
-                    callback=self._on_import_part,
-                    width=126,
-                )
-                self._caption_font(import_btn)
-                self._add_tip(import_btn, "导入工件（STL / OBJ / PLY / STEP / IGES）")
-                show_all = dpg.add_button(
-                    label="全部显示",
-                    tag="btn_tree_show_all",
-                    callback=self._on_show_all_layers,
-                    width=104,
-                )
-                self._caption_font(show_all)
-                self._add_tip(show_all, "恢复显示全部场景图层")
             part = dpg.add_text("工件：未导入", tag="part_path_text", wrap=inner)
             self._caption_font(part)
             # Lightweight guide pulse beside the workpiece node while the
             # scene has no imported part; cleared after a successful import.
             pulse = dpg.add_text(
-                "● 待导入工件 — 点击「＋ 导入工件」或拖拽模型文件",
+                "● 待导入工件 — 点击 Ribbon「导入工件」或拖拽模型文件",
                 tag="tree_workpiece_hint",
                 color=palette["accent"],
                 # One line is ~25 glyphs, the column holds ~12: without a wrap

@@ -47,13 +47,13 @@ except Exception as exc:  # pragma: no cover - optional GUI dependency
     _IMPORT_ERROR = f"{type(exc).__name__}: {exc}"
 
 from sim import studio_ui
-from sim.studio_constants import _PREVIEW_TITLES
 
 __all__ = [
     "QSS",
     "ACCENT",
     "RIBBON_HEIGHT",
     "ICON_LARGE",
+    "TONE_COLORS",
     "available",
     "unavailable_reason",
     "ensure_app",
@@ -83,6 +83,17 @@ ACCENT_ACTIVE = "#206cde"
 ACCENT_SOFT = "#1e406e"
 ICON_COLOR = "#dce5ef"
 ICON_DISABLED = "#5a6572"
+
+#: Semantic tone -> hex, mirrored from ``studio_ui.PALETTE``.  Read-only
+#: status labels (readiness lamps) carry colour *and* a glyph so the state
+#: never depends on hue alone.
+TONE_COLORS: Dict[str, str] = {
+    "ok": "#2ecc71",
+    "warn": "#f5a623",
+    "error": "#e74c3c",
+    "idle": TEXT_MUTED,
+    "info": "#5ba4e8",
+}
 
 #: Ribbon metrics (logical pixels).
 RIBBON_HEIGHT = 126
@@ -157,6 +168,13 @@ RibbonPanelTitle {{
     font-family: "Microsoft YaHei UI";
     font-size: 11px;
     padding: 1px 4px 2px 4px;
+}}
+RibbonPanel QLabel {{
+    color: {TEXT_DIM};
+    background: transparent;
+    font-family: "Microsoft YaHei UI";
+    font-size: 12px;
+    padding: 3px 8px;
 }}
 RibbonSeparator {{
     background: transparent;
@@ -303,8 +321,18 @@ _GLYPHS: Dict[str, str] = {
     "chevron_down": "\uE70D",
 }
 
-#: Icon names drawn with QPainter instead of a font glyph.
-_VECTOR_ICONS = {"view_iso", "view_top", "view_front"}
+#: Icon names drawn with QPainter instead of a font glyph.  The three view
+#: presets are cubes; the three tool/lamp glyphs (pointer, crosshair, point
+#: cloud) have no unambiguous stock Fluent glyph, so they are drawn from the
+#: same dark-theme palette instead of borrowing a look-alike code point.
+_VECTOR_ICONS = {
+    "view_iso",
+    "view_top",
+    "view_front",
+    "select",
+    "focus",
+    "points",
+}
 
 _ICON_CACHE: Dict[Tuple[str, int, str], Any] = {}
 _ICON_FONT_FAMILY: Optional[str] = None
@@ -434,6 +462,58 @@ def _draw_vector_icon(painter: Any, name: str, size: float, color: str) -> None:
         face([(0.82, 0.30), (0.94, 0.14), (0.94, 0.70), (0.82, 0.86)], "#3d70a6")
         painter.setBrush(QtGui.QBrush(QtGui.QColor("#cfe3f7")))
         painter.drawRect(QtCore.QRectF(0.34 * size, 0.42 * size, 0.32 * size, 0.30 * size))
+    elif name == "select":
+        # Pointer arrow: light fill so it reads as "pick" on the dark fill.
+        painter.setBrush(QtGui.QBrush(QtGui.QColor("#dce5ef")))
+        arrow = [
+            (0.20, 0.08),
+            (0.78, 0.52),
+            (0.54, 0.56),
+            (0.68, 0.86),
+            (0.55, 0.93),
+            (0.42, 0.62),
+            (0.20, 0.78),
+        ]
+        painter.drawPolygon(QtGui.QPolygonF([pt(x, y) for x, y in arrow]))
+    elif name == "focus":
+        # Crosshair: ring + four ticks + centre dot (same metaphor as the
+        # camera focus reticle, never a letter).
+        painter.setBrush(QtGui.QBrush(QtGui.QColor(color)))
+        painter.setPen(QtCore.Qt.PenStyle.NoPen)
+        painter.drawEllipse(QtCore.QRectF(0.38 * size, 0.38 * size, 0.24 * size, 0.24 * size))
+        ring = QtGui.QPen(QtGui.QColor(color))
+        ring.setWidthF(max(1.4, size * 0.07))
+        painter.setPen(ring)
+        painter.setBrush(QtCore.Qt.BrushStyle.NoBrush)
+        painter.drawEllipse(QtCore.QRectF(0.18 * size, 0.18 * size, 0.64 * size, 0.64 * size))
+        for x1, y1, x2, y2 in (
+            (0.50, 0.03, 0.50, 0.16),
+            (0.50, 0.84, 0.50, 0.97),
+            (0.03, 0.50, 0.16, 0.50),
+            (0.84, 0.50, 0.97, 0.50),
+        ):
+            painter.drawLine(pt(x1, y1), pt(x2, y2))
+    elif name == "points":
+        # Scattered field points (scanner point cloud preview).
+        painter.setPen(QtCore.Qt.PenStyle.NoPen)
+        painter.setBrush(QtGui.QBrush(QtGui.QColor(color)))
+        for cx, cy, radius in (
+            (0.24, 0.30, 0.070),
+            (0.52, 0.16, 0.055),
+            (0.74, 0.36, 0.075),
+            (0.38, 0.54, 0.050),
+            (0.62, 0.64, 0.065),
+            (0.28, 0.78, 0.060),
+            (0.78, 0.82, 0.050),
+        ):
+            painter.drawEllipse(
+                QtCore.QRectF(
+                    (cx - radius) * size,
+                    (cy - radius) * size,
+                    2.0 * radius * size,
+                    2.0 * radius * size,
+                )
+            )
 
 
 def _render_icon_pixmap(name: str, size: int, color: str) -> Any:
@@ -526,8 +606,6 @@ class StudioRibbonShell(QtWidgets.QMainWindow if _QT_READY else object):
         command = QtCore.Signal(str)
         #: Ribbon check toggled: (command token, checked).
         checkToggled = QtCore.Signal(str, bool)
-        #: Preview menu feed toggled: (view name, checked).
-        viewToggled = QtCore.Signal(str, bool)
         #: User selected a Ribbon tab by clicking it.
         tabChanged = QtCore.Signal(str)
         #: The window (or the ribbon collapse button) changed the host size.
@@ -544,11 +622,9 @@ class StudioRibbonShell(QtWidgets.QMainWindow if _QT_READY else object):
         self.setStyleSheet(f"QMainWindow#studioRibbonShell {{ background: {BG_APP}; }}")
         self._widgets: Dict[str, Any] = {}
         self._checks: Dict[str, Any] = {}
+        self._labels: Dict[str, Any] = {}
         self._pages: Dict[str, Any] = {}
         self._tab_labels: Dict[str, str] = {}
-        self._preview_actions: Dict[str, Any] = {}
-        self._preview_menu: Optional[Any] = None
-        self._preview_state: Dict[str, bool] = {}
         self._syncing_tab = False
         self._closed = False
 
@@ -606,32 +682,41 @@ class StudioRibbonShell(QtWidgets.QMainWindow if _QT_READY else object):
                     self._add_item(panel, item)
 
     def _add_item(self, panel: Any, item: studio_ui.RibbonItem) -> None:
+        large = item.size != "small"
+        if item.kind == "status":
+            # Read-only readiness label: the text carries a glyph, the tone
+            # colour is applied by ``set_item_states`` from live state.
+            label = panel.addLabel(f"\u25cb {item.label}")
+            try:
+                label.setToolTip(str(item.tip or item.label))
+            except Exception:  # pragma: no cover - cosmetic tooltip
+                pass
+            self._widgets[item.tag] = label
+            self._labels[item.tag] = label
+            return
         if item.kind == "check":
-            button = panel.addLargeToggleButton(
-                item.label,
-                icon=icon_for(item.icon, ICON_LARGE),
-                tooltip=item.tip or None,
-            )
-            button.setMaximumIconSize(ICON_LARGE)
             token = str(item.command)
+            if large:
+                button = panel.addLargeToggleButton(
+                    item.label,
+                    icon=icon_for(item.icon, ICON_LARGE),
+                    tooltip=item.tip or None,
+                )
+                button.setMaximumIconSize(ICON_LARGE)
+            else:
+                button = panel.addSmallToggleButton(
+                    item.label,
+                    icon=icon_for(item.icon, ICON_SMALL),
+                    tooltip=item.tip or None,
+                )
+                button.setMaximumIconSize(ICON_SMALL)
             button.toggled.connect(
                 lambda checked, _t=token: self.checkToggled.emit(_t, bool(checked))
             )
             self._widgets[item.tag] = button
             self._checks[item.tag] = button
             return
-        large = item.size != "small"
-        if item.tag == "btn_tb_previews":
-            # The preview button opens the feed menu instead of a command.
-            button = panel.addLargeButton(
-                item.label,
-                icon=icon_for(item.icon, ICON_LARGE),
-                tooltip=item.tip or "传感器预览：勾选要显示的视图",
-            )
-            button.setMaximumIconSize(ICON_LARGE)
-            button.setMinimumWidth(64)
-            self._attach_preview_menu(button)
-        elif large:
+        if large:
             button = panel.addLargeButton(
                 item.label,
                 icon=icon_for(item.icon, ICON_LARGE),
@@ -663,34 +748,6 @@ class StudioRibbonShell(QtWidgets.QMainWindow if _QT_READY else object):
 
         return callback
 
-    def _attach_preview_menu(self, button: Any) -> None:
-        menu = QtWidgets.QMenu(self)
-        menu.setObjectName("ribbonPreviewMenu")
-        menu.aboutToShow.connect(lambda m=menu: self._fill_preview_menu(m))
-        button.setMenu(menu)
-        button.setPopupMode(QtWidgets.QToolButton.ToolButtonPopupMode.InstantPopup)
-        self._preview_menu = menu
-
-    def _fill_preview_menu(self, menu: Any) -> None:
-        menu.clear()
-        self._preview_actions = {}
-        header = menu.addAction("传感器预览")
-        header.setEnabled(False)
-        for name in ("tracker_left", "tracker_right", "scanner_camera", "scanner_pointcloud"):
-            label = _PREVIEW_TITLES.get(name, name)
-            action = menu.addAction(label)
-            action.setCheckable(True)
-            action.setChecked(bool(self._preview_state.get(name, False)))
-            action.toggled.connect(
-                lambda checked, _n=name: self.viewToggled.emit(_n, bool(checked))
-            )
-            self._preview_actions[name] = action
-        menu.addSeparator()
-        open_all = menu.addAction("全部打开")
-        open_all.triggered.connect(lambda: self.command.emit("views:all"))
-        close_all = menu.addAction("收起全部")
-        close_all.triggered.connect(lambda: self.command.emit("views:none"))
-
     # ------------------------------------------------------------------
     # State sync (called from the workspace pump, same GUI thread)
     # ------------------------------------------------------------------
@@ -699,33 +756,34 @@ class StudioRibbonShell(QtWidgets.QMainWindow if _QT_READY else object):
         return self._widgets.get(tag)
 
     def set_item_states(self, states: Mapping[str, Mapping[str, Any]]) -> None:
-        """Applies ``{tag: {enabled/checked/text/icon}}`` patches atomically."""
+        """Applies ``{tag: {enabled/checked/text/icon/tone}}`` patches atomically."""
         for tag, patch in states.items():
             widget = self._widgets.get(tag)
             if widget is None:
                 continue
             if "enabled" in patch:
                 widget.setEnabled(bool(patch["enabled"]))
-            if "checked" in patch and widget.isCheckable():
+            is_checkable = getattr(widget, "isCheckable", None)
+            if (
+                "checked" in patch
+                and is_checkable is not None
+                and is_checkable()
+            ):
                 previous = widget.blockSignals(True)
                 widget.setChecked(bool(patch["checked"]))
                 widget.blockSignals(previous)
             if "text" in patch:
                 widget.setText(str(patch["text"]))
-                widget.updateGeometry()
-            if "icon" in patch:
+                update_geometry = getattr(widget, "updateGeometry", None)
+                if update_geometry is not None:
+                    update_geometry()
+            if "icon" in patch and hasattr(widget, "setIcon"):
                 icon_name = str(patch["icon"])
                 color = "#ffffff" if widget.property("primary") else ICON_COLOR
                 widget.setIcon(icon_for(icon_name, ICON_LARGE, color))
-
-    def set_preview_state(self, views: Mapping[str, bool]) -> None:
-        """Stores feed visibility for the preview menu (checked on open)."""
-        self._preview_state = {str(k): bool(v) for k, v in (views or {}).items()}
-        for name, action in self._preview_actions.items():
-            if name in self._preview_state:
-                previous = action.blockSignals(True)
-                action.setChecked(self._preview_state[name])
-                action.blockSignals(previous)
+            if "tone" in patch and isinstance(widget, QtWidgets.QLabel):
+                color = TONE_COLORS.get(str(patch["tone"]), TEXT_MUTED)
+                widget.setStyleSheet(f"color: {color};")
 
     def select_tab(self, key: str, emit: bool = False) -> bool:
         """Shows the Ribbon page with ``key`` (``file``/``assembly``/...)."""

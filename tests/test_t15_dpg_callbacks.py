@@ -157,7 +157,7 @@ def test_every_loop_callback_carries_explicit_non_none_user_data():
     expected = [
         "tree_chk_arm_base", "tree_chk_sensor_scanner",
         "tree_sel_arm_tool", "tree_sel_scene_workpiece",
-        "tree_filter", "btn_tree_expand_all", "btn_tree_collapse_all",
+        "tree_filter",
         "tree_chk_scene_markers", "tree_chk_scene_workpiece",
         "chk_tracker_left", "chk_scanner_camera",
         "kin_joint_0", "kin_joint_2",

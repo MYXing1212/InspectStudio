@@ -77,15 +77,25 @@ def test_status_tones_pair_a_colour_with_a_glyph():
 
 
 def test_tool_rail_entry_points_are_unique_and_complete():
-    ids = [entry[0] for entry in studio_ui.TOOL_RAIL]
-    commands = [entry[3] for entry in studio_ui.TOOL_RAIL]
-    assert len(set(ids)) == len(ids)
+    """交互工具条已迁入 Ribbon「视图」页：命令与标签仍一一对应、不重复。"""
+    page = studio_ui.ribbon_page("view")
+    assert page is not None
+    tools = [
+        item
+        for group in page.groups
+        if group.caption == "交互工具"
+        for item in group.items
+    ]
+    tags = [item.tag for item in tools]
+    commands = [item.command for item in tools]
+    assert len(set(tags)) == len(tags)
     assert len(set(commands)) == len(commands)
-    for _id, glyph, tip, command in studio_ui.TOOL_RAIL:
-        # One glyph per button: the rail is 48 px wide and a two-glyph label
-        # gets clipped.  The tooltip carries the words.
-        assert 0 < len(glyph) <= 2
-        assert tip and command
+    assert set(commands) == {
+        "select_mode", "gizmo_translate", "gizmo_rotate", "focus_selection",
+    }
+    for item in tools:
+        assert item.kind in ("check", "button")
+        assert item.label and item.tip and item.icon
 
 
 def test_ui_font_can_draw_every_glyph_the_labels_use():

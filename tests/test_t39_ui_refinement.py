@@ -47,11 +47,24 @@ def _font_draws(ch: str) -> bool:
 # One accent, one noun
 # ---------------------------------------------------------------------------
 def test_tool_rail_uses_symbols_instead_of_vertical_cjk_words():
-    for _ident, glyph, tip, _command in studio_ui.TOOL_RAIL:
-        assert not ("\u4e00" <= glyph <= "\u9fff"), (
-            f"{glyph!r} reads as a sideways word, not a tool icon"
-        )
-        assert _font_draws(glyph), f"U+{ord(glyph):04X} has no glyph"
+    """交互工具在 Ribbon 上用文字标签 + 符号图标，不再竖排 CJK 单字。"""
+    from sim import studio_ribbon_qt
+
+    page = studio_ui.ribbon_page("view")
+    tools = [
+        item
+        for group in page.groups
+        if group.caption == "交互工具"
+        for item in group.items
+    ]
+    assert tools
+    known_icons = set(studio_ribbon_qt._GLYPHS) | set(
+        studio_ribbon_qt._VECTOR_ICONS
+    )
+    for item in tools:
+        assert item.icon in known_icons, f"{item.tag}: unknown icon {item.icon}"
+        assert not any("\u4e00" <= ch <= "\u9fff" for ch in item.icon)
+        assert len(item.label) >= 2, f"{item.tag} needs a word label"
 
 
 def test_tree_badges_cover_every_scene_group():

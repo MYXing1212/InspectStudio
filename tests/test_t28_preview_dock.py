@@ -195,9 +195,7 @@ def test_any_checkbox_subset_is_shown_and_unchecked_panels_stay_hidden():
     ws._arrange_previews()
     for name in studio_state.VIEW_NAMES:
         assert ws.dpg.shown[f"view_panel_{name}"] is (name in ("tracker_right", "scanner_camera"))
-    assert ws.dpg.values["view_toggle_tracker_right"] is True
-    assert ws.dpg.values["view_toggle_scanner_camera"] is True
-    assert ws.dpg.values["view_toggle_tracker_left"] is False
+    assert not any(tag.startswith("view_toggle_") for tag in ws.dpg.values)
     assert ws.dpg.values["preview_dock_summary"] == "2/4 路"
 
 
@@ -284,4 +282,4 @@ def test_view_page_buttons_reopen_the_dock_through_the_real_command_queue():
     assert ws.state.views["tracker_left"] is True
     ws._arrange_previews()
     assert ws.dpg.shown["preview_dock"] is True
-    assert ws.dpg.values["view_toggle_tracker_left"] is True
+    assert not ws.dpg.values["preview_dock_summary"].startswith("0/")

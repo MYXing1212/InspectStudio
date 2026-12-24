@@ -3044,3 +3044,22 @@ UI 与相机修复」）以自己的分支为准重写了 `studio_gui.py`（4600
 - 实机 `inspect_studio run --studio --urdf configs/demo_arm.urdf --views …` 多轮：`PrintWindow` 截图为暗色标题栏 + 暗色 Ribbon（文件/装配/视图/规划与仿真/工具 5 页）+ 嵌入的 DPG 工作区（`E:/tmp/final_smoke.png`，attach=True，host 客户区 1504x940）；`PostMessage` 点击页签切到「装配」生效并显示状态提示；真实鼠标点击嵌入视口内「左目」复选框生效（4 路→3 路），证明嵌入后 DPG 输入路由正常；`INSPECT_STUDIO_RIBBON_TAB=view` 启动落在视图页；`WM_CLOSE` 正常退出 `exit_code 0`（多次复测）。
 - 测试重写：`tests/test_t70_ribbon_and_joint_drag.py` Ribbon 部分改为 Qt 壳契约（图标/size/纯文字标签、pyqtribbon API 与暗色常量、`_emit_command` 零参只发 token、`ribbon_check` token 应用显示开关、`ribbon_tab` 切页同步 shell 与状态提示、深链合法/非法/已定优先）；`tests/test_t59_ui_redesign.py` Ribbon 源码断言改为 `_build_toolbar` 解析 `RIBBON_KEYS` + `studio_ribbon_qt` 使用 pyqtribbon 与暗色；`tests/test_t48_view_preset_buttons.py` 改为 `preset:*` 零参回调 + `_run_ribbon_command` 各自落到 iso/top/front；`tests/test_t46_session_resilience.py` 渲染循环锚点兼容 shell 关闭条件。
 - 全量回归（忽略需 Native 对话框的 t68）：**2379 passed / 2 skipped，EXIT=0**（144.69 s；基线 2378，t70 Ribbon 部分 4→5 例）；`docs/license-evidence.json`、`tools/check_dependency_lock.py` 与 `tests/test_quality_gates.py` 全部通过。
+
+## Ribbon 功能扩充 + 主窗口控件迁入（2026-12-23）
+
+### 需求
+1. Ribbon 菜单功能太少：把主窗口中散落的工作流条、交互工具轨、播放/站点按钮、预览停靠条复选框与全开/收起、场景树展开/收起/导入/全部可见等控件迁入 Ribbon。
+2. 注意 UI/UX 合理性，让主窗口更清爽；仍用现成 pyqtribbon + 统一 dark 主题。
+
+### 方案
+- **数据模型**（`sim/studio_ui.py`）：`RibbonItem.kind` 增 `"check"` / `"status"`（只读就绪灯）；`RIBBON_PAGES` 扩为 6 页 18 组（文件 / 工作流 / 装配 / 视图 / 规划与仿真 / 工具）：工作流页「流程步骤」5 个 check（`wf:setup/part/simulate/capture/review`）+「就绪状态」4 盏 `status` 灯（`ribbon_lamp_*`，`command="noop"`）；视图页「交互工具」（选择/平移手柄/旋转手柄 check + 聚焦按钮）、「传感器预览」4 路 check（`view:<name>`）+ 全开/收起按钮（`views:all`/`views:none`）；规划与仿真页「规划与播放」增上一站/播放/下一站、「视频」规划视频/播放视频；工具页「场景树」展开全部/收起全部（`tree_expand_all/collapse_all`）；保留文件/装配/工具原有功能与 `chk_marker_ids_toolbar`/`chk_ribbon_external_axes`。删除旧 `TOOL_RAIL`/`RAIL_W`/`rail_commands()`，`rail_active_commands(state)` 继续用于交互工具互斥勾选。
+- **Qt 壳**（`sim/studio_ribbon_qt.py`）：`_add_item` 按 kind 创建大/小 toggle button（`addLargeToggleButton`/`addSmallToggleButton`，`toggled` 发 `checkToggled`）或只读 `QLabel`；状态灯用 `TONE_COLORS`（与 `studio_ui.PALETTE` 同值）改字色；`set_item_states` 防御式处理 check（`blockSignals`+`setChecked`，回写不回发命令）、label 文本/tone、button 文案/图标；矢量图标新增 `select`（指针）、`focus`（准星）、`points`（点云）；删除废弃 `viewToggled` 信号与预览下拉菜单。
+- **命令分派与状态回写**（`sim/studio_gui.py`）：`_pump_commands` 解析 `ribbon_check:` 时用 `rpartition(":")` 取末尾 0/1 标志，支持含冒号 token（`wf:part`、`view:tracker_left`）；`_apply_ribbon_check` 分派显示开关、工作流步骤（`_apply_workflow_step` 打开步骤所属页签并提示）、预览（`_apply kind=view`）、交互工具（仅 value=True 执行 `_run_rail_command`，取消勾选保持工具武装）；`_run_ribbon_command` 增 `focus_selection`、`tree_expand_all/collapse_all`、`views:all/none`；`_sync_ribbon_state` 单次 `apply_states` 回写步骤当前页、四灯（glyph+tone）、三交互工具互斥勾选、四路预览勾选、播放/暂停与禁用态；`_start_ribbon_shell` 删 `viewToggled` 连接；`_apply kind=view` 同步 `chk_/menu_view_/pick_view_`（删除不存在的 `view_toggle_`）。
+- **主窗口瘦身**：删除 `_build_workflow_bar`/`_sync_workflow_bar`/`_build_tool_rail`/`_on_rail_click`/`_sync_rail_modes` 及 `tool_rail` child_window；场景树删除 `btn_tree_expand_all`/`btn_tree_collapse_all` 与 `tree_actions` 行（导入/全部可见仍在 Ribbon 文件/视图页）；预览停靠条只留标题、`4/4 路` 摘要与「Ribbon「视图」页可切换」提示（删除 4 个 checkbox 与全开/收起按钮，`preview_dock_summary` 仍实时更新）；返回/播放胶囊 `transport_capsule` 正常页隐藏（仅取图冻结时显示，`_show_capture_result` 调 `_sync_canvas_overlays` 刷新）。`studio_preview_mixin._on_dock_view_toggle` 保留为测试入口，提示统一指向 Ribbon「视图」页。
+- **布局**（`sim/studio_layout.py` + mixins）：删除 `TOOL_RAIL_W`/`rail_w`；`TOP_CHROME_H` 142→108（给 Qt Ribbon 高度）；`MIN_WINDOW_W`/`COMPACT_MIN_W`/`NARROW_MIN_W` 与 `usable_w`/`scene_rect`/`apply_split_overrides` 去掉 rail 宽度与间隙（900×600 由 narrow 变 compact，极窄阈值 534）；`_apply_geometry` 不再 resize `tool_rail`；`tree_filter` 宽度 `inner-8`。
+
+### 验证
+- 更新测试：t70（6 页/status/check、新 token 分派、冒号 check 分派与已选工具取消不关闭、`StudioRibbonShell` 离屏渲染状态灯/图标/`set_item_states` 不回发信号，共 17 例）；t_uiux_abb_iterations（TOP_CHROME_H=108、工作流条不再在主窗口、`_sync_ribbon_state` 步骤+四灯+工具/预览勾选）；t_uiux_iterations（交互工具互斥由 Ribbon 勾选承载）；t17/t15/t28/t35/t38/t39/t42/t59（rail_w/view_toggle/ToolRail/旧按钮 tag 与提示文案）。
+- 全量回归（忽略需 Native 对话框的 t68）：**2381 passed / 2 skipped，EXIT=0**（~150 s）。
+- 实机 `PrintWindow` 截图（`INSPECT_STUDIO_RIBBON_TAB=workflow/view/plan`，1600×1000，窗口 1504×940）：工作流页 5 步+四灯（当前页步骤高亮、`ok` 绿），视图页交互工具/四路预览开关/全开收起、规划与仿真页播放组+视频组；主窗口无工作流条/工具轨/树操作行/停靠条复选框，`WM_CLOSE` 退出码 0（`E:/tmp/full_ui_workflow.png`、`full_ui_view.png`、`full_ui_plan.png`）。
+- 文档：README §1.7 更新界面说明；本节与 `.workbuddy/memory/2026-12-23.md`、`MEMORY.md` 同步。

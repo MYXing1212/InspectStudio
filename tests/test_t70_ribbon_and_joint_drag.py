@@ -41,8 +41,8 @@ from test_uiux_joint_dock_corner import _attach_geometry  # noqa: E402
 def test_ribbon_pages_cover_the_task_tabs_with_unique_grouped_controls():
     pages = studio_ui.RIBBON_PAGES
     assert [page.key for page in pages] == list(studio_ui.RIBBON_KEYS)
-    assert len(pages) >= 5
-    assert {"file", "assembly", "view", "plan", "tools"} <= set(
+    assert len(pages) >= 6
+    assert {"file", "workflow", "assembly", "view", "plan", "tools"} <= set(
         studio_ui.RIBBON_KEYS
     )
     tags: list[str] = []
@@ -51,7 +51,7 @@ def test_ribbon_pages_cover_the_task_tabs_with_unique_grouped_controls():
         for group in page.groups:
             assert group.caption and group.items
             for item in group.items:
-                assert item.kind in ("button", "check")
+                assert item.kind in ("button", "check", "status")
                 assert item.tag and item.label
                 assert item.command
                 tags.append(item.tag)
@@ -70,6 +70,17 @@ def test_ribbon_pages_cover_the_task_tabs_with_unique_grouped_controls():
     assert catalog["btn_tb_replan"].theme == "studio_theme_primary"
     assert catalog["chk_marker_ids_toolbar"].kind == "check"
     assert catalog["chk_ribbon_external_axes"].kind == "check"
+    # Workflow page: step toggles as checks, readiness lamps as read-only
+    # status labels (never clickable commands).
+    assert catalog["btn_ribbon_wf_setup"].kind == "check"
+    assert catalog["btn_ribbon_wf_capture"].command == "wf:capture"
+    lamp = catalog["ribbon_lamp_arm"]
+    assert lamp.kind == "status" and lamp.command == "noop"
+    # Interaction tools and sensor previews live on the view page as checks.
+    assert catalog["chk_ribbon_tool_select"].kind == "check"
+    assert catalog["chk_ribbon_tool_rotate"].command == "gizmo_rotate"
+    assert catalog["chk_ribbon_view_tracker_left"].command == "view:tracker_left"
+    assert catalog["btn_ribbon_views_all"].command == "views:all"
 
 
 def test_ribbon_command_tokens_are_known_and_noop_is_not_a_command():
@@ -120,6 +131,11 @@ def test_ribbon_items_carry_icons_and_open_source_shell_renders_them():
     for page in studio_ui.RIBBON_PAGES:
         for group in page.groups:
             for item in group.items:
+                if item.kind == "status":
+                    # Readiness lamps are coloured QLabels with a status
+                    # glyph set at runtime, not icon-bearing buttons.
+                    assert item.command == "noop"
+                    continue
                 assert item.icon, f"{item.tag} lost its icon"
                 assert item.size in ("large", "small"), item.tag
                 # Labels are plain words; the icon is a real glyph, not text
@@ -270,9 +286,23 @@ def test_every_ribbon_command_token_is_dispatched_from_pump():
         "capture_tab": (["_open_tab"], ("取图",)),
         "side_tree": (["_toggle_side"], ("tree",)),
         "side_panel": (["_toggle_side"], ("panel",)),
+        "views:all": (["_apply_preview_group"], ("all",)),
+        "views:none": (["_apply_preview_group"], ("none",)),
+        "focus_selection": (["_run_rail_command"], ("focus_selection",)),
+        "tree_expand_all": (
+            ["_set_all_tree_groups", "_refresh_labels"],
+            (True,),
+        ),
+        "tree_collapse_all": (
+            ["_set_all_tree_groups", "_refresh_labels"],
+            (False,),
+        ),
     }
-    methods = set(direct.values()) | {"_ensure_3d_scene", "_on_reset_view",
-                                      "_apply", "_open_tab", "_toggle_side"}
+    methods = set(direct.values()) | {
+        "_ensure_3d_scene", "_on_reset_view", "_apply", "_open_tab",
+        "_toggle_side", "_apply_preview_group", "_run_rail_command",
+        "_set_all_tree_groups", "_refresh_labels",
+    }
 
     def expected_for(token):
         if token.startswith("preset:"):
@@ -498,3 +528,78 @@ def test_joint_edit_callback_stamps_and_applies_radians():
     assert actions == [
         {"kind": "joint", "index": 2, "value": pytest.approx(1.57079632679)}
     ]
+
+
+def test_ribbon_check_tokens_with_colons_route_to_their_handlers():
+    ws = object.__new__(studio_gui._StudioWorkspace)
+    applied: list = []
+    steps: list = []
+    rails: list = []
+    ws._apply = lambda action: applied.append(dict(action))
+    ws._apply_workflow_step = lambda step_id: steps.append(step_id)
+    ws._run_rail_command = lambda command: rails.append(command)
+    ws._refresh_labels = lambda: None
+    ws._pending_commands = []
+    ws._pending_keys = []
+
+    ws._pending_commands = ["ribbon_check:view:tracker_left:1"]
+    studio_gui._StudioWorkspace._pump_commands(ws)
+    assert applied[-1] == {
+        "kind": "view", "name": "tracker_left", "value": True,
+    }
+
+    ws._pending_commands = ["ribbon_check:view:tracker_left:0"]
+    studio_gui._StudioWorkspace._pump_commands(ws)
+    assert applied[-1] == {
+        "kind": "view", "name": "tracker_left", "value": False,
+    }
+
+    ws._pending_commands = ["ribbon_check:wf:part:1"]
+    studio_gui._StudioWorkspace._pump_commands(ws)
+    assert steps == ["part"]
+
+    ws._pending_commands = ["ribbon_check:gizmo_rotate:1"]
+    studio_gui._StudioWorkspace._pump_commands(ws)
+    assert rails == ["gizmo_rotate"]
+
+    # Unchecking the active tool must not disarm it: the exclusive group
+    # keeps the tool armed and the next sync re-checks the button.
+    ws._pending_commands = ["ribbon_check:gizmo_rotate:0"]
+    studio_gui._StudioWorkspace._pump_commands(ws)
+    assert rails == ["gizmo_rotate"]
+
+
+def test_ribbon_shell_renders_status_labels_and_mirrors_states(monkeypatch):
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    if not studio_ribbon_qt.available():
+        pytest.skip("PySide6/pyqtribbon not installed")
+    app = studio_ribbon_qt.ensure_app()
+    shell = studio_ribbon_qt.StudioRibbonShell(initial_tab="workflow")
+    try:
+        assert set(shell._labels) == {
+            f"ribbon_lamp_{key}" for key, _label in studio_ui.WORKFLOW_LAMPS
+        }
+        emitted: list = []
+        shell.checkToggled.connect(
+            lambda token, checked: emitted.append((token, checked))
+        )
+        shell.set_item_states(
+            {
+                "chk_ribbon_tool_rotate": {"checked": True},
+                "chk_ribbon_view_tracker_left": {"checked": True},
+                "ribbon_lamp_arm": {"text": "\u25cf 机械臂", "tone": "ok"},
+                "btn_tb_play": {"text": "暂停", "icon": "pause"},
+                "missing_tag": {"checked": True},
+            }
+        )
+        assert shell._checks["chk_ribbon_tool_rotate"].isChecked() is True
+        assert shell._checks["chk_ribbon_view_tracker_left"].isChecked() is True
+        label = shell._labels["ribbon_lamp_arm"]
+        assert label.text() == "\u25cf 机械臂"
+        assert studio_ribbon_qt.TONE_COLORS["ok"] in label.styleSheet()
+        assert shell._widgets["btn_tb_play"].text() == "暂停"
+        # Programmatic state sync must never echo a command back to the pump.
+        assert emitted == []
+    finally:
+        shell.close()
+        app.processEvents()

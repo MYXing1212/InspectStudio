@@ -263,39 +263,50 @@ def test_rail_active_commands_is_pure_state_to_data():
 def test_rail_active_theme_is_registered():
     source = inspect.getsource(studio_gui._StudioWorkspace._bind_state_themes)
     assert "studio_theme_rail_active" in source
-    # 激活态的字色用品牌强调色，底面用 accent_soft（与按下态同源，不新增色相）。
-    assert "studio_theme_rail_active" in inspect.getsource(
-        studio_gui._StudioWorkspace._sync_rail_modes
+    # 交互工具已迁到 Ribbon「视图」页：激活态复用同一判定，不再绑定 DPG 按钮主题。
+    sync = inspect.getsource(studio_gui._StudioWorkspace._sync_ribbon_state)
+    assert "rail_active_commands" in sync
+    assert "chk_ribbon_tool_select" in sync
+    assert "chk_ribbon_tool_move" in sync
+    assert "chk_ribbon_tool_rotate" in sync
+
+
+def _sync_ribbon_tool_states(gizmo_enabled: bool, gizmo_mode: str):
+    ws = object.__new__(studio_gui._StudioWorkspace)
+    applied: list = []
+
+    class _Shell:
+        def set_item_states(self, states):
+            applied.append(dict(states))
+
+    ws._ribbon_shell = _Shell()
+    ws.state = types.SimpleNamespace(
+        gizmo_enabled=gizmo_enabled,
+        gizmo_mode=gizmo_mode,
+        views={},
+        active_tab="视图",
+        show_external_axes=True,
+        show_marker_ids=True,
+        station_count=0,
     )
+    ws.payload = {}
+    studio_gui._StudioWorkspace._sync_ribbon_state(ws)
+    assert len(applied) == 1
+    return applied[0]
 
 
 def test_sync_rail_modes_binds_exactly_one_active_theme():
-    ws = object.__new__(studio_gui._StudioWorkspace)
-    bound: list = []
-    ws.dpg = types.SimpleNamespace(
-        bind_item_theme=lambda item, theme: bound.append((item, theme))
-    )
-    ws.state = types.SimpleNamespace(gizmo_enabled=True, gizmo_mode="rotate")
-    studio_gui._StudioWorkspace._sync_rail_modes(ws)
-    active = [item for item, theme in bound if theme == "studio_theme_rail_active"]
-    assert active == ["rail_rotate"]
-    rest = [theme for item, theme in bound if item != "rail_rotate"]
-    assert rest and all(theme == "studio_theme_rail" for theme in rest)
-    assert len(bound) == len(studio_ui.TOOL_RAIL)
+    states = _sync_ribbon_tool_states(True, "rotate")
+    assert states["chk_ribbon_tool_rotate"]["checked"] is True
+    assert states["chk_ribbon_tool_move"]["checked"] is False
+    assert states["chk_ribbon_tool_select"]["checked"] is False
 
 
 def test_sync_rail_modes_lights_select_when_handles_are_off():
-    ws = object.__new__(studio_gui._StudioWorkspace)
-    bound: list = []
-    ws.dpg = types.SimpleNamespace(
-        bind_item_theme=lambda item, theme: bound.append((item, theme))
-    )
-    ws.state = types.SimpleNamespace(gizmo_enabled=False, gizmo_mode="rotate")
-    studio_gui._StudioWorkspace._sync_rail_modes(ws)
-    active = [item for item, theme in bound if theme == "studio_theme_rail_active"]
-    assert active == ["rail_select"]
-    rest = [theme for item, theme in bound if item != "rail_select"]
-    assert rest and all(theme == "studio_theme_rail" for theme in rest)
+    states = _sync_ribbon_tool_states(False, "rotate")
+    assert states["chk_ribbon_tool_select"]["checked"] is True
+    assert states["chk_ribbon_tool_rotate"]["checked"] is False
+    assert states["chk_ribbon_tool_move"]["checked"] is False
 
 
 def test_hint_text_binds_caption_font_and_dim_theme():
