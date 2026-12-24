@@ -105,6 +105,36 @@ class StudioTreeMixin:
                 self._add_tip(
                     filter_box, "按名称 / 图层 / 节点 id 筛选，命中分组自动展开"
                 )
+            # Two chip rows: five type chips in one 260 px column clipped the
+            # fifth label on a 150% scaled 1080p desktop.
+            for row_index, chunk in enumerate(
+                (studio_ui.TREE_TYPE_CHIPS[:3], studio_ui.TREE_TYPE_CHIPS[3:])
+            ):
+                with dpg.group(horizontal=True, tag=f"tree_chip_row_{row_index}"):
+                    for offset, (label, _groups) in enumerate(chunk):
+                        index = row_index * 3 + offset
+                        chip = dpg.add_button(
+                            label=label,
+                            tag=f"tree_chip_{index}",
+                            callback=lambda _s, _v, text=label: self._on_tree_chip(text),
+                        )
+                        self._caption_font(chip)
+                        self._apply_tree_chip_theme(chip, label)
+            with dpg.group(horizontal=True, tag="tree_action_row"):
+                iso = dpg.add_button(
+                    label="独显选中",
+                    tag="btn_tree_isolate",
+                    callback=self._on_tree_isolate,
+                )
+                self._caption_font(iso)
+                self._add_tip(iso, "仅显示当前选中对象所在图层，隐藏其他（不改变过滤条件）")
+                show_all = dpg.add_button(
+                    label="全部显示",
+                    tag="btn_tree_show_all",
+                    callback=self._on_show_all_layers,
+                )
+                self._caption_font(show_all)
+                self._add_tip(show_all, "恢复所有场景图层的可见性")
             part = dpg.add_text("工件：未导入", tag="part_path_text", wrap=inner)
             self._caption_font(part)
             # Lightweight guide pulse beside the workpiece node while the
@@ -1574,6 +1604,47 @@ class StudioTreeMixin:
         # the two controls never disagree about what is on screen.
         self._apply_tree_filter(getattr(self, "_tree_filter_text", "") or "")
 
+    def _apply_tree_chip_theme(self, item: Any, label: str) -> None:
+        """Highlights only the active type chip (colour + glyph, not colour)."""
+        active = getattr(self, "_tree_type_filter", "全部") == label
+        theme = "studio_theme_tabsel_plan_on" if active else "studio_theme_ghost"
+        self._apply_item_theme(item, theme)
+        configure = getattr(self.dpg, "configure_item", None)
+        if configure is not None:
+            try:
+                configure(item, label=f"● {label}" if active else label)
+            except Exception:  # pragma: no cover - depends on DPG build
+                pass
+
+    def _on_tree_chip(self, label: str) -> None:
+        """Applies a scene-tree type filter chip (does not change visibility)."""
+        self._tree_type_filter = str(label)
+        for index, (name, _groups) in enumerate(studio_ui.TREE_TYPE_CHIPS):
+            if self._has_item(f"tree_chip_{index}"):
+                self._apply_tree_chip_theme(f"tree_chip_{index}", name)
+        self._apply_tree_filter(getattr(self, "_tree_filter_text", "") or "")
+        self._status_hint = f"场景树筛选：{label}"
+
+    def _on_tree_isolate(self) -> None:
+        """Isolates the selected object's layer (industrial 'Isolate')."""
+        node = str(getattr(self.state, "selected", "") or "")
+        layer = next(
+            (item[2] for item in studio_state.SCENE_TREE if item[0] == node), ""
+        )
+        if not layer:
+            self._status_hint = "独显：请先在场景树或 3D 视口中选中一个对象"
+            self._refresh_labels()
+            return
+        for key in list(self.state.layers):
+            self.state.layers[key] = (key == layer)
+        for part in studio_state.ARM_PART_NODES:
+            getattr(self.state, "arm_parts")[part] = True
+        self._sync_tree_checks()
+        self._scene_dirty = True
+        self._queue_previews()
+        self._status_hint = f"独显：{layer}（其余图层已隐藏）"
+        self._refresh_labels()
+
     def _apply_tree_filter(self, text: str) -> None:
         """Narrows the tree to rows whose name / layer / id contains ``text``.
 
@@ -1604,9 +1675,17 @@ class StudioTreeMixin:
             ).lower()
             if not text or text in haystack:
                 tp_hits.append(row_index)
+        chip = getattr(self, "_tree_type_filter", "全部")
+        allowed_groups = set(studio_ui.tree_groups_for_chip(chip))
         has_tp_rows = self._has_item("tree_tp_rows")
         matched = 0
         for group_id, members in studio_state.TREE_GROUPS.items():
+            if group_id not in allowed_groups:
+                try:
+                    configure(f"tree_branch_{group_id}", show=False)
+                except Exception:  # pragma: no cover - depends on DPG build
+                    pass
+                continue
             hits = []
             for node_id in members:
                 label = label_by_id.get(node_id, node_id)
@@ -1670,10 +1749,10 @@ class StudioTreeMixin:
         set_value = getattr(dpg, "set_value", None)
         if set_value is not None:
             try:
-                set_value(
-                    "tree_summary",
-                    f"匹配 {matched} / {leaves}" if text else self._tree_summary(),
-                )
+                note = f"匹配 {matched} / {leaves}" if text else self._tree_summary()
+                if chip != "全部":
+                    note += f" · {chip}"
+                set_value("tree_summary", note)
             except Exception:  # pragma: no cover - depends on DPG build
                 pass
 
@@ -1774,6 +1853,19 @@ class StudioTreeMixin:
         entry = next((item for item in studio_state.SCENE_TREE if item[0] == node), None)
         label = entry[1] if entry is not None else ""
         layer = entry[2] if entry is not None else ""
+        # Empty-selection state collapses to one hint line instead of seven
+        # blank inspector rows (P0 space / hierarchy).
+        configure = getattr(self.dpg, "configure_item", None)
+        if configure is not None:
+            for tag, show in (
+                ("inspector_empty_line", entry is None),
+                ("inspector_details", entry is not None),
+            ):
+                if self._has_item(tag):
+                    try:
+                        configure(tag, show=bool(show))
+                    except Exception:  # pragma: no cover - depends on DPG build
+                        pass
         boxes = getattr(self, "_prop_boxes", None) or {}
         if node in studio_state.ARM_PART_NODES:
             # The base / link rows share the "arm" layer but own a part

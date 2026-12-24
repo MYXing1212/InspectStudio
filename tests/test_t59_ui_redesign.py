@@ -77,7 +77,7 @@ def test_palette_matches_redesign_hex_tokens():
     assert palette["bg_panel"] == (21, 25, 30)     # #15191E
     assert palette["bg_panel_alt"] == (30, 36, 43)  # #1E242B
     assert palette["bg_input"] == (17, 21, 26)
-    assert palette["border"] == (43, 50, 59)       # #2B323B
+    assert palette["border"] == (56, 65, 76)       # #38414C (contrast pass)
     assert palette["ok"] == (46, 204, 113)         # #2ECC71
     assert palette["warn"] == (245, 166, 35)       # #F5A623
     assert palette["error"] == (231, 76, 60)       # #E74C3C

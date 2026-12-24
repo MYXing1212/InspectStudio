@@ -39,6 +39,8 @@ __all__ = [
     "FONT_UI",
     "FONT_MONO",
     "WORKFLOW_STEPS",
+    "STEP_TABS",
+    "workflow_tabs_for_step",
     "workflow_lamp_states",
     "workflow_step_for_tab",
     "telemetry_text",
@@ -55,6 +57,8 @@ __all__ = [
     "RIBBON_HEIGHT",
     "LAYER_GROUPS",
     "TREE_ICONS",
+    "TREE_TYPE_CHIPS",
+    "tree_groups_for_chip",
     "TREE_GUIDE",
     "TREE_CHEVRON_OPEN",
     "TREE_CHEVRON_CLOSED",
@@ -130,8 +134,8 @@ PALETTE: Dict[str, Tuple[int, int, int]] = {
     "bg_input": (17, 21, 26),        # #11151A  combo / input / slider track
     "bg_hover": (38, 46, 56),        # #262E38  hovered control surface
     "bg_active": (48, 58, 70),       # #303A46  pressed control surface
-    "border": (43, 50, 59),          # #2B323B  1 px low-contrast hairlines
-    "border_strong": (63, 73, 85),   # #3F4955  focus / selected frame
+    "border": (56, 65, 76),          # #38414C  1 px hairline, legible on dark panels
+    "border_strong": (84, 98, 114),  # #546272  focus / selected frame
     "text": (230, 236, 243),         # #E6ECF3  titles, values
     "text_dim": (154, 165, 178),     # #9AA5B2  secondary labels
     "text_muted": (98, 109, 123),    # #626D7B  hints, disabled
@@ -292,6 +296,23 @@ WORKFLOW_LAMPS: Tuple[Tuple[str, str], ...] = (
     ("plan", "规划"),
     ("gate", "轨迹"),
 )
+
+#: Right-panel context tabs shown for each workflow step (Wizard mode).
+#: Keeping only the tabs that belong to the current step collapses the old
+#: four-row navigation (Ribbon page + step band + page tabs + sub-tabs) into
+#: one task-driven view.  Expert mode (「全部页签」) still exposes all seven.
+STEP_TABS: Dict[str, Tuple[str, ...]] = {
+    "setup": ("URDF", "运动学", "视图"),
+    "part": ("规划", "视图"),
+    "simulate": ("规划", "仿真", "视图"),
+    "capture": ("取图", "视图"),
+    "review": ("诊断", "仿真", "视图"),
+}
+
+
+def workflow_tabs_for_step(step_id: str) -> Tuple[str, ...]:
+    """Context tabs for a workflow step, or all tabs for an unknown step."""
+    return STEP_TABS.get(str(step_id), tuple(label for row in TAB_ROWS for label in row))
 
 
 # ---------------------------------------------------------------------------
@@ -999,6 +1020,28 @@ TREE_ICONS: Dict[str, str] = {    "root_arm": "◆", "root_scene": "□", "root_
     "heatmap": "■", "obstacles": "■", "turntable": "◌", "stations": "□",
     "tracker": "◎", "scanner": "⊕", "path": "→", "grid": "⊕",
 }
+#: Type-filter chips above the scene tree.  A chip narrows the visible groups
+#: without touching the layer visibility state (filtering is not hiding).
+TREE_TYPE_CHIPS: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
+    ("全部", ()),
+    ("机械臂", ("root_arm", "root_external")),
+    ("传感器", ("root_sensors",)),
+    ("工件", ("root_scene", "root_ref")),
+    ("轨迹", ("root_path",)),
+)
+
+
+def tree_groups_for_chip(label: str) -> Tuple[str, ...]:
+    """Group ids a tree type chip allows, or all groups for 「全部」."""
+    for name, groups in TREE_TYPE_CHIPS:
+        if name == str(label):
+            return groups if groups else (
+                "root_arm", "root_scene", "root_external",
+                "root_sensors", "root_path", "root_ref",
+            )
+    return tree_groups_for_chip("全部")
+
+
 #: Vertical guide printed before a child row; the font covers box drawing.
 TREE_GUIDE = "│"
 #: Disclosure chevrons for a collapsible group header.  msyh has the solid
@@ -1342,7 +1385,9 @@ SCORE_GLYPHS: Dict[str, str] = {
 #: Dimension -> short label for the always-visible rows.  Four CJK characters
 #: is the widest that still leaves room for a 92 px bar at 308 px.
 SCORE_ROW_LABELS: Dict[str, str] = {
-    "collision": "碰撞",
+    # Explicitly positive wording: "碰撞 100" reads as "100 collisions",
+    # while "无碰撞 100" reads as "100 = collision-free margin satisfied".
+    "collision": "无碰撞",
     "tracker": "标志点",
     "coverage": "覆盖",
     "smoothness": "平顺度",

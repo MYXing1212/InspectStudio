@@ -1315,11 +1315,15 @@ class _StudioWorkspace(
         self._joint_slider_rows = 0   # requested teach-pendant slider count
         self._joint_slider_rows_built = -1  # rows currently built in DPG
         #: True while the floating teach pendant is expanded.  The card is
-        #: anchored to the 3D canvas' bottom-right corner (see
-        #: :meth:`_build_joint_dock` / :meth:`_sync_joint_dock`) and is always
-        #: shown by default; collapsing it only swaps in the one-line stub at
-        #: the same corner, and changing pages never folds it away.
-        self._joint_dock_open = True
+        #: anchored to the 3D canvas' bottom-right corner, but starts folded
+        #: into its one-line stub so the viewport is clear on first launch;
+        #: the operator expands it on demand or uses the 运动学 page.
+        self._joint_dock_open = False
+        #: True = Wizard mode (right-panel tabs follow the active workflow
+        #: step); False = Expert mode (all seven tabs available).
+        self._tab_wizard_mode = True
+        #: Bottom preview dock layout: equal (default) / thumb / master / grid.
+        self._preview_layout = "equal"
         #: Active top Ribbon tab key (see ``studio_ui.RIBBON_PAGES``).  Empty
         #: until the builder resolves the env deep link / default.
         self._active_ribbon_tab: str = ""
@@ -3205,7 +3209,13 @@ class _StudioWorkspace(
                 "text": "暂停" if playing else "播放",
                 "icon": "pause" if playing else "play",
             },
-            "btn_tb_replan": {"enabled": bool(has_part and not busy)},
+            "btn_tb_replan": {
+                "enabled": bool(
+                    has_part
+                    and not busy
+                    and float(getattr(self.state, "safety_margin_mm", 5.0) or 0.0) >= 0.0
+                )
+            },
         }
         # Workflow page: one active numbered step + four readiness lamps
         # (glyph + tone colour, never colour alone).
@@ -3329,13 +3339,56 @@ class _StudioWorkspace(
             )
         self._refresh_labels()
 
+    #: Precondition checklist rendered directly above the pinned primary CTA.
+    #: ``ok``/``warn``/``error`` are semantic, never colour alone: √ = pass,
+    #: ! = non-blocking notice, × = hard blocker (disables the CTA).
+    _PRECONDITIONS: Tuple[Tuple[str, str], ...] = (
+        ("part", "工件"),
+        ("calibration", "传感器标定"),
+        ("margin", "碰撞余量"),
+        ("viewpoints", "视点"),
+    )
+
+    @classmethod
+    def _precondition_states(cls, state: Any, payload: Mapping[str, Any]) -> List[Tuple[str, str, str, str]]:
+        """Pure state -> ``(key, label, glyph, tone)`` for the CTA checklist."""
+        has_part = bool(getattr(state, "part_path", ""))
+        contract = (payload or {}).get("scanner_contract") or {}
+        calibration = str(contract.get("calibration_status") or "").lower()
+        calibrated = calibration in ("verified", "calibrated", "ok")
+        margin = float(getattr(state, "safety_margin_mm", 5.0) or 0.0)
+        stations = int(getattr(state, "station_count", 0) or 0)
+        rows = (
+            ("part", "工件", "√" if has_part else "×", "ok" if has_part else "error"),
+            (
+                "calibration",
+                "传感器标定",
+                "√" if calibrated else "!",
+                "ok" if calibrated else "warn",
+            ),
+            (
+                "margin",
+                "碰撞余量",
+                "√" if margin >= 0.0 else "×",
+                "ok" if margin >= 0.0 else "error",
+            ),
+            (
+                "viewpoints",
+                "视点",
+                f"√ {stations} 站" if stations else "! 将自动生成",
+                "ok" if stations else "warn",
+            ),
+        )
+        return list(rows)
+
     def _build_action_bar(self, geo: Any) -> None:
-        """Pinned primary action: progress strip + the one accent button.
+        """Pinned primary action: precondition checklist + progress + CTA.
 
         "开始规划" is the only command that changes the plan, and it used to sit
         in the middle of a scrolling form where a wheel or a tab switch could
-        hide it.  It is now a fixed row under the panel, with the progress
-        strip directly above it so a long plan has somewhere to report.
+        hide it.  It is now a fixed row under the panel, with the live
+        precondition checklist directly above it so an operator can see *why*
+        the plan is blocked before trying to click.
         """
         dpg = self.dpg
         width = max(180, int(getattr(geo, "panel_w", 400)) - 44)
@@ -3344,6 +3397,23 @@ class _StudioWorkspace(
         # button, state line) plus that padding did not fit the pinned band --
         # the state line was clipped exactly when a plan was running.
         with dpg.group(tag="action_bar"):
+            with dpg.group(tag="precondition_box"):
+                title = dpg.add_text("前置条件", tag="precondition_title")
+                self._caption_font(title)
+                self._apply_item_theme(title, "studio_theme_status_dim")
+                for row_index in range(2):
+                    with dpg.group(
+                        horizontal=True, tag=f"precond_row_{row_index}"
+                    ):
+                        for col, (key, label) in enumerate(
+                            self._PRECONDITIONS[row_index * 2 : (row_index + 1) * 2]
+                        ):
+                            item = dpg.add_text(
+                                f"○ {label}", tag=f"precond_{key}"
+                            )
+                            self._caption_font(item)
+                            if col == 0:
+                                dpg.add_spacer(width=10)
             dpg.add_progress_bar(
                 tag="plan_progress",
                 default_value=0.0,
@@ -3368,6 +3438,25 @@ class _StudioWorkspace(
                 callback=self._request_replan,
             )
             self._apply_item_theme(btn, "studio_theme_primary")
+
+    def _sync_preconditions(self, pending: bool) -> None:
+        """Writes the four live precondition chips above the primary CTA."""
+        configure = getattr(self.dpg, "configure_item", None)
+        setter = getattr(self.dpg, "set_value", None)
+        if configure is None or setter is None:
+            return
+        palette = studio_ui.PALETTE
+        for key, label, glyph, tone in self._precondition_states(
+            self.state, getattr(self, "payload", {}) or {}
+        ):
+            tag = f"precond_{key}"
+            if not self._has_item(tag):
+                continue
+            try:
+                setter(tag, f"{glyph} {label}")
+                configure(tag, color=palette[tone])
+            except Exception:  # pragma: no cover - depends on DPG build
+                pass
 
     def _build_status_bar(self, geo: Any) -> None:
         """The one fixed status line, at the very bottom of the window.
@@ -3445,6 +3534,11 @@ class _StudioWorkspace(
                 hint_item = dpg.add_text("", tag="studio_hint")
                 self._caption_font(hint_item)
                 self._apply_item_theme(hint_item, "studio_theme_status_dim")
+                self._add_tip(
+                    hint_item,
+                    "快捷键：F1 帮助 · F2 控制台 · F3 聚焦 · F4 侧栏 · "
+                    "F5 重新规划 · F6 取图 · F7 导入 · F8 复位视角 · F9 回放",
+                )
 
     def _sync_status_tone(self, pending: bool) -> None:
         """Colours the status dot: amber while parameters are out of sync.
@@ -3752,14 +3846,24 @@ class _StudioWorkspace(
         """
         configure = getattr(self.dpg, "configure_item", None)
         has_part = bool(getattr(self.state, "part_path", ""))
+        margin_ok = float(getattr(self.state, "safety_margin_mm", 5.0) or 0.0) >= 0.0
         busy = getattr(self, "_replan_future", None) is not None
+        ready = bool(has_part and margin_ok and not busy)
         if configure is not None:
             for tag in ("btn_replan_primary", "btn_tb_replan"):
                 if not self._has_item(tag):
                     continue
                 try:
-                    configure(tag, enabled=bool(has_part and not busy))
+                    configure(tag, enabled=ready)
                 except Exception:  # pragma: no cover - depends on DPG build
+                    pass
+            if not has_part and self._has_item("plan_bar_state"):
+                try:
+                    configure(
+                        "plan_bar_state",
+                        color=studio_ui.PALETTE["warn"],
+                    )
+                except Exception:  # pragma: no cover
                     pass
         self._sync_ribbon_state()
 
@@ -4008,7 +4112,7 @@ class _StudioWorkspace(
                 # body font draws a label whose top and bottom are clipped, and
                 # a fixed 48 px width clips two CJK glyphs sideways.
                 toggle = dpg.add_button(
-                    label="明细",
+                    label="明细" if not getattr(self, "_score_open", False) else "收起",
                     tag="btn_score_toggle",
                     height=24,
                     callback=self._on_score_toggle,
@@ -4085,13 +4189,20 @@ class _StudioWorkspace(
                             )
                         )
                         locate = dpg.add_button(
-                            label="定位",
+                            label="定位高亮",
                             tag=f"btn_score_alert_{slot}",
                             height=24,
                             callback=self._on_score_locate,
                             user_data=slot,
                         )
                         self._caption_font(locate)
+                self._caption_font(
+                    dpg.add_text(
+                        "指标为达标分（100=通过），括号内为阈值；无碰撞=安全余量达标。",
+                        tag="score_threshold_note",
+                        wrap=width - 26,
+                    )
+                )
                 self._caption_font(dpg.add_text("", tag="score_stamp"))
         self._hud_extra_h = 0
 
@@ -4111,6 +4222,15 @@ class _StudioWorkspace(
     def _on_score_toggle(self, *_args: Any) -> None:
         """Flips the expanded tier.  A callback only sets state."""
         self._score_open = not bool(getattr(self, "_score_open", False))
+        configure = getattr(self.dpg, "configure_item", None)
+        if configure is not None and self._has_item("btn_score_toggle"):
+            try:
+                configure(
+                    "btn_score_toggle",
+                    label="收起" if self._score_open else "明细",
+                )
+            except Exception:  # pragma: no cover - depends on DPG build
+                pass
         self._layout_dirty = True
         if not self._score_open:
             self._score_final_dirty = True
@@ -5196,7 +5316,7 @@ class _StudioWorkspace(
         return _PageContext(self, label, dpg.group(tag=tag, show=first))
 
     def _build_tab_selector(self) -> None:
-        """Two rows of page buttons, each in its page hue, spanning the panel."""
+        """Two rows of page buttons plus a Wizard/Expert context toggle."""
         dpg = self.dpg
         with dpg.group(tag="tab_selector"):
             for row_index, row in enumerate(studio_ui.TAB_ROWS):
@@ -5214,6 +5334,74 @@ class _StudioWorkspace(
                         )
                         self._apply_item_theme(button, f"studio_theme_tabsel_{key}_off")
                         self._stretch(button, f"row:{column}/{weights}")
+            mode = dpg.add_button(
+                label="步骤视图 · 点击展开全部页签",
+                tag="btn_tab_mode",
+                callback=self._on_tab_mode_toggle,
+            )
+            self._caption_font(mode)
+            self._apply_item_theme(mode, "studio_theme_ghost")
+
+    def _on_tab_mode_toggle(self, *_args: Any) -> None:
+        """Flips between step-context (Wizard) and all-tabs (Expert) mode."""
+        self._tab_wizard_mode = not bool(getattr(self, "_tab_wizard_mode", True))
+        self._sync_tab_context()
+        self._status_hint = (
+            "右侧页签：跟随当前工作流步骤"
+            if self._tab_wizard_mode
+            else "右侧页签：全部模块（专家模式）"
+        )
+        self._refresh_labels()
+
+    def _sync_tab_context(self) -> None:
+        """Shows only the tabs relevant to the current workflow step.
+
+        Wizard mode keeps the right panel aligned with the Ribbon's 01-05 step
+        rail, removing the duplicated navigation layers; Expert mode exposes
+        every page for operators who know what they want.  The active page is
+        always kept visible so a Ribbon jump never strands the panel.
+        """
+        configure = getattr(self.dpg, "configure_item", None)
+        if configure is None:
+            return
+        wizard = bool(getattr(self, "_tab_wizard_mode", True))
+        step = studio_ui.workflow_step_for_tab(
+            str(getattr(self.state, "active_tab", "") or "")
+        )
+        allowed = (
+            set(studio_ui.workflow_tabs_for_step(step or "part"))
+            if wizard
+            else {label for row in studio_ui.TAB_ROWS for label in row}
+        )
+        active_label = next(
+            (
+                label
+                for label, tag in _TAB_TAGS.items()
+                if tag == getattr(self, "_active_page_tag", "")
+            ),
+            "",
+        )
+        allowed.add(active_label)
+        for label, key in studio_ui.TAB_KEYS.items():
+            tag = f"tabsel_{key}"
+            if not self._has_item(tag):
+                continue
+            try:
+                configure(tag, show=label in allowed)
+            except Exception:  # pragma: no cover - depends on DPG build
+                pass
+        if self._has_item("btn_tab_mode"):
+            try:
+                configure(
+                    "btn_tab_mode",
+                    label=(
+                        "步骤视图 · 点击展开全部页签"
+                        if wizard
+                        else "全部页签 · 点击恢复步骤视图"
+                    ),
+                )
+            except Exception:  # pragma: no cover
+                pass
 
     def _on_tab_select(
         self, _sender: Any = None, _app_data: Any = None, user_data: Any = None
@@ -5263,70 +5451,77 @@ class _StudioWorkspace(
         return
 
     def _build_planning_tab(self) -> None:
-        """Three folding modules: objects, parameters, plan.
+        """Four grouped modules: selection, grouped parameters, plan, output.
 
-        The panel used to be one long column of labels and checkboxes with no
-        hierarchy: the operator had to read every line to find the two fields
-        that mattered, and the primary action sat in the middle of the scroll
-        area.  Three sections give the form a shape; the action itself is pinned
-        under the panel (see :meth:`_build_action_bar`).
+        The panel used to be one long flat column of labels and checkboxes,
+        with a seven-line "当前选中对象" card eating the top of the panel even
+        when nothing was selected.  Selection now collapses to one hint line;
+        parameters are grouped into sensor / algorithm / safety cards; the
+        primary action is pinned under the panel (see :meth:`_build_action_bar`).
         """
         dpg = self.dpg
         state = self.state
         with self._tab_page("规划", "tab_planning"):
-            # -- ① selected object ----------------------------------------
-            # The left scene tree is the single global object list; the right
-            # panel no longer repeats a layer checkbox tree or import button.
-            # It shows only the currently selected object's information card.
+            # -- ① selected object: one hint line when empty ----------------
             with self._section("① 当前选中对象", "sect_objects", open_it=True):
-                dpg.add_text(
-                    "左侧「场景对象」树是唯一对象列表；在树或 3D 视口中点选后在此查看。",
+                empty = dpg.add_text(
+                    "未选择对象 · 在视图或左侧树中点选",
+                    tag="inspector_empty_line",
                     wrap=self._wrap(),
                 )
-                dpg.add_text("当前选中", tag="inspector_title")
-                dpg.add_text("名称：—", tag="inspector_name", wrap=self._wrap())
-                dpg.add_text("类型：—", tag="inspector_type", wrap=self._wrap())
-                dpg.add_text("图层：—", tag="inspector_layer", wrap=self._wrap())
-                dpg.add_text("可见：—", tag="inspector_visible", wrap=self._wrap())
-                dpg.add_text("包围盒：—", tag="inspector_box", wrap=self._wrap())
-                dpg.add_text("位姿中心：—", tag="inspector_pose", wrap=self._wrap())
-                label_w, _field_w = self._row_widths()
-                with dpg.group(horizontal=True, tag="inspector_vis_row"):
-                    label_item = dpg.add_button(
-                        label="可见性", width=self._switch_widths()[0]
+                self._caption_font(empty)
+                self._apply_item_theme(empty, "studio_theme_status_dim")
+                with dpg.group(tag="inspector_details", show=False):
+                    dpg.add_text(
+                        "左侧「场景对象」树是唯一对象列表；在树或 3D 视口中点选后在此查看。",
+                        wrap=self._wrap(),
                     )
-                    self._apply_item_theme(label_item, "studio_theme_label")
-                    switch = dpg.add_button(
-                        label=self._switch_text(True),
-                        tag="chk_inspector_visible",
-                        width=96,
-                        callback=lambda: self._on_inspector_visibility_toggle(),
+                    dpg.add_text("当前选中", tag="inspector_title")
+                    dpg.add_text("名称：—", tag="inspector_name", wrap=self._wrap())
+                    dpg.add_text("类型：—", tag="inspector_type", wrap=self._wrap())
+                    dpg.add_text("图层：—", tag="inspector_layer", wrap=self._wrap())
+                    dpg.add_text("可见：—", tag="inspector_visible", wrap=self._wrap())
+                    dpg.add_text("包围盒：—", tag="inspector_box", wrap=self._wrap())
+                    dpg.add_text("位姿中心：—", tag="inspector_pose", wrap=self._wrap())
+                    label_w, _field_w = self._row_widths()
+                    with dpg.group(horizontal=True, tag="inspector_vis_row"):
+                        label_item = dpg.add_button(
+                            label="可见性", width=self._switch_widths()[0]
+                        )
+                        self._apply_item_theme(label_item, "studio_theme_label")
+                        switch = dpg.add_button(
+                            label=self._switch_text(True),
+                            tag="chk_inspector_visible",
+                            width=96,
+                            callback=lambda: self._on_inspector_visibility_toggle(),
+                        )
+                        self._apply_item_theme(switch, "studio_theme_switch_on")
+                        stretch = getattr(self, "_panel_stretch", None)
+                        if stretch is not None:
+                            stretch.append((switch, "switch"))
+                    self._add_tip(
+                        switch, "切换当前选中对象所在图层的可见性（与场景树复选框同步）"
                     )
-                    self._apply_item_theme(switch, "studio_theme_switch_on")
+                    # Own row: the visibility row already uses the full panel
+                    # width (fixed label + 96 px switch), a third button would
+                    # clip on a 354 px column.
+                    focus_btn = dpg.add_button(
+                        label="⊕ 聚焦选中",
+                        tag="btn_inspector_focus",
+                        width=140,
+                        callback=lambda: self._queue_command("rail:focus_selection"),
+                    )
                     stretch = getattr(self, "_panel_stretch", None)
                     if stretch is not None:
-                        stretch.append((switch, "switch"))
-                self._add_tip(
-                    switch, "切换当前选中对象所在图层的可见性（与场景树复选框同步）"
-                )
-                # Own row: the visibility row already uses the full panel
-                # width (fixed label + 96 px switch), a third button would
-                # clip on a 354 px column.
-                focus_btn = dpg.add_button(
-                    label="⊕ 聚焦选中",
-                    tag="btn_inspector_focus",
-                    width=140,
-                    callback=lambda: self._queue_command("rail:focus_selection"),
-                )
-                stretch = getattr(self, "_panel_stretch", None)
-                if stretch is not None:
-                    stretch.append((focus_btn, "full"))
-                self._add_tip(
-                    focus_btn, "把 3D 视口对准当前选中的对象（F3 同效）"
-                )
+                        stretch.append((focus_btn, "full"))
+                    self._add_tip(
+                        focus_btn, "把 3D 视口对准当前选中的对象（F3 同效）"
+                    )
 
             # -- ② parameters ----------------------------------------------
             with self._section("② 属性与参数", "sect_params", open_it=True):
+                card = dpg.add_text("传感器与采集", tag="param_group_sensor")
+                self._apply_item_theme(card, "studio_theme_status_dim")
                 self._form_row(
                     "保真度",
                     lambda width: dpg.add_combo(
@@ -5366,6 +5561,8 @@ class _StudioWorkspace(
                     ),
                     mono=True,
                 )
+                card = dpg.add_text("视点与轨迹算法", tag="param_group_algo")
+                self._apply_item_theme(card, "studio_theme_status_dim")
                 self._form_row(
                     "规划方法",
                     lambda width: dpg.add_combo(
@@ -5405,6 +5602,8 @@ class _StudioWorkspace(
                 # at the 26 px font): "碰撞余量 (mm)" and "Tracker N_min" were
                 # cut to "碰撞余量 (r" / "Tracker N".  The unit moves into the
                 # field's format and the full term into the tooltip.
+                card = dpg.add_text("安全与碰撞", tag="param_group_safety")
+                self._apply_item_theme(card, "studio_theme_status_dim")
                 margin_field = self._form_row(
                     "碰撞余量",
                     lambda width: dpg.add_input_float(
@@ -5449,8 +5648,8 @@ class _StudioWorkspace(
                     wrap=self._wrap(),
                 )
 
-            # -- ③ plan ----------------------------------------------------
-            with self._section("③ 路径规划", "sect_plan", open_it=True):
+            # -- ③ / ④ execution & output ----------------------------------
+            with self._section("③ 执行与输出", "sect_plan", open_it=True):
                 dpg.add_text("规划状态：—", tag="param_state", wrap=self._wrap())
                 with dpg.group(horizontal=True):
                     dpg.add_button(
@@ -5497,6 +5696,15 @@ class _StudioWorkspace(
                     callback=lambda _s, v: self._apply(
                         {"kind": "scan_reason_colors", "value": bool(v)}
                     ),
+                )
+                self._toggle_row(
+                    "视锥 / 景深分区", "chk_scan_zones",
+                    bool(getattr(self.state, "show_scan_zones", True)),
+                    "scan_zones", lambda st: bool(getattr(st, "show_scan_zones", True)),
+                    "在 3D 中绘制结构光视锥、最佳工作距与法向光栅方向",
+                )
+                self._hint_line(
+                    "扫描包络色标：绿=最佳工作距 · 黄=景深视锥 · 红=景深边界 · 青=光栅方向/法向。"
                 )
                 self._hint_line(
                     "默认只高亮当前位姿可测区域；开启诊断后按拒绝原因给整件着色"
@@ -6820,7 +7028,7 @@ class _StudioWorkspace(
         ):
             self._apply_item_theme("joint_dock_stub", "studio_theme_glass")
             button = dpg.add_button(
-                label="» 关节示教（点击展开）",
+                label=f"关节示教 {self._joint_dof()} 轴 · 展开",
                 tag="btn_joint_dock_stub",
                 width=_JOINT_DOCK_STUB_W - 16,
                 height=_JOINT_DOCK_STUB_H - 8,
@@ -10891,6 +11099,9 @@ class _StudioWorkspace(
                     near_mm=view_geometry.dof_min_mm,
                     far_mm=view_geometry.dof_max_mm,
                 )
+            scanner_kwargs["show_zones"] = bool(
+                getattr(self.state, "show_scan_zones", True)
+            )
             for name, geometry, _colour, shader in scene_props.build_scanner_prop(
                 self.o3d, frames[-1], **scanner_kwargs, **cage_kwargs
             ):
@@ -12204,14 +12415,14 @@ class _StudioWorkspace(
             cache = getattr(self, "_added_props", None) or {}
             scene = getattr(self.renderer, "scene", None)
             if scene is not None and hasattr(scene, "remove_geometry"):
-                name = "scanner_fov"
-                if name in cache and name not in hidden:
-                    try:
-                        if not hasattr(scene, "has_geometry") or scene.has_geometry(name):
-                            scene.remove_geometry(name)
-                            hidden.append(name)
-                    except Exception:  # pragma: no cover - depends on build
-                        pass
+                for name in ("scanner_fov", "scanner_fov_zones"):
+                    if name in cache and name not in hidden:
+                        try:
+                            if not hasattr(scene, "has_geometry") or scene.has_geometry(name):
+                                scene.remove_geometry(name)
+                                hidden.append(name)
+                        except Exception:  # pragma: no cover - depends on build
+                            pass
         rendered: Optional[np.ndarray] = None
         try:
             self.renderer.setup_camera(
@@ -12456,6 +12667,7 @@ class _StudioWorkspace(
                 },
             ),
             (f"empty_hint_{name}", {"show": not online}),
+            (f"btn_preview_goto_{name}", {"show": not online}),
         ):
             try:
                 if exists is not None and not exists(tag):
@@ -13232,6 +13444,8 @@ class _StudioWorkspace(
         dpg.set_value("studio_status", self._status_text(pending))
         self._sync_status_tone(pending)
         self._sync_status_capsules(pending)
+        self._sync_preconditions(pending)
+        self._sync_tab_context()
         # The enum combos hold display labels, so they have to be re-synced from
         # the state after every action (a hotkey or a re-plan can change them).
         for tag, table, value in (
@@ -13252,6 +13466,19 @@ class _StudioWorkspace(
                 "chk_ribbon_external_axes",
                 bool(getattr(self.state, "show_external_axes", True)),
             )
+        if self._has_item("combo_preview_global_mode"):
+            active = [
+                name for name in studio_state.VIEW_NAMES
+                if (getattr(self, "view_windows", {}) or {}).get(name)
+            ]
+            mode = self.state.view_modes.get(active[0] if active else "tracker_left", "rgb")
+            try:
+                dpg.set_value(
+                    "combo_preview_global_mode",
+                    _display_label(_VIEW_MODE_LABELS, mode),
+                )
+            except Exception:  # pragma: no cover - depends on DPG build
+                pass
         if self._has_item("btn_ribbon_joint_dock"):
             configure = getattr(dpg, "configure_item", None)
             if configure is not None:
@@ -13272,6 +13499,7 @@ class _StudioWorkspace(
         for tag, attr in (
             ("chk_detections", "show_detections"),
             ("chk_marker_ids", "show_marker_ids"),
+            ("chk_scan_zones", "show_scan_zones"),
         ):
             if self._has_item(tag):
                 self._sync_switch(tag, bool(getattr(self.state, attr, True)))
@@ -13358,19 +13586,29 @@ class _StudioWorkspace(
             if part_plan.get("auto_targets")
             else ""
         )
+        has_part = bool(getattr(self.state, "part_path", ""))
+        dirty = bool(self.state.dirty_parameters or getattr(self, "_params_dirty", False))
         pending_note = (
-            "参数未同步：按「开始规划」应用（F5）"
-            if (self.state.dirty_parameters or getattr(self, "_params_dirty", False))
+            "等待导入工件 · 按 F7 或拖拽模型到视口"
+            if not has_part
+            else "参数已修改 · 需重新规划（F5）"
+            if dirty and self.state.station_count > 0
+            else "参数未同步：按「开始规划」应用（F5）"
+            if dirty
             else f"参数已同步{auto_note}"
         )
-        # Two different questions, two different lines: ③ 路径规划 answers
-        # "is there a plan", the pinned band answers "are the parameters in
-        # sync". Printing the same sentence twice was pure noise.
-        plan_note = (
-            f"规划状态：{self.state.station_count} 个测量站"
-            if self.state.station_count > 0
-            else "规划状态：未规划"
-        )
+        if not has_part:
+            plan_note = "规划状态：待导入工件（步骤 02）"
+        elif dirty and self.state.station_count > 0:
+            plan_note = "规划状态：需重新规划"
+        elif dirty:
+            plan_note = "规划状态：未规划"
+        else:
+            plan_note = (
+                f"规划状态：{self.state.station_count} 个测量站"
+                if self.state.station_count > 0
+                else "规划状态：未规划"
+            )
         if part_plan.get("auto_targets") and self.state.station_count > 0:
             plan_note += f" · 自动目标 {part_plan.get('auto_sample_count')} 点"
         dpg.set_value("param_state", plan_note)
@@ -13379,6 +13617,8 @@ class _StudioWorkspace(
             # text); writing it here would make the two fight each frame.
             if time.perf_counter() >= float(getattr(self, "_plan_done_until", 0.0)):
                 dpg.set_value("plan_bar_state", pending_note)
+        if self._has_item("view_plan_summary") and not has_part:
+            dpg.set_value("view_plan_summary", "视点规划：等待工件导入")
         dpg.set_value("scene_station_text", f"站点 {station}")
         geo = getattr(self, "_geo", None)
         if geo is not None:
@@ -13464,6 +13704,7 @@ class _StudioWorkspace(
             return
         exists = getattr(dpg, "does_item_exist", None)
         has_stations = self.state.station_count > 0
+        has_part = bool(getattr(self.state, "part_path", ""))
 
         def update(tag: str, **kwargs: Any) -> None:
             if exists is not None and not exists(tag):
@@ -13480,6 +13721,10 @@ class _StudioWorkspace(
         for tag in ("btn_tb_play",):
             update(tag, label=play_label)
             self._set_disabled_look(tag, not has_stations)
+        # Step gate: viewpoint generation needs a workpiece.
+        if self._has_item("btn_view_plan"):
+            update("btn_view_plan", enabled=has_part)
+            self._set_disabled_look("btn_view_plan", not has_part)
         self._sync_ribbon_state()
 
     def _set_disabled_look(self, tag: str, disabled: bool) -> None:
@@ -13551,6 +13796,9 @@ class _StudioWorkspace(
             self._scene_dirty = True
             if kind in ("station", "station_index", "tree_visibility", "tree_group"):
                 self._queue_previews()
+        if kind == "scan_zones":
+            # The semantic envelope is a scene prop: rebuild the 3D geometry.
+            self._scene_dirty = True
         if kind == "scan_reason_colors":
             # Repaint the already evaluated result immediately: the next pump
             # sees an unchanged pose key and would otherwise keep the old

@@ -85,6 +85,11 @@ COLOR_SCANNER_LENS: Tuple[float, float, float] = (0.260, 0.075, 0.095)
 #: Camera window: dark blue-green coated glass.
 COLOR_SCANNER_CAM: Tuple[float, float, float] = (0.070, 0.120, 0.230)
 COLOR_SCANNER_FOV: Tuple[float, float, float] = (0.95, 0.62, 0.20)
+#: Semantic scan-envelope zones (P1 visual legibility): green = optimal work
+#: distance, amber = DOF envelope, red = DOF limits, cyan = grating direction.
+COLOR_SCAN_OPTIMAL: Tuple[float, float, float] = (0.16, 0.86, 0.44)
+COLOR_SCAN_DOF_LIMIT: Tuple[float, float, float] = (0.92, 0.24, 0.20)
+COLOR_SCAN_GRATING: Tuple[float, float, float] = (0.12, 0.82, 0.95)
 #: Laid-up carbon frame: ribs, node pucks, aperture lip and feet.  Kept dark
 #: and desaturated: a bright frame competes with the white targets and the two
 #: read as one pale blob.
@@ -301,6 +306,112 @@ def measurement_volume_lines(
         ]
     )
     return points, segments
+
+
+def measurement_volume_zones(
+    transform: np.ndarray,
+    fov_width_deg: float,
+    fov_height_deg: float,
+    near_mm: float,
+    far_mm: float,
+    optimal_fraction: float = 0.45,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Colour-coded scan envelope: DOF limits, best working distance, grating.
+
+    Returns ``(points, segments, colors)`` where each segment's two vertices
+    carry the same RGB:
+
+    * red   -- near / far depth-of-field caps (out of focus);
+    * amber -- the four FOV corner rays spanning the DOF;
+    * green -- the optimal working-distance rectangle (by default 45% into
+      the DOF, matching the scanner's nominal stand-off), plus two lateral
+      ticks so the plane reads even head-on;
+    * cyan  -- the sensor's +Z normal / grating-projection arrow and two
+      stripes on the optimal plane showing the grating direction (local X).
+
+    Pure geometry/data so a unit test can assert the colour semantics and the
+    arrow direction without a GPU.
+    """
+    near = float(near_mm)
+    far = float(far_mm)
+    if not (0.0 < near < far):
+        near, far = 60.0, max(120.0, float(far_mm))
+    best = near + (far - near) * max(0.1, min(0.9, float(optimal_fraction)))
+    tan_w = math.tan(math.radians(float(fov_width_deg)) * 0.5)
+    tan_h = math.tan(math.radians(float(fov_height_deg)) * 0.5)
+    rotation = np.asarray(transform, dtype=float)[:3, :3]
+    origin = np.asarray(transform, dtype=float)[:3, 3]
+
+    def to_world(local: np.ndarray) -> np.ndarray:
+        return (rotation @ np.asarray(local, dtype=float).T).T + origin
+
+    def quad(depth: float) -> np.ndarray:
+        hw, hh = depth * tan_w, depth * tan_h
+        return to_world(
+            np.array(
+                [[-hw, -hh, depth], [hw, -hh, depth], [hw, hh, depth], [-hw, hh, depth]],
+                dtype=float,
+            )
+        )
+
+    near_cap, far_cap, best_cap = quad(near), quad(far), quad(best)
+    pts: List[np.ndarray] = []
+    segs: List[List[int]] = []
+    cols: List[np.ndarray] = []
+
+    def add(segment: np.ndarray, colour: Tuple[float, float, float]) -> None:
+        start = len(pts)
+        pts.extend([segment[0], segment[1]])
+        segs.append([start, start + 1])
+        rgb = np.asarray(colour, dtype=float)
+        cols.extend([rgb, rgb])
+
+    # DOF limits (red) and envelope rays (amber).
+    for index in range(4):
+        add(np.vstack([near_cap[index], far_cap[index]]), COLOR_SCANNER_FOV)
+        add(
+            np.vstack([near_cap[index], near_cap[(index + 1) % 4]]),
+            COLOR_SCAN_DOF_LIMIT,
+        )
+        add(
+            np.vstack([far_cap[index], far_cap[(index + 1) % 4]]),
+            COLOR_SCAN_DOF_LIMIT,
+        )
+    # Optimal working-distance rectangle (green).
+    for index in range(4):
+        add(
+            np.vstack([best_cap[index], best_cap[(index + 1) % 4]]),
+            COLOR_SCAN_OPTIMAL,
+        )
+    # Two grating-direction stripes on the optimal plane (cyan, local X).
+    for y_frac in (-0.35, 0.35):
+        hw, hh = best * tan_w, best * tan_h
+        add(
+            to_world(
+                np.array(
+                    [[-0.7 * hw, y_frac * hh, best], [0.7 * hw, y_frac * hh, best]],
+                    dtype=float,
+                )
+            ),
+            COLOR_SCAN_GRATING,
+        )
+    # Normal / projection-axis arrow along local +Z (cyan).
+    shaft_start = best * 0.35
+    arrow_tip = min(far * 0.96, best * 1.25)
+    origin_pt = to_world(np.array([[0.0, 0.0, shaft_start]], dtype=float))[0]
+    tip_pt = to_world(np.array([[0.0, 0.0, arrow_tip]], dtype=float))[0]
+    add(np.vstack([origin_pt, tip_pt]), COLOR_SCAN_GRATING)
+    barb = 0.12 * max(1.0, arrow_tip - shaft_start)
+    for sign in (-1.0, 1.0):
+        wing = to_world(
+            np.array([[sign * barb, 0.0, arrow_tip - 1.6 * barb]], dtype=float)
+        )[0]
+        add(np.vstack([wing, tip_pt]), COLOR_SCAN_GRATING)
+    return (
+        np.asarray(pts, dtype=float),
+        np.asarray(segs, dtype=int),
+        np.asarray(cols, dtype=float),
+    )
 
 
 def build_turntable_prop(
@@ -1260,6 +1371,7 @@ def build_scanner_prop(
     fov_height_deg: float | None = None,
     near_mm: float | None = None,
     far_mm: float | None = None,
+    show_zones: bool = True,
 ) -> List[Tuple[str, Any, Tuple[float, float, float], str]]:
     """Creates a structured-light scanner mounted at the robot's tool flange.
 
@@ -1458,6 +1570,20 @@ def build_scanner_prop(
     fov.lines = o3d.utility.Vector2iVector(segments)
     fov.paint_uniform_color(list(COLOR_SCANNER_FOV))
     props.append(("scanner_fov", fov, COLOR_SCANNER_FOV, "unlitLine"))
+    # Semantic overlay: green optimal work distance, amber DOF envelope,
+    # red DOF limits, cyan grating/normal arrow.  Separate prop so the
+    # 12-segment ``scanner_fov`` geometry contract stays stable.
+    if show_zones:
+        z_pts, z_segs, z_cols = measurement_volume_zones(
+            volume_transform, width_fov, height_fov,
+            float(near_mm) if near_mm else 60.0,
+            float(far_mm) if far_mm else 480.0,
+        )
+        zones = o3d.geometry.LineSet()
+        zones.points = o3d.utility.Vector3dVector(z_pts)
+        zones.lines = o3d.utility.Vector2iVector(z_segs)
+        zones.colors = o3d.utility.Vector3dVector(z_cols)
+        props.append(("scanner_fov_zones", zones, COLOR_SCAN_OPTIMAL, "unlitLine"))
     return [
         (name, _tint(geometry, colour), colour, shader)
         for name, geometry, colour, shader in props

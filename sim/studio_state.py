@@ -221,6 +221,10 @@ class StudioState:
     #: layer only highlights the measurable region; the reason map used to be
     #: unconditional and made never-observed faces look highlighted.
     scan_reason_colors: bool = False
+    #: Semantic scan-envelope overlay (green optimal work distance, amber DOF
+    #: envelope, red DOF limits, cyan grating/normal arrow).  On by default so
+    #: the structured-light sensing volume is self-explanatory in the 3D view.
+    show_scan_zones: bool = True
     selected: str = ""
     last_action: str = ""
     dirty_parameters: bool = False
@@ -291,6 +295,7 @@ class StudioState:
             "show_detections": self.show_detections,
             "show_marker_ids": self.show_marker_ids,
             "scan_reason_colors": self.scan_reason_colors,
+            "show_scan_zones": self.show_scan_zones,
             "selected": self.selected,
             "last_action": self.last_action,
             "dirty_parameters": self.dirty_parameters,
@@ -563,6 +568,11 @@ def apply_action(state: StudioState, action: Mapping[str, Any]) -> str:
         description = (
             f"scan_reason_colors:{'on' if state.scan_reason_colors else 'off'}"
         )
+    elif kind == "scan_zones":
+        state.show_scan_zones = bool(
+            action.get("value", not state.show_scan_zones)
+        )
+        description = f"scan_zones:{'on' if state.show_scan_zones else 'off'}"
     elif kind == "select":
         node = str(action.get("name", ""))
         valid = {item[0] for item in SCENE_TREE}

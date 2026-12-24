@@ -225,7 +225,7 @@ class StudioLayoutMixin:
                 return None
         except Exception:  # pragma: no cover - depends on DPG build
             return None
-        if self._canvas_is_frozen():
+        if self._canvas_is_frozen() or not bool(getattr(self.state, "part_path", "")):
             return None
         margin = 14
         width = min(studio_ui.SCORE_HUD_W, max(220, int(image_w) - 2 * margin))
@@ -380,9 +380,12 @@ class StudioLayoutMixin:
                 width=int(width),
                 height=int(height),
                 pos=[origin[0] + margin, origin[1] + margin],
-                # The score describes the 3D pose; over an enlarged feed it
-                # would sit on top of the very picture being inspected.
-                show=not self._canvas_is_frozen(),
+                # The score describes the 3D pose of an imported workpiece:
+                # hide it over an enlarged feed, and gate it completely before
+                # import so step 02 never shows a score for a part that does
+                # not exist (P0 workflow gate).
+                show=(not self._canvas_is_frozen())
+                and bool(getattr(self.state, "part_path", "")),
             )
         except Exception:  # pragma: no cover - depends on DPG build
             pass
@@ -1264,8 +1267,11 @@ class StudioLayoutMixin:
         hud_side = False
         hud_w = 0
         panel_chrome_used = panel_chrome
+        layout = getattr(self, "_preview_layout", "equal")
         if names:
             budget = min(_MAX_PREVIEW_DOCK_H, max_dock_h)
+            if layout == "thumb":
+                budget = min(budget, 170)
             override = getattr(self, "_dock_height_override", None)
             if override is not None and max_dock_h >= _MIN_PREVIEW_DOCK_H:
                 # A dragged separator is a *desired* total dock height: clamp
@@ -1287,11 +1293,28 @@ class StudioLayoutMixin:
                 panel_chrome_h=side_chrome,
             )
             room = side[0] - side[1] - 2 * studio_layout.WINDOW_PAD_X - studio_layout.GAP - 8
-            if room >= _DOCK_HUD_SIDE_MIN_W:
+            if layout in ("grid", "thumb"):
+                side = None
+            if (
+                side is not None
+                and room >= _DOCK_HUD_SIDE_MIN_W
+                and layout == "equal"
+            ):
                 panel_w, image_w, image_h, dock_h = side
                 hud_side = True
                 hud_w = min(_DOCK_HUD_SIDE_MAX_W, room)
                 panel_chrome_used = side_chrome
+            elif layout == "grid":
+                # Two rows of two: split the available vertical budget between
+                # two equal panel rows, two columns horizontally.
+                two = studio_layout.multiview_dock_geometry(
+                    available_w, 2, max_h=budget,
+                    header_h=header_h, panel_chrome_h=panel_chrome,
+                )
+                panel_w, image_w = two[0], two[1]
+                row_h = max(90, (budget - header_h - 8) // 2)
+                image_h = max(60, row_h - panel_chrome)
+                dock_h = min(budget, header_h + 2 * (image_h + panel_chrome) + 8)
             else:
                 panel_w, image_w, image_h, dock_h = studio_layout.multiview_dock_geometry(
                     available_w,
@@ -1362,7 +1385,10 @@ class StudioLayoutMixin:
                     pass
         if configure is not None:
             panel_h = max(60, image_h + panel_chrome_used)
-            for name in studio_state.VIEW_NAMES:
+            move = getattr(self.dpg, "move_item", None)
+            exists = getattr(self.dpg, "does_item_exist", None)
+            row2 = exists is None or exists("preview_row_2")
+            for index, name in enumerate(studio_state.VIEW_NAMES):
                 shown = name in names
                 if tabs_shown.get(name) != shown:
                     tabs_shown[name] = shown
@@ -1372,39 +1398,52 @@ class StudioLayoutMixin:
                         pass
                 if not shown:
                     continue
+                # Master/slave widths: the first open feed owns 56% of the row,
+                # the rest share the remaining 44% evenly.
+                if layout == "master" and len(names) > 1:
+                    share = 0.56 if index == 0 else 0.44 / (len(names) - 1)
+                    w = max(120, int(available_w * share) - studio_layout.GAP)
+                    img_w = max(80, w - 2 * studio_layout.WINDOW_PAD_X)
+                else:
+                    w, img_w = max(120, panel_w), image_w
+                # 2x2 grid: feeds 0/1 stay in row 1, feeds 2/3 move to row 2.
+                if row2 and move is not None and layout == "grid":
+                    try:
+                        parent = "preview_row_2" if index >= 2 else "preview_row"
+                        move(f"view_panel_{name}", parent=parent)
+                    except Exception:  # pragma: no cover - depends on DPG build
+                        pass
                 try:
                     configure(
                         f"view_panel_{name}",
-                        width=max(120, panel_w),
+                        width=int(w),
                         height=panel_h,
                     )
-                    configure(f"img_{name}", width=image_w, height=image_h)
+                    configure(f"img_{name}", width=int(img_w), height=image_h)
                     self._place_dock_hud(name, hud_side)
                     if hud_side:
-                        # Picture + HUD block centred as one unit; the HUD
-                        # wraps at its own column width beside the image.
                         pad = max(
                             0,
-                            (panel_w - 2 * studio_layout.WINDOW_PAD_X
-                             - image_w - studio_layout.GAP - hud_w) // 2,
+                            (w - 2 * studio_layout.WINDOW_PAD_X
+                             - img_w - studio_layout.GAP - hud_w) // 2,
                         )
                         wrap = max(120, hud_w)
                     else:
-                        # The HUD sits in the same column group as the centred
-                        # picture, i.e. it starts ``pad`` px in.  Wrap it at
-                        # the room left from there to the panel's right edge:
-                        # the old fixed 360 px cap folded the caption into 2-3
-                        # lines, each taken out of the picture's height.
-                        pad = max(0, (panel_w - image_w) // 2)
+                        pad = max(0, (w - img_w) // 2)
                         wrap = max(
                             120,
-                            panel_w - pad - 2 * studio_layout.WINDOW_PAD_X - 8,
+                            w - pad - 2 * studio_layout.WINDOW_PAD_X - 8,
                         )
                     self._dock_image_pad = pad
                     configure(f"hud_{name}", wrap=wrap)
                     configure(f"imgpad_{name}", width=pad)
                     self._sync_preview_lamp(name)
                 except Exception:  # pragma: no cover - depends on DPG build
+                    pass
+            if row2:
+                try:
+                    configure("preview_row_2", show=(layout == "grid"))
+                except Exception:  # pragma: no cover
                     pass
 
         # Fallback rect for every open feed: dock top + header band + that

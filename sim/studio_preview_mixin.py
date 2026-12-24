@@ -244,7 +244,7 @@ class StudioPreviewMixin:
         palette = studio_ui.PALETTE
         width, height = self._preview_size()
         inner_w = max(200, width - 2 * studio_layout.WINDOW_PAD)
-        # ---- header band: title + live count + where to switch feeds -----
+        # ---- header band + one shared toolbar (no per-feed duplicates) ----
         with dpg.group(horizontal=True, tag="preview_dock_bar"):
             dpg.add_text("传感器预览", tag="preview_dock_title")
             summary = dpg.add_text("0/4 路", tag="preview_dock_summary")
@@ -255,6 +255,46 @@ class StudioPreviewMixin:
                 color=studio_ui.PALETTE["text_muted"],
             )
             self._caption_font(hint)
+        with dpg.group(horizontal=True, tag="preview_global_bar"):
+            sync = dpg.add_button(
+                label="同步", tag="btn_preview_sync_all",
+                callback=lambda: self._queue_command("queue_previews"),
+            )
+            self._caption_font(sync)
+            self._add_tip(sync, "同步刷新全部已开启的传感器预览")
+            mode = dpg.add_combo(
+                items=[
+                    _display_label(_VIEW_MODE_LABELS, m)
+                    for m in camera_sim.VIEW_MODES
+                ],
+                default_value=_display_label(
+                    _VIEW_MODE_LABELS, self.state.view_modes.get("tracker_left", "rgb")
+                ),
+                width=96,
+                tag="combo_preview_global_mode",
+                callback=self._on_global_view_mode,
+            )
+            self._caption_font(mode)
+            self._add_tip(mode, "统一切换所有预览的显示模式（彩色 / 灰度 / 深度 / 点云）")
+            overlay = dpg.add_button(
+                label="覆盖层", tag="btn_preview_overlay",
+                callback=lambda: self._queue_command("marker_ids"),
+            )
+            self._caption_font(overlay)
+            self._add_tip(overlay, "切换 Tracker 标志点识别 / 编号覆盖层")
+            for label, key, tip in (
+                ("缩略条", "thumb", "收窄为底部缩略条，把高度还给 3D 视口"),
+                ("1大3小", "master", "主路大画面 + 其余三路缩略（主从布局）"),
+                ("2×2", "grid", "四路两行等高网格"),
+                ("等宽", "equal", "四路等宽并排"),
+            ):
+                btn = dpg.add_button(
+                    label=label,
+                    tag=f"btn_preview_layout_{key}",
+                    callback=lambda _s, _v, layout=key: self._set_preview_layout(layout),
+                )
+                self._caption_font(btn)
+                self._add_tip(btn, tip)
         # ---- feed panels: one child window per feed, shown on demand -----
         with dpg.group(horizontal=True, tag="preview_row"):
             for name in studio_state.VIEW_NAMES:
@@ -290,7 +330,11 @@ class StudioPreviewMixin:
                             )
                             self._caption_font(lamp)
                             self._add_tip(lamp, f"{_PREVIEW_TITLES[name]}：同步 / 离线状态")
-                            dpg.add_combo(
+                            # Per-feed mode / reset / close controls are kept
+                            # as tags for legacy contracts but hidden: the
+                            # global toolbar above owns display mode, and each
+                            # feed keeps only title + lamp + maximize.
+                            mode_combo = dpg.add_combo(
                                 items=[
                                     _display_label(_VIEW_MODE_LABELS, mode)
                                     for mode in camera_sim.VIEW_MODES
@@ -298,12 +342,22 @@ class StudioPreviewMixin:
                                 default_value=_display_label(
                                     _VIEW_MODE_LABELS, self.state.view_modes[name]
                                 ),
-                                # 72 px left one glyph beside the arrow at the
-                                # 26 px font ("彩色" rendered as "彩…").
                                 width=96,
                                 tag=f"mode_{name}",
                                 callback=lambda _s, v, view: self._on_view_mode(view, v),
                                 user_data=name,
+                                show=False,
+                            )
+                            max_btn = dpg.add_button(
+                                label="□",
+                                tag=f"btn_preview_max_{name}",
+                                width=26,
+                                callback=lambda _s, _v, view=name: self._queue_command(
+                                    f"popout_preview:{view}"
+                                ),
+                            )
+                            self._add_tip(
+                                max_btn, f"最大化「{_PREVIEW_TITLES[name]}」到独立窗口"
                             )
                             for label, tag_prefix, tip, action in (
                                 ("←", "reset", "适应 / 重置缩放与平移",
@@ -322,6 +376,7 @@ class StudioPreviewMixin:
                                     callback=action,
                                     user_data=name,
                                     width=26,
+                                    show=False,
                                 )
                                 self._add_tip(item, tip)
                                 if tag_prefix == "focus":
@@ -341,7 +396,7 @@ class StudioPreviewMixin:
                                 # Centred weak empty hint, shown until this
                                 # feed receives its first frame.
                                 empty_text = (
-                                    "等待取图 / 覆盖率 0.0%"
+                                    "等待取图 / 覆盖率 0.0% · 当前视点未到位 / 未触发采集"
                                     if name in ("scanner_camera", "scanner_pointcloud")
                                     else "等待取图 / 双目同步 0 帧"
                                 )
@@ -351,6 +406,15 @@ class StudioPreviewMixin:
                                     color=palette["text_muted"],
                                 )
                                 self._caption_font(hint)
+                                goto = dpg.add_button(
+                                    label="跳转至当前视点",
+                                    tag=f"btn_preview_goto_{name}",
+                                    callback=self._on_preview_goto_station,
+                                )
+                                self._caption_font(goto)
+                                self._add_tip(
+                                    goto, "定位到当前测量站并打开取图工作台（F6）"
+                                )
                                 # Fixed bottom data strip: mode, sync frame,
                                 # detections, markers / distance / coverage.
                                 # The text is Chinese, so it must stay on the
@@ -373,10 +437,54 @@ class StudioPreviewMixin:
                 if getattr(self, "view_tabs_shown", None) is None:
                     self.view_tabs_shown = {}
                 self.view_tabs_shown[name] = False
+            # Second row used only by the 2x2 master/slave layout; empty here
+            # so the default single-row layout keeps its exact geometry.
+            with dpg.group(horizontal=True, tag="preview_row_2", show=False):
+                pass
 
     def _on_dock_view_toggle(self, _sender: Any, value: Any, name: Any) -> None:
         """Applies one feed visibility (same path as the Ribbon view checks)."""
         self._apply({"kind": "view", "name": str(name), "value": bool(value)})
+
+    def _on_global_view_mode(self, _sender: Any, value: Any) -> None:
+        """One display-mode selector drives every open feed."""
+        label_to_mode = {label: mode for mode, label in _VIEW_MODE_LABELS.items()}
+        mode = label_to_mode.get(str(value))
+        if mode is None:
+            return
+        for name in studio_state.VIEW_NAMES:
+            if (getattr(self, "view_windows", {}) or {}).get(name):
+                self._apply({"kind": "view_mode", "name": name, "value": mode})
+        self._status_hint = f"预览显示模式：{value}"
+
+    def _set_preview_layout(self, layout: str) -> None:
+        """Switches the dock's master/slave layout (thumb/master/grid/equal)."""
+        key = str(layout or "equal")
+        if key not in ("thumb", "master", "grid", "equal"):
+            return
+        self._preview_layout = key
+        arrange = getattr(self, "_arrange_previews", None)
+        if arrange is not None:
+            arrange()
+        labels = {
+            "thumb": "缩略条",
+            "master": "1 大 3 小",
+            "grid": "2×2",
+            "equal": "等宽",
+        }
+        self._status_hint = f"传感器预览布局：{labels[key]}"
+        refresh = getattr(self, "_refresh_labels", None)
+        if refresh is not None:
+            refresh()
+
+    def _on_preview_goto_station(self, *_args: Any) -> None:
+        """Empty-feed CTA: jump to the current station's capture workbench."""
+        index = int(getattr(self.state, "station_index", -1))
+        if index < 0:
+            self._apply({"kind": "station", "value": 0})
+        else:
+            self._apply({"kind": "station_index", "value": index})
+        self._queue_command("capture_tab")
 
     def _build_preview_popout(self) -> None:
         """Creates the separate floating window fed by the dock's ⊕ buttons.
