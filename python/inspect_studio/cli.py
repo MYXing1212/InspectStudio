@@ -848,9 +848,13 @@ def _apply_part_as_workpiece(args: argparse.Namespace) -> None:
     field (and of ``workpiece_format``) and the report's ``config`` section
     records it like any other override.
 
-    Studio sessions are not routed here: the workbench opens with no plan,
-    and F5 routes the part that is *currently imported* (with its on-screen
-    placement) through :func:`_route_studio_part` instead.
+    Interactive Studio sessions without ``--plan-on-start`` are not routed
+    here: the workbench opens with no plan, and F5 routes the part that is
+    *currently imported* (with its on-screen placement) through
+    :func:`_route_studio_part` instead.  With ``--plan-on-start`` the initial
+    plan runs through :func:`_plan_core` immediately, so ``--part`` must be
+    routed here too or the plan would target the stand-in box while the Studio
+    shows the imported part.
 
     Args:
         args: Parsed CLI namespace; mutated in place.
@@ -872,7 +876,11 @@ def _apply_part_as_workpiece(args: argparse.Namespace) -> None:
     raw = str(getattr(args, "part", None) or "").strip()
     if not raw:
         return
-    if getattr(args, "studio", False) and not args.headless:
+    if (
+        getattr(args, "studio", False)
+        and not args.headless
+        and not getattr(args, "plan_on_start", False)
+    ):
         return
     path = Path(raw).expanduser()
     if not path.is_absolute():
@@ -1094,6 +1102,7 @@ def _workpiece_placement_hint(
 def _infeasibility(
     trajectory: Any,
     visible_count: int,
+    candidate_generation: Optional[Mapping[str, Any]] = None,
 ) -> Tuple[str, str]:
     """Chooses the ``ErrorCode`` that explains why a trajectory is invalid.
 
@@ -1113,6 +1122,25 @@ def _infeasibility(
     """
     warnings = [str(item) for item in trajectory.warnings]
     if visible_count == 0:
+        generation = candidate_generation or {}
+        stats = generation.get("target_oriented_sampling") or {}
+        total = generation.get("lattice_count", 0) + generation.get(
+            "target_oriented_count", 0
+        )
+        if stats and not int(stats.get("selected_candidates") or 0):
+            return (
+                "VISIBILITY_FAIL",
+                "URDF target-oriented sampling produced no candidate pose "
+                f"(feasible_samples={stats.get('feasible_samples', 0)}, "
+                f"coverable_points={stats.get('coverable_points', 0)}); "
+                "check sensor/target placement and optical envelope",
+            )
+        if not total and generation.get("urdf_path"):
+            return (
+                "VISIBILITY_FAIL",
+                "the configured URDF chain produced no candidate pose; "
+                "check the URDF, joint limits and target placement",
+            )
         return (
             "VISIBILITY_FAIL",
             "no candidate pose passed the Tracker visibility gate; check "
@@ -1526,6 +1554,26 @@ def _scanner_contract(args: argparse.Namespace, scenario: Scenario) -> Dict[str,
     }
 
 
+def _inherit_scenario_imaging(adapted: Any, scenario: Scenario) -> None:
+    """Copies the scenario's imaging block onto a capability-adapted sensor.
+
+    A bare C++ sensor built from ``AreaSensorParams`` starts with a
+    default-constructed ``ImagingParams`` (mode ``radiometric`` with empty
+    intrinsics).  The radiometric predictor fails closed on those zeros, so the
+    coverage evaluator scored every pose 0 and URDF target sampling appended no
+    candidates at all (``VISIBILITY_FAIL``).  Imaging intrinsics are resolved
+    from ``sensors.json`` assumptions, not from the schema-2 capability, so the
+    adapted sensor has to inherit the same block the configured sensor uses.
+    """
+    provider = getattr(scenario, "sensor_model", None)
+    if not callable(provider):
+        return
+    base = provider()
+    if base is None or base is adapted:
+        return
+    adapted.set_imaging(base.imaging())
+
+
 def _sensor_from_capability(scenario: Scenario, capability: Any) -> Optional[Any]:
     """Adapt native capability values to the existing C++ planner sensor API."""
     if scenario.sensor_type == "area_structured_light":
@@ -1544,7 +1592,9 @@ def _sensor_from_capability(scenario: Scenario, capability: Any) -> Optional[Any
         params.projector_baseline_mm = float(capability.projector_baseline_mm)
         params.dof_from_config = True
         params.swath_from_config = True
-        return core.AreaStructuredLightSensor(params)
+        adapted = core.AreaStructuredLightSensor(params)
+        _inherit_scenario_imaging(adapted, scenario)
+        return adapted
     if scenario.sensor_type == "multi_line_structured_light":
         footprint = capability.reference_footprint_mm
         params = core.MultiLineSensorParams()
@@ -1556,7 +1606,9 @@ def _sensor_from_capability(scenario: Scenario, capability: Any) -> Optional[Any
         params.frame_width_mm = float(footprint.width)
         params.frame_height_mm = float(footprint.height)
         params.dof_from_config = True
-        return core.MultiLineStructuredLightSensor(params)
+        adapted = core.MultiLineStructuredLightSensor(params)
+        _inherit_scenario_imaging(adapted, scenario)
+        return adapted
     return None
 
 
@@ -3307,7 +3359,12 @@ def _command_run(args: argparse.Namespace) -> int:
     # the visualization call -- that call is what starts the GUI.
     infeasible = not bool(trajectory.valid)
     infeasible_code, infeasible_message = (
-        _infeasibility(trajectory, len(visible_indices)) if infeasible else ("", "")
+        _infeasibility(
+            trajectory,
+            len(visible_indices),
+            scenario.dataset.get("candidate_generation"),
+        )
+        if infeasible else ("", "")
     )
     plan_diagnostic: Dict[str, Any] = {
         "infeasible": infeasible,
@@ -3479,6 +3536,7 @@ def _command_run(args: argparse.Namespace) -> int:
         "blocked_segment_indices": report["collision"]["blocked_segment_indices"],
         "visible_candidate_count": len(visible_indices),
         "candidate_count": len(scenario.candidate_poses),
+        "candidate_generation": scenario.dataset.get("candidate_generation"),
         # The *effective* tier profile, as resolved by the kernel, so an
         # infeasibility verdict can be read back without guessing which
         # threshold actually applied (same shape as report["fidelity"]).

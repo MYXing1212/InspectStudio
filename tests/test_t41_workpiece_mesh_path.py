@@ -73,6 +73,17 @@ def test_part_still_only_sets_the_studio_view_in_a_studio_session() -> None:
     assert list(args.overrides) == []
 
 
+def test_studio_plan_on_start_routes_imported_part_to_the_planner() -> None:
+    """``--studio --plan-on-start`` plans the imported part, not the stand-in box."""
+    args = _args(
+        part=str(DEMO_PART), studio=True, headless=False, plan_on_start=True
+    )
+    cli._apply_part_as_workpiece(args)
+    joined = " ".join(args.overrides)
+    assert "cell.scene.workpiece_mesh_path=" in joined
+    assert DEMO_PART.as_posix() in joined
+
+
 def test_a_missing_part_file_is_reported_before_anything_is_planned(
     tmp_path: Path,
 ) -> None:

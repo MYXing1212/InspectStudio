@@ -15938,6 +15938,31 @@ class _StudioWorkspace(
         self._refresh_labels()
         return False
 
+    def _payload_plans_this_part(self, vertices: np.ndarray) -> bool:
+        """True when the loaded initial plan was built from these exact vertices.
+
+        ``--studio --plan-on-start --part ...`` already planned the imported
+        part before the window opened; importing it again for the 3D view must
+        not mark the parameters out of sync.
+        """
+        trajectory = self.payload.get("trajectory_payload") or {}
+        if not trajectory.get("waypoints"):
+            return False
+        workpiece = (self.payload.get("scene_dataset") or {}).get("workpiece") or {}
+        planned = workpiece.get("vertices")
+        if not isinstance(planned, (list, tuple)) or len(planned) != len(vertices):
+            return False
+        try:
+            return bool(
+                np.allclose(
+                    np.asarray(planned, dtype=float),
+                    np.asarray(vertices, dtype=float),
+                    atol=1e-2,
+                )
+            )
+        except (TypeError, ValueError):  # pragma: no cover - defensive
+            return False
+
     def _load_part(self, path: str, translation: Optional[Sequence[float]] = None) -> None:
         """Imports a workpiece using the project's exact B-rep/mesh loader."""
         try:
@@ -16009,10 +16034,13 @@ class _StudioWorkspace(
         )
         # The imported part is what F5 plans (cli._route_studio_part), so a
         # plan built on the previous workpiece no longer describes the scene.
-        self.state.dirty_parameters = True
-        self._params_dirty = True
-        if getattr(self, "view_model", None) is not None:
-            self._vm_queue_change("part")
+        # The startup import of a --plan-on-start part already IS that plan.
+        unchanged = self._payload_plans_this_part(vertices)
+        if not unchanged:
+            self.state.dirty_parameters = True
+            self._params_dirty = True
+            if getattr(self, "view_model", None) is not None:
+                self._vm_queue_change("part")
         placement_suffix = ""
         if any(abs(value) > 1e-12 for value in applied_translation):
             placement_suffix = " · 平移 (" + ", ".join(
@@ -16025,6 +16053,8 @@ class _StudioWorkspace(
         self._status_hint = f"已导入 {os.path.basename(path)}"
         if placement_suffix:
             self._status_hint += placement_suffix.replace(" · ", "（", 1) + "）"
+        if unchanged:
+            self._status_hint += " · 与当前规划一致"
         self._scene_dirty = True
         self._queue_previews()
         self._sync_tree_checks()

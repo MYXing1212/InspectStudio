@@ -164,6 +164,7 @@ def test_moving_an_imported_part_marks_the_plan_dirty():
 
     ws = _workspace()
     ws.view_model = None
+    ws.o3d = object()
     ws.state.dirty_parameters = False
     ws._apply({"kind": "object_pose", "name": "tracker",
                "value": {"position_mm": [5.0, 0.0, 0.0]}})
@@ -188,3 +189,43 @@ def test_replan_snapshot_carries_the_part_placement():
     assert plan["translation"] == [320.0, -130.0, 36.0]
     assert np.allclose(plan["pose"], np.eye(4))
     assert "part_plan" in studio_gui._PLAN_INPUT_KEYS
+
+
+def test_startup_import_matching_the_initial_plan_stays_in_sync(monkeypatch):
+    """``--plan-on-start`` already planned the imported part.
+
+    Re-importing the same geometry for the 3D view must not mark the plan as
+    dirty or leave the banner saying "参数未同步" over a valid plan.
+    """
+    from test_t17_studio_layout import _workspace
+
+    data = studio_gui.scene_builder.SceneBuilder().load_mesh(str(PART))
+    offset = np.array([320.0, -130.0, 36.0])
+    vertices = np.asarray(data.vertices, dtype=float) + offset
+
+    ws = _workspace()
+    ws.view_model = None
+    ws.o3d = object()
+    for name in (
+        "_sync_scan_geometry", "_queue_previews", "_sync_tree_checks",
+        "_refresh_labels",
+    ):
+        monkeypatch.setattr(ws, name, lambda *a, **k: None)
+    monkeypatch.setattr(ws, "_current_frames", lambda *a, **k: [])
+    monkeypatch.setattr(
+        studio_gui.visualizer, "_make_mesh", lambda *a, **k: object()
+    )
+
+    def run(payload):
+        ws.payload = payload
+        ws.state.dirty_parameters = False
+        ws._params_dirty = False
+        ws._load_part(str(PART), list(offset))
+        return bool(ws.state.dirty_parameters or ws._params_dirty)
+
+    assert run({
+        "trajectory_payload": {"waypoints": [{"q": [0.0] * 6}]},
+        "scene_dataset": {"workpiece": {"vertices": vertices.tolist()}},
+    }) is False
+    assert "与当前规划一致" in ws._status_hint
+    assert run({"trajectory_payload": {"waypoints": []}, "scene_dataset": {}}) is True

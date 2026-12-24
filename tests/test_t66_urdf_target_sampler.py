@@ -40,9 +40,12 @@ sys.path.insert(0, str(ROOT / "tests"))
 import inspect_studio  # noqa: E402,F401  (registers CUDA DLL dirs before inspect_core)
 import inspect_core as core  # noqa: E402
 
+from inspect_studio import cli as cli_module  # noqa: E402
 from inspect_studio import config as config_module  # noqa: E402
 from inspect_studio import scenario as scenario_module  # noqa: E402
+from inspect_studio import scanner_templates  # noqa: E402
 from inspect_studio import target_pose_sampler as sampler  # noqa: E402
+from inspect_studio import target_spec  # noqa: E402
 from sim import robot_kinematics, scan_coverage, studio_gui, urdf_visual  # noqa: E402
 from sim.scene_builder import SceneBuilder  # noqa: E402
 
@@ -372,3 +375,106 @@ def test_update_scan_overlay_takes_evaluated_frame_evidence():
     # Re-reading the same immutable frame does not churn the HUD.
     again = studio_gui._StudioWorkspace._update_scan_overlay(ws, now=100.1)
     assert again is False
+
+
+# ---------------------------------------------------------------------------
+# 五、Capability-adapted sensor parity (2026-12-24 workpiece iteration 1)
+# ---------------------------------------------------------------------------
+@pytest.fixture(scope="module")
+def capability_spec(config, tmp_path_factory):
+    """Self-contained upward-face spec for the flange at the configured offset."""
+    mesh = SceneBuilder().load_mesh(str(PART))
+    vertices = [
+        [p[0] + PART_OFFSET[0], p[1] + PART_OFFSET[1], p[2] + PART_OFFSET[2]]
+        for p in mesh.vertices
+    ]
+    document = target_spec.auto_target_spec_from_mesh(
+        vertices, mesh.triangles, coverage_threshold=0.2, min_up=0.8, max_points=16
+    )
+    path = tmp_path_factory.mktemp("capability_spec") / "flange_upward.json"
+    path.write_text(json.dumps(document), encoding="utf-8")
+    return path
+
+
+def test_capability_adapted_sensor_inherits_imaging(config, capability_spec):
+    """A bare sensor built from capability params must not fail closed.
+
+    ``AreaSensorParams`` alone leaves ``ImagingParams`` default-constructed
+    (``radiometric`` mode with empty intrinsics); the radiometric predictor
+    then rejects every sample, so the URDF target sampler produced zero
+    candidates and the CLI reported ``VISIBILITY_FAIL``.
+    """
+    scenario = scenario_module.build_scenario(
+        config, "area_structured_light",
+        target_spec_path=str(capability_spec), urdf_path=str(URDF),
+    )
+    stats = sampler.augment_scenario_with_target_candidates(scenario)
+    assert stats["selected_candidates"] > 0
+
+    template = scanner_templates.import_template(
+        scanner_templates.default_scanner_dir() / "area_structured_light.json",
+        sensor_key="area_structured_light",
+    )
+    capability = scanner_templates.kernel_capability(template)
+    base = scenario.sensor_model()
+    adapted = cli_module._sensor_from_capability(scenario, capability)
+    assert adapted is not None
+
+    evaluator = sampler._evaluator_for_sensor(scenario.sensor_type)
+    covered_any = False
+    for pose in scenario.candidate_poses[:8]:
+        expected = evaluator.evaluate(
+            scenario.targets, [pose], base, scenario.scene, scenario.profile
+        )
+        actual = evaluator.evaluate(
+            scenario.targets, [pose], adapted, scenario.scene, scenario.profile
+        )
+        assert list(actual.per_point_covered) == list(expected.per_point_covered)
+        assert np.allclose(actual.per_point_best_quality, expected.per_point_best_quality)
+        covered_any = covered_any or any(bool(v) for v in actual.per_point_covered)
+    assert covered_any, "the configured imaging chain must measure real targets"
+
+
+def test_urdf_planning_with_scanner_preset_reaches_a_valid_plan(config, capability_spec):
+    """The CLI's URDF + default scanner preset path must produce stations."""
+    parser = cli_module.build_parser()
+    args = parser.parse_args([
+        "run", "--config", "configs/cell.json", "--urdf", str(URDF),
+        "--fidelity", "mid", "--headless", "--target-coverage", "0.2",
+        "--target-spec", str(capability_spec),
+    ])
+    planned = cli_module._plan_core(args, config, "cpu")
+    assert len(planned["scenario"].candidate_poses) > 0
+    assert planned["trajectory"].valid
+    assert planned["trajectory"].measurement_station_count > 0
+
+
+def test_visibility_fail_names_the_real_candidate_generation_failure():
+    class _Trajectory:
+        warnings = []
+
+    trajectory = _Trajectory()
+    code, message = cli_module._infeasibility(
+        trajectory, 0,
+        {
+            "urdf_path": str(URDF), "lattice_count": 0,
+            "target_oriented_count": 0,
+            "target_oriented_sampling": {
+                "feasible_samples": 414, "coverable_points": 0,
+                "selected_candidates": 0,
+            },
+        },
+    )
+    assert code == "VISIBILITY_FAIL"
+    assert "coverable_points=0" in message
+    assert "tracker_n_min" not in message
+
+    code, message = cli_module._infeasibility(
+        trajectory, 0, {"urdf_path": str(URDF), "lattice_count": 0}
+    )
+    assert "URDF chain produced no candidate pose" in message
+
+    _, message = cli_module._infeasibility(
+        trajectory, 0, {"lattice_count": 28}
+    )
+    assert "tracker_n_min" in message
