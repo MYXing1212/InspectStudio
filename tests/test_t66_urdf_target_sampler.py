@@ -478,3 +478,29 @@ def test_visibility_fail_names_the_real_candidate_generation_failure():
         trajectory, 0, {"lattice_count": 28}
     )
     assert "tracker_n_min" in message
+
+
+def test_target_oriented_sampler_uses_authoritative_native_chain(config, capability_spec):
+    """Candidate proposals must agree with the native measurability authority."""
+    scenario = scenario_module.build_scenario(
+        config, "area_structured_light",
+        target_spec_path=str(capability_spec), urdf_path=str(URDF),
+    )
+    template = scanner_templates.import_template(
+        scanner_templates.default_scanner_dir() / "area_structured_light.json",
+        sensor_key="area_structured_light",
+    )
+    capability = scanner_templates.kernel_capability(template)
+    stats = sampler.augment_scenario_with_target_candidates(
+        scenario, capability=capability
+    )
+    assert stats["kernel_source"] == "native_measurability"
+    assert stats["coverable_points"] > 0
+    assert stats["selected_candidates"] > 0
+    native = cli_module._native_measurability_for_poses(
+        scenario, capability, scenario.candidate_poses,
+        [f"p{i}" for i in range(len(scenario.candidate_poses))],
+        scenario.candidate_joint_angles, backend="cpu",
+    )
+    covered = sum(1 for verdict in native["result"].verdicts if verdict.measurable)
+    assert covered >= stats["coverable_points"] - 1

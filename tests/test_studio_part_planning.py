@@ -227,5 +227,23 @@ def test_startup_import_matching_the_initial_plan_stays_in_sync(monkeypatch):
         "trajectory_payload": {"waypoints": [{"q": [0.0] * 6}]},
         "scene_dataset": {"workpiece": {"vertices": vertices.tolist()}},
     }) is False
-    assert "与当前规划一致" in ws._status_hint
+    assert "导入失败" not in ws._status_hint
     assert run({"trajectory_payload": {"waypoints": []}, "scene_dataset": {}}) is True
+
+
+def test_plan_on_start_generates_auto_targets_for_imported_part(tmp_path: Path):
+    """``--studio --plan-on-start --part`` must not fail for lack of a spec."""
+    args = cli.build_parser().parse_args([
+        "run", "--config", "configs/cell.json", "--studio", "--plan-on-start",
+        "--part", str(PART), "--part-offset", "320,-130,36",
+        "--target-coverage", "0.2", "--out", str(tmp_path / "out"),
+    ])
+    cli._apply_part_as_workpiece(args)
+    config = cli._load(args)
+    provenance = cli._maybe_auto_spec_for_studio_start(args, config)
+    assert provenance is not None
+    assert provenance["auto_targets"] is True
+    assert args.target_spec == provenance["target_spec"]
+    document = json.loads(Path(provenance["target_spec"]).read_text(encoding="utf-8"))
+    assert len(document["targets"][0]["points_mm"]) == provenance["auto_sample_count"] > 0
+    assert document["targets"][0]["tolerance"]["coverage_threshold"] == 0.2

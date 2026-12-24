@@ -432,6 +432,58 @@ def _select_candidates(
     return chosen, covered, usable
 
 
+class _NativeKernelEvaluator:
+    """Scores candidate poses with the authoritative native measurability chain.
+
+    The report's coverage authority is ``core.evaluate_measurability_batch``
+    driven by the schema-2 ``ScannerCapability``.  Scoring candidate poses with
+    the legacy ``AreaCoverageEvaluator`` instead can pick poses whose raycast
+    hit normals pass the geometric predicate while the native chain (using the
+    declared target normals) rejects every sample, leaving an invalid plan even
+    though the sampler reported coverable points.  Using the same chain here
+    keeps proposal and verdict consistent.
+    """
+
+    def __init__(self, scenario: Any, capability: Any) -> None:
+        self.capability = capability
+        self.scene = scenario.scene
+        self.samples = core.SampleBatch()
+        ids: List[str] = []
+        positions: List[Any] = []
+        normals: List[Any] = []
+        for target in scenario.dataset.get("targets", []):
+            ids.extend(str(item) for item in target.get("point_ids", []))
+            positions.extend(target.get("positions", []))
+            normals.extend(target.get("normals", []))
+        self.samples.ids = ids
+        self.samples.positions_world_mm = [np.asarray(item, dtype=float) for item in positions]
+        self.samples.normals_world = [np.asarray(item, dtype=float) for item in normals]
+        self.samples.weights = [1.0] * len(ids)
+        self.samples.validate()
+        self.policy = core.MeasurabilityPolicy()
+
+    def evaluate(self, pose: Any) -> Tuple[np.ndarray, np.ndarray]:
+        poses = core.PoseBatch()
+        poses.ids = ["candidate"]
+        poses.scanner_to_base = [pose.to_isometry()]
+        poses.ik_reachable = [1]
+        poses.axis_reachable = [1]
+        poses.collision_free = [1]
+        poses.validate()
+        result = core.evaluate_measurability_batch(
+            self.samples, poses, self.capability, self.scene, self.policy
+        )
+        covered = np.asarray(
+            [bool(verdict.measurable) for verdict in result.verdicts], dtype=bool
+        )
+        quality = np.asarray(
+            [float(verdict.quality_score) if verdict.measurable else 0.0
+             for verdict in result.verdicts],
+            dtype=float,
+        )
+        return covered, quality
+
+
 def _evaluator_for_sensor(sensor_type: str) -> Any:
     if sensor_type == "area_structured_light":
         evaluator = core.AreaCoverageEvaluator()
@@ -449,6 +501,7 @@ def _kernel_masks(
     evaluator: Any,
     joints: np.ndarray,
     expected_points: int,
+    native: Optional[_NativeKernelEvaluator] = None,
 ) -> np.ndarray:
     """Runs the kernel coverage evaluator on each pose individually.
 
@@ -460,14 +513,15 @@ def _kernel_masks(
     quality = np.zeros((len(joints), expected_points), dtype=np.float32)
     for index, row in enumerate(joints):
         pose = scenario.chain.forward_kinematics(np.asarray(row, dtype=float))
-        report = evaluator.evaluate(
-            scenario.targets, [pose], sensor, scenario.scene, scenario.profile
-        )
-        covered = np.asarray([bool(value) for value in report.per_point_covered])
-        if covered.size != expected_points:
-            continue
-        values = np.asarray(report.per_point_best_quality, dtype=float)
-        if values.size != expected_points:
+        if native is not None:
+            covered, values = native.evaluate(pose)
+        else:
+            report = evaluator.evaluate(
+                scenario.targets, [pose], sensor, scenario.scene, scenario.profile
+            )
+            covered = np.asarray([bool(value) for value in report.per_point_covered])
+            values = np.asarray(report.per_point_best_quality, dtype=float)
+        if covered.size != expected_points or values.size != expected_points:
             continue
         positive = covered & np.isfinite(values) & (values > 0.0)
         quality[index] = np.where(positive, values, 0.0)
@@ -489,6 +543,7 @@ def _repair_uncovered(
     valid: Optional[Callable[[Sequence[float]], bool]],
     comfort: np.ndarray,
     seed: int,
+    native: Optional[_NativeKernelEvaluator] = None,
 ) -> List[Tuple[np.ndarray, int]]:
     """Looks for a collision-free neighbour of a colliding covering pose.
 
@@ -534,11 +589,14 @@ def _repair_uncovered(
                 except Exception:
                     continue
                 pose = scenario.chain.forward_kinematics(q)
-                report = evaluator.evaluate(
-                    scenario.targets, [pose], sensor, scenario.scene, scenario.profile
-                )
-                values = np.asarray(report.per_point_best_quality, dtype=float)
-                covered = np.asarray([bool(value) for value in report.per_point_covered])
+                if native is not None:
+                    covered, values = native.evaluate(pose)
+                else:
+                    report = evaluator.evaluate(
+                        scenario.targets, [pose], sensor, scenario.scene, scenario.profile
+                    )
+                    values = np.asarray(report.per_point_best_quality, dtype=float)
+                    covered = np.asarray([bool(value) for value in report.per_point_covered])
                 if (
                     values.size == len(points)
                     and covered.size == len(points)
@@ -557,6 +615,7 @@ def _repair_uncovered(
 def augment_scenario_with_target_candidates(
     scenario: Any,
     *,
+    capability: Any = None,
     max_candidates: int = _MAX_EXTRA_CANDIDATES,
 ) -> Dict[str, Any]:
     """Appends reachable, target-facing candidates to a URDF-backed scenario.
@@ -569,6 +628,9 @@ def augment_scenario_with_target_candidates(
 
     Args:
         scenario: Scenario built by :func:`build_scenario` with ``urdf_path``.
+        capability: Optional schema-2 ``ScannerCapability``.  When given, the
+            authoritative native measurability chain scores candidates so the
+            sampler does not propose poses the report will reject.
         max_candidates: Cap on appended candidates.
 
     Returns:
@@ -604,6 +666,9 @@ def augment_scenario_with_target_candidates(
     stats["collision_filter"] = bool(valid is not None)
     level = str(getattr(getattr(scenario.profile, "level", ""), "name", "") or "").upper()
     projector_checks = "LOW" not in level
+    native = (
+        _NativeKernelEvaluator(scenario, capability) if capability is not None else None
+    )
     rng = np.random.default_rng(
         (int(getattr(config, "seed", lambda: 42)()) ^ 0x5A17C9) & 0xFFFFFFFF
     )
@@ -618,8 +683,12 @@ def augment_scenario_with_target_candidates(
     for start in range(0, len(samples), _BATCH):
         stop = min(len(samples), start + _BATCH)
         poses = [chain.forward_kinematics(row) for row in samples[start:stop]]
+        # With the native chain active, leave projector filtering to it: the
+        # geometric proxy's projector side (+baseline) disagrees with the
+        # capability evaluator's (-baseline), so pre-filtering on it could
+        # discard the very poses the authoritative verdict would accept.
         geometric[start:stop] = _quality_batch(
-            poses, points, normals, geometry, projector_checks
+            poses, points, normals, geometry, projector_checks and native is None
         )
     feasible_rows = np.flatnonzero(geometric.sum(axis=1) > 0.0)
     stats["sample_count"] = int(len(samples))
@@ -635,7 +704,10 @@ def augment_scenario_with_target_candidates(
         feasible_joints = feasible_joints[order]
     kernel_quality = _kernel_masks(
         scenario, scenario.sensor_model(), _evaluator_for_sensor(scenario.sensor_type),
-        feasible_joints, len(points),
+        feasible_joints, len(points), native=native,
+    )
+    stats["kernel_source"] = (
+        "native_measurability" if native is not None else "area_coverage_evaluator"
     )
     stats["kernel_evaluated"] = int(len(feasible_joints))
     stats["coverable_points"] = int(np.count_nonzero((kernel_quality > 0.0).any(axis=0)))
@@ -670,6 +742,7 @@ def augment_scenario_with_target_candidates(
         valid,
         comfort,
         int(getattr(config, "seed", lambda: 42)()),
+        native=native,
     )
     stats["repaired_candidates"] = len(repaired)
     appended: List[List[float]] = []

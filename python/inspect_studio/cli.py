@@ -1324,6 +1324,7 @@ def _render_visualization(
     simulation: Optional[Mapping[str, Any]] = None,
     export_gate: Optional[Mapping[str, Any]] = None,
     plan_diagnostic: Optional[Mapping[str, Any]] = None,
+    studio_part_plan: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Produces the visualization block for the report.
 
@@ -1377,6 +1378,8 @@ def _render_visualization(
             scanner_contract, native_measurability, simulation, export_gate,
             plan_diagnostic,
         )
+        if studio_part_plan is not None:
+            payload["studio_part_plan"] = studio_part_plan
         result = studio_gui.run_studio(
             payload,
             on_replan=lambda params: _studio_replan(args, params),
@@ -2373,7 +2376,9 @@ def _plan_core(
     if getattr(args, "urdf", None):
         from .target_pose_sampler import augment_scenario_with_target_candidates
 
-        augment_scenario_with_target_candidates(scenario)
+        augment_scenario_with_target_candidates(
+            scenario, capability=scanner_contract.get("capability")
+        )
         deadline.check("target_candidates_complete")
 
     # 1. Tracker visibility hard pruning, before any coverage work.
@@ -3248,6 +3253,37 @@ def _render_run_plan_video(
     return {"status": "rendered", "requested_path": path, **summary}
 
 
+def _maybe_auto_spec_for_studio_start(
+    args: argparse.Namespace, config: LoadedConfig
+) -> Optional[Dict[str, Any]]:
+    """Auto-generates a target spec for ``--studio --plan-on-start --part``.
+
+    An interactive Studio session auto-generates targets for an imported part
+    via :func:`_route_studio_part`.  ``--plan-on-start`` enters ``_plan_core``
+    directly, so without the same auto-spec it would fail with
+    ``CONFIG_INVALID`` while pressing F5 in the same session succeeds.
+    """
+    if not (
+        getattr(args, "studio", False)
+        and not args.headless
+        and getattr(args, "plan_on_start", False)
+        and getattr(args, "part", None)
+        and not getattr(args, "target_spec", None)
+    ):
+        return None
+    _overrides, spec_path, provenance = _route_studio_part(
+        args,
+        {
+            "path": args.part,
+            "translation": getattr(args, "plan_part_offset", None) or [0.0, 0.0, 0.0],
+        },
+        config.fidelity_level,
+        float(args.target_coverage),
+    )
+    args.target_spec = spec_path
+    return provenance
+
+
 def _command_run(args: argparse.Namespace) -> int:
     """``run``: the complete closed loop."""
     _apply_part_as_workpiece(args)
@@ -3290,6 +3326,7 @@ def _command_run(args: argparse.Namespace) -> int:
             {"field": "planner.target_coverage", "value": args.target_coverage},
         )
 
+    part_provenance = _maybe_auto_spec_for_studio_start(args, config)
     planned = _plan_core(args, config, backend=backend)
     scenario = planned["scenario"]
     filter_report = planned["filter_report"]
@@ -3397,6 +3434,8 @@ def _command_run(args: argparse.Namespace) -> int:
         gate_preview,
         plan_diagnostic,
     )
+    if part_provenance is not None:
+        export_payload["studio_part_plan"] = part_provenance
     video_record: Optional[Dict[str, Any]] = None
     if video_path is not None:
         video_record = _render_run_plan_video(
@@ -3418,6 +3457,7 @@ def _command_run(args: argparse.Namespace) -> int:
         simulation=simulation_preview,
         export_gate=gate_preview,
         plan_diagnostic=plan_diagnostic,
+        studio_part_plan=part_provenance,
     )
     outcome.visualization = visualization
     outcome.simulation_verdict = str(simulation_preview.get("status", "not_run"))

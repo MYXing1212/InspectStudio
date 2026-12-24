@@ -13352,10 +13352,16 @@ class _StudioWorkspace(
         dpg.set_value("diag_frame_evidence", f"当前帧证据：{evidence or '—'}")
         dpg.set_value("urdf_path_text", self.state.urdf_path or "未加载")
         dpg.set_value("urdf_link_text", f"link 数：{self.state.urdf_link_count}")
+        part_plan = self.payload.get("studio_part_plan") or {}
+        auto_note = (
+            f" · 自动目标 {part_plan.get('auto_sample_count')} 点"
+            if part_plan.get("auto_targets")
+            else ""
+        )
         pending_note = (
             "参数未同步：按「开始规划」应用（F5）"
             if (self.state.dirty_parameters or getattr(self, "_params_dirty", False))
-            else "参数已同步"
+            else f"参数已同步{auto_note}"
         )
         # Two different questions, two different lines: ③ 路径规划 answers
         # "is there a plan", the pinned band answers "are the parameters in
@@ -13365,6 +13371,8 @@ class _StudioWorkspace(
             if self.state.station_count > 0
             else "规划状态：未规划"
         )
+        if part_plan.get("auto_targets") and self.state.station_count > 0:
+            plan_note += f" · 自动目标 {part_plan.get('auto_sample_count')} 点"
         dpg.set_value("param_state", plan_note)
         if self._has_item("plan_bar_state") and not getattr(self, "_replan_future", None):
             # While a plan runs the action bar owns this caption (progress
@@ -16053,8 +16061,6 @@ class _StudioWorkspace(
         self._status_hint = f"已导入 {os.path.basename(path)}"
         if placement_suffix:
             self._status_hint += placement_suffix.replace(" · ", "（", 1) + "）"
-        if unchanged:
-            self._status_hint += " · 与当前规划一致"
         self._scene_dirty = True
         self._queue_previews()
         self._sync_tree_checks()
