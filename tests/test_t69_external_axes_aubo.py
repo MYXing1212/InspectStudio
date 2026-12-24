@@ -248,7 +248,7 @@ def test_aubo_link_meshes_are_non_empty_and_in_millimetres(model_id):
     assert 500.0 < height < 2500.0, f"{model_id} mesh scale looks wrong: {height}"
 
 
-def test_visual_dae_reference_resolves_to_collision_stl_and_empty_mesh_is_none():
+def test_visual_dae_reference_resolves_to_converted_ply_and_empty_mesh_is_none():
     o3d = pytest.importorskip("open3d")
     urdf = URDF_ROOT / "aubo_i5" / "aubo_i5.urdf"
     resolved = urdf_visual._resolve_mesh_path(
@@ -257,7 +257,7 @@ def test_visual_dae_reference_resolves_to_collision_stl_and_empty_mesh_is_none()
     assert resolved is not None
     path = Path(resolved)
     assert path.is_file()
-    assert "collision" in path.parts and path.suffix.upper() == ".STL"
+    assert "visual" in path.parts and path.suffix.lower() == ".ply"
 
     empty = ROOT / ".tmp_t69_empty.stl"
     try:

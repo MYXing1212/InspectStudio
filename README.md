@@ -14,7 +14,7 @@
 
 ### 1.1 场景与建模
 
-- **机械臂**：按标准 URDF 语义解算（`child = parent @ origin @ R(axis, q)`）；内置 6 轴演示模型 `configs/demo_arm.urdf`（示意几何，非型号参数）；`resources/URDF/` 附带 AUBO i3 / i5 / i7 / i10 / i16 六轴 URDF，可直接导入替换演示臂（自动去掉 `world` 锚点并以 `wrist3_Link` 为末端）。
+- **机械臂**：按标准 URDF 语义解算（`child = parent @ origin @ R(axis, q)`）；内置 6 轴演示模型 `configs/demo_arm.urdf`（示意几何，非型号参数）；`resources/URDF/` 附带 AUBO i3 / i5 / i7 / i10 / i16 六轴 URDF 及由真实 Collada 外观网格转换的彩色 PLY（自动去掉 `world` 锚点并以 `wrist3_Link` 为末端）。Studio 默认工位使用 AUBO i10 与立式车门检具夹具。
 - **外部轴**：规划侧转台 / 导轨由 `robot.json.external_axes` 显式 opt-in（工件轴不进运动链，由 Python 分片编排，规划器零改动）；Studio 侧可导入转台 / 平移轴 / 夹具模型（`resources/models/` 附带常用模型），组成负载森林（工件与其他轴可挂接为负载），实时显示状态转轴，并按当前世界位姿参与碰撞检测、Scanner 覆盖遮挡、Tracker 标志点遮挡与重规划。
 - **工件导入**：STL / OBJ / PLY 走三角网格；STEP / IGES 经 OCP / OCCT 精确 B-rep + 0.02 mm 弦高三角化。
 - **检测目标归一**：`cad_face` / `point_cloud_region` / `parametric_feature` 三类输入由内核统一，同一 spec 内可混用多个目标。
@@ -200,11 +200,14 @@ Windows 可直接双击 `启动InspectStudio.bat` 打开工作台（按 `INSPECT
 等价的命令行形式：
 
 ```bash
-python -m inspect_studio run --config configs/cell.json \
-  --studio --urdf configs/demo_arm.urdf \
+python -m inspect_studio run --config configs/studio/cell.json \
+  --studio --urdf resources/URDF/aubo_i10/aubo_i10.urdf \
+  --part configs/car_door_inner_panel.stl \
   --views tracker_left tracker_right scanner_camera scanner_pointcloud \
   --out results/studio
 ```
+
+`configs/studio/cell.json` 是交互式工作台的默认演示工位：车门竖直夹持在落地检具夹具上，AUBO i10 位于夹具前侧，Tracker 三脚架位于机械臂侧前方；`configs/cell.json` 保持为离线规划/黄金用例的参考配置。
 
 ---
 

@@ -33,6 +33,7 @@ if _ROOT not in sys.path:
 from sim import (  # noqa: E402
     camera_sim,
     capture_workflow,
+    coverage_panel,
     external_axes,
     file_drop,
     native_file_dialog,
@@ -599,6 +600,12 @@ _JOINT_DOCK_FLOAT_MARGIN = 14
 _JOINT_DOCK_BOTTOM_CLEAR = 60
 _JOINT_DOCK_STUB_W = 240
 _JOINT_DOCK_STUB_H = 36
+#: Coverage overview card stacked directly above the teach pendant.  Both
+#: cards share the same right edge and width; the stack shrinks the joint card
+#: (its rows scroll) only on canvases too short to hold both at natural size.
+_COVERAGE_PANEL_W = coverage_panel.COVERAGE_PANEL_W
+_COVERAGE_PANEL_GAP = coverage_panel.COVERAGE_PANEL_GAP
+_COVERAGE_PANEL_MIN_H = coverage_panel.COVERAGE_PANEL_MIN_H
 #: DPG's mouse-double-click handler is viewport-wide: two clicks on the same
 #: overlay switch also count as a double-click.  A switch click marks this
 #: window so the scene handler cannot mistake it for "leave enlarged view".
@@ -1311,14 +1318,21 @@ class _StudioWorkspace(
         self._imported_geometry: Optional[Dict[str, Any]] = None  # vertices/triangles for previews
         #: Absolute workpiece translation (mm) applied when the part was loaded.
         self._part_translation: Tuple[float, float, float] = (0.0, 0.0, 0.0)
+        #: Built-in checking fixture for an upright car-door panel.  Activated
+        #: from the imported bounds so a flat/box part never gets a door jig.
+        self._fixture_active = False
+        self._fixture_bounds: Optional[
+            Tuple[Tuple[float, float, float], Tuple[float, float, float]]
+        ] = None
+        self._fixture_props_cache: Optional[Tuple[Tuple[Any, ...], List[Any]]] = None
         self._scene_signature_cache: Optional[Tuple[Any, ...]] = None
         self._joint_slider_rows = 0   # requested teach-pendant slider count
         self._joint_slider_rows_built = -1  # rows currently built in DPG
         #: True while the floating teach pendant is expanded.  The card is
-        #: anchored to the 3D canvas' bottom-right corner, but starts folded
-        #: into its one-line stub so the viewport is clear on first launch;
-        #: the operator expands it on demand or uses the 运动学 page.
-        self._joint_dock_open = False
+        #: anchored to the 3D canvas' bottom-right corner and starts expanded:
+        #: joint teaching is the operator's most frequent action, so the
+        #: sliders must be reachable without an extra click on first launch.
+        self._joint_dock_open = True
         #: True = Wizard mode (right-panel tabs follow the active workflow
         #: step); False = Expert mode (all seven tabs available).
         self._tab_wizard_mode = True
@@ -1593,6 +1607,23 @@ class _StudioWorkspace(
             str(self.payload.get("fidelity_json") or ""),
             str(self.payload.get("fidelity_level") or "mid"),
         )
+        # Second sensor instance for the coverage-area overview card.  It must
+        # not share the live overlay: that one owns the current manual pose and
+        # its cache, while the card evaluates one trajectory waypoint per tick.
+        self._coverage_scan = scan_coverage.ScanOverlay(
+            str(self.payload.get("sensors_json") or ""),
+            str(self.payload.get("fidelity_json") or ""),
+            str(self.payload.get("fidelity_level") or "mid"),
+        )
+        self._coverage_panel = coverage_panel.CoveragePanelModel()
+        self._coverage_mode = "cumulative"
+        self._coverage_history_index = 0
+        self._coverage_panel_dirty = True
+        self._coverage_waypoints_stale = True
+        self._coverage_drag: Optional[Dict[str, Any]] = None
+        self._pending_coverage_upload: Optional[np.ndarray] = None
+        self._coverage_last_ui: Optional[Tuple[Any, ...]] = None
+        self._coverage_panel_rect: Optional[Tuple[int, int, int, int]] = None
         self._scan_mesh: Any = None
         self._scan_mesh_key: Tuple[int, int] = (0, 0)
         self._scan_result: Optional[scan_coverage.ScanResult] = None
@@ -1742,6 +1773,117 @@ class _StudioWorkspace(
     def _station_count(self) -> int:
         """How many measurement stations the payload carries."""
         return len(self.payload.get("station_link_frames") or [])
+
+    # ------------------------------------------------------------------
+    # Built-in upright car-door checking fixture
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _looks_like_upright_door(low: Any, high: Any) -> bool:
+        """True for a thin vertical panel about car-door size (mm)."""
+        try:
+            lo = np.asarray(low, dtype=float).reshape(3)
+            hi = np.asarray(high, dtype=float).reshape(3)
+        except (TypeError, ValueError):
+            return False
+        span = np.abs(hi - lo)
+        if not np.all(np.isfinite(span)):
+            return False
+        thickness, width, height = float(span[0]), float(span[1]), float(span[2])
+        return (
+            thickness <= 80.0
+            and 600.0 <= width <= 1300.0
+            and 300.0 <= height <= 900.0
+            and width >= 2.2 * thickness
+            and height >= 2.2 * thickness
+        )
+
+    def _set_fixture_from_bounds(self, low: Any, high: Any) -> None:
+        active = self._looks_like_upright_door(low, high)
+        bounds = None
+        if active:
+            lo = tuple(float(value) for value in np.asarray(low, dtype=float).reshape(3))
+            hi = tuple(float(value) for value in np.asarray(high, dtype=float).reshape(3))
+            bounds = (lo, hi)
+        if bounds == getattr(self, "_fixture_bounds", None) and active == bool(
+            getattr(self, "_fixture_active", False)
+        ):
+            return
+        self._fixture_active = active
+        self._fixture_bounds = bounds
+        self._fixture_props_cache = None
+        self._scene_dirty = True
+
+    @staticmethod
+    def _is_fixture_obstacle(obstacle: Any) -> bool:
+        """True for the planner obstacle written from the built-in fixture."""
+        if not isinstance(obstacle, Mapping):
+            return False
+        identifier = str(obstacle.get("id") or "")
+        source_path = str(obstacle.get("source_path") or "")
+        return (
+            identifier == "door_checking_fixture"
+            or "door_checking_fixture" in identifier
+            or "door_checking_fixture" in source_path
+        )
+
+    def _fixture_props(self) -> List[Any]:
+        """Cached procedural fixture geometry for the current upright door."""
+        if not getattr(self, "_fixture_active", False):
+            return []
+        bounds = getattr(self, "_fixture_bounds", None)
+        o3d = getattr(self, "o3d", None)
+        if bounds is None or o3d is None:
+            return []
+        low, high = bounds
+        key = (
+            tuple(round(float(value), 3) for value in low),
+            tuple(round(float(value), 3) for value in high),
+            id(o3d),
+        )
+        cached = getattr(self, "_fixture_props_cache", None)
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        try:
+            props = scene_props.build_door_fixture_props(o3d, low, high)
+        except Exception:  # pragma: no cover - a prop failure must not kill the scene
+            props = []
+        self._fixture_props_cache = (key, props)
+        return props
+
+    def _fixture_occluders(self) -> List[Tuple[Any, Any]]:
+        """World-space fixture meshes for scan-coverage occlusion."""
+        occluders: List[Tuple[Any, Any]] = []
+        for _name, geometry, _colour in self._fixture_props():
+            try:
+                vertices = np.asarray(geometry.vertices, dtype=float).reshape(-1, 3)
+                triangles = np.asarray(geometry.triangles, dtype=int).reshape(-1, 3)
+            except Exception:  # pragma: no cover - geometry without buffers
+                continue
+            if len(vertices) and len(triangles):
+                occluders.append((vertices, triangles))
+        return occluders
+
+    def _fixture_planner_obstacles(self) -> List[Dict[str, Any]]:
+        """One merged world-space mesh for the planner's obstacle override."""
+        parts = self._fixture_occluders()
+        if not parts:
+            return []
+        vertices: List[np.ndarray] = []
+        triangles: List[np.ndarray] = []
+        offset = 0
+        for part_vertices, part_triangles in parts:
+            vertices.append(part_vertices)
+            triangles.append(part_triangles + offset)
+            offset += len(part_vertices)
+        if not vertices:
+            return []
+        return [
+            {
+                "id": "door_checking_fixture",
+                "vertices": np.vstack(vertices),
+                "triangles": np.vstack(triangles),
+            }
+        ]
 
     # ------------------------------------------------------------------
     # UI construction
@@ -2533,6 +2675,20 @@ class _StudioWorkspace(
                 ),
                 tag="score_strip_tex",
             )
+            # Coverage-area overview card (CAD + accumulated / current
+            # highlights + ViewCube).  Fixed internal resolution; the image
+            # widget stretches it only when a short canvas shrinks the card.
+            dpg.add_dynamic_texture(
+                coverage_panel.COVERAGE_TEX_W,
+                coverage_panel.COVERAGE_TEX_H,
+                default_value=_small_texture(
+                    coverage_panel.placeholder_image(
+                        coverage_panel.COVERAGE_TEX_W,
+                        coverage_panel.COVERAGE_TEX_H,
+                    )
+                ),
+                tag="coverage_overview_tex",
+            )
 
         # Seed the layout from the display so the very first frame is already
         # sized for this monitor; run_studio refines it from the real client
@@ -2808,6 +2964,10 @@ class _StudioWorkspace(
                     # without a click; the evidence lines and the alert list are
                     # one toggle away.
                     self._build_score_hud(geo)
+                    # Coverage overview card stacked above the floating teach
+                    # pendant: the CAD model with accumulated / current
+                    # trajectory-point highlights and its own ViewCube.
+                    self._build_coverage_panel(geo)
                     # Floating teach pendant: always visible at the canvas'
                     # bottom-right corner, independent of the right column's
                     # active page (a page switch no longer folds it away).
@@ -4455,6 +4615,7 @@ class _StudioWorkspace(
         self._mouse_move_pending = False
         self._mouse_held_pending = False
         self._pair_pan_grab = None
+        self._coverage_drag = None
         self._press_in_import_dialog = False
         #: Last local viewpoint plan (see sim.planning_methods) for the HUD.
         self.view_plan: Dict[str, Any] = {}
@@ -6735,7 +6896,7 @@ class _StudioWorkspace(
                 self._apply_item_theme(imp, "studio_theme_primary")
                 self._stretch(imp, "full")
                 demo = dpg.add_button(
-                    label="加载演示 URDF", callback=self._on_load_demo_urdf, width=200
+                    label="加载默认 AUBO 机械臂", callback=self._on_load_demo_urdf, width=200
                 )
                 self._stretch(demo, "full")
             with self._section("当前模型", "sect_urdf_state", open_it=True):
@@ -6927,6 +7088,69 @@ class _StudioWorkspace(
         image_w = int(getattr(geo, "image_w", 800))
         return max(260, min(_JOINT_DOCK_FLOAT_W, image_w - 40))
 
+    def _overlay_stack_placement(
+        self, geo: Any, image_w: int, image_h: int
+    ) -> Dict[str, tuple[int, int, int, int]]:
+        """Image-local rects for the stacked coverage card + teach pendant.
+
+        The coverage overview sits directly above the pendant.  On a normal
+        canvas both keep their natural height; on a short canvas the pendant
+        gives up height first (its rows scroll) and the coverage card keeps a
+        usable picture instead of either card sliding off the viewport.
+        """
+        width = self._joint_dock_width(geo)
+        natural = studio_ui.joint_dock_height(self._joint_dof(), True)
+        margin = _JOINT_DOCK_FLOAT_MARGIN
+        dx = max(margin, image_w - width - margin)
+        bottom_clear = _JOINT_DOCK_BOTTOM_CLEAR
+        avail = max(0, image_h - bottom_clear - margin)
+        opened = bool(getattr(self, "_joint_dock_open", True))
+        joint_h = natural if opened else _JOINT_DOCK_STUB_H
+        if opened and natural > avail:
+            # Historic short-canvas fallback: keep the capsule clear by moving
+            # the pendant to the side when there is room, else cap its height.
+            side_room = dx - 10
+            if side_room >= 540:
+                joint_h = min(natural, max(140, image_h - 2 * margin))
+            else:
+                joint_h = max(120, min(natural, avail))
+        cov_w = max(260, min(_COVERAGE_PANEL_W, image_w - 40))
+        cov_natural = coverage_panel.COVERAGE_PANEL_H
+        cov_h = 0
+        if opened:
+            if joint_h + _COVERAGE_PANEL_GAP + cov_natural <= avail:
+                cov_h = cov_natural
+            else:
+                # Prioritise the coverage card: it needs its header + picture
+                # to stay readable, so the pendant gives up height first and
+                # its sliders scroll.  On a very short canvas the coverage card
+                # is allowed to extend over the hint/telemetry rows rather than
+                # being clipped to an unusable sliver.
+                min_joint = min(joint_h, 104)
+                cov_h = min(
+                    cov_natural,
+                    max(_COVERAGE_PANEL_MIN_H, avail - _COVERAGE_PANEL_GAP - min_joint),
+                )
+                joint_h = max(
+                    104, min(joint_h, avail - _COVERAGE_PANEL_GAP - cov_h)
+                )
+        else:
+            # Collapsed pendant: the coverage card still stays visible, sitting
+            # directly above the one-line re-open stub.
+            cov_h = min(cov_natural, max(0, avail - _COVERAGE_PANEL_GAP - joint_h))
+            if cov_h < _COVERAGE_PANEL_MIN_H:
+                cov_h = max(0, min(cov_natural, max(0, image_h - 2 * margin - joint_h - _COVERAGE_PANEL_GAP)))
+        if joint_h > avail and opened:
+            joint_dy = max(8, image_h - margin - joint_h)
+        else:
+            joint_dy = image_h - bottom_clear - joint_h
+        cov_dy = joint_dy - _COVERAGE_PANEL_GAP - cov_h if cov_h > 0 else 0
+        cov_dx = max(margin, image_w - cov_w - margin)
+        return {
+            "joint": (width, joint_h, dx, joint_dy),
+            "coverage": (cov_w, cov_h, cov_dx, cov_dy),
+        }
+
     def _joint_dock_placement(
         self, geo: Any, image_w: int, image_h: int
     ) -> tuple[int, int, int, int]:
@@ -6939,19 +7163,142 @@ class _StudioWorkspace(
         that side-by-side split cannot fit (very narrow picture), the card is
         capped above the capsule and its rows scroll inside.
         """
-        width = self._joint_dock_width(geo)
-        natural = studio_ui.joint_dock_height(self._joint_dof(), True)
-        margin = _JOINT_DOCK_FLOAT_MARGIN
-        dx = max(margin, image_w - width - margin)
-        above = image_h - _JOINT_DOCK_BOTTOM_CLEAR - margin
-        if natural <= above:
-            return width, natural, dx, image_h - _JOINT_DOCK_BOTTOM_CLEAR - natural
-        side_room = dx - 10
-        if side_room >= 540:
-            height = min(natural, max(140, image_h - 2 * margin))
-            return width, height, dx, max(8, image_h - margin - height)
-        height = max(120, min(natural, above))
-        return width, height, dx, max(8, image_h - _JOINT_DOCK_BOTTOM_CLEAR - height)
+        return self._overlay_stack_placement(geo, image_w, image_h)["joint"]
+
+    def _coverage_panel_height(self, geometry: Any = None) -> int:
+        geo = geometry if geometry is not None else self._geometry()
+        image_w = int(getattr(geo, "image_w", 800))
+        image_h = int(getattr(geo, "image_h", 400))
+        return int(self._overlay_stack_placement(geo, image_w, image_h)["coverage"][1])
+
+    def _coverage_panel_placement(
+        self, geo: Any, image_w: int, image_h: int
+    ) -> tuple[int, int, int, int]:
+        return self._overlay_stack_placement(geo, image_w, image_h)["coverage"]
+
+    def _build_coverage_panel(self, geometry: Any) -> None:
+        """Creates the coverage-area overview card above the teach pendant.
+
+        It renders the workpiece CAD with the accumulated history highlight
+        and the current trajectory point in a separate colour, and carries a
+        bottom-left ViewCube plus zoom buttons for its own orbit camera.
+        """
+        dpg = self.dpg
+        width = int(
+            self._coverage_panel_placement(
+                geometry,
+                int(getattr(geometry, "image_w", 800)),
+                int(getattr(geometry, "image_h", 400)),
+            )[0]
+        )
+        height = self._coverage_panel_height(geometry)
+        inner = max(120, width - 16)
+        image_h = max(48, height - coverage_panel.COVERAGE_PANEL_CHROME_H)
+        image_w = min(
+            inner,
+            max(80, int(round(image_h * coverage_panel.COVERAGE_TEX_W / coverage_panel.COVERAGE_TEX_H))),
+        )
+        with dpg.child_window(
+            tag="coverage_overview",
+            width=width,
+            height=height,
+            border=True,
+            no_scrollbar=True,
+        ):
+            self._apply_item_theme("coverage_overview", "studio_theme_glass")
+            with dpg.group(horizontal=True, tag="coverage_header"):
+                dpg.add_text("覆盖区域", tag="coverage_title")
+                for label, tag, callback in (
+                    ("累计", "btn_cov_mode_cumulative", lambda: self._set_coverage_mode("cumulative")),
+                    ("历史", "btn_cov_mode_history", lambda: self._set_coverage_mode("history")),
+                ):
+                    button = dpg.add_button(
+                        label=label,
+                        tag=tag,
+                        callback=callback,
+                        width=44,
+                        height=22,
+                    )
+                    self._caption_font(button)
+                combo = dpg.add_combo(
+                    items=[],
+                    tag="coverage_history_combo",
+                    width=76,
+                    callback=self._on_coverage_history_change,
+                    show=False,
+                )
+                self._caption_font(combo)
+                for label, tag, callback in (
+                    ("−", "btn_cov_zoom_out", lambda: self._coverage_zoom(-1)),
+                    ("＋", "btn_cov_zoom_in", lambda: self._coverage_zoom(1)),
+                    ("⟲", "btn_cov_reset", self._coverage_reset_view),
+                ):
+                    button = dpg.add_button(
+                        label=label,
+                        tag=tag,
+                        callback=callback,
+                        width=26,
+                        height=22,
+                    )
+                    self._caption_font(button)
+            dpg.add_image(
+                "coverage_overview_tex",
+                tag="coverage_overview_image",
+                width=image_w,
+                height=image_h,
+            )
+
+    def _sync_coverage_panel(self, geo: Any) -> None:
+        """Anchors the coverage card above the pendant and sizes its picture."""
+        configure = getattr(self.dpg, "configure_item", None)
+        exists = getattr(self.dpg, "does_item_exist", None)
+        if configure is None or (exists is not None and not exists("coverage_overview")):
+            return
+        get_pos = getattr(self.dpg, "get_item_pos", None)
+        get_size = getattr(self.dpg, "get_item_rect_size", None)
+        img_x, img_y = 0, 43
+        if get_pos is not None:
+            try:
+                point = list(get_pos("scene_image"))
+                img_x, img_y = int(point[0]), int(point[1])
+            except Exception:  # pragma: no cover - depends on DPG build
+                pass
+        image_w = int(getattr(geo, "image_w", 800))
+        image_h = int(getattr(geo, "image_h", 400))
+        if get_size is not None:
+            try:
+                size = list(get_size("scene_image"))
+                if int(size[0]) > 0 and int(size[1]) > 0:
+                    image_w, image_h = int(size[0]), int(size[1])
+            except Exception:  # pragma: no cover - depends on DPG build
+                pass
+        cov_w, cov_h, dx, dy = self._coverage_panel_placement(geo, image_w, image_h)
+        inner = max(120, int(cov_w) - 16)
+        picture_h = max(48, int(cov_h) - coverage_panel.COVERAGE_PANEL_CHROME_H)
+        picture_w = min(
+            inner,
+            max(80, int(round(picture_h * coverage_panel.COVERAGE_TEX_W / coverage_panel.COVERAGE_TEX_H))),
+        )
+        try:
+            configure(
+                "coverage_overview",
+                width=int(cov_w),
+                height=int(cov_h),
+                pos=[int(img_x + dx), int(img_y + dy)],
+                show=bool(cov_h > 0),
+            )
+            if exists is None or exists("coverage_overview_image"):
+                configure(
+                    "coverage_overview_image",
+                    width=int(picture_w),
+                    height=int(picture_h),
+                )
+            rect = (int(img_x + dx), int(img_y + dy), int(cov_w), int(cov_h))
+            if rect != getattr(self, "_coverage_panel_rect", None):
+                self._coverage_panel_rect = rect
+                self._coverage_panel_dirty = True
+        except Exception:  # pragma: no cover - depends on DPG build
+            pass
 
     def _joint_dock_height(self, geometry: Any = None) -> int:
         """Height the floating pendant card claims (0 while collapsed).
@@ -7155,6 +7502,448 @@ class _StudioWorkspace(
         if apply_geometry is not None:
             apply_geometry(self._geometry())
         self._sync_ribbon_state()
+
+    # ------------------------------------------------------------------
+    # Coverage-area overview card
+    # ------------------------------------------------------------------
+    def _coverage_panel_at(self, x: float, y: float) -> bool:
+        """True when a viewport point lands on the coverage overview card."""
+        dpg = getattr(self, "dpg", None)
+        if dpg is None:
+            return False
+        exists = getattr(dpg, "does_item_exist", None)
+        visible = getattr(dpg, "is_item_visible", None)
+        try:
+            if exists is not None and not exists("coverage_overview"):
+                return False
+            if visible is not None and not visible("coverage_overview"):
+                return False
+            rect = self._item_viewport_rect("coverage_overview")
+        except Exception:  # pragma: no cover - depends on DPG build
+            rect = None
+        if rect is None:
+            return False
+        left, top, width, height = rect
+        return left <= x <= left + width and top <= y <= top + height
+
+    def _coverage_image_viewport_rect(
+        self,
+    ) -> Optional[Tuple[float, float, float, float]]:
+        """Viewport rectangle of the coverage picture widget."""
+        dpg = getattr(self, "dpg", None)
+        get_min = getattr(dpg, "get_item_rect_min", None)
+        get_size = getattr(dpg, "get_item_rect_size", None)
+        exists = getattr(dpg, "does_item_exist", None)
+        if get_min is not None and get_size is not None:
+            try:
+                if exists is None or exists("coverage_overview_image"):
+                    origin = get_min("coverage_overview_image")
+                    size = get_size("coverage_overview_image")
+                    if float(size[0]) > 4.0 and float(size[1]) > 4.0:
+                        return (
+                            float(origin[0]),
+                            float(origin[1]),
+                            float(size[0]),
+                            float(size[1]),
+                        )
+            except Exception:  # pragma: no cover - depends on DPG build
+                pass
+        try:
+            rect = self._item_viewport_rect("coverage_overview")
+        except Exception:  # pragma: no cover - depends on DPG build
+            rect = None
+        if rect is None:
+            return None
+        left, top, width, height = rect
+        inner = max(120.0, float(width) - 16.0)
+        picture_h = max(
+            48.0, float(height) - coverage_panel.COVERAGE_PANEL_CHROME_H
+        )
+        picture_w = min(
+            inner,
+            max(
+                80.0,
+                picture_h
+                * coverage_panel.COVERAGE_TEX_W
+                / coverage_panel.COVERAGE_TEX_H,
+            ),
+        )
+        return (left + 8.0, top + 51.0, picture_w, picture_h)
+
+    def _coverage_image_pixel(
+        self, x: float, y: float
+    ) -> Optional[Tuple[float, float]]:
+        """Viewport point -> pixel in the panel's fixed render resolution."""
+        rect = self._coverage_image_viewport_rect()
+        if rect is None:
+            return None
+        left, top, width, height = rect
+        if not (left <= x <= left + width and top <= y <= top + height):
+            return None
+        px = (float(x) - left) / max(1.0, width) * coverage_panel.COVERAGE_TEX_W
+        py = (float(y) - top) / max(1.0, height) * coverage_panel.COVERAGE_TEX_H
+        return (px, py)
+
+    def _coverage_panel_click(self, press: Tuple[float, float]) -> bool:
+        """Handles a click that started on the coverage card (never a pick)."""
+        if not self._coverage_panel_at(press[0], press[1]):
+            return False
+        pixel = self._coverage_image_pixel(press[0], press[1])
+        if pixel is not None:
+            preset = coverage_panel.viewcube_hit(
+                pixel[0],
+                pixel[1],
+                coverage_panel.COVERAGE_TEX_W,
+                coverage_panel.COVERAGE_TEX_H,
+            )
+            if preset is not None:
+                model = getattr(self, "_coverage_panel", None)
+                if model is not None and model.preset(preset):
+                    self._coverage_panel_dirty = True
+                    self._status_hint = f"覆盖视图：{preset}"
+        return True
+
+    def _set_coverage_mode(self, mode: str) -> None:
+        previous = getattr(self, "_coverage_mode", "cumulative")
+        self._coverage_mode = "history" if str(mode) == "history" else "cumulative"
+        current = self._coverage_current_index()
+        if self._coverage_mode == "history" and current > 0:
+            if previous != "history":
+                # Entering history mode starts on the most recent earlier point.
+                self._coverage_history_index = current - 1
+            else:
+                self._coverage_history_index = max(
+                    0,
+                    min(
+                        int(getattr(self, "_coverage_history_index", 0) or 0),
+                        current - 1,
+                    ),
+                )
+        self._coverage_last_ui = None
+        self._coverage_panel_dirty = True
+        self._sync_coverage_controls()
+
+    def _on_coverage_history_change(
+        self, _sender: Any = None, app_data: Any = None, _user: Any = None
+    ) -> None:
+        text = str(app_data or "")
+        digits = "".join(char for char in text if char.isdigit())
+        if digits:
+            index = int(digits) - 1
+            current = self._coverage_current_index()
+            if current > 0:
+                self._coverage_history_index = max(0, min(index, current - 1))
+        self._coverage_last_ui = None
+        self._coverage_panel_dirty = True
+        self._sync_coverage_controls()
+
+    def _coverage_zoom(self, direction: int) -> None:
+        model = getattr(self, "_coverage_panel", None)
+        if model is None:
+            return
+        model.zoom_direction(int(direction))
+        self._coverage_panel_dirty = True
+
+    def _coverage_reset_view(self) -> None:
+        model = getattr(self, "_coverage_panel", None)
+        if model is None:
+            return
+        model.fit_view()
+        self._coverage_panel_dirty = True
+
+    def _coverage_current_index(self) -> int:
+        model = getattr(self, "_coverage_panel", None)
+        count = model.waypoint_count if model is not None else 0
+        if count <= 0:
+            return -1
+        try:
+            raw = int(getattr(self.state, "station_index", -1))
+        except (TypeError, ValueError):
+            raw = -1
+        if raw < 0:
+            raw = 0
+        return max(0, min(raw, count - 1))
+
+    def _coverage_waypoint_matrices(self) -> List[np.ndarray]:
+        """Sensor-frame 4x4 matrix for every displayed trajectory waypoint."""
+        try:
+            trajectory = self._displayed_trajectory()
+        except Exception:  # pragma: no cover - partially built workspace
+            trajectory = getattr(self, "payload", {}).get("trajectory_payload") or {}
+        waypoints = (
+            trajectory.get("waypoints") if isinstance(trajectory, Mapping) else None
+        )
+        if not isinstance(waypoints, Sequence) or isinstance(waypoints, (str, bytes)):
+            return []
+        kin = getattr(self, "_robot_kin", None)
+        flange = None
+        if kin is not None:
+            try:
+                flange = self._flange_to_sensor_matrix()
+            except Exception:  # pragma: no cover - malformed payload block
+                flange = None
+        matrices: List[np.ndarray] = []
+        for waypoint in waypoints:
+            matrix = np.eye(4, dtype=float)
+            built = False
+            pose = waypoint.get("sensor_pose") if isinstance(waypoint, Mapping) else None
+            if isinstance(pose, Mapping):
+                position = pose.get("position_mm")
+                orientation = pose.get("orientation")
+                if (
+                    isinstance(position, Sequence)
+                    and not isinstance(position, (str, bytes))
+                    and len(position) >= 3
+                    and isinstance(orientation, Mapping)
+                ):
+                    try:
+                        quaternion = [
+                            float(orientation.get("qw", 1.0)),
+                            float(orientation.get("qx", 0.0)),
+                            float(orientation.get("qy", 0.0)),
+                            float(orientation.get("qz", 0.0)),
+                        ]
+                        rotation = sensor_views.quaternion_to_matrix(quaternion)
+                        matrix = np.eye(4, dtype=float)
+                        matrix[:3, :3] = rotation
+                        matrix[:3, 3] = [float(value) for value in position[:3]]
+                        built = True
+                    except (TypeError, ValueError):  # pragma: no cover - malformed pose
+                        built = False
+            if not built and kin is not None and flange is not None and isinstance(waypoint, Mapping):
+                q_rad = waypoint.get("q_rad")
+                if (
+                    isinstance(q_rad, Sequence)
+                    and len(q_rad) == int(getattr(kin, "dof", 0))
+                ):
+                    try:
+                        frames = kin.link_frames(
+                            np.asarray([float(value) for value in q_rad], dtype=float)
+                        )
+                        matrix = np.asarray(frames[-1], dtype=float) @ flange
+                        built = True
+                    except Exception:  # pragma: no cover - malformed joint vector
+                        built = False
+            matrices.append(matrix)
+        return matrices
+
+    def _sync_coverage_waypoints(self) -> None:
+        model = getattr(self, "_coverage_panel", None)
+        if model is None:
+            return
+        model.set_waypoints(self._coverage_waypoint_matrices())
+        current = self._coverage_current_index()
+        if current > 0:
+            self._coverage_history_index = max(
+                0,
+                min(int(getattr(self, "_coverage_history_index", 0) or 0), current - 1),
+            )
+        else:
+            self._coverage_history_index = 0
+        self._coverage_last_ui = None
+        self._coverage_panel_dirty = True
+
+    def _sync_coverage_geometry(
+        self,
+        vertices: Any,
+        triangles: Any,
+        occluders: Sequence[Tuple[Any, Any]] = (),
+    ) -> None:
+        model = getattr(self, "_coverage_panel", None)
+        if model is None:
+            return
+        overlay = getattr(self, "_coverage_scan", None)
+        display_vertices, display_triangles = vertices, triangles
+        if overlay is not None:
+            try:
+                overlay.set_geometry(vertices, triangles)
+                overlay.set_occluders(occluders)
+                display_vertices, display_triangles = overlay.display_mesh()
+            except Exception:  # pragma: no cover - kernel build dependent
+                display_vertices, display_triangles = vertices, triangles
+        if display_vertices is None or display_triangles is None:
+            display_vertices, display_triangles = vertices, triangles
+        try:
+            model.set_geometry(
+                display_vertices, display_triangles, o3d=getattr(self, "o3d", None)
+            )
+        except Exception:  # pragma: no cover - defensive: panel must not break startup
+            pass
+        self._coverage_waypoints_stale = True
+        self._coverage_last_ui = None
+        self._coverage_panel_dirty = True
+
+    def _coverage_info_text(self) -> Tuple[str, List[str], str, bool]:
+        """Info caption + history combo state for the current mode."""
+        model = getattr(self, "_coverage_panel", None)
+        if model is None:
+            return ("尚无轨迹点", [], "", False)
+        count = model.waypoint_count
+        if count <= 0:
+            return ("尚无轨迹点 · 规划后显示覆盖区域", [], "", False)
+        current = self._coverage_current_index()
+        if self._coverage_mode == "history":
+            if current <= 0:
+                return ("历史模式 · 暂无历史点", [], "", False)
+            index = max(
+                0,
+                min(int(getattr(self, "_coverage_history_index", 0) or 0), current - 1),
+            )
+            self._coverage_history_index = index
+            items = [f"P{position + 1:02d}" for position in range(current)]
+            value = f"P{index + 1:02d}"
+            if model.has_geometry and model.pending_indices([index]):
+                return (f"历史点 {value} · 计算覆盖中…", items, value, True)
+            ratio = model.union_ratio([index])
+            return (f"历史点 {value} · 覆盖 {ratio * 100.0:.1f}%", items, value, True)
+        history_indices = list(range(0, current))
+        needed = list(range(0, current + 1))
+        if model.has_geometry:
+            pending = model.pending_indices(needed)
+            if pending:
+                done = len(needed) - len(pending)
+                return (
+                    f"累计 P01→P{current + 1:02d} · 计算中 {done}/{len(needed)}",
+                    [],
+                    "",
+                    False,
+                )
+        history_ratio = model.union_ratio(history_indices)
+        current_ratio = model.union_ratio([current])
+        return (
+            f"累计 P01→P{current + 1:02d} · 历史 {history_ratio * 100.0:.1f}%"
+            f" · 当前 {current_ratio * 100.0:.1f}%",
+            [],
+            "",
+            False,
+        )
+
+    def _sync_coverage_controls(self) -> None:
+        """Writes mode labels, info caption and the history selector."""
+        info, items, value, show = self._coverage_info_text()
+        mode = getattr(self, "_coverage_mode", "cumulative")
+        key = (info, tuple(items), value, bool(show), mode)
+        if key == getattr(self, "_coverage_last_ui", None):
+            return
+        self._coverage_last_ui = key
+        dpg = getattr(self, "dpg", None)
+        set_value = getattr(dpg, "set_value", None)
+        configure = getattr(dpg, "configure_item", None)
+        exists = getattr(dpg, "does_item_exist", None)
+        if set_value is not None:
+            try:
+                if exists is None or exists("coverage_info"):
+                    set_value("coverage_info", info)
+            except Exception:  # pragma: no cover - depends on DPG build
+                pass
+        if configure is not None:
+            for tag, kwargs in (
+                (
+                    "btn_cov_mode_cumulative",
+                    {"label": "累计 ●" if mode == "cumulative" else "累计"},
+                ),
+                (
+                    "btn_cov_mode_history",
+                    {"label": "历史 ●" if mode == "history" else "历史"},
+                ),
+                (
+                    "coverage_history_combo",
+                    {
+                        "items": list(items),
+                        "value": value,
+                        "show": bool(show),
+                    },
+                ),
+            ):
+                try:
+                    if exists is not None and not exists(tag):
+                        continue
+                    configure(tag, **kwargs)
+                except Exception:  # pragma: no cover - depends on DPG build
+                    pass
+
+    def _render_coverage_panel(self) -> None:
+        model = getattr(self, "_coverage_panel", None)
+        if model is None:
+            return
+        current = max(0, self._coverage_current_index())
+        history = max(0, int(getattr(self, "_coverage_history_index", 0) or 0))
+        try:
+            font = self._overlay_font(12)
+            small = self._overlay_font(11)
+        except Exception:  # pragma: no cover - bare test workspace
+            font = small = None
+        status_text = self._coverage_info_text()[0]
+        try:
+            image = model.render(
+                coverage_panel.COVERAGE_TEX_W,
+                coverage_panel.COVERAGE_TEX_H,
+                mode=getattr(self, "_coverage_mode", "cumulative"),
+                current_index=current,
+                history_index=history,
+                font=font,
+                small_font=small,
+                status_text=status_text,
+                o3d=getattr(self, "o3d", None),
+            )
+        except Exception as exc:  # pragma: no cover - rendering must never abort
+            key = f"{type(exc).__name__}: {exc}"
+            if key != getattr(self, "_coverage_render_error", ""):
+                self._coverage_render_error = key
+                log = getattr(self, "_log_event", None)
+                if log is not None:
+                    try:
+                        log("WARN", f"覆盖区域示意图渲染失败：{key}", source="coverage")
+                    except Exception:
+                        pass
+            return
+        self._coverage_render_error = ""
+        self._pending_coverage_upload = image
+        self._coverage_panel_dirty = False
+
+    def _pump_coverage_panel(self) -> None:
+        """Evaluates one waypoint per tick and refreshes the coverage card."""
+        model = getattr(self, "_coverage_panel", None)
+        if model is None:
+            return
+        if getattr(self, "_coverage_waypoints_stale", False):
+            self._sync_coverage_waypoints()
+            self._coverage_waypoints_stale = False
+        count = model.waypoint_count
+        current = self._coverage_current_index()
+        if count > 0 and model.has_geometry:
+            if getattr(self, "_coverage_mode", "cumulative") == "history":
+                if current > 0:
+                    index = max(
+                        0,
+                        min(
+                            int(getattr(self, "_coverage_history_index", 0) or 0),
+                            current - 1,
+                        ),
+                    )
+                    needed = [index]
+                else:
+                    needed = []
+            else:
+                needed = list(range(0, current + 1))
+            pending = model.pending_indices(needed)
+            if pending:
+                overlay = getattr(self, "_coverage_scan", None)
+                if overlay is not None and bool(getattr(overlay, "available", True)):
+                    index = pending[0]
+                    try:
+                        result = overlay.update(
+                            model.waypoints[index], depth_occlusion=True
+                        )
+                    except Exception:  # pragma: no cover - kernel build dependent
+                        result = None
+                    if result is not None and bool(getattr(result, "available", False)):
+                        if model.set_coverage(index, result.coverage):
+                            self._coverage_panel_dirty = True
+                self._coverage_last_ui = None
+        self._sync_coverage_controls()
+        if getattr(self, "_coverage_panel_dirty", False):
+            self._render_coverage_panel()
 
     def _build_kinematics_tab(self) -> None:
         """Teach-pendant page: five hue-carded modules instead of one long list.
@@ -9642,6 +10431,10 @@ class _StudioWorkspace(
         # camera or selects geometry behind it.
         if self._joint_dock_at(x, y):
             return False
+        # The coverage overview card is a viewport overlay with its own orbit
+        # camera: its drags / wheel / clicks must never reach the 3D scene.
+        if self._coverage_panel_at(x, y):
+            return False
         # The Tracker overlay switches sit above the picture.  Press / click /
         # drag / wheel / double-click all funnel through _in_scene() before
         # calling _ensure_3d_scene(), which dismisses a frozen pair.  Without
@@ -9738,6 +10531,7 @@ class _StudioWorkspace(
             self._splitter_drag = None
             self._gizmo_drag = None
             self._popout_pan = None
+            self._coverage_drag = None
             self._drag_pos = None
             self._drag_anchor_pending = False
             self._camera_drag_active = False
@@ -9771,6 +10565,7 @@ class _StudioWorkspace(
                 self._splitter_drag = None
                 self._gizmo_drag = None
                 self._popout_pan = None
+                self._coverage_drag = None
                 self._drag_pos = None
                 self._drag_anchor_pending = False
                 self._camera_drag_active = False
@@ -9799,6 +10594,7 @@ class _StudioWorkspace(
                 self._camera_drag_active = False
                 self._drag_anchor_pending = False
                 self._drag_pos = None
+                self._coverage_drag = None
             self._physical_middle_down = middle
 
     def _ensure_3d_scene(self) -> bool:
@@ -10017,6 +10813,14 @@ class _StudioWorkspace(
         if self._pendant_owns_pointer(x, y):
             self._joint_control_until = 0.0
             return
+        # Coverage overview card: wheel zooms its own CAD view, never the main
+        # scene camera behind the card.
+        if self._coverage_panel_at(x, y):
+            model = getattr(self, "_coverage_panel", None)
+            if model is not None:
+                model.zoom(delta)
+                self._coverage_panel_dirty = True
+            return
         # Floating chrome over the picture owns the wheel: scrolling the
         # matched-marker table must scroll its rows, never zoom the Tracker
         # pair behind it (the table is a dense list the operator scrolls while
@@ -10195,6 +10999,36 @@ class _StudioWorkspace(
         if pos is None:
             return
         x, y = pos
+        # Coverage overview card owns its own orbit / pan drag for the whole
+        # gesture, even if the pointer leaves the card while the button is held.
+        coverage_drag = getattr(self, "_coverage_drag", None)
+        if coverage_drag is not None:
+            left_down = bool(getattr(self, "_mouse_left_down", False))
+            middle_down = bool(getattr(self, "_mouse_middle_down", False))
+            if not left_down and not middle_down:
+                self._coverage_drag = None
+            else:
+                last_x, last_y = coverage_drag.get("last", (x, y))
+                dx = x - float(last_x)
+                dy = y - float(last_y)
+                if dx or dy:
+                    model = getattr(self, "_coverage_panel", None)
+                    if model is not None:
+                        if middle_down:
+                            model.pan(
+                                dx,
+                                dy,
+                                coverage_panel.COVERAGE_TEX_W,
+                                coverage_panel.COVERAGE_TEX_H,
+                            )
+                        else:
+                            model.orbit(dx, dy)
+                        self._coverage_panel_dirty = True
+                    coverage_drag["last"] = (x, y)
+                self._drag_pos = (x, y)
+                self._ui_gesture = True
+                self._camera_drag_active = False
+                return
         # A live pendant edit (slider drag / numeric box) owns the whole
         # gesture: even if the pointer has already left the card rectangle
         # or the press edge was not seen yet, this frame must not orbit/pan,
@@ -10282,6 +11116,24 @@ class _StudioWorkspace(
             self._camera_pan_mode = False
             self._pick_pending = False
             return
+        # A press on the coverage overview card starts its own orbit (left)
+        # or pan (middle) gesture; the main scene camera never sees it.  The
+        # ViewCube is painted into the picture, so its hit test runs on the
+        # press edge: the card owns the gesture and never arms _pick_pending.
+        if anchor and self._coverage_panel_at(x, y):
+            self._coverage_panel_click((x, y))
+            self._coverage_drag = {
+                "last": (x, y),
+                "pan": bool(getattr(self, "_mouse_middle_down", False)),
+            }
+            self._press_pos = (x, y)
+            self._drag_pos = (x, y)
+            self._ui_gesture = True
+            self._camera_drag_active = False
+            self._camera_pan_mode = False
+            self._pick_pending = False
+            self._gizmo_drag = None
+            return
         # A press on a floating window's title bar is owned by that window for
         # the whole gesture. The pointer can leave the window while it is being
         # moved and enter the canvas; without a gesture-wide guard the camera
@@ -10355,6 +11207,7 @@ class _StudioWorkspace(
                 name is None
                 and not getattr(self, "_mouse_middle_down", False)
                 and not self._joint_dock_at(x, y)
+                and not self._coverage_panel_at(x, y)
             ):
                 pixel = self._canvas_pixel(x, y)
                 if pixel is not None and self._gizmo_drag_begin(pixel):
@@ -10425,6 +11278,7 @@ class _StudioWorkspace(
         self._empty_drag = None
         self._popout_pan = None
         self._pair_pan_grab = None
+        self._coverage_drag = None
         # A press+release delivered before the next pump never becomes a drag.
         self._splitter_press_pending = False
         # A release over a separator is a resize, never a pick. The drag state
@@ -10470,6 +11324,11 @@ class _StudioWorkspace(
         press = getattr(self, "_press_pos", None)
         self._press_pos = None
         if press is None:
+            return
+        if self._coverage_panel_at(press[0], press[1]):
+            # A click that began on the coverage overview belongs to that
+            # card (ViewCube snap), never to the scene behind it.
+            self._coverage_panel_click(press)
             return
         if self._joint_dock_at(press[0], press[1]):
             # A click that began on the floating pendant belongs to its
@@ -10964,10 +11823,24 @@ class _StudioWorkspace(
         workpiece_names: List[str] = []
         bindings: List[Tuple[str, int]] = []
         external_bindings: List[Tuple[str, str, str]] = []
+        # After F5 the planner obstacle list contains the door fixture STL
+        # (so collision/occlusion see it).  The coloured procedural fixture
+        # built below replaces that flat obstacle layer to avoid duplicates.
+        fixture_obstacle_layers: set = set()
+        if getattr(self, "_fixture_active", False):
+            for obstacle_index, obstacle in enumerate(
+                (source.get("scene_dataset") or {}).get("obstacles") or []
+            ):
+                if self._is_fixture_obstacle(obstacle) and _size_of(
+                    obstacle.get("triangles")
+                ):
+                    fixture_obstacle_layers.add(f"obstacle_{obstacle_index}")
         for name, geometry, shader in layers:
             # An imported CAD part replaces the stand-in box from the frozen
             # planning payload; showing both would be a duplicate workpiece.
             if name == "workpiece" and self._imported_mesh is not None:
+                continue
+            if name in fixture_obstacle_layers:
                 continue
             if name == "arm_skeleton" and self._urdf is not None:
                 # The URDF meshes *are* the arm. This line skeleton is the
@@ -11076,6 +11949,13 @@ class _StudioWorkspace(
                     matte=True,
                 )
                 tracker_names.append(name)
+        # Built-in checking fixture for an upright car-door workpiece: floor
+        # skid, upright columns, locating pins and toggle clamps around the
+        # panel edge.  Props are obstacle_fixture_* so the obstacles layer and
+        # preview occluder list treat them as real bodies.
+        if getattr(self, "_fixture_active", False):
+            for name, geometry, _colour in self._fixture_props():
+                self._add_material(name, geometry, matte=True)
         # Scanner rides on the last URDF link frame, so it follows the joints.
         # The measurement volume is drawn on the *sensor* frame (flange
         # composed with flange_to_sensor) with the sensor's real rectangular
@@ -11380,6 +12260,10 @@ class _StudioWorkspace(
             )
             for obstacle in obstacles
             if _size_of(obstacle.get("triangles"))
+            and not (
+                getattr(self, "_fixture_active", False)
+                and self._is_fixture_obstacle(obstacle)
+            )
         ]
         # Imported turntables, rails and fixtures are real bodies in front of
         # the scanner: hand their world-space meshes to the coverage overlay so
@@ -11387,11 +12271,17 @@ class _StudioWorkspace(
         for external in self._external_solid_obstacles():
             if _size_of(external.get("triangles")):
                 occluders.append((external.get("vertices"), external.get("triangles")))
+        # The built-in door checking fixture is a real body in front of the
+        # scanner: clamps / uprights hide covered surface just like the door.
+        for fixture_vertices, fixture_triangles in self._fixture_occluders():
+            if _size_of(fixture_triangles):
+                occluders.append((fixture_vertices, fixture_triangles))
         overlay.set_occluders(occluders)
         self._scan_mesh = None
         self._scan_mesh_key = (0, 0)
         self._scan_last_pose = None
         self._scan_refined_pose = None
+        self._sync_coverage_geometry(vertices, triangles, occluders)
 
     def _scan_active(self) -> bool:
         overlay = getattr(self, "_scan", None)
@@ -11718,10 +12608,14 @@ class _StudioWorkspace(
 
     def _reset_scan_overlay(self) -> None:
         """Rebuilds the kernel objects after a fidelity/sensor change."""
+        sensors_json = str(self.payload.get("sensors_json") or "")
+        fidelity_json = str(self.payload.get("fidelity_json") or "")
+        level = str(self.payload.get("fidelity_level") or "mid")
         self._scan = scan_coverage.ScanOverlay(
-            str(self.payload.get("sensors_json") or ""),
-            str(self.payload.get("fidelity_json") or ""),
-            str(self.payload.get("fidelity_level") or "mid"),
+            sensors_json, fidelity_json, level
+        )
+        self._coverage_scan = scan_coverage.ScanOverlay(
+            sensors_json, fidelity_json, level
         )
         self._sync_scan_geometry()
 
@@ -12639,6 +13533,18 @@ class _StudioWorkspace(
             for name in paints:
                 self._paint_preview(name)
             uploaded = True
+        coverage = getattr(self, "_pending_coverage_upload", None)
+        if coverage is not None:
+            self._pending_coverage_upload = None
+            set_value = getattr(self.dpg, "set_value", None)
+            if set_value is not None:
+                try:
+                    set_value(
+                        "coverage_overview_tex", _small_texture(coverage)
+                    )
+                    uploaded = True
+                except Exception:  # pragma: no cover - depends on DPG build
+                    pass
         return uploaded
 
     def _sync_preview_lamp(self, name: str) -> None:
@@ -15199,6 +16105,12 @@ class _StudioWorkspace(
         pose_drag = self._pose_drag_active()
         if not pose_drag:
             self._update_scan_overlay()
+        # Coverage-area overview: evaluate one trajectory waypoint per tick and
+        # refresh the CAD highlight card.  The upload itself is deferred to the
+        # present-only phase in _flush_pending_uploads, like every preview.
+        pump_coverage = getattr(self, "_pump_coverage_panel", None)
+        if pump_coverage is not None:
+            pump_coverage()
         # Score the pose the canvas is about to paint, on its own >= 10 Hz
         # cadence.  Guarded like every other pump stage: tests drive a bare
         # workspace that stubs only the steps they exercise.
@@ -15490,6 +16402,7 @@ class _StudioWorkspace(
         self._camera_pan_mode = False
         self._popout_pan = None
         self._pair_pan_grab = None
+        self._coverage_drag = None
         self._splitter_press_pending = False
         self._splitter_drag = None
         self._gizmo_drag = None
@@ -16072,6 +16985,20 @@ class _StudioWorkspace(
         self._imported_geometry = None
         self._part_translation = (0.0, 0.0, 0.0)
         self._scene_signature_cache = None
+        # Re-derive the checking fixture from the imported plan's workpiece.
+        try:
+            imported_workpiece = (payload.get("scene_dataset") or {}).get("workpiece") or {}
+            imported_vertices = np.asarray(
+                imported_workpiece.get("vertices") or [], dtype=float
+            ).reshape(-1, 3)
+            if len(imported_vertices):
+                self._set_fixture_from_bounds(
+                    imported_vertices.min(axis=0), imported_vertices.max(axis=0)
+                )
+            else:
+                self._set_fixture_from_bounds([0.0, 0.0, 0.0], [0.0, 0.0, 0.0])
+        except Exception:  # pragma: no cover - malformed plan payload
+            self._set_fixture_from_bounds([0.0, 0.0, 0.0], [0.0, 0.0, 0.0])
         params = payload.get("parameters") or {}
         if isinstance(params, Mapping):
             for kind, key in (
@@ -16259,6 +17186,7 @@ class _StudioWorkspace(
         self._imported_mesh = mesh
         self._imported_bounds = (low, high)
         self._part_translation = applied_translation
+        self._set_fixture_from_bounds(low, high)
         # R1: keep the rasterisable geometry so all four previews (tracker L/R,
         # scanner camera, scanner pointcloud) align on the imported part too.
         self._imported_geometry = {"vertices": vertices, "triangles": triangles}
@@ -16273,6 +17201,12 @@ class _StudioWorkspace(
         # Frame the whole workcell, not just the part: the arm, the fixed
         # Tracker heads and the imported workpiece must all stay in view.
         points = [low, high]
+        if getattr(self, "_fixture_active", False) and self._fixture_bounds is not None:
+            fixture_low, fixture_high = self._fixture_bounds
+            cx = 0.5 * (fixture_low[0] + fixture_high[0])
+            cy = 0.5 * (fixture_low[1] + fixture_high[1])
+            points.append(np.array([cx - 150.0, fixture_low[1] - 100.0, 0.0]))
+            points.append(np.array([cx + 180.0, fixture_high[1] + 100.0, fixture_high[2] + 100.0]))
         for frame in self._current_frames():
             points.append(np.asarray(frame, dtype=float)[:3, 3])
         # Tracker heads sit 2 m up; including them would push the camera back
@@ -16288,6 +17222,17 @@ class _StudioWorkspace(
             self.state,
             {"kind": "part", "value": path, "triangles": len(data.triangles)},
         )
+        # The pose-score HUD is gated on a loaded workpiece.  Re-sync it here
+        # instead of waiting for the next layout pass so the score card appears
+        # immediately when the default part loads at startup.
+        sync_score = getattr(self, "_sync_score_hud", None)
+        if sync_score is not None:
+            try:
+                sync_score(self._geometry())
+            except Exception:  # pragma: no cover - bare test workspace
+                pass
+        self._coverage_waypoints_stale = True
+        self._coverage_panel_dirty = True
         # The imported part is what F5 plans (cli._route_studio_part), so a
         # plan built on the previous workpiece no longer describes the scene.
         # The startup import of a --plan-on-start part already IS that plan.
@@ -16326,7 +17271,10 @@ class _StudioWorkspace(
             self._load_urdf(path)
 
     def _on_load_demo_urdf(self) -> None:
-        self._load_urdf(str(Path(_ROOT) / "configs" / "demo_arm.urdf"))
+        default = Path(_ROOT) / "resources" / "URDF" / "aubo_i10" / "aubo_i10.urdf"
+        if not default.is_file():
+            default = Path(_ROOT) / "configs" / "demo_arm.urdf"
+        self._load_urdf(str(default))
 
     def _load_urdf(self, path: str) -> None:
         try:
@@ -16418,6 +17366,10 @@ class _StudioWorkspace(
         self._scene_signature_cache = None
         self._scene_dirty = True
         self._score_final_dirty = True
+        # A new arm changes the displayed waypoint sensor frames, so the
+        # coverage card must re-project every trajectory point.
+        self._coverage_waypoints_stale = True
+        self._coverage_panel_dirty = True
         self._queue_previews()
         self._refresh_labels()
         rebuild_tp = getattr(self, "_rebuild_trajectory_tree", None)
@@ -16795,6 +17747,7 @@ class _StudioWorkspace(
             "control_panel", "control_scroll", "joint_dock",
             "joint_dock_header", "joint_dock_title", "btn_joint_home",
             "btn_joint_random", "btn_joint_dock_toggle",
+            "coverage_overview", "coverage_overview_image",
             "kin_sliders_container", "kin_joint_row_0", "kin_joint_row_5",
             "tree_panel", "tree_body", "tree_footer", "score_hud",
             "transport_capsule",
@@ -16861,6 +17814,8 @@ def _prop_label(name: str) -> str:
     if name.startswith("urdf:"):
         parts = str(name).split(":")
         return f"机械臂 {parts[1]}" if len(parts) > 1 else str(name)
+    if name.startswith("obstacle_fixture"):
+        return "车门检具夹具"
     overrides = {
         "workpiece": "工件",
         "__imported_part__": "导入工件",

@@ -1,0 +1,240 @@
+{
+  "schema_version": "0.1",
+  "_note": "测量单元配置骨架：球笼标志点排布（D3）、固定式双目 Tracker（D4）、场景与采样密度、确定性 seed。未知数值一律 null，未知枚举/字符串一律 TODO_CONFIRM；按 Q4/Q5/Q6/Q8 回填。",
+  "seed": 42,
+  "frames": {
+    "world_frame": "base",
+    "cage_frame": "cage",
+    "tracker_frame": "tracker"
+  },
+  "ball_cage": {
+    "enabled": true,
+    "marker_count": null,
+    "n_min": null,
+    "marker_diameter_mm": null,
+    "layout": "TODO_CONFIRM",
+    "layout_params": {
+      "radius_mm": null,
+      "latitude_rows": null,
+      "azimuth_offset_deg": null,
+      "id_prefix": "TODO_CONFIRM"
+    },
+    "t_sensor_cage": {
+      "translation_mm": {
+        "x": null,
+        "y": null,
+        "z": null
+      },
+      "rotation_quat": {
+        "qx": null,
+        "qy": null,
+        "qz": null,
+        "qw": null
+      },
+      "calibration_source": "TODO_CONFIRM"
+    }
+  },
+  "tracker": {
+    "deployment": "fixed_stereo",
+    "model_name": "TODO_CONFIRM",
+    "resolution_px": {
+      "width": null,
+      "height": null
+    },
+    "n_min": null,
+    "noncoplanarity_threshold": null,
+    "t_world_tracker": {
+      "translation_mm": {
+        "x": null,
+        "y": null,
+        "z": null
+      },
+      "rotation_quat": {
+        "qx": null,
+        "qy": null,
+        "qz": null,
+        "qw": null
+      },
+      "calibration_source": "TODO_CONFIRM"
+    },
+    "cameras": [
+      {
+        "id": "TODO_CONFIRM",
+        "attached_to_arm": false,
+        "fov_deg": null,
+        "intrinsic": {
+          "fx": null,
+          "fy": null,
+          "cx": null,
+          "cy": null,
+          "k1": null,
+          "k2": null
+        },
+        "extrinsic": {
+          "translation_mm": {
+            "x": null,
+            "y": null,
+            "z": null
+          },
+          "rotation_quat": {
+            "qx": null,
+            "qy": null,
+            "qz": null,
+            "qw": null
+          }
+        }
+      },
+      {
+        "id": "TODO_CONFIRM",
+        "attached_to_arm": false,
+        "fov_deg": null,
+        "intrinsic": {
+          "fx": null,
+          "fy": null,
+          "cx": null,
+          "cy": null,
+          "k1": null,
+          "k2": null
+        },
+        "extrinsic": {
+          "translation_mm": {
+            "x": null,
+            "y": null,
+            "z": null
+          },
+          "rotation_quat": {
+            "qx": null,
+            "qy": null,
+            "qz": null,
+            "qw": null
+          }
+        }
+      }
+    ]
+  },
+  "scene": {
+    "workpiece_mesh_path": null,
+    "workpiece_format": "TODO_CONFIRM",
+    "workpiece_dimensions_mm": {
+      "length_mm": 400.0,
+      "width_mm": 300.0,
+      "height_mm": 200.0
+    },
+    "brep_triangulation_tolerance_mm": 0.02,
+    "obstacle_mesh_paths": [],
+    "dimension_scale_mm": null,
+    "sampling_density_per_mm2": null,
+    "candidate_pose_count": null,
+    "max_planning_time_s": null
+  },
+  "calibration": {
+    "source": "TODO_CONFIRM",
+    "use_ideal_transform_in_simulation": true
+  },
+  "simulation_assumptions": {
+    "_note": "T03 仿真假设值（非实测、非型号参数）：Tracker 外参/视场/相机安装/球笼变换当前未公开，全部由本块读取；正式字段保持 null/TODO_CONFIRM。实机迁移前必须用标定结果回填 tracker.* 与 ball_cage.t_sensor_cage，并删除对本块的依赖。",
+    "tracker": {
+      "t_world_tracker": {
+        "translation_mm": {
+          "x": 0.0,
+          "y": 0.0,
+          "z": 0.0
+        },
+        "rotation_quat": {
+          "qx": 0.0,
+          "qy": 0.0,
+          "qz": 0.0,
+          "qw": 1.0
+        }
+      },
+      "n_min": 4,
+      "required_cameras": 2,
+      "noncoplanarity_threshold_mm": 1.0,
+      "marker_dropout_probability": {
+        "low": 0.0,
+        "mid": 0.02,
+        "high": 0.08
+      },
+      "cameras": [
+        {
+          "id": "sim_cam_left",
+          "attached_to_arm": false,
+          "fov_deg": 60.0,
+          "extrinsic": {
+            "translation_mm": {
+              "x": 220.0,
+              "y": -1080.0,
+              "z": 1250.0
+            },
+            "rotation_quat": {
+              "qx": 0.121062,
+              "qy": 0.790316,
+              "qz": 0.593695,
+              "qw": 0.090943
+            }
+          }
+        },
+        {
+          "id": "sim_cam_right",
+          "attached_to_arm": false,
+          "fov_deg": 60.0,
+          "extrinsic": {
+            "translation_mm": {
+              "x": 220.0,
+              "y": -720.0,
+              "z": 1250.0
+            },
+            "rotation_quat": {
+              "qx": 0.18654,
+              "qy": 0.812313,
+              "qz": 0.538567,
+              "qw": 0.123677
+            }
+          }
+        }
+      ]
+    },
+    "ball_cage": {
+      "t_sensor_cage": {
+        "translation_mm": {
+          "x": 0.0,
+          "y": 0.0,
+          "z": 0.0
+        },
+        "rotation_quat": {
+          "qx": 0.0,
+          "qy": 0.0,
+          "qz": 0.0,
+          "qw": 1.0
+        }
+      },
+      "marker_count": 8,
+      "radius_mm": 60.0,
+      "marker_diameter_mm": 8.0,
+      "id_prefix": "sim_marker"
+    }
+  },
+  "planner": {
+    "joint_sample_step_rad": 0.05
+  },
+  "_notes": {
+    "seed": "架构 §9.7：默认 42（配置项）；所有随机采样经统一 RngFactory(seed)，保证确定性。",
+    "planner.joint_sample_step_rad": "关节空间采样步长的**目标值**（rad），不是上界。默认 0.05 是把 PlannerSettings 的内建默认值显式化，**不是实测值**。上层不设下界是刻意的：没有实测依据的下界会拒掉今天合法的配置，代价改由 `joint_sampling_truncated` 诊断承担（每段超过 kMaxSamplesPerSegment=20000 时报告 configured_step_rad 与 effective_step_rad，说明实际分辨率比申报的粗）。范围校验的单一来源是内核 Planner::setSettings，Python 侧只传值。",
+    "ball_cage.n_min": "D3：4~6 且非共面（建议值，按实际型号回填，Q4/Q5）；最终生效值以 fidelity.json 的 tracker_n_min 为准。",
+    "ball_cage.layout": "枚举 spherical_grid | ring | custom；D3 参考原理 + 参数化自定排布，Q4 待确认。",
+    "ball_cage.t_sensor_cage": "球笼系 cage → 传感器系 sensor 的刚性变换（架构 §9.1）；仿真阶段可用理想变换（Q7）。",
+    "tracker.deployment": "D4 固定式双目；接口预留 arm_mounted | multi_camera，不得在本文件写成随臂。",
+    "tracker.n_min": "可见标志点数下限；与 ball_cage.n_min 二选一回填，最终以 fidelity.json 对应档位为准。",
+    "tracker.noncoplanarity_threshold": "非共面判据阈值（协方差最小特征值 / 四面体体积），Q5 待确认。",
+    "simulation_assumptions.tracker.cameras": "Studio 默认工位：Tracker 三脚架位于机械臂侧前方 (220,-900,1250) mm，横杆沿 Y 向 ±180 mm，光轴瞄准立式车门/工具作业区 (540,-60,940) mm；与 configs/cell.json 的原始平面工位相互独立，避免影响离线规划黄金用例。",
+    "tracker.cameras": "恰好 2 项对应固定式双目（D4）；后续多目扩展追加元素即可，不改结构。",
+    "tracker.cameras[].attached_to_arm": "D4 固定式 => false；预留随臂时置 true。",
+    "tracker.cameras[].intrinsic": "fx/fy 焦距像素，cx/cy 主点像素，k1/k2 径向畸变；Q5 待确认。",
+    "scene.workpiece_dimensions_mm": "仿真工件默认包络 400×300×200 mm（长×宽×高，规则 4 / 调研 §5.4）；允许范围 300~600 × 200~400 × 100~300 mm，按实际工件回填。",
+    "scene.brep_triangulation_tolerance_mm": "STEP/IGES 经 OCP 三角化的弦高误差（mm），默认 0.02mm ≈ 面结构光点间距 0.08mm 的 1/4；防止网格粗糙造成伪未覆盖区。可配置，范围 (0,1] mm。",
+    "scene.sampling_density_per_mm2": "检测目标采样密度（点/mm²），Q8 待确认；T02 归一化前必须回填。",
+    "tracker.intrinsics_are_simulation_assumptions": "Tracker 基线/视场/外参/相机内参均未公开，当前保持 null 与 TODO_CONFIRM，属仿真假设值（见调研 §5A）；不得当作实测值，实机迁移前必须标定。",
+    "scene.workpiece_format": "枚举 STL | STEP | PLY | OBJ，Q6 待确认。",
+    "calibration.use_ideal_transform_in_simulation": "仿真阶段默认 true（Q7）；实机迁移时置 false 并回填真实标定值。"
+  }
+}

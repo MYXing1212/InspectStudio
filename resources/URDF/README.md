@@ -15,20 +15,24 @@
 
 - 上游：<https://github.com/AuboRobot/aubo_description>（commit 见 `manifest.json`）
 - 许可：BSD（上游 `package.xml` 声明），绿灯宽松许可，可免费商用与闭源分发
-- 模型文件按毫米场景使用；逐文件校验值见 `manifest.json`
+- 上游网格以米为单位，URDF 统一加 `scale="1000 1000 1000"` 转到场景毫米；逐文件校验值见 `manifest.json`
 
 ## 已做的规范化（`scripts/normalize_aubo_urdf.py`）
 
 1. 原 URDF 的 mesh 引用为 `package://aubo_description/meshes/.../visual/linkN.DAE`。
-   Open3D 无法读取 DAE，因此统一改为指向随仓库附带的碰撞 STL：
-   `meshes/<型号>/collision/linkN.STL`，并加 `scale="1000 1000 1000"`（上游 STL 为米，场景单位为毫米）。
+   Open3D 无法读取 DAE，因此 `scripts/convert_aubo_visual.py` 将上游真实外观网格
+   转换为带顶点法线与材质颜色的 `meshes/<型号>/visual/linkN.ply`（橙色关节罩 +
+   深灰铸件，颜色按 sRGB→线性转换以匹配 Filament 渲染）。`<visual>` 指向 PLY，
+   `<collision>` 仍指向碰撞 `collision/linkN.STL`。
 2. 上游在真实连杆之后追加了一个无视觉几何的 `world` 锚点 link / fixed joint；
    Studio 解析器会自动剔除它，并把末端解析到最后一个带视觉几何的连杆
    （`wrist3_Link`），不再假设 `links[-1]` 是法兰。
-3. 上游白色占位 `rgba="1 1 1 1"` 视为无颜色，由渲染器按部件调色板分色。
+3. 上游白色占位 `rgba="1 1 1 1"` 视为无颜色；AUBO 网格自身带材质颜色时渲染器保留
+   其顶点颜色，不再用部件调色板覆盖。
 
-重新生成规范化 URDF：
+重新生成视觉网格与规范化 URDF：
 
 ```bash
+python scripts/convert_aubo_visual.py
 python scripts/normalize_aubo_urdf.py
 ```

@@ -21,7 +21,14 @@
         "aubo_i3/meshes/aubo_i3/visual/link3.DAE",
         "aubo_i3/meshes/aubo_i3/visual/link4.DAE",
         "aubo_i3/meshes/aubo_i3/visual/link5.DAE",
-        "aubo_i3/meshes/aubo_i3/visual/link6.DAE"
+        "aubo_i3/meshes/aubo_i3/visual/link6.DAE",
+        "aubo_i3/meshes/aubo_i3/visual/link0.ply",
+        "aubo_i3/meshes/aubo_i3/visual/link1.ply",
+        "aubo_i3/meshes/aubo_i3/visual/link2.ply",
+        "aubo_i3/meshes/aubo_i3/visual/link3.ply",
+        "aubo_i3/meshes/aubo_i3/visual/link4.ply",
+        "aubo_i3/meshes/aubo_i3/visual/link5.ply",
+        "aubo_i3/meshes/aubo_i3/visual/link6.ply"
       ]
     },
     {
@@ -42,7 +49,14 @@
         "aubo_i5/meshes/aubo_i5/visual/link3.DAE",
         "aubo_i5/meshes/aubo_i5/visual/link4.DAE",
         "aubo_i5/meshes/aubo_i5/visual/link5.DAE",
-        "aubo_i5/meshes/aubo_i5/visual/link6.DAE"
+        "aubo_i5/meshes/aubo_i5/visual/link6.DAE",
+        "aubo_i5/meshes/aubo_i5/visual/link0.ply",
+        "aubo_i5/meshes/aubo_i5/visual/link1.ply",
+        "aubo_i5/meshes/aubo_i5/visual/link2.ply",
+        "aubo_i5/meshes/aubo_i5/visual/link3.ply",
+        "aubo_i5/meshes/aubo_i5/visual/link4.ply",
+        "aubo_i5/meshes/aubo_i5/visual/link5.ply",
+        "aubo_i5/meshes/aubo_i5/visual/link6.ply"
       ]
     },
     {
@@ -63,7 +77,14 @@
         "aubo_i7/meshes/aubo_i7/visual/link3.DAE",
         "aubo_i7/meshes/aubo_i7/visual/link4.DAE",
         "aubo_i7/meshes/aubo_i7/visual/link5.DAE",
-        "aubo_i7/meshes/aubo_i7/visual/link6.DAE"
+        "aubo_i7/meshes/aubo_i7/visual/link6.DAE",
+        "aubo_i7/meshes/aubo_i7/visual/link0.ply",
+        "aubo_i7/meshes/aubo_i7/visual/link1.ply",
+        "aubo_i7/meshes/aubo_i7/visual/link2.ply",
+        "aubo_i7/meshes/aubo_i7/visual/link3.ply",
+        "aubo_i7/meshes/aubo_i7/visual/link4.ply",
+        "aubo_i7/meshes/aubo_i7/visual/link5.ply",
+        "aubo_i7/meshes/aubo_i7/visual/link6.ply"
       ]
     },
     {
@@ -84,7 +105,14 @@
         "aubo_i10/meshes/aubo_i10/visual/link3.DAE",
         "aubo_i10/meshes/aubo_i10/visual/link4.DAE",
         "aubo_i10/meshes/aubo_i10/visual/link5.DAE",
-        "aubo_i10/meshes/aubo_i10/visual/link6.DAE"
+        "aubo_i10/meshes/aubo_i10/visual/link6.DAE",
+        "aubo_i10/meshes/aubo_i10/visual/link0.ply",
+        "aubo_i10/meshes/aubo_i10/visual/link1.ply",
+        "aubo_i10/meshes/aubo_i10/visual/link2.ply",
+        "aubo_i10/meshes/aubo_i10/visual/link3.ply",
+        "aubo_i10/meshes/aubo_i10/visual/link4.ply",
+        "aubo_i10/meshes/aubo_i10/visual/link5.ply",
+        "aubo_i10/meshes/aubo_i10/visual/link6.ply"
       ]
     },
     {
@@ -105,13 +133,21 @@
         "aubo_i16/meshes/aubo_i16/visual/link3.DAE",
         "aubo_i16/meshes/aubo_i16/visual/link4.DAE",
         "aubo_i16/meshes/aubo_i16/visual/link5.DAE",
-        "aubo_i16/meshes/aubo_i16/visual/link6.DAE"
+        "aubo_i16/meshes/aubo_i16/visual/link6.DAE",
+        "aubo_i16/meshes/aubo_i16/visual/link0.ply",
+        "aubo_i16/meshes/aubo_i16/visual/link1.ply",
+        "aubo_i16/meshes/aubo_i16/visual/link2.ply",
+        "aubo_i16/meshes/aubo_i16/visual/link3.ply",
+        "aubo_i16/meshes/aubo_i16/visual/link4.ply",
+        "aubo_i16/meshes/aubo_i16/visual/link5.ply",
+        "aubo_i16/meshes/aubo_i16/visual/link6.ply"
       ]
     }
   ],
   "mesh_normalisation": {
     "script": "scripts/normalize_aubo_urdf.py",
-    "visual": "collision STL, path relative to URDF, scale=1000 (m -> mm)",
+    "visual": "converted Collada -> visual/linkN.ply with vertex normals/colours, path relative to URDF, scale=1000 (m -> mm)",
+    "visual_converter": "scripts/convert_aubo_visual.py",
     "collision": "path relative to URDF, scale=1000 (m -> mm)"
   }
 }

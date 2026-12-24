@@ -1,0 +1,159 @@
+{
+  "schema_version": "0.1",
+  "_note": "6 轴单臂运动学配置骨架（决策 D1）。未知数值一律 null，未知枚举/字符串一律 TODO_CONFIRM；运行前必须回填，禁止在代码中写死型号。",
+  "robot": {
+    "model_name": "TODO_CONFIRM",
+    "dof": 6,
+    "kinematics_source": "TODO_CONFIRM"
+  },
+  "frames": {
+    "world_frame": "base",
+    "flange_frame": "tool0",
+    "sensor_frame": "sensor"
+  },
+  "dh_parameters": null,
+  "urdf_reference": {
+    "path": null,
+    "package": null,
+    "root_link": null,
+    "tip_link": null
+  },
+  "joints": [
+    {
+      "index": 0,
+      "name": "TODO_CONFIRM",
+      "q_min_rad": null,
+      "q_max_rad": null,
+      "home_rad": null,
+      "velocity_max_rad_s": null,
+      "acceleration_max_rad_s2": null
+    },
+    {
+      "index": 1,
+      "name": "TODO_CONFIRM",
+      "q_min_rad": null,
+      "q_max_rad": null,
+      "home_rad": null,
+      "velocity_max_rad_s": null,
+      "acceleration_max_rad_s2": null
+    },
+    {
+      "index": 2,
+      "name": "TODO_CONFIRM",
+      "q_min_rad": null,
+      "q_max_rad": null,
+      "home_rad": null,
+      "velocity_max_rad_s": null,
+      "acceleration_max_rad_s2": null
+    },
+    {
+      "index": 3,
+      "name": "TODO_CONFIRM",
+      "q_min_rad": null,
+      "q_max_rad": null,
+      "home_rad": null,
+      "velocity_max_rad_s": null,
+      "acceleration_max_rad_s2": null
+    },
+    {
+      "index": 4,
+      "name": "TODO_CONFIRM",
+      "q_min_rad": null,
+      "q_max_rad": null,
+      "home_rad": null,
+      "velocity_max_rad_s": null,
+      "acceleration_max_rad_s2": null
+    },
+    {
+      "index": 5,
+      "name": "TODO_CONFIRM",
+      "q_min_rad": null,
+      "q_max_rad": null,
+      "home_rad": null,
+      "velocity_max_rad_s": null,
+      "acceleration_max_rad_s2": null
+    }
+  ],
+  "flange_to_sensor": {
+    "translation_mm": {
+      "x": null,
+      "y": null,
+      "z": null
+    },
+    "rotation_quat": {
+      "qx": null,
+      "qy": null,
+      "qz": null,
+      "qw": null
+    },
+    "calibration_source": "TODO_CONFIRM"
+  },
+  "external_axes": [],
+  "collision": {
+    "_note": "T04 碰撞检测配置（自研 BVH，决策 D14）。link_radii_mm 长度必须等于 linkFrames 长度 = dof + 1 = 7（第 0..5 项为 6 段连杆的胶囊包络半径，第 6 项为法兰→工具的传感器体包络）。数值为 TODO_CONFIRM 待标定占位值：按实际连杆截面/护罩外形测量后回填，实机迁移前必须复核。tool_envelope_length_mm 是工具/球笼保守包络的轴向长度，当前为仿真假设，缺失时结果只能是 partial。safety_margin_mm 为碰撞安全余量；mode ∈ fast | balanced | precise，须与 fidelity.json 的档位语义一致（low→fast, mid→balanced, high→precise）。self_collision：机器人自碰撞（非相邻连杆胶囊对）默认关闭——占位半径下紧凑腕部在常规检测位姿会误报自碰；启用必须同时 link_radii_confirmed=true，否则 CONFIG_INVALID；关闭期间 robot_self_collision 记入 unmodeled_entities，证明保持 partial。",
+    "link_radii_mm": [70, 65, 55, 45, 38, 32, 30],
+    "tool_envelope_length_mm": 120.0,
+    "self_collision": {
+      "enabled": false,
+      "link_radii_confirmed": false
+    },
+    "safety_margin_mm": 5.0,
+    "mode": "balanced"
+  },
+  "simulation_assumptions": {
+    "_note": "T03 仿真运动学假设值（非型号参数）：正式 dh_parameters / urdf_reference / joint limits / flange_to_sensor 仍为 null/TODO_CONFIRM，实机迁移前必须按所选机械臂标定回填。FK/IK 与黄金用例只读取本块，代码中不写死任何型号数值。",
+    "dh_parameters": [
+      {"a_mm": 0.0, "alpha_rad": 1.5707963267948966, "d_mm": 400.0, "theta_offset_rad": 0.0},
+      {"a_mm": 300.0, "alpha_rad": 0.0, "d_mm": 0.0, "theta_offset_rad": 0.0},
+      {"a_mm": 100.0, "alpha_rad": 0.0, "d_mm": 0.0, "theta_offset_rad": 1.5707963267948966},
+      {"a_mm": 0.0, "alpha_rad": 1.5707963267948966, "d_mm": 250.0, "theta_offset_rad": 0.0},
+      {"a_mm": 0.0, "alpha_rad": -1.5707963267948966, "d_mm": 0.0, "theta_offset_rad": 0.0},
+      {"a_mm": 0.0, "alpha_rad": 0.0, "d_mm": 100.0, "theta_offset_rad": 0.0}
+    ],
+    "joint_limits_rad": [
+      [-3.141592653589793, 3.141592653589793],
+      [-2.5, 2.5],
+      [-2.5, 2.5],
+      [-3.141592653589793, 3.141592653589793],
+      [-2.0, 2.0],
+      [-6.283185307179586, 6.283185307179586]
+    ],
+    "flange_to_sensor": {
+      "translation_mm": {"x": 0.0, "y": 0.0, "z": 120.0},
+      "rotation_quat": {"qx": 0.0, "qy": 0.0, "qz": 0.0, "qw": 1.0}
+    },
+    "ik": {
+      "tolerance_mm": 1e-7,
+      "max_iterations": 200,
+      "damping": 1e-3,
+      "max_step_rad": 0.35
+    },
+    "motion_limits": {
+      "_note": "仿真假设值，非型号参数：仅在 --time-law-assume 时读取，实机迁移前必须按所选机械臂标定回填。",
+      "velocity_max_rad_s": [2.0, 2.0, 2.0, 2.0, 2.0, 2.0],
+      "acceleration_max_rad_s2": [4.0, 4.0, 4.0, 4.0, 4.0, 4.0],
+      "jerk_max_rad_s3": [12.0, 12.0, 12.0, 12.0, 12.0, 12.0]
+    }
+  },
+  "_notes": {
+    "kinematics_source": "枚举 dh | urdf；Q1 待确认。二选一：选 dh 时回填 dh_parameters；选 urdf 时回填 urdf_reference。",
+    "dh_parameters": "长度 6 的数组，每项含 a_mm / alpha_rad / d_mm / theta_offset_rad；Q1 待确认，当前 null。",
+    "joints": "恰好 6 项（D1 固定 6 轴单臂）；索引 0 为基座关节，5 为法兰关节。限位角度单位 rad（架构 §9.2）。",
+    "flange_to_sensor": "法兰系 tool0 → 传感器系 sensor 的刚性变换；位移 mm，四元数顺序 (qx,qy,qz,qw)，标量 qw 在最后；Q1/Q7 待确认。",
+    "external_axes": "可插拔外部轴数组（D1：首版为空）。元素结构见 _external_axes_element_schema；Q1/Q9 待确认后追加。",
+    "collision": "T04 碰撞段：link_radii_mm 必须为 dof+1=7 项（6 段连杆 + 工具/传感器），长度不符时 CollisionChecker::build() 抛 CONFIG_INVALID 并在 details 给出 expected/actual；safety_margin_mm 单位 mm；mode 为 fast|balanced|precise（由 FidelityProfile 档位映射，不另立语义）。当前半径为 TODO_CONFIRM 待标定占位值。",
+    "_external_axes_element_schema": {
+      "id": "TODO_CONFIRM",
+      "kind": "TODO_CONFIRM",
+      "limit_min": null,
+      "limit_max": null,
+      "limit_unit": "TODO_CONFIRM",
+      "enabled": false,
+      "carried_object": "TODO_CONFIRM",
+      "mount_pose": "工件侧轴可选 opt-in：世界系枢轴位姿 {position_mm:[x,y,z], orientation_wxyz:[w,x,y,z]}；carried_object=true 时必填且必须有限",
+      "object_mount": "可选：零轴值时的工件位姿，格式同 mount_pose；省略即世界系恒等",
+      "grid_step": "工件侧分片步长：rotational 为 rad，linear 为 mm；carried_object=true 时必填且为正",
+      "grid_max": "工件侧每轴最多分片点数（闭区间），默认 64"
+    }
+  }
+}

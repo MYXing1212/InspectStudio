@@ -32,7 +32,7 @@ from test_t17_studio_layout import _workspace  # noqa: E402
 def _ux_workspace() -> studio_gui._StudioWorkspace:
     """Bare workspace with the __init__ flags our tests exercise."""
     ws = _workspace()
-    ws._joint_dock_open = False
+    ws._joint_dock_open = True
     ws._tab_wizard_mode = True
     ws._preview_layout = "equal"
     ws._score_open = False
@@ -192,13 +192,13 @@ def test_pose_hud_uses_positive_collision_wording_and_threshold_note():
     assert "100=通过" in ws.dpg.texts["score_threshold_note"]
 
 
-def test_teach_pendant_starts_folded_with_axis_count():
+def test_teach_pendant_starts_expanded_with_axis_count():
     ws = _ux_workspace()
     ws._build_joint_dock(ws._geometry())
     ws._build_joint_dock_stub()
-    assert ws._joint_dock_open is False
-    assert ws.dpg.kwargs["joint_dock"]["show"] is False
-    assert ws.dpg.kwargs["joint_dock_stub"]["show"] is True
+    assert ws._joint_dock_open is True
+    assert ws.dpg.kwargs["joint_dock"]["show"] is True
+    assert ws.dpg.kwargs["joint_dock_stub"]["show"] is False
     assert "6 轴" in ws.dpg.kwargs["btn_joint_dock_stub"]["label"]
 
 

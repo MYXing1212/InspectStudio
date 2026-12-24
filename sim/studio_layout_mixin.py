@@ -555,6 +555,9 @@ class StudioLayoutMixin:
         sync_joint = getattr(self, "_sync_joint_dock", None)
         if sync_joint is not None:
             sync_joint(geo)
+        sync_coverage = getattr(self, "_sync_coverage_panel", None)
+        if sync_coverage is not None:
+            sync_coverage(geo)
         self._sync_side_toggle(geo)
         self._geo = geo
 

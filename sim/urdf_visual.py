@@ -9,6 +9,7 @@ kinematic chain produces.  It deliberately does not re-implement IK/FK.
 
 from __future__ import annotations
 
+import copy
 import math
 import os
 import xml.etree.ElementTree as ET
@@ -70,7 +71,18 @@ def _cached_mesh(o3d: Any, path: str, scale: Sequence[float]) -> Any:
     if base is None:
         return None
     clone = getattr(base, "clone", None)
-    geometry = clone() if callable(clone) else base
+    if callable(clone):
+        geometry = clone()
+    else:
+        # Open3D's TriangleMesh has no clone() in 0.20; returning the cached
+        # object directly let scale()/transform() mutate the cache, so the
+        # second call scaled the arm by 1000 again (metre-tall links became
+        # kilometres).  Deep-copy the cached source instead.
+        geometry_ctor = getattr(getattr(o3d, "geometry", None), "TriangleMesh", None)
+        try:
+            geometry = geometry_ctor(base) if geometry_ctor is not None else copy.deepcopy(base)
+        except Exception:  # pragma: no cover - fake mesh in tests
+            geometry = copy.deepcopy(base)
     factors = [max(1e-6, float(v)) for v in scale]
     try:
         if len(geometry.vertices) == 0:
@@ -331,7 +343,12 @@ def _resolve_mesh_path(
             candidates.append((raw, is_dae))
     for candidate, came_from_dae in candidates:
         if came_from_dae or candidate.lower().endswith(".dae"):
-            # Open3D cannot read DAE: prefer the sibling collision STL.
+            # Open3D cannot read DAE.  The vendored AUBO resources ship a
+            # converted coloured PLY beside each DAE; external URDFs fall back
+            # to the sibling collision STL when no conversion exists.
+            converted = os.path.splitext(candidate)[0] + ".ply"
+            if os.path.isfile(converted):
+                return os.path.normpath(converted)
             replaced = candidate.replace("/visual/", "/collision/").replace("\\visual\\", "\\collision\\")
             replaced = os.path.splitext(replaced)[0] + ".STL"
             if replaced != candidate and os.path.isfile(replaced):
@@ -428,8 +445,37 @@ def build_link_meshes(
                 geometry = _cached_mesh(o3d, path, visual.params["scale"])
             if geometry is None or len(geometry.vertices) == 0:
                 continue
-            geometry.compute_vertex_normals()
-            geometry.paint_uniform_color(colour)
+            # Converted vendor visual meshes (AUBO PLY) carry their real
+            # normals and per-vertex material colours; keep them instead of
+            # flattening the whole link to the palette colour.  Primitive /
+            # STL visuals have no vertex colours and still get painted.
+            has_colours = False
+            try:
+                colours = getattr(geometry, "vertex_colors", None)
+                has_colours = (
+                    colours is not None
+                    and len(colours) == len(geometry.vertices)
+                    and len(geometry.vertices) > 0
+                )
+            except Exception:  # pragma: no cover - fake mesh in tests
+                has_colours = False
+            has_normals = False
+            try:
+                checker = getattr(geometry, "has_vertex_normals", None)
+                if callable(checker):
+                    has_normals = bool(checker())
+            except Exception:  # pragma: no cover - fake mesh in tests
+                has_normals = False
+            if not has_normals:
+                geometry.compute_vertex_normals()
+            if has_colours:
+                try:
+                    mean = np.asarray(geometry.vertex_colors, dtype=float).mean(axis=0)
+                    colour = [float(value) for value in mean[:3]]
+                except Exception:  # pragma: no cover - fake mesh in tests
+                    pass
+            else:
+                geometry.paint_uniform_color(colour)
             geometry.transform(frame @ _visual_origin_matrix(visual))
             meshes.append((f"urdf:{link.name}:{part}", geometry, colour))
     return meshes

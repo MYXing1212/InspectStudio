@@ -47,7 +47,7 @@ set "PYTHONPATH=%~dp0python"
 echo  [OK] Launching Ribbon workbench, first load may take a few seconds...
 echo.
 
-!PYEXE! -m inspect_studio run --config configs/cell.json --studio --urdf configs/demo_arm.urdf --views tracker_left tracker_right scanner_camera scanner_pointcloud --out results/studio
+!PYEXE! -m inspect_studio run --config configs/studio/cell.json --studio --urdf resources/URDF/aubo_i10/aubo_i10.urdf --part configs/car_door_inner_panel.stl --views tracker_left tracker_right scanner_camera scanner_pointcloud --out results/studio
 set "RC=!errorlevel!"
 
 echo.

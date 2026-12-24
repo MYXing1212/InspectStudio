@@ -2979,7 +2979,11 @@ def _route_studio_part(
     sample_count = None
     if auto:
         document = auto_target_spec_from_mesh(
-            vertices, triangles, coverage_threshold=coverage_threshold, source=path.name
+            vertices,
+            triangles,
+            coverage_threshold=coverage_threshold,
+            source=path.name,
+            fallback_to_side=True,
         )
         sample_count = len(document["targets"][0]["points_mm"])
         spec_file = out_dir / f"{path.stem}_auto_targets.json"
@@ -3118,13 +3122,35 @@ def _run_studio_workbench(args: argparse.Namespace, config: LoadedConfig) -> int
         return 1
 
     profile, profile_payload = build_fidelity_profile(config, config.fidelity_level)
+    # Default workcell for the interactive workbench: an AUBO i10 arm and a
+    # stamped car-door inner panel placed on the bench.  Explicit --urdf /
+    # --part always win, and plan-on-start runs keep the configured scenario so
+    # headless planning contracts are unchanged.
+    urdf_path = getattr(args, "urdf", None)
+    part_path = str(getattr(args, "part", None) or "")
+    part_offset = getattr(args, "plan_part_offset", None)
+    if not getattr(args, "plan_on_start", False):
+        repo_root = Path(__file__).resolve().parents[2]
+        if not urdf_path:
+            default_urdf = repo_root / "resources" / "URDF" / "aubo_i10" / "aubo_i10.urdf"
+            if default_urdf.is_file():
+                urdf_path = str(default_urdf)
+                args.urdf = urdf_path
+        if not part_path:
+            # The default car-door asset is already authored upright at its
+            # fixture pose (world millimetres), so no extra offset is applied.
+            default_part = repo_root / "configs" / "car_door_inner_panel.stl"
+            if default_part.is_file():
+                part_path = str(default_part)
+                args.part = part_path
+                args.plan_part_offset = part_offset
     scenario = build_scenario(
         config,
         args.sensor,
         profile=profile,
         profile_payload=profile_payload,
         target_spec_path=getattr(args, "target_spec", None),
-        urdf_path=getattr(args, "urdf", None),
+        urdf_path=urdf_path,
     )
     dof = int(scenario.chain.dof())
     identity = [[1.0 if row == col else 0.0 for col in range(4)] for row in range(4)]
@@ -3172,10 +3198,10 @@ def _run_studio_workbench(args: argparse.Namespace, config: LoadedConfig) -> int
     result = studio_gui.run_studio(
         payload,
         on_replan=lambda params: _studio_replan(args, params),
-        urdf_path=str(getattr(args, "urdf", None) or ""),
+        urdf_path=str(urdf_path or ""),
         initial_views=tuple(getattr(args, "views", []) or []),
-        part_path=str(getattr(args, "part", None) or ""),
-        part_offset=getattr(args, "plan_part_offset", None),
+        part_path=str(part_path or ""),
+        part_offset=part_offset,
     )
     return 0 if result.get("status") != "degraded" else 2
 
@@ -3286,6 +3312,19 @@ def _maybe_auto_spec_for_studio_start(
 
 def _command_run(args: argparse.Namespace) -> int:
     """``run``: the complete closed loop."""
+    # Interactive Studio without an explicit --config opens the dedicated
+    # demonstration workcell: upright car door on a checking fixture, AUBO i10
+    # arm and a Tracker placed to see the tool ball cage over the panel.  The
+    # reference configs/cell.json stays untouched for offline golden runs.
+    if (
+        getattr(args, "studio", False)
+        and not args.headless
+        and not getattr(args, "plan_on_start", False)
+        and getattr(args, "config", None) is None
+    ):
+        studio_config = Path(__file__).resolve().parents[2] / "configs" / "studio" / "cell.json"
+        if studio_config.is_file():
+            args.config = str(studio_config)
     _apply_part_as_workpiece(args)
     video_path_raw = getattr(args, "plan_video", None)
     video_path: Optional[str] = None

@@ -80,17 +80,27 @@ class StudioReplanMixin:
             snapshot["part_plan"] = None
         from sim import external_axes
 
-        snapshot["external_plan_signature"] = external_axes.signature(
+        signature = external_axes.signature(
             getattr(self.state, "external_objects", None),
             getattr(self.state, "workpiece_load", None),
         )
+        if getattr(self, "_fixture_active", False) and getattr(
+            self, "_fixture_bounds", None
+        ):
+            signature = f"{signature}|door_fixture:{self._fixture_bounds}"
+        snapshot["external_plan_signature"] = signature
         builder = getattr(self, "_external_solid_obstacles", None)
         try:
-            snapshot["external_obstacles"] = (
-                builder() if builder is not None else []
-            )
+            obstacles = list(builder() if builder is not None else [])
         except Exception:  # pragma: no cover - partially built workspace
-            snapshot["external_obstacles"] = []
+            obstacles = []
+        fixture_builder = getattr(self, "_fixture_planner_obstacles", None)
+        if callable(fixture_builder):
+            try:
+                obstacles.extend(fixture_builder())
+            except Exception:  # pragma: no cover - fixture geometry optional
+                pass
+        snapshot["external_obstacles"] = obstacles
         return snapshot
 
     def _request_replan(self) -> None:

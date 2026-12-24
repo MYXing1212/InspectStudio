@@ -627,6 +627,7 @@ def auto_target_spec_from_mesh(
     max_points: int = AUTO_TARGET_MAX_POINTS,
     min_up: float = AUTO_TARGET_MIN_UP,
     position_tol_mm: float = _DEFAULT_POSITION_TOL_MM,
+    fallback_to_side: bool = False,
 ) -> Dict[str, Any]:
     """Default detection-target spec for a mesh that came without one.
 
@@ -679,6 +680,67 @@ def auto_target_spec_from_mesh(
         normals[flip] = -normals[flip]
         facing = normals[:, 2] >= float(min_up)
     selected = np.flatnonzero(valid & facing)
+    target_id = "studio_part_upward_faces"
+    sensor_hint = [0.0, 0.0, 1.0]
+    facing_note = "outward normal z >="
+    areas_all = 0.5 * norm
+    total_area = float(areas_all[valid].sum())
+    upward_share = (
+        float(areas_all[valid & facing].sum()) / total_area
+        if total_area > 1e-12
+        else 0.0
+    )
+    # An upright panel has only slivers of upward-facing edge geometry; if the
+    # operator asked for side fallback and upward faces are not the dominant
+    # surface, aim at the robot-facing side instead.
+    use_side = bool(fallback_to_side) and (
+        not len(selected) or upward_share < 0.35
+    )
+    if use_side:
+        # Upright panels (car door on a checking fixture) have no dominant
+        # upward face.  Orient every normal toward the robot base (origin), pick
+        # the dominant planar direction, then keep only the faces whose outward
+        # normal points toward the robot.  For a closed shell that keeps the
+        # visible front face and rejects the hidden back face automatically.
+        centroids = (a + b + c) / 3.0
+        outward = normals.copy()
+        oriented = normals.copy()
+        toward_origin = -centroids
+        dots = np.einsum("ij,ij->i", oriented, toward_origin)
+        flip = dots < 0.0
+        oriented[flip] = -oriented[flip]
+        keys = np.round(oriented, 1)
+        best_key = None
+        best_area = -1.0
+        for key in np.unique(keys[valid], axis=0):
+            mask = valid & np.all(np.abs(keys - key) <= 1e-6, axis=1)
+            area = float(areas_all[mask].sum())
+            if area > best_area:
+                best_area = area
+                best_key = key
+        if best_key is not None and best_area > 0.0:
+            direction = np.asarray(best_key, dtype=float)
+            length = float(np.linalg.norm(direction))
+            if length > 1e-9:
+                direction = direction / length
+                if closed:
+                    alignment = outward @ direction
+                    selected = np.flatnonzero(valid & (alignment >= float(min_up)))
+                    normals = outward
+                else:
+                    alignment = oriented @ direction
+                    aligned = valid & (alignment >= float(min_up))
+                    if bool(np.any(aligned)):
+                        proj = centroids @ direction
+                        max_proj = float(proj[aligned].max())
+                        span_proj = float(proj[aligned].max() - proj[aligned].min())
+                        margin = max(3.0, min(25.0, 0.12 * span_proj))
+                        selected = np.flatnonzero(aligned & (proj >= max_proj - margin))
+                        normals = oriented
+                if len(selected):
+                    target_id = "studio_part_robot_facing_faces"
+                    sensor_hint = [float(value) for value in direction]
+                    facing_note = "robot-facing outward normal >="
     if not len(selected):
         raise ConfigError(
             "cannot build default targets: the part has no upward-facing "
@@ -722,18 +784,18 @@ def auto_target_spec_from_mesh(
         "_note": (
             "Studio default targets (auto-generated, not an inspection plan "
             "authored by a person): area-weighted samples on the faces of "
-            f"{source or 'the imported part'} whose outward normal z >= "
+            f"{source or 'the imported part'} whose {facing_note} "
             f"{min_up:g} ({'closed' if closed else 'open'} mesh). Replace with "
             "--target-spec to inspect other faces."
         ),
         "targets": [
             {
-                "id": "studio_part_upward_faces",
+                "id": target_id,
                 "source_kind": "point_cloud_region",
                 "kind": "PCD_REGION",
                 "points_mm": sample_points,
                 "normals": sample_normals,
-                "sensor_hint": [0.0, 0.0, 1.0],
+                "sensor_hint": sensor_hint,
                 "tolerance": {
                     "position_tol_mm": float(position_tol_mm),
                     "angular_tol_rad": _DEFAULT_ANGULAR_TOL_RAD,

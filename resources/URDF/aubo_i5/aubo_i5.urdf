@@ -12,7 +12,7 @@
     <visual>
       <origin xyz="0 0 0" rpy="0 0 0" />
       <geometry>
-        <mesh filename="meshes/aubo_i5/collision/link0.STL" scale="1000 1000 1000" />
+        <mesh filename="meshes/aubo_i5/visual/link0.ply" scale="1000 1000 1000" />
       </geometry>
       <material name="">
         <color rgba="1 1 1 1" />
@@ -35,7 +35,7 @@
     <visual>
       <origin xyz="0 0 0" rpy="0 0 0" />
       <geometry>
-        <mesh filename="meshes/aubo_i5/collision/link1.STL" scale="1000 1000 1000" />
+        <mesh filename="meshes/aubo_i5/visual/link1.ply" scale="1000 1000 1000" />
       </geometry>
       <material name="">
         <color rgba="1 1 1 1" />
@@ -67,7 +67,7 @@
     <visual>
       <origin xyz="0 0 0" rpy="0 0 0" />
       <geometry>
-        <mesh filename="meshes/aubo_i5/collision/link2.STL" scale="1000 1000 1000" />
+        <mesh filename="meshes/aubo_i5/visual/link2.ply" scale="1000 1000 1000" />
       </geometry>
       <material name="">
         <color rgba="1 1 1 1" />
@@ -99,7 +99,7 @@
     <visual>
       <origin xyz="0 0 0" rpy="0 0 0" />
       <geometry>
-        <mesh filename="meshes/aubo_i5/collision/link3.STL" scale="1000 1000 1000" />
+        <mesh filename="meshes/aubo_i5/visual/link3.ply" scale="1000 1000 1000" />
       </geometry>
       <material name="">
         <color rgba="1 1 1 1" />
@@ -131,7 +131,7 @@
     <visual>
       <origin xyz="0 0 0" rpy="0 0 0" />
       <geometry>
-        <mesh filename="meshes/aubo_i5/collision/link4.STL" scale="1000 1000 1000" />
+        <mesh filename="meshes/aubo_i5/visual/link4.ply" scale="1000 1000 1000" />
       </geometry>
       <material name="">
         <color rgba="1 1 1 1" />
@@ -163,7 +163,7 @@
     <visual>
       <origin xyz="0 0 0" rpy="0 0 0" />
       <geometry>
-        <mesh filename="meshes/aubo_i5/collision/link5.STL" scale="1000 1000 1000" />
+        <mesh filename="meshes/aubo_i5/visual/link5.ply" scale="1000 1000 1000" />
       </geometry>
       <material name="">
         <color rgba="1 1 1 1" />
@@ -195,7 +195,7 @@
     <visual>
       <origin xyz="0 0 0" rpy="0 0 0" />
       <geometry>
-        <mesh filename="meshes/aubo_i5/collision/link6.STL" scale="1000 1000 1000" />
+        <mesh filename="meshes/aubo_i5/visual/link6.ply" scale="1000 1000 1000" />
       </geometry>
       <material name="">
         <color rgba="1 1 1 1" />

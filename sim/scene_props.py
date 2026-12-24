@@ -54,6 +54,7 @@ __all__ = [
     "DEFAULT_CAGE_MARKER_RADIUS_MM",
     "DEFAULT_CAGE_MARKER_THICKNESS_MM",
     "build_tracker_props",
+    "build_door_fixture_props",
     "tracker_pivot",
     "tracker_base_frame",
     "build_scanner_prop",
@@ -110,6 +111,14 @@ COLOR_CAGE_GLOW: Tuple[float, float, float] = (0.10, 0.42, 0.26)
 #: taught" and "what the planner produced" never read as the same polyline.
 COLOR_TRAJECTORY: Tuple[float, float, float] = (0.00, 0.62, 0.90)
 COLOR_TRAJECTORY_IDLE: Tuple[float, float, float] = (0.00, 0.32, 0.48)
+#: Door checking fixture: dark industrial blue frame, red toggle-clamp handles,
+#: bright steel locating pins and black rubber contact pads.  The blue frame
+#: separates the jig from the orange AUBO arm and the grey door panel.
+COLOR_FIXTURE_FRAME: Tuple[float, float, float] = (0.045, 0.095, 0.170)
+COLOR_FIXTURE_BEAM: Tuple[float, float, float] = (0.070, 0.140, 0.235)
+COLOR_FIXTURE_CLAMP: Tuple[float, float, float] = (0.560, 0.070, 0.030)
+COLOR_FIXTURE_STEEL: Tuple[float, float, float] = (0.460, 0.500, 0.550)
+COLOR_FIXTURE_RUBBER: Tuple[float, float, float] = (0.022, 0.025, 0.030)
 
 #: Visual defaults.  They are deliberately independent of the planner's
 #: visibility model: this cage is a *visual* aid attached to the tool frame.
@@ -539,6 +548,256 @@ def tracker_base_frame(cameras: Sequence[Mapping[str, Any]]) -> np.ndarray:
     frame[:3, :3] = transforms[0][:3, :3]
     frame[:3, 3] = middle
     return frame
+
+
+def build_door_fixture_props(
+    o3d: Any,
+    low: Sequence[float],
+    high: Sequence[float],
+) -> List[Tuple[str, Any, Tuple[float, float, float]]]:
+    """Procedural checking fixture that holds an upright car door panel.
+
+    Real automotive door inspection cells never lay the door on the floor: the
+    panel is clamped vertically in a floor-standing checking fixture / jig so
+    the robot-mounted scanner can reach both faces and the Tracker sees the
+    tool ball cage over the panel.  The builder derives every member from the
+    placed door AABB (world millimetres, Z up):
+
+    * floor skid with levelling feet and cross beams;
+    * two upright columns behind the door (+X) joined by top / lower beams and
+      diagonal braces;
+    * two bottom locating brackets with steel pins under the door edge;
+    * four side toggle clamps and two top hold-down clamps with red handles,
+      rubber contact pads and steel pivots.
+
+    Props are named ``obstacle_fixture_*`` so they follow the scene-tree
+    "obstacles" visibility group, act as preview occluders and can be handed
+    to the scan-coverage overlay as real occluding bodies.
+    """
+    low_arr = np.asarray(low, dtype=float).reshape(3)
+    high_arr = np.asarray(high, dtype=float).reshape(3)
+    cx = 0.5 * float(low_arr[0] + high_arr[0])
+    y0, y1 = float(low_arr[1]), float(high_arr[1])
+    z0, z1 = float(low_arr[2]), float(high_arr[2])
+    cy = 0.5 * (y0 + y1)
+    width = max(80.0, y1 - y0)
+    height = max(80.0, z1 - z0)
+
+    props: List[Tuple[str, Any, Tuple[float, float, float]]] = []
+
+    def add(name: str, geometry: Any, colour: Tuple[float, float, float]) -> None:
+        props.append((name, _tint(geometry, colour), colour))
+
+    # ---- floor skid -------------------------------------------------------
+    base_x0, base_x1 = cx - 145.0, cx + 175.0
+    base_y0, base_y1 = y0 - 95.0, y1 + 95.0
+    foot_h = 14.0
+    beam_h = 92.0
+    beam_z = foot_h + 0.5 * beam_h
+    for index, (px, py) in enumerate(
+        (
+            (base_x0 + 42.0, base_y0 + 42.0),
+            (base_x0 + 42.0, base_y1 - 42.0),
+            (base_x1 - 42.0, base_y0 + 42.0),
+            (base_x1 - 42.0, base_y1 - 42.0),
+        )
+    ):
+        add(
+            f"obstacle_fixture_foot_{index}",
+            _cylinder_z(o3d, 38.0, foot_h, [px, py, 0.5 * foot_h]),
+            COLOR_FIXTURE_RUBBER,
+        )
+    for index, bx in enumerate((base_x0 + 48.0, base_x1 - 48.0)):
+        add(
+            f"obstacle_fixture_skid_long_{index}",
+            _box(o3d, (72.0, base_y1 - base_y0, beam_h), [bx, cy, beam_z]),
+            COLOR_FIXTURE_FRAME,
+        )
+    for index, by in enumerate((base_y0 + 46.0, base_y1 - 46.0)):
+        add(
+            f"obstacle_fixture_skid_cross_{index}",
+            _box(o3d, (base_x1 - base_x0, 72.0, beam_h - 12.0), [cx + 15.0, by, beam_z]),
+            COLOR_FIXTURE_FRAME,
+        )
+
+    # ---- uprights and bracing -------------------------------------------
+    upright_x = cx + 78.0
+    col_w = 70.0
+    col_y_left = y0 - 58.0
+    col_y_right = y1 + 58.0
+    col_bottom = foot_h + beam_h
+    col_top = z1 + 96.0
+    col_h = max(120.0, col_top - col_bottom)
+    for index, cy_col in enumerate((col_y_left, col_y_right)):
+        add(
+            f"obstacle_fixture_upright_{index}",
+            _box(o3d, (col_w, col_w, col_h), [upright_x, cy_col, 0.5 * (col_bottom + col_top)]),
+            COLOR_FIXTURE_BEAM,
+        )
+        # Gusset plates at the foot of each column.
+        add(
+            f"obstacle_fixture_gusset_{index}",
+            _box(
+                o3d,
+                (120.0, 16.0, 120.0),
+                [upright_x - 30.0, cy_col, col_bottom + 58.0],
+            ),
+            COLOR_FIXTURE_FRAME,
+        )
+        # Diagonal brace from the front of the skid up to the column.
+        start = np.array([base_x0 + 55.0, cy_col, col_bottom - 6.0])
+        end = np.array([upright_x - 10.0, cy_col, z0 + 0.42 * height])
+        direction = end - start
+        add(
+            f"obstacle_fixture_brace_{index}",
+            _oriented_tube(
+                o3d,
+                16.0,
+                float(np.linalg.norm(direction)),
+                0.5 * (start + end),
+                direction,
+                14,
+            ),
+            COLOR_FIXTURE_BEAM,
+        )
+    span_y = col_y_right - col_y_left + col_w
+    add(
+        "obstacle_fixture_top_beam",
+        _box(o3d, (col_w, span_y, col_w), [upright_x, cy, z1 + 70.0]),
+        COLOR_FIXTURE_BEAM,
+    )
+    add(
+        "obstacle_fixture_lower_beam",
+        _box(o3d, (58.0, span_y, 58.0), [upright_x, cy, z0 - 48.0]),
+        COLOR_FIXTURE_FRAME,
+    )
+
+    # ---- bottom locating brackets + pins ---------------------------------
+    for index, sy in enumerate((y0 + 0.24 * width, y1 - 0.24 * width)):
+        post_top = z0 - 16.0
+        add(
+            f"obstacle_fixture_support_post_{index}",
+            _box(
+                o3d,
+                (58.0, 62.0, max(40.0, post_top - col_bottom)),
+                [cx + 42.0, sy, 0.5 * (col_bottom + post_top)],
+            ),
+            COLOR_FIXTURE_BEAM,
+        )
+        add(
+            f"obstacle_fixture_support_arm_{index}",
+            _box(o3d, (132.0, 74.0, 24.0), [cx + 4.0, sy, z0 - 12.0]),
+            COLOR_FIXTURE_FRAME,
+        )
+        add(
+            f"obstacle_fixture_support_pad_{index}",
+            _box(o3d, (82.0, 82.0, 8.0), [cx, sy, z0 - 2.0]),
+            COLOR_FIXTURE_RUBBER,
+        )
+        add(
+            f"obstacle_fixture_locator_pin_{index}",
+            _cylinder_z(o3d, 8.5, 46.0, [cx, sy, z0 + 4.0]),
+            COLOR_FIXTURE_STEEL,
+        )
+
+    # ---- side toggle clamps (four) ---------------------------------------
+    clamp_levels = (z0 + 0.22 * height, z0 + 0.78 * height)
+    for side, edge_y, inward in (("L", y0, 1.0), ("R", y1, -1.0)):
+        for level, cz in enumerate(clamp_levels):
+            add(
+                f"obstacle_fixture_clamp_mount_{side}{level}",
+                _box(
+                    o3d,
+                    (78.0, 46.0, 96.0),
+                    [cx + 42.0, edge_y + inward * 38.0, cz],
+                ),
+                COLOR_FIXTURE_FRAME,
+            )
+            add(
+                f"obstacle_fixture_clamp_jaw_{side}{level}",
+                _box(
+                    o3d,
+                    (86.0, 88.0, 38.0),
+                    [cx, edge_y + inward * 30.0, cz],
+                ),
+                COLOR_FIXTURE_BEAM,
+            )
+            add(
+                f"obstacle_fixture_clamp_pad_{side}{level}",
+                _box(
+                    o3d,
+                    (62.0, 12.0, 48.0),
+                    [cx, edge_y + inward * 1.0, cz],
+                ),
+                COLOR_FIXTURE_RUBBER,
+            )
+            pivot = np.array([cx + 44.0, edge_y + inward * 54.0, cz])
+            add(
+                f"obstacle_fixture_clamp_pivot_{side}{level}",
+                _oriented_tube(o3d, 14.0, 74.0, pivot, [0.0, 1.0, 0.0], 16),
+                COLOR_FIXTURE_STEEL,
+            )
+            handle_end = pivot + np.array([46.0, inward * 66.0, 82.0])
+            handle_vec = handle_end - pivot
+            add(
+                f"obstacle_fixture_clamp_handle_{side}{level}",
+                _oriented_tube(
+                    o3d,
+                    11.0,
+                    float(np.linalg.norm(handle_vec)),
+                    0.5 * (pivot + handle_end),
+                    handle_vec,
+                    14,
+                ),
+                COLOR_FIXTURE_CLAMP,
+            )
+
+    # ---- top hold-down clamps (two) --------------------------------------
+    for index, sy in enumerate((y0 + 0.30 * width, y1 - 0.30 * width)):
+        add(
+            f"obstacle_fixture_top_clamp_body_{index}",
+            _box(o3d, (62.0, 62.0, 86.0), [cx + 72.0, sy, z1 + 66.0]),
+            COLOR_FIXTURE_FRAME,
+        )
+        add(
+            f"obstacle_fixture_top_clamp_arm_{index}",
+            _box(o3d, (132.0, 58.0, 40.0), [cx + 12.0, sy, z1 + 44.0]),
+            COLOR_FIXTURE_BEAM,
+        )
+        add(
+            f"obstacle_fixture_top_clamp_pad_{index}",
+            _box(o3d, (62.0, 58.0, 14.0), [cx, sy, z1 + 6.0]),
+            COLOR_FIXTURE_RUBBER,
+        )
+        pivot = np.array([cx + 78.0, sy, z1 + 76.0])
+        handle_end = pivot + np.array([46.0, 0.0, 78.0])
+        handle_vec = handle_end - pivot
+        add(
+            f"obstacle_fixture_top_clamp_handle_{index}",
+            _oriented_tube(
+                o3d,
+                10.0,
+                float(np.linalg.norm(handle_vec)),
+                0.5 * (pivot + handle_end),
+                handle_vec,
+                14,
+            ),
+            COLOR_FIXTURE_CLAMP,
+        )
+
+    # ---- control / junction box on the skid ------------------------------
+    box_y = base_y1 - 48.0
+    add(
+        "obstacle_fixture_control_box",
+        _box(o3d, (128.0, 96.0, 132.0), [cx + 118.0, box_y, col_bottom + 66.0]),
+        (0.035, 0.040, 0.050),
+    )
+    add(
+        "obstacle_fixture_control_led",
+        _cylinder_z(o3d, 9.0, 8.0, [cx + 118.0, box_y - 50.0, col_bottom + 104.0]),
+        (0.05, 0.55, 0.18),
+    )
+    return props
 
 
 def build_tracker_props(
