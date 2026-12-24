@@ -3039,19 +3039,14 @@ class _StudioWorkspace(
         return item
 
     def _build_toolbar(self) -> None:
-        """Builds the top Ribbon: tab strip + the active page's groups.
+        """Resolves the startup Ribbon tab; the Ribbon itself lives in Qt.
 
-        The old single flat toolbar row could not grow past ~10 verbs before
-        clipping and hid every file/export/assembly command in dropdown
-        menus.  The Ribbon keeps the same global commands, organised into
-        task tabs (``studio_ui.RIBBON_PAGES``): the tab strip selects a page,
-        the page below lays its command groups out horizontally with a
-        caption under each group.  Commands are pure data; this builder only
-        creates widgets and routes clicks through the deferred command queue,
-        never executing a query in a DPG callback.
+        The Ribbon is a real pyqtribbon ``RibbonBar`` in the Qt shell
+        (:mod:`sim.studio_ribbon_qt`) hosting this DPG viewport below it, so
+        no DPG widgets are created here.  This only validates the deep-link
+        ``INSPECT_STUDIO_RIBBON_TAB`` so the shell, the status hint and the
+        workspace agree before the window exists.
         """
-        dpg = self.dpg
-        pages = studio_ui.RIBBON_PAGES
         active = str(getattr(self, "_active_ribbon_tab", "") or "")
         if active not in studio_ui.RIBBON_KEYS:
             active = str(
@@ -3060,179 +3055,19 @@ class _StudioWorkspace(
         if active not in studio_ui.RIBBON_KEYS:
             active = studio_ui.RIBBON_KEYS[0]
         self._active_ribbon_tab = active
-        with dpg.group(tag="studio_toolbar"):
-            with dpg.group(horizontal=True, tag="ribbon_tab_row"):
-                for page in pages:
-                    self._toolbar_button(
-                        page.label,
-                        f"ribbon_tab_{page.key}",
-                        self._ribbon_tab_callback(page.key),
-                        f"Ribbon 页：{page.label}",
-                        theme=(
-                            "studio_theme_ribbon_tab_on"
-                            if page.key == active
-                            else "studio_theme_ribbon_tab_off"
-                        ),
-                    )
-            with dpg.group(horizontal=True, tag="ribbon_body"):
-                for page in pages:
-                    self._build_ribbon_page(page, active=page.key == active)
-
-    def _ribbon_tab_callback(self, key: str) -> Callable[[], Any]:
-        """Zero-arg closure for one Ribbon tab button (see t48 DPG rule)."""
-        tab_key = str(key)
-
-        def callback() -> None:
-            self._queue_command(f"ribbon_tab:{tab_key}")
-
-        return callback
-
-    def _ribbon_button_callback(self, command: str) -> Callable[[], Any]:
-        """Zero-arg closure for one Ribbon command button.
-
-        DearPyGui passes its sender as the first positional argument to any
-        callback that declares one -- a ``lambda command=...:`` default gets
-        overwritten by the tag.  Keeping these closures parameterless makes
-        every Ribbon button keep the command it was built with.
-        """
-        token = str(command)
-        if token.startswith("preset:"):
-            preset = token.split(":", 1)[1]
-
-            def preset_callback() -> None:
-                self._preset(preset)
-
-            return preset_callback
-        if token == "noop":
-
-            def noop() -> None:
-                return None
-
-            return noop
-
-        def callback() -> None:
-            self._queue_command(f"ribbon:{token}")
-
-        return callback
-
-    def _ribbon_check_callback(self, command: str) -> Callable[..., None]:
-        """Checkbox callback: applies the matching display flag."""
-        token = str(command)
-        if token == "marker_ids":
-
-            def on_marker_ids(_sender: Any = None, value: Any = None) -> None:
-                self._apply({"kind": "marker_ids", "value": bool(value)})
-
-            return on_marker_ids
-        if token == "external_show_axes":
-
-            def on_show_axes(_sender: Any = None, value: Any = None) -> None:
-                self._apply({"kind": "external_show_axes", "value": bool(value)})
-
-            return on_show_axes
-
-        def noop_check(_sender: Any = None, value: Any = None) -> None:
-            return None
-
-        return noop_check
-
-    def _ribbon_group_divider(self) -> None:
-        """Vertical hairline between two Ribbon command groups."""
-        dpg = self.dpg
-        spacer = getattr(dpg, "add_spacer", None)
-        if spacer is not None:
-            spacer(width=10)
-        line = dpg.add_button(label="", width=1, height=studio_ui.RIBBON_DIVIDER_H)
-        self._apply_item_theme(line, "studio_theme_divider")
-        if spacer is not None:
-            spacer(width=10)
-
-    def _build_ribbon_item(self, item: studio_ui.RibbonItem) -> Any:
-        """One Ribbon control (button or check) from its pure-data spec."""
-        dpg = self.dpg
-        if item.kind == "check":
-            default = False
-            if item.command == "marker_ids":
-                default = bool(getattr(self.state, "show_marker_ids", True))
-            elif item.command == "external_show_axes":
-                default = bool(getattr(self.state, "show_external_axes", True))
-            handle = dpg.add_checkbox(
-                label=item.label,
-                tag=item.tag,
-                default_value=default,
-                callback=self._ribbon_check_callback(item.command),
-            )
-            if item.tip:
-                self._add_tip(handle if handle is not None else item.tag, item.tip)
-            return handle
-        self._toolbar_button(
-            item.label,
-            item.tag,
-            self._ribbon_button_callback(item.command),
-            item.tip,
-            width=item.width,
-            theme=item.theme or None,
-        )
-        if item.tag == "btn_tb_previews":
-            self._build_preview_picker(item.tag)
-        return item.tag
-
-    def _build_ribbon_page(self, page: studio_ui.RibbonPage, active: bool) -> None:
-        """Builds one Ribbon page as horizontal command groups with captions."""
-        dpg = self.dpg
-        with dpg.group(
-            horizontal=True,
-            tag=f"ribbon_page_{page.key}",
-            show=bool(active),
-        ):
-            for index, group in enumerate(page.groups):
-                if index:
-                    self._ribbon_group_divider()
-                with dpg.group(tag=f"ribbon_group_{page.key}_{index}"):
-                    with dpg.group(
-                        horizontal=True, tag=f"ribbon_group_row_{page.key}_{index}"
-                    ):
-                        for item in group.items:
-                            self._build_ribbon_item(item)
-                    maker = getattr(dpg, "add_text", None)
-                    if maker is not None:
-                        try:
-                            caption = maker(
-                                group.caption,
-                                tag=f"ribbon_caption_{page.key}_{index}",
-                            )
-                        except Exception:  # pragma: no cover - minimal fake DPG
-                            caption = None
-                        self._caption_font(caption)
-                        self._apply_item_theme(caption, "studio_theme_status_dim")
 
     def _set_ribbon_tab(self, key: str, *, hint: bool = True) -> None:
-        """Switches the visible Ribbon page (pump thread only)."""
+        """Switches the active Ribbon page (pump thread only)."""
         wanted = str(key or "")
         if wanted not in studio_ui.RIBBON_KEYS:
             return
         self._active_ribbon_tab = wanted
-        configure = getattr(self.dpg, "configure_item", None)
-        if configure is not None:
-            for page_key in studio_ui.RIBBON_KEYS:
-                try:
-                    configure(
-                        f"ribbon_page_{page_key}", show=(page_key == wanted)
-                    )
-                except Exception:  # pragma: no cover - page not built
-                    continue
-        binder = getattr(self.dpg, "bind_item_theme", None)
-        if binder is not None:
-            for page_key in studio_ui.RIBBON_KEYS:
-                try:
-                    binder(
-                        f"ribbon_tab_{page_key}",
-                        "studio_theme_ribbon_tab_on"
-                        if page_key == wanted
-                        else "studio_theme_ribbon_tab_off",
-                    )
-                except Exception:  # pragma: no cover - tab not built
-                    continue
+        shell = getattr(self, "_ribbon_shell", None)
+        if shell is not None:
+            try:
+                shell.select_tab(wanted, emit=False)
+            except Exception:  # pragma: no cover - shell torn down
+                pass
         if hint:
             page = studio_ui.ribbon_page(wanted)
             if page is not None:
@@ -3276,6 +3111,8 @@ class _StudioWorkspace(
             self._on_reset_view()
         elif token == "all_layers":
             self._on_show_all_layers()
+        elif token in ("views:all", "views:none"):
+            self._apply_preview_group("all" if token.endswith("all") else "none")
         elif token == "replan":
             self._request_replan()
         elif token == "play":
@@ -3305,50 +3142,60 @@ class _StudioWorkspace(
         elif token == "help":
             self._show_help()
 
-    def _build_preview_picker(self, parent: Any) -> None:
-        """Popup attached to the toolbar 预览 button.
+    def _apply_ribbon_check(self, token: str, value: bool) -> None:
+        """Applies a Ribbon check-box toggle queued by the Qt shell."""
+        token = str(token)
+        if token == "marker_ids":
+            self._apply({"kind": "marker_ids", "value": bool(value)})
+        elif token == "external_show_axes":
+            self._apply({"kind": "external_show_axes", "value": bool(value)})
 
-        The bottom dock collapses when the last of its four feed checkboxes is
-        unchecked (the canvas takes the height back).  The 视图 menu and the
-        视图 tab can reopen a feed, but they are easy to miss once the dock is
-        gone; this dropdown stays visible in the toolbar the whole time and
-        carries the same four switches plus 全部打开 / 收起全部.
+    def _sync_ribbon_state(self) -> None:
+        """Mirrors workspace state into the Qt Ribbon (pump/render thread).
+
+        The shell is a plain widget owned by the main thread: ``pump()`` runs
+        in that thread under the Qt event loop, so property updates here are
+        safe.  Test workspaces have no shell and this is a no-op.
         """
-        dpg = self.dpg
-        popup = getattr(dpg, "popup", None)
-        if popup is None:  # pragma: no cover - fake/legacy DPG
+        shell = getattr(self, "_ribbon_shell", None)
+        apply_states = getattr(shell, "set_item_states", None)
+        if apply_states is None:
             return
+        has_part = bool(getattr(self.state, "part_path", ""))
+        busy = getattr(self, "_replan_future", None) is not None
+        has_stations = bool(getattr(self.state, "station_count", 0) > 0)
+        playing = bool(getattr(self, "_playing", False))
+        dock_open = bool(getattr(self, "_joint_dock_open", True))
         try:
-            with popup(
-                parent,
-                mousebutton=getattr(dpg, "mvMouseButton_Left", 1),
-                tag="preview_picker",
-            ):
-                dpg.add_text("传感器预览", tag="preview_picker_title")
-                for name, text in _PREVIEW_TITLES.items():
-                    dpg.add_checkbox(
-                        label=text,
-                        tag=f"pick_view_{name}",
-                        default_value=bool(self.state.views.get(name, False)),
-                        callback=self._on_dock_view_toggle,
-                        user_data=name,
-                    )
-                with dpg.group(horizontal=True, tag="preview_picker_actions"):
-                    dpg.add_button(
-                        label="全部打开",
-                        tag="btn_pick_views_all",
-                        callback=lambda: self._queue_command("views:all"),
-                    )
-                    dpg.add_button(
-                        label="收起全部",
-                        tag="btn_pick_views_none",
-                        callback=lambda: self._queue_command("views:none"),
-                    )
-                dpg.add_text(
-                    "停靠条收起后，在此重新勾选即可打开",
-                    tag="preview_picker_hint",
-                )
-        except Exception:  # pragma: no cover - DPG build without popup support
+            apply_states(
+                {
+                    "chk_ribbon_external_axes": {
+                        "checked": bool(
+                            getattr(self.state, "show_external_axes", True)
+                        )
+                    },
+                    "chk_marker_ids_toolbar": {
+                        "checked": bool(
+                            getattr(self.state, "show_marker_ids", True)
+                        )
+                    },
+                    "btn_ribbon_joint_dock": {
+                        "text": "收起示教" if dock_open else "展开示教"
+                    },
+                    "btn_tb_prev": {"enabled": has_stations},
+                    "btn_tb_next": {"enabled": has_stations},
+                    "btn_tb_play": {
+                        "enabled": has_stations,
+                        "text": "暂停" if playing else "播放",
+                        "icon": "pause" if playing else "play",
+                    },
+                    "btn_tb_replan": {"enabled": bool(has_part and not busy)},
+                }
+            )
+            set_preview = getattr(shell, "set_preview_state", None)
+            if set_preview is not None:
+                set_preview(dict(getattr(self.state, "views", {}) or {}))
+        except Exception:  # pragma: no cover - cosmetic mirror only
             pass
 
     def _build_workflow_bar(self) -> None:
@@ -4001,17 +3848,17 @@ class _StudioWorkspace(
         two writers cannot disagree.
         """
         configure = getattr(self.dpg, "configure_item", None)
-        if configure is None:
-            return
         has_part = bool(getattr(self.state, "part_path", ""))
         busy = getattr(self, "_replan_future", None) is not None
-        for tag in ("btn_replan_primary", "btn_tb_replan"):
-            if not self._has_item(tag):
-                continue
-            try:
-                configure(tag, enabled=bool(has_part and not busy))
-            except Exception:  # pragma: no cover - depends on DPG build
-                pass
+        if configure is not None:
+            for tag in ("btn_replan_primary", "btn_tb_replan"):
+                if not self._has_item(tag):
+                    continue
+                try:
+                    configure(tag, enabled=bool(has_part and not busy))
+                except Exception:  # pragma: no cover - depends on DPG build
+                    pass
+        self._sync_ribbon_state()
 
     def _sync_transport(self, geo: Any) -> None:
         """Centres the capsule on the *image*, 12 px above its bottom edge.
@@ -5191,6 +5038,22 @@ class _StudioWorkspace(
                 handler = getattr(self, "_handle_trajectory_command", None)
                 if handler is not None:
                     handler(str(command))
+            elif str(command).startswith("ribbon_check:"):
+                parts = str(command).split(":", 2)
+                if len(parts) == 3:
+                    self._apply_ribbon_check(
+                        parts[1], parts[2] in ("1", "true", "True")
+                    )
+            elif str(command).startswith("view_toggle:"):
+                parts = str(command).split(":", 2)
+                if len(parts) == 3:
+                    self._apply(
+                        {
+                            "kind": "view",
+                            "name": parts[1],
+                            "value": parts[2] in ("1", "true", "True"),
+                        }
+                    )
             elif str(command).startswith("ribbon_tab:"):
                 self._set_ribbon_tab(str(command).split(":", 1)[1])
             elif str(command).startswith("ribbon:"):
@@ -7189,6 +7052,7 @@ class _StudioWorkspace(
         apply_geometry = getattr(self, "_apply_geometry", None)
         if apply_geometry is not None:
             apply_geometry(self._geometry())
+        self._sync_ribbon_state()
 
     def _build_kinematics_tab(self) -> None:
         """Teach-pendant page: five hue-carded modules instead of one long list.
@@ -13696,6 +13560,7 @@ class _StudioWorkspace(
         dpg = self.dpg
         configure = getattr(dpg, "configure_item", None)
         if configure is None:
+            self._sync_ribbon_state()
             return
         exists = getattr(dpg, "does_item_exist", None)
         has_stations = self.state.station_count > 0
@@ -13715,6 +13580,7 @@ class _StudioWorkspace(
         for tag in ("btn_play", "btn_tb_play"):
             update(tag, label=play_label)
             self._set_disabled_look(tag, not has_stations)
+        self._sync_ribbon_state()
 
     def _set_disabled_look(self, tag: str, disabled: bool) -> None:
         """Greys a control out so "cannot act" is *visible*.
@@ -15946,7 +15812,7 @@ class _StudioWorkspace(
         if path:
             self._pending_part_path = path
 
-    def _install_file_drop(self) -> None:
+    def _install_file_drop(self, title: str = "InspectStudio Studio") -> None:
         """Arm Explorer -> viewport drops once the OS window exists.
 
         Called from :func:`run_studio` immediately after ``show_viewport``.
@@ -15954,7 +15820,7 @@ class _StudioWorkspace(
         """
         if not file_drop.available():
             return
-        handle = file_drop.find_viewport_handle()
+        handle = file_drop.find_viewport_handle(title)
         if handle is None:
             return
         hook = file_drop.WinViewportHooks(
@@ -16896,6 +16762,196 @@ def _parse_viewport_override(value: str) -> Optional[Tuple[int, int]]:
     return None
 
 
+def _focus_embedded_viewport(holder: Mapping[str, Any]) -> None:
+    """Gives keyboard focus back to the embedded DPG viewport."""
+    embedder = holder.get("embedder")
+    if embedder is None:
+        return
+    try:
+        embedder.focus()
+    except Exception:  # pragma: no cover - focus is best effort
+        pass
+
+
+#: Title of the embedded DPG viewport in Qt-shell mode.  It must differ from
+#: the Qt window title ("InspectStudio Studio"), otherwise FindWindow would
+#: return the shell itself instead of the child viewport to re-parent.
+_EMBEDDED_VIEWPORT_TITLE = "InspectStudio Studio Viewport"
+
+
+def _start_ribbon_shell(
+    workspace: Any, plan: Any, viewport_title: str = _EMBEDDED_VIEWPORT_TITLE
+) -> Optional[Tuple[Any, Any, Any, Mapping[str, Any], Any]]:
+    """Builds the Qt Ribbon shell and embeds the live DPG viewport below it.
+
+    Returns ``(app, shell, embedder, holder, studio_ribbon_qt)`` or ``None``
+    when Qt/pyqtribbon is missing or embedding fails; the caller then keeps
+    the classic DearPyGui window.  The DPG viewport must already exist
+    (``show_viewport``); in shell mode it is borderless and off-screen until
+    :meth:`ViewportEmbedder.attach` re-parents it into the Qt host.
+    """
+    try:
+        from sim import studio_ribbon_qt
+    except Exception:  # pragma: no cover - optional dependency
+        return None
+    if not studio_ribbon_qt.available():
+        return None
+    if not studio_ribbon_qt.ViewportEmbedder.supported():
+        return None
+    shell = None
+    try:
+        app = studio_ribbon_qt.ensure_app()
+        initial = str(getattr(workspace, "_active_ribbon_tab", "file") or "file")
+        shell = studio_ribbon_qt.StudioRibbonShell(initial_tab=initial)
+        holder: Dict[str, Any] = {"embedder": None, "shell": shell}
+        queue = getattr(workspace, "_queue_command")
+
+        def _focus_later() -> None:
+            try:
+                studio_ribbon_qt.QtCore.QTimer.singleShot(
+                    0, lambda: _focus_embedded_viewport(holder)
+                )
+            except Exception:  # pragma: no cover - timer cosmetic
+                pass
+
+        def _on_command(token: str) -> None:
+            queue(f"ribbon:{token}")
+            _focus_later()
+
+        def _on_check(token: str, checked: bool) -> None:
+            queue(f"ribbon_check:{token}:{1 if checked else 0}")
+            _focus_later()
+
+        def _on_view(name: str, checked: bool) -> None:
+            queue(f"view_toggle:{name}:{1 if checked else 0}")
+            _focus_later()
+
+        def _on_tab(key: str) -> None:
+            queue(f"ribbon_tab:{key}")
+            _focus_later()
+
+        shell.command.connect(_on_command)
+        shell.checkToggled.connect(_on_check)
+        shell.viewToggled.connect(_on_view)
+        shell.tabChanged.connect(_on_tab)
+        workspace._ribbon_shell = shell
+        embedder = studio_ribbon_qt.ViewportEmbedder(shell, title=viewport_title)
+        # Size before show(): a QMainWindow shown at its tiny layout sizeHint
+        # leaves the native host with no client area, which breaks fit_window.
+        try:
+            scale = float(app.primaryScreen().devicePixelRatio() or 1.0)
+            shell.resize(
+                max(640, int(round(int(plan.width) / scale))),
+                max(480, int(round(int(plan.height) / scale))
+                    + studio_ribbon_qt.RIBBON_HEIGHT),
+            )
+        except Exception:  # pragma: no cover - screen geometry optional
+            pass
+        shell.show()
+        app.processEvents()
+        embedder.fit_window(int(plan.width), int(plan.height))
+        # The Ribbon + title bar are extra chrome the old DPG-only plan never
+        # budgeted for: keep the outer window inside the screen work area.
+        try:
+            screen = app.primaryScreen()
+            avail = screen.availableGeometry() if screen is not None else None
+            if avail is not None:
+                frame = shell.frameGeometry()
+                over_w = max(0, frame.width() - avail.width())
+                over_h = max(0, frame.height() - avail.height())
+                if over_w or over_h:
+                    shell.resize(
+                        max(720, shell.width() - over_w),
+                        max(520, shell.height() - over_h),
+                    )
+                    app.processEvents()
+        except Exception:  # pragma: no cover - screen geometry cosmetic
+            pass
+        handle = None
+        finder = getattr(file_drop, "find_viewport_handle", None)
+        if finder is not None:
+            try:
+                handle = finder(viewport_title)
+            except Exception:
+                handle = None
+        attached = bool(handle) and bool(embedder.attach(int(handle)))
+        try:
+            studio_log.LOG.info(
+                f"Ribbon shell: viewport handle={handle} attach={attached} "
+                f"host={int(shell.host.winId())} size={int(plan.width)}x{int(plan.height)}",
+                source="studio",
+            )
+        except Exception:  # pragma: no cover - logging is cosmetic
+            pass
+        if not attached:
+            if handle:
+                embedder.detach()
+            workspace._ribbon_shell = None
+            try:
+                shell.close()
+                app.processEvents()
+                studio_ribbon_qt.shutdown_app()
+            except Exception:
+                pass
+            return None
+        holder["embedder"] = embedder
+        # The Qt Ribbon replaces the classic DPG menu bar; keeping both would
+        # stack two top chrome rows and break the unified dark Office look.
+        try:
+            import dearpygui.dearpygui as _dpg
+
+            # ``show=False`` is accepted but ignored for a viewport menu bar
+            # (DPG 2.3.1), so remove it outright.
+            if _dpg.does_item_exist("studio_menu_bar"):
+                _dpg.delete_item("studio_menu_bar")
+        except Exception:  # pragma: no cover - cosmetic
+            pass
+
+        def _mark_resize(_workspace: Any = workspace) -> None:
+            resize = getattr(_workspace, "_on_viewport_resize", None)
+            if resize is not None:
+                try:
+                    resize()
+                except Exception:  # pragma: no cover - bare workspace
+                    pass
+
+        try:
+            shell.resized.connect(_mark_resize)
+        except Exception:  # pragma: no cover - defensive
+            pass
+        sync = getattr(workspace, "_sync_ribbon_state", None)
+        if sync is not None:
+            try:
+                sync()
+            except Exception:  # pragma: no cover - cosmetic mirror
+                pass
+        embedder.focus()
+        return app, shell, embedder, holder, studio_ribbon_qt
+    except Exception:  # pragma: no cover - fall back to plain DPG
+        try:
+            studio_log.LOG.warn(
+                "Ribbon shell failed, falling back to DearPyGui window://n"
+                + traceback.format_exc(limit=5),
+                source="studio",
+            )
+        except Exception:
+            pass
+        try:
+            if shell is not None:
+                shell.close()
+        except Exception:
+            pass
+        try:
+            workspace._ribbon_shell = None
+        except Exception:
+            pass
+        try:
+            studio_ribbon_qt.shutdown_app()
+        except Exception:
+            pass
+        return None
+
+
 def run_studio(
     payload: Mapping[str, Any],
     on_replan: Optional[Callable[[Dict[str, Any]], Optional[Dict[str, Any]]]] = None,
@@ -16918,6 +16974,11 @@ def run_studio(
     studio_log.LOG.info("Console 已接管 stderr；F2 打开日志窗口", source="studio")
     dpg.create_context()
     workspace: Optional[_StudioWorkspace] = None
+    ribbon_shell: Optional[Any] = None
+    embedder: Optional[Any] = None
+    shell_holder: Dict[str, Any] = {}
+    qt_module: Optional[Any] = None
+    qt_app: Optional[Any] = None
     try:
         workspace = _StudioWorkspace(
             payload, on_replan, urdf_path, initial_views, view_model=view_model
@@ -16937,12 +16998,30 @@ def run_studio(
             desktop = override
         plan = studio_layout.plan_viewport(desktop, 0)
         workspace._plan = plan
-        dpg.create_viewport(
-            title="InspectStudio Studio",
-            width=plan.width,
-            height=plan.height,
-            resizable=True,
+        use_ribbon_shell = (
+            callable(getattr(workspace, "_queue_command", None))
+            and not os.environ.get("INSPECT_STUDIO_CLASSIC_UI", "").strip()
         )
+        if use_ribbon_shell:
+            # Borderless and off-screen: :func:`_start_ribbon_shell` re-parents
+            # it into the Qt host right after show_viewport, so it must never
+            # appear as its own top-level window.
+            dpg.create_viewport(
+                title=_EMBEDDED_VIEWPORT_TITLE,
+                width=plan.width,
+                height=plan.height,
+                x_pos=-8000,
+                y_pos=-8000,
+                resizable=False,
+                decorated=False,
+            )
+        else:
+            dpg.create_viewport(
+                title="InspectStudio Studio",
+                width=plan.width,
+                height=plan.height,
+                resizable=True,
+            )
         dpg.setup_dearpygui()
         # The workspace is a plain window, not the primary window: DPG draws all
         # windows inside one OS window, so a primary workspace would leave no
@@ -16954,15 +17033,30 @@ def run_studio(
         dpg.show_viewport()
         # The native HWND exists only now: subclass it for Explorer drops.
         install_drop = getattr(workspace, "_install_file_drop", None)
-        if install_drop is not None:
+        if use_ribbon_shell:
+            if install_drop is not None:
+                install_drop(_EMBEDDED_VIEWPORT_TITLE)
+        elif install_drop is not None:
             install_drop()
         # The client size is only known once the viewport exists: re-flow the
         # columns from it, position the workspace, then paint the scene into the
-        # final texture size.
+        # final texture size.  Do this before re-parenting into the Qt shell:
+        # the first rendered frame initialises DPG's viewport window, and any
+        # deferred window setup must land before the embedder takes ownership.
         layout_now = getattr(workspace, "_layout_now", None)
         if layout_now is not None:
             layout_now()
         workspace.refresh()
+        if use_ribbon_shell:
+            try:
+                dpg.render_dearpygui_frame()
+            except Exception:  # pragma: no cover - first frame best effort
+                pass
+            started = _start_ribbon_shell(workspace, plan)
+            if started is not None:
+                qt_app, ribbon_shell, embedder, shell_holder, qt_module = started
+            else:
+                use_ribbon_shell = False
         # Kiosk/CI deep link: captures the current pose once after startup so a
         # headless snapshot can verify the capture pipeline end to end without
         # synthesising DPG mouse input.
@@ -17009,7 +17103,17 @@ def run_studio(
         # no set_frame_callback is ever queued. DPG 2.x flushes queued frame
         # callbacks during viewport teardown and a tick firing there touches an
         # unadopted thread -> native abort (getState "thread not adopted").
-        while dpg.is_dearpygui_running():
+        while dpg.is_dearpygui_running() and not (
+            ribbon_shell is not None and ribbon_shell.is_closed()
+        ):
+            if qt_app is not None:
+                # Qt owns the Ribbon, window chrome and host widget; pumping
+                # its events here keeps clicks, hover and resizes live without
+                # handing control to QApplication.exec().
+                try:
+                    qt_app.processEvents()
+                except Exception:  # pragma: no cover - Qt teardown
+                    pass
             # One transient frame failure used to bubble out of this loop and
             # destroy the context (cli exit 2): orbit / zoom / pan then looked
             # permanently dead even though the camera state was fine.  Keep the
@@ -17094,7 +17198,26 @@ def run_studio(
         # tick firing during teardown raises DPG's "thread not adopted" assert.
         if workspace is not None:
             workspace.dispose()
+        # Hide the Qt shell before DPG destroys the embedded viewport: tearing
+        # the child window down while its Qt host is still visible aborts in
+        # the platform layer.  ``shutdown_app`` only hides/closes (no
+        # deleteLater) for the same reason.
+        if ribbon_shell is not None:
+            try:
+                ribbon_shell.close()
+            except Exception:  # pragma: no cover - already destroyed
+                pass
+        if qt_app is not None:
+            try:
+                qt_app.processEvents()
+            except Exception:  # pragma: no cover - Qt teardown
+                pass
         dpg.destroy_context()
+        if qt_module is not None:
+            try:
+                qt_module.shutdown_app()
+            except Exception:  # pragma: no cover - best effort teardown
+                pass
         # A packaged run has no terminal; an explicit dump path is how a user
         # hands over what happened.  Written before the tee is removed so the
         # final teardown messages are included.

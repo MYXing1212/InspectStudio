@@ -35,7 +35,9 @@ def test_constraints_are_exact_and_hashed_without_generated_outputs():
     text = (ROOT / "requirements/constraints-py313-win-amd64.txt").read_text(encoding="utf-8")
     assert "Pillow==11.3.0" in text
     assert "open3d==0.20.0" in text
-    assert text.count("--hash=sha256:") == 11
+    assert "pyqtribbon==0.7.8" in text
+    assert "PySide6-Essentials==6.12.1" in text
+    assert text.count("--hash=sha256:") == 15
     assert "build/" not in text and "results/" not in text
 
 

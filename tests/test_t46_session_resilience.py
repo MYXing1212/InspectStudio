@@ -100,8 +100,11 @@ def _quiet_ws(left: bool = True):
 # ---------------------------------------------------------------------------
 
 def test_render_loop_wraps_pump_in_try_except():
-    start = GUI_SRC.index("while dpg.is_dearpygui_running():")
+    start = GUI_SRC.index("while dpg.is_dearpygui_running()")
     block = GUI_SRC[start:start + 1600]
+    # The loop also stops when the Qt Ribbon shell closes (X button), so
+    # closing the window tears the session down cleanly instead of hanging.
+    assert "ribbon_shell" in block[:260] and "is_closed()" in block[:260]
     assert "try:" in block
     assert "workspace.pump()" in block
     assert "except Exception as exc:" in block

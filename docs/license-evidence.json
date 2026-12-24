@@ -44,6 +44,34 @@
       "license": "MIT",
       "evidence": "pyproject.toml",
       "status": "green"
+    },
+    {
+      "name": "pyqtribbon",
+      "version": "0.7.8",
+      "license": "MIT",
+      "evidence": "pyproject.toml",
+      "status": "green"
+    },
+    {
+      "name": "qtpy",
+      "version": "2.4.3",
+      "license": "MIT",
+      "evidence": "pyproject.toml",
+      "status": "green"
+    },
+    {
+      "name": "PySide6-Essentials",
+      "version": "6.12.1",
+      "license": "LGPL-3.0-only (or GPL/commercial)",
+      "evidence": "docs/许可证审查记录.md",
+      "status": "yellow"
+    },
+    {
+      "name": "shiboken6",
+      "version": "6.12.1",
+      "license": "LGPL-3.0-only (or GPL/commercial)",
+      "evidence": "docs/许可证审查记录.md",
+      "status": "yellow"
     }
   ],
   "occt": {

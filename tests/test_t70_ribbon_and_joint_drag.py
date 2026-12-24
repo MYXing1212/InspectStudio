@@ -30,7 +30,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from sim import studio_gui, studio_state, studio_ui  # noqa: E402
+from sim import studio_gui, studio_ribbon_qt, studio_state, studio_ui  # noqa: E402
 from test_t17_studio_layout import _RichDpg, _workspace  # noqa: E402
 from test_uiux_joint_dock_corner import _attach_geometry  # noqa: E402
 
@@ -81,7 +81,7 @@ def test_ribbon_command_tokens_are_known_and_noop_is_not_a_command():
 
 
 # ---------------------------------------------------------------------------
-# Ribbon builder
+# Ribbon shell (pyqtribbon) and workspace command plumbing
 # ---------------------------------------------------------------------------
 def _ribbon_workspace(monkeypatch):
     monkeypatch.delenv("INSPECT_STUDIO_RIBBON_TAB", raising=False)
@@ -90,100 +90,143 @@ def _ribbon_workspace(monkeypatch):
     ws._preset_calls = []
     ws._preset = ws._preset_calls.append
     ws._pending_commands = []
+    ws._pending_keys = []
     return ws
 
 
-def test_ribbon_builds_every_control_with_zero_arg_button_callbacks(monkeypatch):
-    ws = _ribbon_workspace(monkeypatch)
-    ws._build_toolbar()
-    assert ws._active_ribbon_tab == "file"
+class _RecordingShell:
+    def __init__(self):
+        self.selections = []
+
+    def select_tab(self, key, emit=False):
+        self.selections.append((key, emit))
+        return True
+
+
+class _FakeSignal:
+    def __init__(self):
+        self.emitted = []
+
+    def emit(self, *args):
+        self.emitted.append(args)
+
+
+class _EmitHost:
+    def __init__(self):
+        self.command = _FakeSignal()
+
+
+def test_ribbon_items_carry_icons_and_open_source_shell_renders_them():
     for page in studio_ui.RIBBON_PAGES:
-        assert f"ribbon_tab_{page.key}" in ws.dpg.kwargs
         for group in page.groups:
             for item in group.items:
-                assert item.tag in ws.dpg.kwargs, item.tag
-                assert item.tag in ws.dpg.callbacks, item.tag
-                callback, _user_data = ws.dpg.callbacks[item.tag]
-                if item.kind == "button":
-                    parameters = inspect.signature(callback).parameters.values()
-                    assert not any(
-                        p.kind
-                        in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)
-                        for p in parameters
-                    ), f"{item.tag} callback must be zero-arg"
-    # The tab strip marks exactly the open page with the active theme.
-    assert ws.dpg.themes["ribbon_tab_file"] == "studio_theme_ribbon_tab_on"
-    for key in studio_ui.RIBBON_KEYS[1:]:
-        assert (
-            ws.dpg.themes[f"ribbon_tab_{key}"]
-            == "studio_theme_ribbon_tab_off"
-        )
-    # The single primary action keeps the accent fill.
-    assert ws.dpg.themes["btn_tb_replan"] == "studio_theme_primary"
-    # View presets keep their bound preset when invoked without arguments.
-    for preset in ("iso", "top", "front"):
-        callback, _user_data = ws.dpg.callbacks[f"btn_tb_view_{preset}"]
+                assert item.icon, f"{item.tag} lost its icon"
+                assert item.size in ("large", "small"), item.tag
+                # Labels are plain words; the icon is a real glyph, not text
+                # decoration baked into the caption.
+                assert not any(
+                    ch in item.label for ch in "▶⏸»‖●✎⚙…"
+                ), f"{item.tag} label has a leftover glyph: {item.label}"
+    # The Ribbon is the ready-made pyqtribbon widget (FreeCAD's RibbonBar),
+    # not a hand-painted frame, and it reads the pure data spec directly.
+    ribbon_src = (
+        Path(__file__).resolve().parents[1] / "sim" / "studio_ribbon_qt.py"
+    ).read_text(encoding="utf-8")
+    assert "from pyqtribbon import RibbonBar" in ribbon_src
+    assert "studio_ui.RIBBON_PAGES" in ribbon_src
+    for call in (
+        "setRibbonHeight",
+        "setMenuBar",
+        "addCategory",
+        "addPanel",
+        "addLargeButton",
+        "addSmallButton",
+        "addLargeToggleButton",
+    ):
+        assert call in ribbon_src, f"Ribbon shell stopped using {call}"
+    # Dark theme matches the DPG workspace: same app/panel hex values.
+    assert 'BG_APP = "#0b0e11"' in ribbon_src
+    assert 'BG_PANEL = "#15191e"' in ribbon_src
+    assert "RibbonTabBar::tab:selected" in ribbon_src
+
+
+def test_ribbon_command_callbacks_take_no_arguments_and_emit_the_token():
+    host = _EmitHost()
+    for token in ("import_part", "replan", "preset:top"):
+        callback = studio_ribbon_qt.StudioRibbonShell._emit_command(host, token)
+        parameters = inspect.signature(callback).parameters.values()
+        assert not any(
+            p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)
+            for p in parameters
+        ), f"{token} callback must be zero-arg"
         callback()
-    assert ws._preset_calls == ["iso", "top", "front"]
-    # Command buttons only queue a Ribbon token; pump() executes it later.
-    callback, _user_data = ws.dpg.callbacks["btn_tb_import"]
-    callback()
-    assert ws._pending_commands == ["ribbon:import_part"]
-    callback, _user_data = ws.dpg.callbacks["btn_tb_play"]
-    callback()
-    assert ws._pending_commands[-1] == "ribbon:play"
+    assert host.command.emitted == [
+        ("import_part",),
+        ("replan",),
+        ("preset:top",),
+    ]
+    # A placeholder token never becomes a command.
+    studio_ribbon_qt.StudioRibbonShell._emit_command(host, "noop")()
+    assert len(host.command.emitted) == 3
 
 
-def test_ribbon_checkbox_callbacks_apply_the_matching_display_flag(
-    monkeypatch,
-):
-    ws = _ribbon_workspace(monkeypatch)
-    ws._build_toolbar()
-    callback, _user_data = ws.dpg.callbacks["chk_marker_ids_toolbar"]
-    assert ws.dpg.kwargs["chk_marker_ids_toolbar"]["default_value"] is True
-    # Apply only the pure state layer for this unit check.
+def test_ribbon_checkbox_tokens_apply_the_matching_display_flag():
+    ws = object.__new__(studio_gui._StudioWorkspace)
     applied = []
     ws._apply = lambda action: applied.append(dict(action))
-    callback(None, False)
+    ws._pending_keys = []
+    ws._pending_commands = ["ribbon_check:marker_ids:0"]
+    studio_gui._StudioWorkspace._pump_commands(ws)
     assert applied == [{"kind": "marker_ids", "value": False}]
 
-    ws._apply = lambda action: applied.append(dict(action))
-    callback_ext, _ = ws.dpg.callbacks["chk_ribbon_external_axes"]
-    callback_ext(None, False)
-    assert applied[-1] == {"kind": "external_show_axes", "value": False}
+    ws._pending_commands = ["ribbon_check:external_show_axes:1"]
+    studio_gui._StudioWorkspace._pump_commands(ws)
+    assert applied[-1] == {"kind": "external_show_axes", "value": True}
+
+    # Unknown check tokens are ignored.
+    studio_gui._StudioWorkspace._apply_ribbon_check(ws, "bogus", True)
+    assert len(applied) == 2
 
 
-def test_ribbon_tab_switch_shows_one_page_and_lights_one_tab(monkeypatch):
+def test_ribbon_tab_switch_updates_the_active_page_and_shell(monkeypatch):
     ws = _ribbon_workspace(monkeypatch)
     ws._refresh_labels = lambda: None
-    ws._build_toolbar()
-    callback, _user_data = ws.dpg.callbacks["ribbon_tab_view"]
-    callback()
-    assert ws._pending_commands == ["ribbon_tab:view"]
+    shell = _RecordingShell()
+    ws._ribbon_shell = shell
 
+    ws._pending_commands = ["ribbon_tab:view"]
     ws._pump_commands()
     assert ws._active_ribbon_tab == "view"
-    for key in studio_ui.RIBBON_KEYS:
-        assert ws.dpg.config[f"ribbon_page_{key}"]["show"] is (key == "view")
-        assert ws.dpg.themes[f"ribbon_tab_{key}"] == (
-            "studio_theme_ribbon_tab_on"
-            if key == "view"
-            else "studio_theme_ribbon_tab_off"
-        )
+    assert shell.selections == [("view", False)]
+    assert ws._status_hint == "Ribbon：视图"
 
-    # An unknown key is ignored instead of hiding every page.
+    # An unknown key is ignored instead of leaving no page active.
     ws._set_ribbon_tab("does-not-exist", hint=False)
     assert ws._active_ribbon_tab == "view"
+    assert shell.selections == [("view", False)]
 
 
 def test_deep_link_env_selects_the_startup_ribbon_page(monkeypatch):
     monkeypatch.setenv("INSPECT_STUDIO_RIBBON_TAB", "plan")
     ws = _workspace()
     ws.dpg = _RichDpg()
-    ws._preset = lambda *_a: None
     ws._build_toolbar()
     assert ws._active_ribbon_tab == "plan"
-    assert ws.dpg.themes["ribbon_tab_plan"] == "studio_theme_ribbon_tab_on"
+
+    # An unknown deep link falls back to the everyday page.
+    monkeypatch.setenv("INSPECT_STUDIO_RIBBON_TAB", "no-such-tab")
+    ws2 = _workspace()
+    ws2.dpg = _RichDpg()
+    ws2._build_toolbar()
+    assert ws2._active_ribbon_tab == studio_ui.RIBBON_KEYS[0]
+
+    # An already resolved tab (e.g. from the shell) wins over the env var.
+    monkeypatch.setenv("INSPECT_STUDIO_RIBBON_TAB", "plan")
+    ws3 = _workspace()
+    ws3.dpg = _RichDpg()
+    ws3._active_ribbon_tab = "view"
+    ws3._build_toolbar()
+    assert ws3._active_ribbon_tab == "view"
 
 
 # ---------------------------------------------------------------------------

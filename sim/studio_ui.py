@@ -47,6 +47,9 @@ __all__ = [
     "ribbon_page",
     "ribbon_commands",
     "RIBBON_DIVIDER_H",
+    "RIBBON_TAB_ROW_H",
+    "RIBBON_BODY_H",
+    "RIBBON_HEIGHT",
     "LAYER_GROUPS",
     "TREE_ICONS",
     "TREE_GUIDE",
@@ -332,6 +335,13 @@ class RibbonItem(NamedTuple):
     tip: str = ""
     width: int = 0
     theme: str = ""
+    #: Symbolic icon name resolved by ``sim.studio_ribbon_qt`` (Segoe Fluent
+    #: Icons / MDL2 Assets glyph, or a drawn view-cube pictogram).  Empty
+    #: means no icon.
+    icon: str = ""
+    #: ``"large"`` (icon above caption, the Office big verb) or ``"small"``
+    #: (icon + label in a column of up to three; secondary verbs).
+    size: str = "large"
 
 
 class RibbonGroup(NamedTuple):
@@ -359,23 +369,26 @@ RIBBON_PAGES: Tuple[RibbonPage, ...] = (
                     RibbonItem(
                         "button",
                         "btn_tb_import",
-                        "↑ 导入工件",
+                        "导入工件",
                         "import_part",
                         "导入 STL / OBJ / PLY / STEP / IGES 工件（F7）",
+                        icon="import_part",
                     ),
                     RibbonItem(
                         "button",
                         "btn_ribbon_import_plan",
-                        "导入规划…",
+                        "导入规划",
                         "import_plan",
                         "导入已有规划结果文件",
+                        icon="import_plan",
                     ),
                     RibbonItem(
                         "button",
                         "btn_ribbon_export",
-                        "导出结果…",
+                        "导出结果",
                         "export",
                         "导出当前规划与覆盖率结果",
+                        icon="export",
                     ),
                     RibbonItem(
                         "button",
@@ -383,6 +396,8 @@ RIBBON_PAGES: Tuple[RibbonPage, ...] = (
                         "规划视频",
                         "plan_video",
                         "生成规划轨迹演示视频",
+                        icon="video",
+                        size="small",
                     ),
                     RibbonItem(
                         "button",
@@ -390,13 +405,17 @@ RIBBON_PAGES: Tuple[RibbonPage, ...] = (
                         "播放视频",
                         "play_video",
                         "播放最近生成的规划视频",
+                        icon="play",
+                        size="small",
                     ),
                     RibbonItem(
                         "button",
                         "btn_ribbon_error_report",
-                        "错误报告…",
+                        "错误报告",
                         "error_report",
                         "导出错误报告与诊断信息",
+                        icon="report",
+                        size="small",
                     ),
                 ),
             ),
@@ -412,9 +431,10 @@ RIBBON_PAGES: Tuple[RibbonPage, ...] = (
                     RibbonItem(
                         "button",
                         "btn_ribbon_import_urdf",
-                        "导入 URDF…",
+                        "导入 URDF",
                         "import_urdf",
                         "导入机械臂 URDF 并替换当前运动学链",
+                        icon="robot",
                     ),
                     RibbonItem(
                         "button",
@@ -422,6 +442,7 @@ RIBBON_PAGES: Tuple[RibbonPage, ...] = (
                         "演示臂",
                         "load_demo_urdf",
                         "载入内置演示 URDF",
+                        icon="demo",
                     ),
                 ),
             ),
@@ -434,6 +455,7 @@ RIBBON_PAGES: Tuple[RibbonPage, ...] = (
                         "导入转台",
                         "import_turntable",
                         "导入转台模型并显示状态转轴",
+                        icon="rotate",
                     ),
                     RibbonItem(
                         "button",
@@ -441,6 +463,7 @@ RIBBON_PAGES: Tuple[RibbonPage, ...] = (
                         "导入平移轴",
                         "import_linear_axis",
                         "导入平移轴 / 导轨模型（可挂载负载）",
+                        icon="move",
                     ),
                     RibbonItem(
                         "button",
@@ -448,6 +471,7 @@ RIBBON_PAGES: Tuple[RibbonPage, ...] = (
                         "导入夹具",
                         "import_fixture",
                         "导入夹具模型并参与碰撞与遮挡判定",
+                        icon="fixture",
                     ),
                     RibbonItem(
                         "check",
@@ -455,6 +479,7 @@ RIBBON_PAGES: Tuple[RibbonPage, ...] = (
                         "状态转轴",
                         "external_show_axes",
                         "显示 / 隐藏外部轴的状态转轴",
+                        icon="eye",
                     ),
                 ),
             ),
@@ -470,30 +495,34 @@ RIBBON_PAGES: Tuple[RibbonPage, ...] = (
                     RibbonItem(
                         "button",
                         "btn_tb_view_iso",
-                        "◇ 等轴",
+                        "等轴",
                         "preset:iso",
                         "等轴视角（F8 复位为等轴）",
+                        icon="view_iso",
                     ),
                     RibbonItem(
                         "button",
                         "btn_tb_view_top",
-                        "□ 顶视",
+                        "顶视",
                         "preset:top",
                         "顶视视角（标准 ViewCube 方向）",
+                        icon="view_top",
                     ),
                     RibbonItem(
                         "button",
                         "btn_tb_view_front",
-                        "◆ 正视",
+                        "正视",
                         "preset:front",
                         "正视视角（标准 ViewCube 方向）",
+                        icon="view_front",
                     ),
                     RibbonItem(
                         "button",
                         "btn_ribbon_reset_view",
-                        "↺ 复位",
+                        "复位",
                         "reset_view",
                         "复位相机到等轴视角（F8）",
+                        icon="reset",
                     ),
                 ),
             ),
@@ -503,9 +532,10 @@ RIBBON_PAGES: Tuple[RibbonPage, ...] = (
                     RibbonItem(
                         "button",
                         "btn_tb_previews",
-                        "▽ 预览",
+                        "预览",
                         "noop",
-                        "",
+                        "传感器预览：勾选要显示的视图",
+                        icon="eye",
                     ),
                     RibbonItem(
                         "check",
@@ -513,6 +543,7 @@ RIBBON_PAGES: Tuple[RibbonPage, ...] = (
                         "标志点编号",
                         "marker_ids",
                         "在 3D 视图叠加标志点编号",
+                        icon="marker",
                     ),
                     RibbonItem(
                         "button",
@@ -520,6 +551,7 @@ RIBBON_PAGES: Tuple[RibbonPage, ...] = (
                         "全部可见",
                         "all_layers",
                         "把所有图层恢复为可见",
+                        icon="layers",
                     ),
                 ),
             ),
@@ -535,35 +567,35 @@ RIBBON_PAGES: Tuple[RibbonPage, ...] = (
                     RibbonItem(
                         "button",
                         "btn_tb_replan",
-                        "▶ 重新规划并应用",
+                        "重新规划并应用",
                         "replan",
                         "按当前参数重新规划并应用（F5）",
-                        0,
-                        "studio_theme_primary",
+                        theme="studio_theme_primary",
+                        icon="replan",
                     ),
                     RibbonItem(
                         "button",
                         "btn_tb_prev",
-                        "‹",
+                        "上一站",
                         "prev_station",
                         "上一测量站（同步 3D 视口播放条）",
-                        44,
+                        icon="prev",
                     ),
                     RibbonItem(
                         "button",
                         "btn_tb_play",
-                        "» 播放",
+                        "播放",
                         "play",
                         "播放 / 暂停站点轨迹（F9）",
-                        92,
+                        icon="play",
                     ),
                     RibbonItem(
                         "button",
                         "btn_tb_next",
-                        "›",
+                        "下一站",
                         "next_station",
                         "下一测量站（同步 3D 视口播放条）",
-                        44,
+                        icon="next",
                     ),
                 ),
             ),
@@ -576,6 +608,7 @@ RIBBON_PAGES: Tuple[RibbonPage, ...] = (
                         "取图工作台",
                         "capture_tab",
                         "切到取图页：选来源 → 定位 → 选视图 → 捕获（F6）",
+                        icon="camera",
                     ),
                 ),
             ),
@@ -594,6 +627,7 @@ RIBBON_PAGES: Tuple[RibbonPage, ...] = (
                         "回零",
                         "joint_home",
                         "全部关节回到零位",
+                        icon="home",
                     ),
                     RibbonItem(
                         "button",
@@ -601,6 +635,7 @@ RIBBON_PAGES: Tuple[RibbonPage, ...] = (
                         "随机",
                         "joint_random",
                         "随机生成一组无碰撞关节姿态",
+                        icon="shuffle",
                     ),
                     RibbonItem(
                         "button",
@@ -608,6 +643,7 @@ RIBBON_PAGES: Tuple[RibbonPage, ...] = (
                         "收起示教",
                         "joint_dock_toggle",
                         "收起 / 展开画布右下角的关节示教卡",
+                        icon="dock",
                     ),
                 ),
             ),
@@ -620,6 +656,7 @@ RIBBON_PAGES: Tuple[RibbonPage, ...] = (
                         "场景树",
                         "side_tree",
                         "显示 / 隐藏场景树列",
+                        icon="tree",
                     ),
                     RibbonItem(
                         "button",
@@ -627,6 +664,7 @@ RIBBON_PAGES: Tuple[RibbonPage, ...] = (
                         "控制面板",
                         "side_panel",
                         "显示 / 隐藏控制面板列",
+                        icon="panel",
                     ),
                 ),
             ),
@@ -639,6 +677,7 @@ RIBBON_PAGES: Tuple[RibbonPage, ...] = (
                         "运行日志",
                         "console",
                         "Console 运行日志（F2）",
+                        icon="console",
                     ),
                     RibbonItem(
                         "button",
@@ -646,6 +685,7 @@ RIBBON_PAGES: Tuple[RibbonPage, ...] = (
                         "错误抽屉",
                         "errors",
                         "诊断错误抽屉",
+                        icon="error",
                     ),
                     RibbonItem(
                         "button",
@@ -653,6 +693,7 @@ RIBBON_PAGES: Tuple[RibbonPage, ...] = (
                         "帮助",
                         "help",
                         "帮助与快捷键（F1）",
+                        icon="help",
                     ),
                 ),
             ),
@@ -663,8 +704,16 @@ RIBBON_PAGES: Tuple[RibbonPage, ...] = (
 #: Ordered tab keys (used to validate navigation / deep links).
 RIBBON_KEYS: Tuple[str, ...] = tuple(page.key for page in RIBBON_PAGES)
 
-#: Divider height between Ribbon command groups.
+#: Divider height between Ribbon command groups (kept for callers of the
+#: legacy widget builder; the painted Ribbon derives its divider from the
+#: body height below).
 RIBBON_DIVIDER_H = 44
+
+#: Painted Ribbon metrics (DPG client units).  The tab strip is always shown;
+#: collapsing hides the body and leaves only the 34 px tab row.
+RIBBON_TAB_ROW_H = 34
+RIBBON_BODY_H = 88
+RIBBON_HEIGHT = RIBBON_TAB_ROW_H + RIBBON_BODY_H
 
 
 def ribbon_page(key: str) -> Optional[RibbonPage]:

@@ -329,6 +329,7 @@ python scripts/run_tests.py        # 带环境准备的回归入口
 第三方组件与合规义务记录于 `docs/许可证审查记录.md`。
 
 - **Open CASCADE Technology（OCCT）**：经 `cadquery-ocp-novtk` 绑定提供 STEP / IGES 支持；OCCT 为 LGPL-2.1 + OCCT exception，绑定代码 Apache-2.0，动态加载、未修改源码。合规义务与源码获取方式见许可证审查记录。
+- **Qt for Python / PySide6-Essentials 6.12.1 + shiboken6（LGPL-3.0）**：承载 pyqtribbon Ribbon 窗口壳，动态链接、未修改源码、独立 pip 包可替换；pyqtribbon 0.7.8（MIT）、qtpy 2.4.3（MIT）为绿灯依赖。合规义务见许可证审查记录；未安装 Qt 组件或设置 `INSPECT_STUDIO_CLASSIC_UI=1` 时回退纯 DearPyGui 窗口。
 - **绿灯组件**：Eigen 3.4.0（MPL-2.0，构建时定义 `EIGEN_MPL2_ONLY`）、nlohmann/json 3.11.3（MIT）、Open3D 0.20.0（MIT）、pybind11（BSD-3）、urdf_parser_py（BSD-3）、PyYAML（MIT）、lxml（BSD-3）、DearPyGui 2.3.1（MIT）、Pillow 11.3.0（MIT）。
 - **可选组件**：PyTorch（BSD-3）、gsplat（Apache-2.0），仅在启用 3DGS GPU 后端时安装。
 - **自有资产**：`cpp/src/GeometryPrimitives.cpp` 中的四个几何谓词复用自本单位内部仓库，已授权以 Apache-2.0 复用，不属于第三方组件（见 `docs/内部资产复用授权记录.md`）。

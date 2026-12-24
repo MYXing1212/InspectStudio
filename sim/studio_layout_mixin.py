@@ -634,6 +634,10 @@ class StudioLayoutMixin:
         query; :data:`studio_layout.MENU_BAR_HEIGHT` is only a first-frame
         estimate (a wrong value for one frame costs no more than a clipped row).
         """
+        if getattr(self, "_ribbon_shell", None) is not None:
+            # The Qt Ribbon replaced the DPG menu bar; the workspace starts
+            # at the top of the embedded viewport.
+            return 0
         dpg = self.dpg
         getter = getattr(dpg, "get_item_rect_size", None)
         if getter is not None:

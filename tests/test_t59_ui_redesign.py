@@ -141,10 +141,29 @@ def test_toolbar_is_grouped_and_global_only():
     Commands are pure data (``studio_ui.RIBBON_PAGES``); the builder reads
     that single description, so the widget tags and the spec cannot drift.
     """
-    src = _source_between("def _build_toolbar", "def _build_tool_rail")
-    assert "studio_ui.RIBBON_PAGES" in src
-    assert "ribbon_tab_row" in src and "ribbon_page_" in src
-    assert "self._build_ribbon_page" in src
+    src = _source_between("def _build_toolbar", "def _set_ribbon_tab")
+    # The workspace only resolves the starting tab; the Ribbon itself is a
+    # ready-made pyqtribbon widget in the Qt shell driven by the same spec.
+    assert "studio_ui.RIBBON_KEYS" in src
+    assert "INSPECT_STUDIO_RIBBON_TAB" in src
+    assert "self._active_ribbon_tab" in src
+    ribbon_src = (ROOT / "sim" / "studio_ribbon_qt.py").read_text(
+        encoding="utf-8"
+    )
+    assert "from pyqtribbon import RibbonBar" in ribbon_src
+    assert "studio_ui.RIBBON_PAGES" in ribbon_src
+    for call in (
+        "setMenuBar",
+        "addCategory",
+        "addPanel",
+        "addLargeButton",
+        "addSmallButton",
+        "addLargeToggleButton",
+    ):
+        assert call in ribbon_src, f"Ribbon shell stopped using {call}"
+    # Dark theme is shared with the DPG workspace (same hex tokens).
+    assert 'BG_APP = "#0b0e11"' in ribbon_src
+    assert 'BG_PANEL = "#15191e"' in ribbon_src
     tags = {
         item.tag
         for page in studio_ui.RIBBON_PAGES
