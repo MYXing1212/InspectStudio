@@ -3063,3 +3063,10 @@ UI 与相机修复」）以自己的分支为准重写了 `studio_gui.py`（4600
 - 全量回归（忽略需 Native 对话框的 t68）：**2381 passed / 2 skipped，EXIT=0**（~150 s）。
 - 实机 `PrintWindow` 截图（`INSPECT_STUDIO_RIBBON_TAB=workflow/view/plan`，1600×1000，窗口 1504×940）：工作流页 5 步+四灯（当前页步骤高亮、`ok` 绿），视图页交互工具/四路预览开关/全开收起、规划与仿真页播放组+视频组；主窗口无工作流条/工具轨/树操作行/停靠条复选框，`WM_CLOSE` 退出码 0（`E:/tmp/full_ui_workflow.png`、`full_ui_view.png`、`full_ui_plan.png`）。
 - 文档：README §1.7 更新界面说明；本节与 `.workbuddy/memory/2026-12-23.md`、`MEMORY.md` 同步。
+
+
+## 工件迭代二十遗留决策（2026-12-24）
+
+1. **投影器基线符号不统一（D20-1）**：`cpp/src/SensorModel.cpp::AreaStructuredLightSensor::isMeasurable` 与 `EffectiveProjector` 将投影器放在传感器坐标系 `+projector_baseline_mm`（+333 mm），而 `cpp/src/Measurability.cpp::EvaluateMeasurability` 放在 `-projector_baseline_mm`（-333 mm）。已在 Python 侧规避：当 schema-2 capability 存在时，URDF 目标采样器用权威原生链评分并跳过几何预筛的投影器判据；`--sensors` legacy 路径仍用 `+333`。待决策：统一 C++ 两侧符号约定并重建 `inspect_core`，同时核对历史黄金覆盖/轨迹 SHA256。
+2. **自动目标法向阈值（D20-2）**：`target_spec.auto_target_spec_from_mesh` 默认 `AUTO_TARGET_MIN_UP=0.5`（≈60° 侧壁），而 capability `max_incidence_deg=45°`（cos≈0.707）；link_1/link_3 自动目标含侧壁点，覆盖率 0.35~0.44（阈值 0.2 下规划有效，阈值 0.6 会不足）。待决策：是否把 Studio 自动目标的 `min_up` 由 capability 入射角推导，或保留完整上/侧面并靠多站覆盖。
+3. **位姿得分卡与规划目标覆盖率解耦（D20-3）**：得分卡按 `configs/score.json` 固定基准评分，规划 `--target-coverage 0.2` 达 0.354/0.4375 时仍显示「D·不合格」。当前按设计区分「单站位姿质量」与「多站规划目标覆盖率」，待决策是否在 UI 标注评分基准或联动目标覆盖率。
