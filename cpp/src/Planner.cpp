@@ -29,6 +29,14 @@ namespace {
 /// Exact-ordering cutoff mandated by design 03 §1 L2 ("n <= 10 uses Held-Karp").
 constexpr std::size_t kExactOrderingLimit = 10;
 
+/// Joint-space weight for station ordering when the caller supplied a joint
+/// solution for each candidate pose (the URDF target-oriented sampler).  A
+/// station sequence that is short in tool Cartesian space can still demand a
+/// wrist flip or an elbow swap between two adjacent stations; weighting the
+/// wrapped joint L2 distance (400 mm per radian) orders the same set so the
+/// arm stays in one branch without letting Cartesian travel explode.
+constexpr double kJointAwareCostMmPerRad = 400.0;
+
 /// Hard cap for Held-Karp when called directly (2^15 * 15 doubles ≈ 4 MiB).
 /// The "auto" dispatch never exceeds kExactOrderingLimit.
 constexpr std::size_t kHeldKarpHardLimit = 15;
@@ -334,6 +342,78 @@ StationOrdering OrderStations(const std::vector<Vec3>& stations,
                      {"value", method},
                      {"allowed", {"auto", "held_karp",
                                   "nearest_neighbor+2opt"}}});
+}
+
+/// Nearest-neighbour + 2-opt over a caller-supplied symmetric cost matrix.
+///
+/// Used when the stations carry a known joint configuration: the cost blends
+/// tool travel with weighted joint-space distance so a route does not hop
+/// between wrist/elbow branches whose sensor positions happen to be adjacent.
+/// `travelMm` is still the tool-path length of the produced order (the
+/// reported metric stays comparable with the axis-free path).
+StationOrdering OrderStationsNearestNeighbor2OptByCost(
+    const std::vector<Vec3>& stations,
+    const std::vector<std::vector<double>>& cost) {
+  StationOrdering result;
+  result.method = "nearest_neighbor+2opt";
+  const std::size_t count = stations.size();
+  if (count == 0) return result;
+  auto pathCost = [&](const IntVec& order) {
+    double total = 0.0;
+    for (std::size_t i = 1; i < order.size(); ++i) {
+      total += cost[static_cast<std::size_t>(order[i - 1])]
+                  [static_cast<std::size_t>(order[i])];
+    }
+    return total;
+  };
+
+  IntVec order;
+  order.reserve(count);
+  std::vector<char> used(count, 0);
+  order.push_back(0);
+  used[0] = 1;
+  while (order.size() < count) {
+    const std::size_t current = static_cast<std::size_t>(order.back());
+    int best = -1;
+    double bestDistance = std::numeric_limits<double>::infinity();
+    for (std::size_t j = 0; j < count; ++j) {
+      if (used[j] != 0) continue;
+      const double distance = cost[current][j];
+      if (distance < bestDistance - 1e-12) {
+        bestDistance = distance;
+        best = static_cast<int>(j);
+      }
+    }
+    if (best < 0) break;
+    order.push_back(best);
+    used[static_cast<std::size_t>(best)] = 1;
+  }
+
+  double length = pathCost(order);
+  bool improved = true;
+  int pass = 0;
+  constexpr int kMaxPasses = 200;
+  while (improved && pass < kMaxPasses) {
+    improved = false;
+    ++pass;
+    for (std::size_t i = 0; i + 1 < order.size(); ++i) {
+      for (std::size_t k = i + 1; k < order.size(); ++k) {
+        IntVec candidate = order;
+        std::reverse(candidate.begin() + static_cast<std::ptrdiff_t>(i),
+                     candidate.begin() + static_cast<std::ptrdiff_t>(k) + 1);
+        const double candidateLength = pathCost(candidate);
+        if (candidateLength < length - 1e-12) {
+          order = candidate;
+          length = candidateLength;
+          improved = true;
+        }
+      }
+    }
+  }
+
+  result.order = order;
+  result.travelMm = StationPathLength(stations, order);
+  return result;
 }
 
 // ---------------------------------------------------------------------------
@@ -2301,8 +2381,51 @@ Trajectory Planner::plan(const std::vector<DetectionTarget>& targets,
     }
     const std::string method =
         settings_.useExactOrdering ? "auto" : "nearest_neighbor+2opt";
-    const StationOrdering ordering =
-        OrderStations(positions, method, kExactOrderingLimit);
+    const bool wantsNearest =
+        method == "nearest_neighbor+2opt" ||
+        (method == "auto" && ordered.size() > kExactOrderingLimit);
+    bool jointAware =
+        wantsNearest && !candidateJoints_.empty() &&
+        !ordered.empty() && EnabledExternalAxes().empty();
+    if (jointAware) {
+      for (const Station& station : ordered) {
+        if (!station.hasSeedQ ||
+            station.seedQ.size() != static_cast<Eigen::Index>(chain_.dof())) {
+          jointAware = false;
+          break;
+        }
+      }
+    }
+    StationOrdering ordering;
+    if (jointAware) {
+      const std::size_t count = ordered.size();
+      std::vector<std::vector<double>> cost(
+          count, std::vector<double>(count, 0.0));
+      const std::vector<ChainJoint>& joints = chain_.joints();
+      const double twoPi = 2.0 * 3.14159265358979323846;
+      for (std::size_t i = 0; i < count; ++i) {
+        for (std::size_t j = i + 1; j < count; ++j) {
+          double jointSquared = 0.0;
+          for (std::size_t axis = 0; axis < joints.size(); ++axis) {
+            double delta =
+                ordered[i].seedQ[static_cast<Eigen::Index>(axis)] -
+                ordered[j].seedQ[static_cast<Eigen::Index>(axis)];
+            if (joints[axis].qMax - joints[axis].qMin >= twoPi - 1e-6) {
+              delta = std::remainder(delta, twoPi);
+            }
+            jointSquared += delta * delta;
+          }
+          const double tcp = (positions[i] - positions[j]).norm();
+          const double blended =
+              tcp + kJointAwareCostMmPerRad * std::sqrt(jointSquared);
+          cost[i][j] = blended;
+          cost[j][i] = blended;
+        }
+      }
+      ordering = OrderStationsNearestNeighbor2OptByCost(positions, cost);
+    } else {
+      ordering = OrderStations(positions, method, kExactOrderingLimit);
+    }
     trajectory.orderingMethod = ordering.method;
     std::vector<Station> reordered;
     reordered.reserve(ordered.size());

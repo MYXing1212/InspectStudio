@@ -605,17 +605,51 @@ def build_targets_from_spec(
     return targets, datasets
 
 
-def _is_closed(triangles: Any) -> bool:
-    """True when every undirected edge is shared by exactly two triangles."""
+def _is_closed(triangles: Any, vertices: Any = None) -> bool:
+    """True when the mesh is a closed, coherently wound 2-manifold.
+
+    Binary STL and many CAD exports store a triangle soup: every corner carries
+    its own copy of the position, so index-based edge tests see every triangle
+    as an isolated island and call a closed door shell "open".  The door panel
+    then took the open-sheet branch, which flips every face toward the robot --
+    back faces that sit 2.5 mm behind the front face became additional targets
+    no sensor can ever see (measured: 19 of 48 samples were on the hidden back
+    layer, capping coverage near 58%).  Weld coincident corners before testing
+    closure and winding coherence.
+    """
     import numpy as np
 
     faces = np.asarray(triangles, dtype=np.int64).reshape(-1, 3)
     if not len(faces):
         return False
-    edges = np.concatenate([faces[:, [0, 1]], faces[:, [1, 2]], faces[:, [2, 0]]])
-    edges.sort(axis=1)
-    _unique, counts = np.unique(edges, axis=0, return_counts=True)
-    return bool(np.all(counts == 2))
+    if vertices is not None:
+        points = np.asarray(vertices, dtype=float).reshape(-1, 3)
+        if len(points) == 0:
+            return False
+        _unique, inverse = np.unique(
+            np.round(points, 6), axis=0, return_inverse=True
+        )
+        welded = np.asarray(inverse, dtype=np.int64).reshape(-1)[faces]
+    else:
+        welded = faces
+    if np.any(welded < 0):
+        return False
+    edges = np.concatenate(
+        [welded[:, [0, 1]], welded[:, [1, 2]], welded[:, [2, 0]]]
+    )
+    if np.any(edges[:, 0] == edges[:, 1]):
+        return False
+    # Every undirected edge must be shared by exactly two triangles, and the
+    # two must traverse it in opposite directions (a consistently wound
+    # surface); a non-manifold seam with four incident faces fails the count.
+    undirected = np.sort(edges, axis=1)
+    _unique, counts = np.unique(undirected, axis=0, return_counts=True)
+    if not bool(np.all(counts == 2)):
+        return False
+    directed = {tuple(int(v) for v in edge) for edge in edges.tolist()}
+    return len(directed) == len(edges) and all(
+        (b, a) in directed for a, b in directed
+    )
 
 
 def auto_target_spec_from_mesh(
@@ -669,7 +703,7 @@ def auto_target_spec_from_mesh(
     valid = norm > 1e-12
     normals = np.zeros_like(cross)
     normals[valid] = cross[valid] / norm[valid, None]
-    closed = _is_closed(faces)
+    closed = _is_closed(faces, points)
     if closed:
         signed_volume = float(np.einsum("ij,ij->i", a, np.cross(b, c)).sum()) / 6.0
         if signed_volume < 0.0:

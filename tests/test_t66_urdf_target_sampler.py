@@ -26,6 +26,7 @@ stations never saw the workpiece (every station scored coverage 0):
 from __future__ import annotations
 
 import json
+import math
 import sys
 import types
 from pathlib import Path
@@ -504,3 +505,63 @@ def test_target_oriented_sampler_uses_authoritative_native_chain(config, capabil
     )
     covered = sum(1 for verdict in native["result"].verdicts if verdict.measurable)
     assert covered >= stats["coverable_points"] - 1
+
+
+# ---------------------------------------------------------------------------
+# 五、Sampler hardening: closed-mesh detection, collision/tracker gates, polish
+# ---------------------------------------------------------------------------
+def test_target_spec_closed_detection_accepts_unwelded_triangle_soup():
+    """The door STL stores every triangle with its own vertices; closure must
+    be judged after welding positions, not by raw vertex index."""
+    # Unit tetrahedron, each face with three private vertices -> 12 vertices.
+    corners = np.array(
+        [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+    )
+    faces = [(0, 2, 1), (0, 1, 3), (0, 3, 2), (1, 2, 3)]
+    soup = np.concatenate([corners[list(face)] for face in faces], axis=0)
+    index_faces = np.arange(len(soup), dtype=np.int64).reshape(-1, 3)
+    assert target_spec._is_closed(index_faces, soup) is True
+    # One open face missing -> open sheet.
+    assert target_spec._is_closed(index_faces[:-1], soup) is False
+    # Flipping one triangle breaks the consistent orientation check.
+    flipped = soup.copy()
+    flipped[0:3] = flipped[0:3][::-1]
+    assert target_spec._is_closed(index_faces, flipped) is False
+
+
+def test_target_pose_sampler_wraps_full_turn_joint_to_nearest_branch():
+    limits = [
+        (-math.pi, math.pi),
+        (-2.5, 2.5),
+        (-2.5, 2.5),
+        (-math.pi, math.pi),
+        (-2.0, 2.0),
+        (-2.0 * math.pi, 2.0 * math.pi),
+    ]
+    previous = np.array([0.0, 0.0, 0.0, 0.0, 0.0, 3.5 * math.pi])
+    wrapped = sampler._unwrap_full_turn(
+        np.array([0.0, 0.0, 0.0, 0.0, 0.0, 0.0]), previous, limits
+    )
+    assert wrapped[5] == pytest.approx(2.0 * math.pi)
+    assert abs(wrapped[5] - previous[5]) == pytest.approx(1.5 * math.pi)
+
+
+def test_select_candidates_ignores_points_no_allowed_pose_can_cover():
+    quality = np.array([[0.8, 0.0], [0.6, 0.0]], dtype=np.float32)
+    joints = np.array([[0.0, 0.0], [0.5, 0.0]])
+    allowed = np.array([True, True])
+    chosen, covered, usable = sampler._select_candidates(
+        quality, joints, max_candidates=8, allowed=allowed
+    )
+    assert len(chosen) == 1
+    assert covered[0] > 0
+    assert covered[1] == 0
+
+
+def test_sampler_reports_collision_tracker_and_polish_gates(sampled):
+    stats = sampled["stats"]
+    assert stats["collision_filter"] is True
+    assert stats["tracker_filter"] is True
+    assert stats["polished_candidates"] >= 0
+    assert stats["candidate_pool"] >= stats["selected_candidates"]
+    assert 0.0 <= stats["comfort_floor"] <= 0.65
