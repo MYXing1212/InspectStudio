@@ -565,3 +565,133 @@ def test_sampler_reports_collision_tracker_and_polish_gates(sampled):
     assert stats["polished_candidates"] >= 0
     assert stats["candidate_pool"] >= stats["selected_candidates"]
     assert 0.0 <= stats["comfort_floor"] <= 0.65
+
+
+# ---------------------------------------------------------------------------
+# 六、Algorithm portability: robot / scanner / workpiece independent
+# ---------------------------------------------------------------------------
+def test_sensor_geometry_comes_from_the_active_kernel_sensor_params():
+    """Swapping the scanner config changes the envelope, with no area-scanner
+    constant baked into the sampler."""
+
+    class _Model:
+        def __init__(self, params):
+            self._params = params
+
+        def params(self):
+            return self._params
+
+    area = types.SimpleNamespace(
+        fov_width_deg=30.0,
+        fov_height_deg=15.0,
+        dof_min_mm=200.0,
+        dof_max_mm=800.0,
+        working_distance_mm=400.0,
+        max_incidence_deg=35.0,
+        projector_baseline_mm=250.0,
+    )
+    scenario = types.SimpleNamespace(sensor_model=lambda: _Model(area))
+    geometry = sampler._sensor_geometry(scenario, None)
+    assert geometry == {
+        "working": 400.0,
+        "dof_min": 200.0,
+        "dof_max": 800.0,
+        "fov_w": 30.0,
+        "fov_h": 15.0,
+        "max_incidence": 35.0,
+        "baseline": 250.0,
+    }
+
+    # A frame-based head (multi-line) has no explicit FOV and no stereo
+    # projector baseline: the FOV is derived from its frame size and the
+    # projector geometry is left out instead of inheriting the area values.
+    multiline = types.SimpleNamespace(
+        frame_width_mm=500.0,
+        frame_height_mm=300.0,
+        working_distance_mm=500.0,
+        dof_min_mm=300.0,
+        dof_max_mm=900.0,
+        max_incidence_deg=45.0,
+    )
+    scenario = types.SimpleNamespace(sensor_model=lambda: _Model(multiline))
+    geometry = sampler._sensor_geometry(scenario, None)
+    assert geometry["fov_w"] == pytest.approx(53.13, abs=0.05)
+    assert geometry["fov_h"] == pytest.approx(33.40, abs=0.05)
+    assert geometry["baseline"] == 0.0
+    assert geometry["dof_max"] == 900.0
+
+
+def test_full_turn_joints_fold_and_unwrap_for_asymmetric_limits():
+    turn = 2.0 * math.pi
+    limits = [(0.0, turn), (-math.pi, math.pi)]
+    folded = sampler._canonical_joints(
+        np.array([[3.0 * math.pi, 2.0 * math.pi], [-0.5, -0.5]]), limits
+    )
+    assert 0.0 <= folded[0, 0] <= turn
+    assert abs(folded[0, 0] - math.pi) < 1e-9  # 3*pi is physically pi
+    assert 0.0 <= folded[1, 0] <= turn
+    assert abs(folded[1, 0] - (turn - 0.5)) < 1e-9
+
+    # Multi-turn asymmetric range [4, 4+4*pi]: the equivalent branch k=1 sits
+    # 2*pi away and is inside the limits, so it is preferred over k=0.
+    multi = [(4.0, 4.0 + 2.0 * turn)]
+    previous = np.array([4.0 + turn + 0.05])
+    wrapped = sampler._unwrap_full_turn(np.array([4.1]), previous, multi)
+    assert wrapped[0] == pytest.approx(4.1 + turn)
+    assert abs(wrapped[0] - previous[0]) < 0.2
+    # A joint that cannot complete a turn is never shifted.
+    limited = [(0.0, 1.5 * math.pi)]
+    untouched = sampler._unwrap_full_turn(
+        np.array([2.0]), np.array([-1.0]), limited
+    )
+    assert untouched[0] == pytest.approx(2.0)
+
+
+def test_closed_mesh_detection_is_scale_and_noise_robust():
+    corners = np.array(
+        [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+    )
+    faces = [(0, 2, 1), (0, 1, 3), (0, 3, 2), (1, 2, 3)]
+    soup = np.concatenate([corners[list(face)] for face in faces], axis=0)
+    index_faces = np.arange(len(soup), dtype=np.int64).reshape(-1, 3)
+    # Same part at millimetre and metre scale, with per-corner float noise
+    # 1e-8 of the diagonal: coincident corners still weld, closure holds.
+    diagonal = float(np.linalg.norm(corners.max(0) - corners.min(0)))
+    rng = np.random.default_rng(1)
+    for scale in (1e-3, 1.0, 1e3):
+        noisy = soup * scale + rng.normal(
+            0.0, 1e-8 * diagonal * scale, size=soup.shape
+        )
+        assert target_spec._is_closed(index_faces, noisy) is True
+        # An open copy is still detected as open at every scale.
+        assert target_spec._is_closed(index_faces[:-1], noisy) is False
+
+
+def test_station_ordering_prefers_joint_continuity_over_tool_distance():
+    """Three real FK poses on the golden demo arm: tool-space shortest path is
+    A-B-C, joint-space continuity picks the mirrored wrist branch first.  The
+    blended cost is derived from the chain's own reach, no per-robot weight."""
+    import test_t04_planner as t04
+
+    scene, target, poses, _golden = t04.golden_scene()
+    kinematics = t04.chain()
+    a, b, c = 0, 1, 4
+    seeds = [
+        [float(v) for v in t04.CANDIDATE_QS[index]] for index in (a, b, c)
+    ]
+    local_poses = [poses[a], poses[b], poses[c]]
+    report = t04.fabricated_report([0, 1, 2], local_poses, [3.0, 2.0, 1.0], [1.0], 1.0)
+    planner = t04.make_planner(
+        scene, report, target_coverage=1.0, kinematics=kinematics
+    )
+    planner.set_candidate_joints(seeds)
+    trajectory = planner.plan([target], local_poses, scene, core.RuleBasedPolicy())
+    assert trajectory.valid
+    stations = [np.asarray(w.q, dtype=float) for w in trajectory.waypoints
+                if w.is_measurement]
+    assert len(stations) == 3
+    order = [int(np.argmin([np.max(np.abs(q - seed)) for seed in seeds]))
+             for q in stations]
+    # Open path direction is symmetric: either (b, a, c) or its reverse.  The
+    # pure tool-distance order (a, b, c) is not accepted.
+    assert order in ([1, 0, 2], [2, 0, 1])

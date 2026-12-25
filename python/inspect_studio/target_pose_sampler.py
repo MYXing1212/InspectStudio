@@ -42,6 +42,26 @@ How candidates are produced
 
 The sampler proposes, the kernel disposes: candidates only enter a trajectory
 if the same visibility/coverage/collision pipeline accepts them.
+
+Portability
+-----------
+Nothing in the sampler is specialised to one robot, scanner or part:
+
+* robot axis count, joint limits, kinematics and reach come from the loaded
+  URDF/chain and ``robot.json``; collision radii, safety margin and tool
+  envelope come from the same config the HUD's :class:`CollisionProbe` uses;
+* the optical envelope (working distance, DOF, camera FOV, incidence, stereo
+  projector baseline) is read from the active kernel sensor model
+  (``scenario.sensor_model().params()``), so switching presets or editing
+  ``sensors.json`` changes the filter without touching code; a head without a
+  projector contributes no projector geometry;
+* the target geometry is whatever ``scenario.dataset["targets"]`` contains;
+  closed-mesh detection welds coincident vertices at a scale derived from the
+  mesh bounding box, so any STL/CAD export at any part scale takes the correct
+  closed/open branch;
+* joint-space notions (comfort, branch continuity, unwrapping) are expressed
+  relative to each joint's own limits and to the arm's measured reach or DOF
+  count, never in absolute robot-specific units.
 """
 
 from __future__ import annotations
@@ -95,6 +115,18 @@ _REPAIR_SEEDS = 6
 #: elbow/shoulder flips whose TCP poses happen to be close.
 _CHAIN_PULL = 3.0
 
+#: Per-station IK re-solve: decay of the continuity score per radian of RMS
+#: joint distance from the previous station.  RMS (norm / sqrt(dof)) keeps the
+#: trade-off between comfort and continuity independent of how many joints the
+#: arm has.
+_CONTINUITY_DECAY_PER_RMS_RAD = 1.1
+
+#: IK verification tolerances for a re-solved sensor pose (mm / rad).  They are
+#: pose equality checks, not a robot-specific model: any chain whose IK obeys
+#: the frozen ``inverseKinematics`` tolerance passes them.
+_IK_POSITION_TOL_MM = 1e-2
+_IK_ROTATION_TOL = 2e-3
+
 
 def _canonical_joints(samples: np.ndarray, limits: Sequence[Tuple[float, float]]) -> np.ndarray:
     """Fold full-turn joints into the canonical [-pi, pi] branch.
@@ -105,14 +137,21 @@ def _canonical_joints(samples: np.ndarray, limits: Sequence[Tuple[float, float]]
     """
     out = np.array(samples, dtype=float, copy=True)
     for column, (low, high) in enumerate(limits):
-        span = float(high) - float(low)
-        if (
-            span >= 2.0 * math.pi - 1e-6
-            and float(low) <= -math.pi + 1e-6
-            and float(high) >= math.pi - 1e-6
-        ):
+        low = float(low)
+        high = float(high)
+        span = high - low
+        if span < 2.0 * math.pi - 1e-6:
+            continue
+        if low <= -math.pi + 1e-6 and high >= math.pi - 1e-6:
+            # Symmetric +-pi limits (the common joint convention): fold into
+            # the canonical [-pi, pi] branch.
             wrapped = (out[:, column] + math.pi) % (2.0 * math.pi) - math.pi
-            out[:, column] = np.clip(wrapped, float(low), float(high))
+            out[:, column] = np.clip(wrapped, low, high)
+        else:
+            # Any other full-turn range (e.g. [0, 2*pi]) keeps a 2*pi window
+            # anchored at its lower bound; clipping makes the fold harmless.
+            folded = low + np.mod(out[:, column] - low, 2.0 * math.pi)
+            out[:, column] = np.clip(folded, low, high)
     return out
 
 
@@ -135,6 +174,19 @@ def _comfort(joints: np.ndarray, limits: Sequence[Tuple[float, float]]) -> np.nd
     return np.exp(-4.0 * cost)
 
 
+def _profile_level_name(profile: Any) -> str:
+    """Normalised lower-case fidelity level of a profile (``low``/``mid``/``high``)."""
+    level = getattr(profile, "level", None)
+    if level is None:
+        return "mid"
+    text = str(getattr(level, "name", None) or level).strip().lower()
+    if "low" in text:
+        return "low"
+    if "high" in text:
+        return "high"
+    return "mid"
+
+
 def _collision_guard(
     scenario: Any,
     config: Any,
@@ -151,8 +203,11 @@ def _collision_guard(
     primitive model reported ``available=False`` and the sampler appended
     stations the HUD immediately painted as self-colliding (measured: 3 of 7
     stations, up to -54 mm).  Using the same probe the HUD uses makes the
-    proposal and the picture agree.  Returns (None, kinematics) when the
-    probe cannot be built.
+    proposal and the picture agree.  Everything robot-specific (joint count,
+    link frames, capsule radii, tool extension, safety margin) is read from
+    the loaded URDF, robot config and cell fixtures, so another arm or
+    another fixture goes through the identical path.  Returns (None,
+    kinematics) when the probe cannot be built.
     """
     if not urdf_path:
         return None, None
@@ -171,11 +226,11 @@ def _collision_guard(
             or config.link_radii_mm()
             or []
         )
-        level = getattr(getattr(scenario.profile, "level", ""), "name", "") or "mid"
+        level = _profile_level_name(scenario.profile)
         margin = float(config.safety_margin_mm())
         tool = float(config.tool_envelope_length_mm())
         if not probe.configure(
-            workpiece, obstacles, radii, fidelity=str(level).lower(), urdf=robot
+            workpiece, obstacles, radii, fidelity=level, urdf=robot
         ):
             return None, kinematics
     except Exception:
@@ -243,16 +298,94 @@ def _number(mapping: Mapping[str, Any], key: str) -> Optional[float]:
     return number if math.isfinite(number) else None
 
 
-def _sensor_geometry(config: Any, sensor_type: str) -> Dict[str, float]:
-    """Resolves the optical envelope used by the kernel measurability check."""
+def _finite_attr(params: Any, name: str) -> Optional[float]:
+    value = getattr(params, name, None)
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    number = float(value)
+    return number if math.isfinite(number) else None
+
+
+def _sensor_geometry(scenario: Any, config: Any) -> Dict[str, float]:
+    """Resolves the optical envelope used by the geometric pre-filter.
+
+    The authoritative source is the kernel sensor model the scenario already
+    builds (``SensorModel.params()``), because that object has already merged
+    ``sensors.json`` formal fields with the documented simulation assumptions
+    for whichever scanner type is active.  Reading it keeps the sampler
+    scanner-agnostic:
+
+    * area structured light publishes explicit camera FOVs and a projector
+      baseline -> full camera box + stereo projector chevron + incidence;
+    * multi-line structured light publishes a frame size / line count instead
+      -> the frame-derived FOV cone is a conservative superset of the kernel's
+      fan and its ``projector_baseline_mm`` is absent, so no area-only
+      projector geometry is invented for it.
+
+    The config lookup below is only a fallback for lightweight test doubles
+    that expose no kernel sensor model; it reads the same files without a
+    model-specific constant.
+    """
+    params: Any = None
+    try:
+        model = scenario.sensor_model() if hasattr(scenario, "sensor_model") else None
+        getter = getattr(model, "params", None)
+        params = getter() if callable(getter) else None
+    except Exception:
+        params = None
+
+    if params is not None:
+        dof_min = _finite_attr(params, "dof_min_mm")
+        dof_max = _finite_attr(params, "dof_max_mm")
+        working = _finite_attr(params, "working_distance_mm")
+        max_incidence = _finite_attr(params, "max_incidence_deg")
+        fov_w = _finite_attr(params, "fov_width_deg")
+        fov_h = _finite_attr(params, "fov_height_deg")
+        if (fov_w is None or fov_h is None) and working and working > 0.0:
+            # Frame-based head (multi-line): equivalent FOV at the working
+            # distance, same derivation as sim.scan_coverage.sensor_geometry.
+            frame_w = _finite_attr(params, "frame_width_mm")
+            frame_h = _finite_attr(params, "frame_height_mm")
+            if frame_w and frame_h and frame_w > 0.0 and frame_h > 0.0:
+                fov_w = math.degrees(2.0 * math.atan(0.5 * frame_w / working))
+                fov_h = math.degrees(2.0 * math.atan(0.5 * frame_h / working))
+        if (
+            dof_min is not None
+            and dof_max is not None
+            and dof_max > dof_min
+            and working is not None
+            and working > 0.0
+            and fov_w is not None
+            and fov_h is not None
+            and fov_w > 0.0
+            and fov_h > 0.0
+            and max_incidence is not None
+            and max_incidence > 0.0
+        ):
+            baseline = _finite_attr(params, "projector_baseline_mm") or 0.0
+            return {
+                "working": working,
+                "dof_min": dof_min,
+                "dof_max": dof_max,
+                "fov_w": fov_w,
+                "fov_h": fov_h,
+                "max_incidence": max_incidence,
+                "baseline": max(0.0, baseline),
+            }
+
+    sensor_type = str(getattr(scenario, "sensor_type", "") or "")
     sensors_doc = config.documents.get("sensors", {})
     formal = (sensors_doc.get("sensors") or {}).get(sensor_type) or {}
     assumed = (sensors_doc.get("simulation_assumptions") or {}).get(sensor_type) or {}
+    imaging = assumed.get("imaging") if isinstance(assumed, Mapping) else None
 
     def pick(key: str, default: Optional[float]) -> Optional[float]:
         value = _number(formal, key)
         if value is None:
             value = _number(assumed, key)
+        if value is None and isinstance(imaging, Mapping):
+            # Stereo baselines live under simulation_assumptions.<type>.imaging.
+            value = _number(imaging, key)
         return default if value is None else value
 
     working = float(pick("working_distance_mm", 490.0) or 490.0)
@@ -263,7 +396,7 @@ def _sensor_geometry(config: Any, sensor_type: str) -> Dict[str, float]:
     fov_w = float(pick("fov_width_deg", 38.26) or 38.26)
     fov_h = float(pick("fov_height_deg", 21.94) or 21.94)
     max_incidence = float(pick("max_incidence_deg", 45.0) or 45.0)
-    baseline = float(pick("projector_baseline_mm", 333.0) or 0.0)
+    baseline = float(pick("projector_baseline_mm", 0.0) or 0.0)
     return {
         "working": working,
         "dof_min": dof_min,
@@ -337,7 +470,12 @@ def _quality_batch(
     Returns a ``(batch, points)`` float32 matrix where ``0`` means outside the
     camera/projector envelope and a positive value is the raw confidence.
     Occlusion is deliberately not modelled here: surviving poses are scored by
-    the kernel evaluator on the real scene afterwards.
+    the kernel evaluator on the real scene afterwards.  ``geometry`` comes from
+    :func:`_sensor_geometry` (kernel sensor parameters), so the filter follows
+    whichever scanner profile is active; for a head whose envelope is not the
+    area-sensor box (e.g. the multi-line fan) the derived frame FOV is a
+    conservative superset -- it never drops a pose the kernel would accept, the
+    kernel still decides the exact verdict.
     """
     batch = len(poses)
     count = len(points)
@@ -625,26 +763,34 @@ def _unwrap_full_turn(
     previous: Optional[np.ndarray],
     limits: Sequence[Tuple[float, float]],
 ) -> np.ndarray:
-    """Shifts full-turn joints by 2*pi when that stays inside limits.
+    """Picks the ``2*pi``-equivalent branch of full-turn joints nearest to the
+    previous station for *any* limit range whose span covers a full turn.
 
     The same physical sensor pose has infinitely many wrist angles; picking the
-    2*pi-equivalent closest to the previous station turns a 311 degree wrist
-    "flip" into the 49 degree move the arm actually performs.
+    equivalent closest to the previous station turns a 311 degree wrist "flip"
+    into the 49 degree move the arm actually performs.  The valid branch count
+    is derived from the joint limits instead of assuming ``-pi..pi`` or a
+    particular wrist joint, so another arm's asymmetric limits (e.g.
+    ``[0, 2*pi]`` or ``[-4*pi, 2*pi]``) are handled identically.
     """
     out = np.asarray(vector, dtype=float).copy()
     if previous is None:
         return out
+    turn = 2.0 * math.pi
     for column, (low, high) in enumerate(limits):
-        span = float(high) - float(low)
-        if span < 2.0 * math.pi - 1e-6:
+        low = float(low)
+        high = float(high)
+        if high - low < turn - 1e-6:
             continue
-        for turn in (-2, -1, 1, 2):
-            candidate = out[column] + turn * 2.0 * math.pi
-            if (
-                float(low) - 1e-9 <= candidate <= float(high) + 1e-9
-                and abs(candidate - previous[column]) < abs(out[column] - previous[column])
-            ):
-                out[column] = candidate
+        # All k with q + k*2*pi inside [low, high]; the limits themselves are
+        # the table, no hard-coded branch list.
+        k_low = math.ceil((low - float(out[column])) / turn - 1e-9)
+        k_high = math.floor((high - float(out[column])) / turn + 1e-9)
+        if k_low > k_high:
+            continue
+        nearest = int(round((float(previous[column]) - float(out[column])) / turn))
+        k = min(max(nearest, k_low), k_high)
+        out[column] = float(out[column]) + k * turn
     return out
 
 
@@ -671,12 +817,20 @@ def _polish_candidate_joints(
     count = len(rows)
     if count == 0 or not hasattr(chain, "inverse_kinematics"):
         return rows, 0
+    dof = int(rows.shape[1])
     low = np.asarray([pair[0] for pair in limits], dtype=float)
     high = np.asarray([pair[1] for pair in limits], dtype=float)
     mid = 0.5 * (low + high)
+    half = 0.5 * (high - low)
     rng = np.random.default_rng((int(seed) ^ 0x1D0C) & 0xFFFFFFFF)
-    seeds: List[np.ndarray] = [np.zeros(len(low)), mid]
-    seeds += [rng.uniform(low * 0.75, high * 0.75) for _ in range(14)]
+    # Seeds: the chain's zero pose, the box centre, then spread-out restarts
+    # inside 75% of each joint's range (symmetric around the limits, so an
+    # asymmetric joint box is sampled as densely as a symmetric one).
+    seeds: List[np.ndarray] = [np.zeros(dof), mid]
+    seeds += [
+        np.clip(mid + rng.uniform(-0.75, 0.75, size=dof) * half, low, high)
+        for _ in range(14)
+    ]
     polished: List[np.ndarray] = []
     changed = 0
     previous: Optional[np.ndarray] = None
@@ -704,9 +858,14 @@ def _polish_candidate_joints(
             if not bool(chain.within_limits(candidate)):
                 continue
             matrix = np.asarray(chain.forward_kinematics(candidate).to_isometry(), dtype=float)
-            if float(np.linalg.norm(matrix[:3, 3] - target_matrix[:3, 3])) > 1e-2:
+            if (
+                float(np.linalg.norm(matrix[:3, 3] - target_matrix[:3, 3]))
+                > _IK_POSITION_TOL_MM
+            ):
                 continue
-            if not np.allclose(matrix[:3, :3], target_matrix[:3, :3], atol=2e-3):
+            if not np.allclose(
+                matrix[:3, :3], target_matrix[:3, :3], atol=_IK_ROTATION_TOL
+            ):
                 continue
             solutions.append(candidate)
         unique: List[np.ndarray] = []
@@ -722,7 +881,9 @@ def _polish_candidate_joints(
             score = comfort
         else:
             distances = np.linalg.norm(np.asarray(unique) - previous[None, :], axis=1)
-            score = comfort * np.exp(-0.45 * distances)
+            # RMS per joint keeps the continuity trade-off independent of DOF.
+            rms = distances / math.sqrt(float(dof))
+            score = comfort * np.exp(-_CONTINUITY_DECAY_PER_RMS_RAD * rms)
         order = np.argsort(-score, kind="stable")
         chosen: Optional[np.ndarray] = None
         for index in order:
@@ -870,7 +1031,7 @@ def augment_scenario_with_target_candidates(
     config = scenario.config
     chain = scenario.chain
     dof = int(chain.dof())
-    geometry = _sensor_geometry(config, scenario.sensor_type)
+    geometry = _sensor_geometry(scenario, config)
     limits = _limits_for_config(config, dof)
     urdf_path = generation.get("urdf_path")
     if isinstance(urdf_path, str) and urdf_path:
@@ -881,8 +1042,7 @@ def augment_scenario_with_target_candidates(
         scenario, config, urdf_path if isinstance(urdf_path, str) else None
     )
     stats["collision_filter"] = bool(valid is not None)
-    level = str(getattr(getattr(scenario.profile, "level", ""), "name", "") or "").upper()
-    projector_checks = "LOW" not in level
+    projector_checks = _profile_level_name(scenario.profile) != "low"
     native = (
         _NativeKernelEvaluator(scenario, capability) if capability is not None else None
     )

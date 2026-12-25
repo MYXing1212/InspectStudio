@@ -605,6 +605,49 @@ def build_targets_from_spec(
     return targets, datasets
 
 
+def _welded_vertex_ids(points: Any, cell: float) -> Any:
+    """Maps each point to an id shared by every near-coincident point.
+
+    Two offset integer grids (``cell`` and half-cell shifted) are used because
+    a single ``round(p/cell)`` grid splits two points that sit either side of
+    a bin boundary; any pair within half a cell lands in the same bin on at
+    least one of the two grids.  Ties are resolved by union-find, so the result
+    is a true equivalence partition and independent of point order.
+    """
+    import numpy as np
+
+    coordinates = np.asarray(points, dtype=float).reshape(-1, 3)
+    count = len(coordinates)
+    parent = np.arange(count, dtype=np.int64)
+
+    def find(index: int) -> int:
+        root = index
+        while int(parent[root]) != root:
+            root = int(parent[root])
+        while int(parent[index]) != root:
+            following = int(parent[index])
+            parent[index] = root
+            index = following
+        return root
+
+    def merge_grid(shifted: Any) -> None:
+        keys = np.floor(shifted / cell).astype(np.int64)
+        order = np.lexsort((keys[:, 2], keys[:, 1], keys[:, 0]))
+        ordered = keys[order]
+        same = np.all(ordered[1:] == ordered[:-1], axis=1)
+        for position in np.flatnonzero(same):
+            left = find(int(order[position]))
+            right = find(int(order[position + 1]))
+            if left != right:
+                parent[right] = left
+
+    merge_grid(coordinates)
+    merge_grid(coordinates + 0.5 * cell)
+    roots = np.asarray([find(index) for index in range(count)], dtype=np.int64)
+    _unique, inverse = np.unique(roots, return_inverse=True)
+    return np.asarray(inverse, dtype=np.int64).reshape(-1)
+
+
 def _is_closed(triangles: Any, vertices: Any = None) -> bool:
     """True when the mesh is a closed, coherently wound 2-manifold.
 
@@ -616,6 +659,10 @@ def _is_closed(triangles: Any, vertices: Any = None) -> bool:
     no sensor can ever see (measured: 19 of 48 samples were on the hidden back
     layer, capping coverage near 58%).  Weld coincident corners before testing
     closure and winding coherence.
+
+    The weld cell scales with the mesh bounding-box diagonal (1e-6 of the
+    diagonal), so the same test works for a millimetre-scale fixture and a
+    metre-scale panel or an STL exported in different units.
     """
     import numpy as np
 
@@ -626,10 +673,9 @@ def _is_closed(triangles: Any, vertices: Any = None) -> bool:
         points = np.asarray(vertices, dtype=float).reshape(-1, 3)
         if len(points) == 0:
             return False
-        _unique, inverse = np.unique(
-            np.round(points, 6), axis=0, return_inverse=True
-        )
-        welded = np.asarray(inverse, dtype=np.int64).reshape(-1)[faces]
+        diagonal = float(np.linalg.norm(points.max(axis=0) - points.min(axis=0)))
+        cell = max(1e-9, 1e-6 * diagonal)
+        welded = _welded_vertex_ids(points, cell)[faces]
     else:
         welded = faces
     if np.any(welded < 0):

@@ -32,10 +32,57 @@ constexpr std::size_t kExactOrderingLimit = 10;
 /// Joint-space weight for station ordering when the caller supplied a joint
 /// solution for each candidate pose (the URDF target-oriented sampler).  A
 /// station sequence that is short in tool Cartesian space can still demand a
-/// wrist flip or an elbow swap between two adjacent stations; weighting the
-/// wrapped joint L2 distance (400 mm per radian) orders the same set so the
-/// arm stays in one branch without letting Cartesian travel explode.
-constexpr double kJointAwareCostMmPerRad = 400.0;
+/// wrist flip or an elbow swap between two adjacent stations.  The weight is
+/// not a robot-specific millimetre constant: it is this fraction of the
+/// arm's own measured reach (maximum tool radius over its joint box), so
+/// "one radian of RMS joint motion costs this much tool travel" means the
+/// same thing on a 0.6 m desktop arm and on a 3 m industrial arm.
+constexpr double kReachJointWeight = 0.4;
+
+/// Maximum distance from the arm base to the tool over its joint box.
+///
+/// Used only to scale the joint-space ordering weight to the mechanism in
+/// hand.  For up to 8 joints the exact joint-box corners are enumerated
+/// (2^8 = 256 FK calls); higher-DOF chains use a fixed-seed deterministic
+/// sample so planning stays reproducible and the cost bounded.
+double ArmReachMm(const KinematicChain& chain) {
+  const std::vector<ChainJoint>& joints = chain.joints();
+  const std::size_t dof = joints.size();
+  if (dof == 0) return 0.0;
+  const auto radius = [&](const VecXd& q) {
+    return chain.forwardKinematics(q).position.norm();
+  };
+  double reach = 0.0;
+  VecXd mid(static_cast<Eigen::Index>(dof));
+  for (std::size_t i = 0; i < dof; ++i) {
+    mid[static_cast<Eigen::Index>(i)] = 0.5 * (joints[i].qMin + joints[i].qMax);
+  }
+  reach = std::max(reach, radius(VecXd::Zero(static_cast<Eigen::Index>(dof))));
+  reach = std::max(reach, radius(mid));
+  if (dof <= 8) {
+    const std::size_t combos = std::size_t(1) << dof;
+    VecXd q(static_cast<Eigen::Index>(dof));
+    for (std::size_t mask = 0; mask < combos; ++mask) {
+      for (std::size_t i = 0; i < dof; ++i) {
+        q[static_cast<Eigen::Index>(i)] =
+            ((mask >> i) & 1U) != 0U ? joints[i].qMax : joints[i].qMin;
+      }
+      reach = std::max(reach, radius(q));
+    }
+  } else {
+    std::mt19937 engine(0x5EEDu);
+    VecXd q(static_cast<Eigen::Index>(dof));
+    for (int sample = 0; sample < 256; ++sample) {
+      for (std::size_t i = 0; i < dof; ++i) {
+        std::uniform_real_distribution<double> box(joints[i].qMin,
+                                                   joints[i].qMax);
+        q[static_cast<Eigen::Index>(i)] = box(engine);
+      }
+      reach = std::max(reach, radius(q));
+    }
+  }
+  return reach;
+}
 
 /// Hard cap for Held-Karp when called directly (2^15 * 15 doubles ≈ 4 MiB).
 /// The "auto" dispatch never exceeds kExactOrderingLimit.
@@ -413,6 +460,82 @@ StationOrdering OrderStationsNearestNeighbor2OptByCost(
 
   result.order = order;
   result.travelMm = StationPathLength(stations, order);
+  return result;
+}
+
+/// Exact open-path Held-Karp over a caller-supplied symmetric cost matrix.
+///
+/// Same DP, iteration order, strict-improvement comparison and tie-breaking
+/// as `OrderStationsHeldKarp`, so small plans keep the exact ordering method
+/// while still measuring joint-space continuity (a <= 10 station plan that
+/// uses nearest-neighbour-only ordering would otherwise be the odd one out).
+StationOrdering OrderStationsHeldKarpByCost(
+    const std::vector<Vec3>& stations,
+    const std::vector<std::vector<double>>& cost) {
+  StationOrdering result;
+  result.method = "held_karp";
+  const std::size_t count = stations.size();
+  if (count == 0) return result;
+  if (count > kHeldKarpHardLimit) {
+    throw InspectError(
+        ErrorCode::kConfigInvalid,
+        "Held-Karp ordering is limited to " +
+            std::to_string(kHeldKarpHardLimit) + " stations; use \"auto\"",
+        nlohmann::json{{"field", "station_count"},
+                       {"value", count},
+                       {"limit", kHeldKarpHardLimit}});
+  }
+  const int n = static_cast<int>(count);
+  const std::size_t maskCount = std::size_t(1) << n;
+  const double kInfinity = std::numeric_limits<double>::infinity();
+  std::vector<double> dp(maskCount * count, kInfinity);
+  std::vector<int> parent(maskCount * count, -1);
+  for (int j = 0; j < n; ++j) {
+    dp[(std::size_t(1) << j) * count + static_cast<std::size_t>(j)] = 0.0;
+  }
+  for (std::size_t mask = 1; mask < maskCount; ++mask) {
+    for (int j = 0; j < n; ++j) {
+      if ((mask & (std::size_t(1) << j)) == 0) continue;
+      const double base = dp[mask * count + static_cast<std::size_t>(j)];
+      if (!std::isfinite(base)) continue;
+      for (int k = 0; k < n; ++k) {
+        if ((mask & (std::size_t(1) << k)) != 0) continue;
+        const std::size_t nextMask = mask | (std::size_t(1) << k);
+        const double candidate =
+            base + cost[static_cast<std::size_t>(j)][static_cast<std::size_t>(k)];
+        double& slot = dp[nextMask * count + static_cast<std::size_t>(k)];
+        if (candidate < slot - 1e-12) {
+          slot = candidate;
+          parent[nextMask * count + static_cast<std::size_t>(k)] = j;
+        }
+      }
+    }
+  }
+  const std::size_t fullMask = maskCount - 1;
+  int bestLast = -1;
+  double best = kInfinity;
+  for (int j = 0; j < n; ++j) {
+    const double value = dp[fullMask * count + static_cast<std::size_t>(j)];
+    if (value < best - 1e-12) {
+      best = value;
+      bestLast = j;
+    }
+  }
+  if (bestLast < 0) {
+    throw InspectError(ErrorCode::kInternal,
+                       "Held-Karp failed to produce an open path");
+  }
+  IntVec reversed;
+  std::size_t mask = fullMask;
+  int node = bestLast;
+  while (node >= 0) {
+    reversed.push_back(node);
+    const int previous = parent[mask * count + static_cast<std::size_t>(node)];
+    mask ^= (std::size_t(1) << node);
+    node = previous;
+  }
+  result.order.assign(reversed.rbegin(), reversed.rend());
+  result.travelMm = StationPathLength(stations, result.order);
   return result;
 }
 
@@ -2384,9 +2507,14 @@ Trajectory Planner::plan(const std::vector<DetectionTarget>& targets,
     const bool wantsNearest =
         method == "nearest_neighbor+2opt" ||
         (method == "auto" && ordered.size() > kExactOrderingLimit);
-    bool jointAware =
-        wantsNearest && !candidateJoints_.empty() &&
-        !ordered.empty() && EnabledExternalAxes().empty();
+    const bool wantsExact =
+        method == "held_karp" ||
+        (method == "auto" && ordered.size() <= kExactOrderingLimit);
+    // A joint-aware cost needs a joint configuration for every station on the
+    // route; if even one is missing the axis-free ordering is used unchanged.
+    bool jointAware = !candidateJoints_.empty() && !ordered.empty() &&
+                      EnabledExternalAxes().empty() &&
+                      (wantsNearest || wantsExact);
     if (jointAware) {
       for (const Station& station : ordered) {
         if (!station.hasSeedQ ||
@@ -2403,6 +2531,9 @@ Trajectory Planner::plan(const std::vector<DetectionTarget>& targets,
           count, std::vector<double>(count, 0.0));
       const std::vector<ChainJoint>& joints = chain_.joints();
       const double twoPi = 2.0 * 3.14159265358979323846;
+      // Robot-size-derived scale: a longer arm tolerates more joint travel per
+      // millimetre of tool path, and the ratio stays dimensionless.
+      const double jointWeightMmPerRad = kReachJointWeight * ArmReachMm(chain_);
       for (std::size_t i = 0; i < count; ++i) {
         for (std::size_t j = i + 1; j < count; ++j) {
           double jointSquared = 0.0;
@@ -2417,12 +2548,14 @@ Trajectory Planner::plan(const std::vector<DetectionTarget>& targets,
           }
           const double tcp = (positions[i] - positions[j]).norm();
           const double blended =
-              tcp + kJointAwareCostMmPerRad * std::sqrt(jointSquared);
+              tcp + jointWeightMmPerRad * std::sqrt(jointSquared);
           cost[i][j] = blended;
           cost[j][i] = blended;
         }
       }
-      ordering = OrderStationsNearestNeighbor2OptByCost(positions, cost);
+      ordering = wantsExact
+                     ? OrderStationsHeldKarpByCost(positions, cost)
+                     : OrderStationsNearestNeighbor2OptByCost(positions, cost);
     } else {
       ordering = OrderStations(positions, method, kExactOrderingLimit);
     }
