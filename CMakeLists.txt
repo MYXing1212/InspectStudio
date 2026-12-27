@@ -51,6 +51,7 @@ pybind11_add_module(inspect_core
         cpp/src/TrackerVisibilityChecker.cpp
         cpp/src/KinematicChain.cpp
         cpp/src/GeometryPrimitives.cpp
+        cpp/src/RayCaster.cpp
         cpp/src/CollisionChecker.cpp
         cpp/src/Planner.cpp
         cpp/src/RlPolicy.cpp

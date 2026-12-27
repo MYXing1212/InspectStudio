@@ -319,13 +319,16 @@ def workflow_tabs_for_step(step_id: str) -> Tuple[str, ...]:
 # Ribbon menu (top chrome): tabs -> command groups -> controls, as pure data
 # ---------------------------------------------------------------------------
 #: One Ribbon control.  ``kind`` is ``"button"``, ``"check"`` (checkable
-#: toggle: emits ``checkToggled(command, checked)``), or ``"status"`` (a
-#: read-only readiness label with a semantic tone).  ``command`` is a token
-#: drained by ``_StudioWorkspace._run_ribbon_command`` / ``_apply_ribbon_check``
-#: in pump(), never executed inside a UI callback.  ``tag`` is the stable widget id the
-#: workspace's sync/state helpers address; existing toolbar tags
-#: (``btn_tb_import``, ``btn_tb_view_iso``, ``btn_tb_play`` …) are kept so the
-#: state mirrors and regression tests do not fork into a second vocabulary.
+#: toggle: emits ``checkToggled(command, checked)``), ``"slider"`` (discrete
+#: horizontal track: emits ``sliderChanged(command, value)`` with the numeric
+#: value in ``[minimum, maximum]``), or ``"status"`` (a read-only readiness
+#: label with a semantic tone).  ``command`` is a token drained by
+#: ``_StudioWorkspace._run_ribbon_command`` / ``_apply_ribbon_check`` /
+#: ``_apply_ribbon_slider`` in pump(), never executed inside a UI callback.
+#: ``tag`` is the stable widget id the workspace's sync/state helpers address;
+#: existing toolbar tags (``btn_tb_import``, ``btn_tb_view_iso``, ``btn_tb_play``
+#: …) are kept so the state mirrors and regression tests do not fork into a
+#: second vocabulary.
 class RibbonItem(NamedTuple):
     kind: str
     tag: str
@@ -341,6 +344,13 @@ class RibbonItem(NamedTuple):
     #: ``"large"`` (icon above caption, the Office big verb) or ``"small"``
     #: (icon + label in a column of up to three; secondary verbs).
     size: str = "large"
+    #: Slider-range fields, meaningful only for ``kind == "slider"``.  The
+    #: shell lays out an integer track with ``(maximum - minimum) / step + 1``
+    #: detents so every drag lands on a real speed gear instead of an
+    #: arbitrary float.
+    minimum: float = 0.0
+    maximum: float = 1.0
+    step: float = 0.0
 
 
 class RibbonGroup(NamedTuple):
@@ -749,6 +759,19 @@ RIBBON_PAGES: Tuple[RibbonPage, ...] = (
                         "next_station",
                         "下一测量站（同步 3D 视口播放条）",
                         icon="next",
+                    ),
+                    # Playback speed gears (0.25×–4.00× in 0.25× steps),
+                    # mirroring the DPG replay slider in the 3D viewport.
+                    RibbonItem(
+                        "slider",
+                        "slider_ribbon_speed",
+                        "速度",
+                        "playback_speed",
+                        "轨迹回放速度挡位（0.25×–4.00×，步进 0.25×）",
+                        icon="speed",
+                        minimum=0.25,
+                        maximum=4.0,
+                        step=0.25,
                     ),
                 ),
             ),

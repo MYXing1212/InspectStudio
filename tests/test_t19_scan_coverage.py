@@ -190,6 +190,85 @@ def test_a_dense_mesh_is_probed_at_its_own_vertices():
     assert display_vertices.shape == (len(refined), 3)
 
 
+def _face_normals(vertices, triangles) -> np.ndarray:
+    points = np.asarray(vertices, dtype=float)
+    faces = np.asarray(triangles, dtype=int)
+    a, b, c = points[faces[:, 0]], points[faces[:, 1]], points[faces[:, 2]]
+    normal = np.cross(b - a, c - a)
+    return normal / np.linalg.norm(normal, axis=1)[:, None]
+
+
+def _edge_multiplicities(triangles) -> np.ndarray:
+    faces = np.asarray(triangles, dtype=int)
+    edges = np.sort(
+        np.concatenate([faces[:, [0, 1]], faces[:, [1, 2]], faces[:, [2, 0]]]), axis=1
+    )
+    _, counts = np.unique(edges, axis=0, return_counts=True)
+    return counts
+
+
+def test_welding_merges_unshared_stl_corners_without_moving_the_surface():
+    vertices, triangles = _box(200.0)
+    welded, welded_tris = sc._weld_mesh(vertices, triangles)
+    assert len(welded) == 8
+    assert len(welded_tris) == len(triangles)
+    assert sc.face_areas(welded, welded_tris).sum() == pytest.approx(6 * 200.0 ** 2)
+    # The closed box stays closed: every edge is shared by exactly two faces.
+    assert np.all(_edge_multiplicities(welded_tris) == 2)
+
+
+def test_surface_refinement_keeps_area_winding_and_watertightness():
+    vertices, triangles = _box(200.0)
+    welded, welded_tris = sc._weld_mesh(vertices, triangles)
+    target_edge = 20.0
+    refined, refined_tris, parents = sc._refine_display_mesh(
+        welded, welded_tris,
+        target_edge=target_edge, min_vertices=0, max_vertices=12000,
+    )
+    assert len(refined) > len(welded)
+    areas = sc.face_areas(refined, refined_tris)
+    # Every face is below the target area and the surface did not move.
+    assert areas.max() <= 0.4330127018922193 * target_edge ** 2 + 1e-9
+    assert areas.sum() == pytest.approx(sc.face_areas(welded, welded_tris).sum())
+    # Each sub-triangle inherits its parent's outward winding (no flipped faces).
+    parent_normals = _face_normals(welded, welded_tris)[parents]
+    dots = np.einsum("ij,ij->i", parent_normals, _face_normals(refined, refined_tris))
+    assert dots.min() == pytest.approx(1.0)
+    # Shared edges get one midpoint, so no T-junctions open a closed mesh.
+    assert np.all(_edge_multiplicities(refined_tris) == 2)
+    assert int(refined_tris.max()) == len(refined) - 1
+
+
+def test_surface_refinement_stops_at_its_vertex_budget():
+    vertices, triangles = _box(200.0)
+    welded, welded_tris = sc._weld_mesh(vertices, triangles)
+    refined, refined_tris, _ = sc._refine_display_mesh(
+        welded, welded_tris,
+        target_edge=1.0, min_vertices=0, max_vertices=60,
+    )
+    assert len(refined) <= 60
+    assert len(refined) > len(welded)
+    assert int(refined_tris.max()) < len(refined)
+    assert sc.face_areas(refined, refined_tris).sum() == pytest.approx(
+        sc.face_areas(welded, welded_tris).sum()
+    )
+
+
+def test_the_display_probe_set_welds_and_refines_unshared_stl_triangles():
+    vertices, triangles = _box(200.0)
+    probes = sc.build_probe_set(vertices, triangles, refine_surface=True)
+    assert probes.mode == "subdivided"
+    assert probes.size <= sc.REFINE_MAX_VERTICES
+    display_vertices, display_triangles = probes.display_mesh()
+    assert display_vertices.shape == probes.points.shape
+    assert len(display_triangles) > len(triangles)
+    # Welded + refined: the display mesh is closed (no cracks from STL corners).
+    assert np.all(_edge_multiplicities(display_triangles) == 2)
+    assert sc.face_areas(display_vertices, display_triangles).sum() == pytest.approx(
+        6 * 200.0 ** 2
+    )
+
+
 def test_an_oversized_mesh_is_strided_not_evaluated_in_full():
     grid = 120  # 14400 vertices
     xs, ys = np.meshgrid(np.arange(grid, dtype=float), np.arange(grid, dtype=float))
@@ -350,6 +429,55 @@ def test_the_same_pose_is_evaluated_once():
     moved = matrix.copy()
     moved[0, 3] += 5.0
     assert overlay.update(moved) is not first
+
+
+def test_area_sensor_prefilter_matches_per_point_kernel_verdicts():
+    """The vectorised depth/FOV pre-cull must decide exactly like the kernel.
+
+    A single station keeps only ~9% of visible samples inside its DOF and
+    rectangular FOV; rejecting the rest in numpy is what keeps the finer
+    display mesh fast.  It is only legitimate if the counts and reasons are
+    identical to calling ``is_measurable`` point by point, which is the
+    authority this test pins.
+    """
+    pytest.importorskip("inspect_core")
+    root = Path(__file__).resolve().parents[1]
+    sensors = (root / "configs" / "sensors.json").read_text(encoding="utf-8-sig")
+    fidelity = (root / "configs" / "fidelity.json").read_text(encoding="utf-8-sig")
+    overlay = sc.ScanOverlay(sensors, fidelity, "mid")
+    overlay.set_geometry(*_plane(300.0))
+    matrix = _look_down(400.0)
+    result = overlay.update(matrix)
+    assert result.available is True
+
+    sensor = overlay._sensor
+    pose = overlay._core.pose_from_matrix(matrix)
+    profile = overlay._resolve_geometric_profile() or overlay._profile
+    probes = overlay.probes
+    points = probes.points
+    normals = probes.normals
+    origin = matrix[:3, 3]
+    facing = np.einsum("ij,ij->i", normals, origin[None, :] - points)
+    visible = np.nonzero(facing > 0.0)[0]
+    expected_reasons: dict[str, int] = {}
+    expected_covered = 0
+    for index in visible:
+        verdict = sensor.is_measurable(
+            points[index], normals[index], pose, profile
+        )
+        if bool(verdict.measurable):
+            expected_covered += 1
+        else:
+            reason = str(verdict.reason)
+            expected_reasons[reason] = expected_reasons.get(reason, 0) + 1
+    hidden = int(probes.size - visible.size)
+    if hidden:
+        expected_reasons["occluded"] = hidden
+    assert result.covered == expected_covered
+    assert result.reasons == expected_reasons
+    # The pre-cull must actually fire on this fixture or the comparison above
+    # would be vacuous.
+    assert result.reasons.get("out_of_fov", 0) > 0
 
 
 # ---------------------------------------------------------------------------

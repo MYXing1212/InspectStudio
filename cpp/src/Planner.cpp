@@ -463,6 +463,199 @@ StationOrdering OrderStationsNearestNeighbor2OptByCost(
   return result;
 }
 
+/// Min-max-edge route over a caller-supplied primary edge metric.
+///
+/// A sum-of-edges objective (Held-Karp / nearest-neighbour+2-opt) can prefer a
+/// route with one large wrist/elbow jump if the remaining legs are short: that
+/// is the "back-and-forth" trajectory an operator rejects even when total
+/// travel looks good.  This ordering minimises the **largest** primary edge
+/// first and breaks ties by total secondary cost (lexicographic
+/// `(max_primary, total_secondary, total_primary)`):
+///
+/// * greedy nearest-neighbour (by primary, then secondary) from every possible
+///   start station, keeping the best lexicographic path;
+/// * 2-opt reversals accepted only when they improve that triple.
+///
+/// The caller supplies the primary metric separately from the blended tool +
+/// joint cost so smoothing can bound the actually reported quantity (largest
+/// single-joint change between consecutive stations) while the blended cost
+/// still chooses among equal-bottleneck routes for short travel.  The method
+/// label stays the one selected by settings so the report/tests that name the
+/// planning mode keep a stable vocabulary.
+StationOrdering OrderStationsMinMaxEdgeByCost(
+    const std::vector<Vec3>& stations,
+    const std::vector<std::vector<double>>& primary,
+    const std::vector<std::vector<double>>& secondary,
+    const std::string& method) {
+  StationOrdering result;
+  result.method = method;
+  const std::size_t count = stations.size();
+  if (count == 0) return result;
+  struct Metrics {
+    double worstPrimary;
+    double totalSecondary;
+    double totalPrimary;
+  };
+  auto pathMetrics = [&](const IntVec& order) {
+    Metrics metrics{0.0, 0.0, 0.0};
+    for (std::size_t i = 1; i < order.size(); ++i) {
+      const std::size_t a = static_cast<std::size_t>(order[i - 1]);
+      const std::size_t b = static_cast<std::size_t>(order[i]);
+      const double edge = primary[a][b];
+      metrics.totalPrimary += edge;
+      if (edge > metrics.worstPrimary) metrics.worstPrimary = edge;
+      metrics.totalSecondary += secondary[a][b];
+    }
+    return metrics;
+  };
+  auto better = [](const Metrics& lhs, const Metrics& rhs) {
+    constexpr double kTie = 1e-9;
+    if (lhs.worstPrimary < rhs.worstPrimary - kTie) return true;
+    if (lhs.worstPrimary > rhs.worstPrimary + kTie) return false;
+    if (lhs.totalSecondary < rhs.totalSecondary - kTie) return true;
+    if (lhs.totalSecondary > rhs.totalSecondary + kTie) return false;
+    return lhs.totalPrimary < rhs.totalPrimary - kTie;
+  };
+  // Local search only looks at the bottleneck (tie: total primary).  Using
+  // the blended travel cost as a tie-break here let the 2-opt loop settle in
+  // a local minimum whose max jump was worse: two equal-bottleneck routes
+  // lead to different next reversals, and the travel-preferred one could have
+  // no improving reversal while the other did.  Travel is optimised after the
+  // bottleneck is final, under an explicit cap.
+  auto betterBottleneck = [](const Metrics& lhs, const Metrics& rhs) {
+    constexpr double kTie = 1e-9;
+    if (lhs.worstPrimary < rhs.worstPrimary - kTie) return true;
+    if (lhs.worstPrimary > rhs.worstPrimary + kTie) return false;
+    return lhs.totalPrimary < rhs.totalPrimary - kTie;
+  };
+  IntVec best;
+  Metrics bestMetrics{std::numeric_limits<double>::infinity(),
+                      std::numeric_limits<double>::infinity(),
+                      std::numeric_limits<double>::infinity()};
+  for (std::size_t start = 0; start < count; ++start) {
+    IntVec order;
+    order.reserve(count);
+    std::vector<char> used(count, 0);
+    order.push_back(static_cast<int>(start));
+    used[start] = 1;
+    while (order.size() < count) {
+      const std::size_t current = static_cast<std::size_t>(order.back());
+      int next = -1;
+      double bestPrimary = std::numeric_limits<double>::infinity();
+      double bestSecondary = std::numeric_limits<double>::infinity();
+      for (std::size_t j = 0; j < count; ++j) {
+        if (used[j] != 0) continue;
+        const double edge = primary[current][j];
+        const double blend = secondary[current][j];
+        if (edge < bestPrimary - 1e-12 ||
+            (std::abs(edge - bestPrimary) <= 1e-12 &&
+             blend < bestSecondary - 1e-12)) {
+          bestPrimary = edge;
+          bestSecondary = blend;
+          next = static_cast<int>(j);
+        }
+      }
+      if (next < 0) break;
+      order.push_back(next);
+      used[static_cast<std::size_t>(next)] = 1;
+    }
+    const Metrics metrics = pathMetrics(order);
+    if (best.empty() || better(metrics, bestMetrics)) {
+      best = order;
+      bestMetrics = metrics;
+    }
+  }
+  bool improved = true;
+  int pass = 0;
+  constexpr int kMaxPasses = 200;
+  while (improved && pass < kMaxPasses) {
+    improved = false;
+    ++pass;
+    for (std::size_t i = 0; i + 1 < best.size(); ++i) {
+      for (std::size_t k = i + 1; k < best.size(); ++k) {
+        IntVec candidate = best;
+        std::reverse(candidate.begin() + static_cast<std::ptrdiff_t>(i),
+                     candidate.begin() + static_cast<std::ptrdiff_t>(k) + 1);
+        const Metrics metrics = pathMetrics(candidate);
+        if (betterBottleneck(metrics, bestMetrics)) {
+          best = candidate;
+          bestMetrics = metrics;
+          improved = true;
+        }
+      }
+    }
+  }
+  // Travel secondary optimisation under the bottleneck cap: keep the proven
+  // maximum jump and reduce total tool travel with reversal and relocation
+  // moves that never raise any edge primary cost above the cap.  A purely
+  // lexicographic search found a minimum-bottleneck route but then stopped at
+  // the first minimum, which left a longer tool path than necessary.
+  const double cap = bestMetrics.worstPrimary * (1.0 + 1e-9);
+  auto pathSecondary = [&](const IntVec& order) {
+    double total = 0.0;
+    for (std::size_t i = 1; i < order.size(); ++i) {
+      total += secondary[static_cast<std::size_t>(order[i - 1])]
+                       [static_cast<std::size_t>(order[i])];
+    }
+    return total;
+  };
+  auto withinCap = [&](const IntVec& order) {
+    for (std::size_t i = 1; i < order.size(); ++i) {
+      if (primary[static_cast<std::size_t>(order[i - 1])]
+                 [static_cast<std::size_t>(order[i])] >
+          cap) {
+        return false;
+      }
+    }
+    return true;
+  };
+  if (best.size() > 1 && std::isfinite(cap)) {
+    double currentSecondary = pathSecondary(best);
+    bool improvedTravel = true;
+    int travelPass = 0;
+    constexpr int kMaxTravelPasses = 60;
+    while (improvedTravel && travelPass < kMaxTravelPasses) {
+      improvedTravel = false;
+      ++travelPass;
+      for (std::size_t i = 0; i + 1 < best.size(); ++i) {
+        for (std::size_t k = i + 1; k < best.size(); ++k) {
+          IntVec candidate = best;
+          std::reverse(candidate.begin() + static_cast<std::ptrdiff_t>(i),
+                       candidate.begin() + static_cast<std::ptrdiff_t>(k) + 1);
+          if (!withinCap(candidate)) continue;
+          const double value = pathSecondary(candidate);
+          if (value < currentSecondary - 1e-9) {
+            best = candidate;
+            currentSecondary = value;
+            improvedTravel = true;
+          }
+        }
+      }
+      for (std::size_t from = 0; from < best.size(); ++from) {
+        for (std::size_t to = 0; to < best.size(); ++to) {
+          if (from == to) continue;
+          IntVec candidate = best;
+          const int moved = candidate[from];
+          candidate.erase(candidate.begin() + static_cast<std::ptrdiff_t>(from));
+          candidate.insert(candidate.begin() + static_cast<std::ptrdiff_t>(to),
+                           moved);
+          if (!withinCap(candidate)) continue;
+          const double value = pathSecondary(candidate);
+          if (value < currentSecondary - 1e-9) {
+            best = candidate;
+            currentSecondary = value;
+            improvedTravel = true;
+          }
+        }
+      }
+    }
+    bestMetrics = pathMetrics(best);
+  }
+  result.order = best;
+  result.travelMm = StationPathLength(stations, result.order);
+  return result;
+}
+
 /// Exact open-path Held-Karp over a caller-supplied symmetric cost matrix.
 ///
 /// Same DP, iteration order, strict-improvement comparison and tie-breaking
@@ -2529,6 +2722,8 @@ Trajectory Planner::plan(const std::vector<DetectionTarget>& targets,
       const std::size_t count = ordered.size();
       std::vector<std::vector<double>> cost(
           count, std::vector<double>(count, 0.0));
+      std::vector<std::vector<double>> jointJump(
+          count, std::vector<double>(count, 0.0));
       const std::vector<ChainJoint>& joints = chain_.joints();
       const double twoPi = 2.0 * 3.14159265358979323846;
       // Robot-size-derived scale: a longer arm tolerates more joint travel per
@@ -2537,6 +2732,7 @@ Trajectory Planner::plan(const std::vector<DetectionTarget>& targets,
       for (std::size_t i = 0; i < count; ++i) {
         for (std::size_t j = i + 1; j < count; ++j) {
           double jointSquared = 0.0;
+          double worstJoint = 0.0;
           for (std::size_t axis = 0; axis < joints.size(); ++axis) {
             double delta =
                 ordered[i].seedQ[static_cast<Eigen::Index>(axis)] -
@@ -2545,17 +2741,25 @@ Trajectory Planner::plan(const std::vector<DetectionTarget>& targets,
               delta = std::remainder(delta, twoPi);
             }
             jointSquared += delta * delta;
+            worstJoint = std::max(worstJoint, std::abs(delta));
           }
           const double tcp = (positions[i] - positions[j]).norm();
           const double blended =
               tcp + jointWeightMmPerRad * std::sqrt(jointSquared);
           cost[i][j] = blended;
           cost[j][i] = blended;
+          // Primary metric: the largest single-joint change between the two
+          // stations -- exactly the jump the operator sees reported.
+          jointJump[i][j] = worstJoint;
+          jointJump[j][i] = worstJoint;
         }
       }
-      ordering = wantsExact
-                     ? OrderStationsHeldKarpByCost(positions, cost)
-                     : OrderStationsNearestNeighbor2OptByCost(positions, cost);
+      // Minimise the largest joint jump first so a chain of nearby stations
+      // is not reordered into a back-and-forth route just to shave total
+      // travel; ties fall back to the blended edge sum.
+      ordering = OrderStationsMinMaxEdgeByCost(
+          positions, jointJump, cost,
+          wantsExact ? "held_karp" : "nearest_neighbor+2opt");
     } else {
       ordering = OrderStations(positions, method, kExactOrderingLimit);
     }

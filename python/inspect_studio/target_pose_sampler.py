@@ -80,6 +80,8 @@ _SAMPLES = 320_000
 
 #: Samples are processed in batches so the (batch x points) arrays stay small.
 _BATCH = 8192
+# Row block size of the geometric quality pre-filter (cache-sized).
+_QUALITY_CHUNK = 512
 
 #: Hard cap on appended candidates so planning time stays bounded.
 _MAX_EXTRA_CANDIDATES = 48
@@ -108,6 +110,29 @@ _COMFORT_FLOOR = 0.10
 _REPAIR_SAMPLES = 240
 _REPAIR_SIGMA_RAD = 0.12
 _REPAIR_SEEDS = 6
+
+#: Rare-target anchor enrichment.  A target point whose surviving pool has
+#: fewer than ``_ANCHOR_POOL_ROWS`` camera poses leaves the continuous route
+#: with at most a handful of isolated anchors, so the bounded joint walk can
+#: stall before covering the last few points.  Around each rare point's
+#: kernel-verified rows we search a local joint neighbourhood for extra poses
+#: that clear every gate (limits, collision, tracker visibility, stereo
+#: matched markers, native measurability) and keep a spread set as anchors.
+_ANCHOR_POOL_ROWS = 4
+_ANCHOR_PER_POINT = 4
+_ANCHOR_PERTURB_SAMPLES = 240
+_ANCHOR_PERTURB_SEEDS = 6
+_ANCHOR_PERTURB_SIGMA_RAD = 0.12
+_ANCHOR_CANDIDATE_LIMIT = 16
+_ANCHOR_MIN_SEPARATION = 0.08
+#: Directed target-facing views (IK from the sensor pose that stares at the
+#: point) for points whose local perturbation found too few anchors.
+_ANCHOR_MAX_POSE_TRIALS = 64
+#: Auxiliary surface-coverage probes derived from the part mesh.  They are
+#: planning goals for the smooth walk only (never report targets): covering
+#: them forces stations to view rims/hole borders obliquely, which is where
+#: the highlight used to stop short of the surface the sensor can actually see.
+_SURFACE_GOAL_PROBES = 96
 
 #: Pull towards the joint-space neighbourhood of already chosen stations: a
 #: candidate 1 rad away from every chosen pose keeps 1/(1+0.6) of its gain.
@@ -244,12 +269,14 @@ def _collision_guard(
             return hit
         try:
             frames = kinematics.link_frames(np.asarray(q, dtype=float))
-            report = probe.measure(
-                frames, safety_margin_mm=margin, sensor_offset_mm=tool
+            # Boolean clearance: same verdict as measure() (scene clearance
+            # beyond margin+2 mm and geometric self pass) without the
+            # per-capsule pair enumeration the HUD report needs.
+            verdict = bool(
+                probe.clear(
+                    frames, safety_margin_mm=margin, sensor_offset_mm=tool
+                )
             )
-            # ``collided`` covers the kernel's verdict; ``pairs`` also lists
-            # near-clearances inside margin+2 mm that the HUD paints as hits.
-            verdict = bool(report.available) and not report.collided and not report.pairs
         except Exception:
             verdict = False
         cache[key] = verdict
@@ -482,13 +509,36 @@ def _quality_batch(
     if batch == 0 or count == 0:
         return np.zeros((batch, count), dtype=np.float32)
     matrices = np.asarray([pose.to_isometry() for pose in poses], dtype=float)
+    # Every row is independent of the others: score cache-sized blocks so the
+    # (block, points, 3) intermediates stay hot instead of streaming tens of
+    # megabytes per temporary across an 8192-pose sweep.
+    if batch <= _QUALITY_CHUNK:
+        return _quality_batch_block(
+            matrices, points, normals, geometry, projector_checks
+        )
+    quality = np.empty((batch, count), dtype=np.float32)
+    for start in range(0, batch, _QUALITY_CHUNK):
+        stop = min(batch, start + _QUALITY_CHUNK)
+        quality[start:stop] = _quality_batch_block(
+            matrices[start:stop], points, normals, geometry, projector_checks
+        )
+    return quality
+
+
+def _quality_batch_block(
+    matrices: np.ndarray,
+    points: np.ndarray,
+    normals: np.ndarray,
+    geometry: Mapping[str, float],
+    projector_checks: bool,
+) -> np.ndarray:
     rotation = matrices[:, :3, :3]
     translation = matrices[:, :3, 3]
-    rotation_t = rotation.transpose(0, 2, 1)
-    local = np.einsum(
-        "bij,bpj->bpi", rotation_t, points[None, :, :] - translation[:, None, :]
-    )
-    local_normal = np.einsum("bij,pj->bpi", rotation_t, normals)
+    # local[b, p] = R_b^T (point_p - t_b); local_normal[b, p] = R_b^T normal_p.
+    # Batched matmul runs the 3x3 products in BLAS instead of a generic einsum
+    # loop and keeps the same summation order, so values are bit-identical.
+    local = np.matmul(points[None, :, :] - translation[:, None, :], rotation)
+    local_normal = np.matmul(normals[None, :, :], rotation)
     depth = local[..., 2]
 
     working = float(geometry["working"])
@@ -534,6 +584,80 @@ def _quality_batch(
         measurable = ok & (raw > 0.0)
         quality = np.where(measurable, raw, 0.0).astype(np.float32)
     return quality
+
+
+def _select_kernel_rows(
+    geometric: np.ndarray,
+    joints: np.ndarray,
+    limits: Sequence[Tuple[float, float]],
+    max_rows: int,
+) -> np.ndarray:
+    """Picks which optically feasible rows go to the authoritative kernel pass.
+
+    Ranking purely by total geometric strength keeps the poses that see the
+    most points at once -- centre views of the part.  A target near a border
+    or in a recess is then measured only by side-on poses with low total
+    strength; those lose their seat, leaving the target with no kernel-verified
+    candidate (or a single isolated anchor that breaks the continuous route).
+    The budget is therefore split per target first: every present target gets
+    its best rows, spread in normalized joint space so they cover different
+    kinematic branches, and the remaining seats go to the globally strongest
+    rows.  Selection is deterministic.
+    """
+    count, point_count = geometric.shape
+    if count <= max_rows:
+        return np.arange(count)
+    positive = geometric > 0.0
+    present = np.flatnonzero(positive.any(axis=0))
+    if present.size == 0:
+        strength = geometric.sum(axis=1)
+        return np.argsort(-strength, kind="stable")[:max_rows]
+    low = np.asarray([pair[0] for pair in limits], dtype=float)
+    high = np.asarray([pair[1] for pair in limits], dtype=float)
+    span = np.maximum(high - low, 1e-9)
+    coords = (joints - low[None, :]) / span[None, :]
+    # Reserve one best row per point, then an equal spread share for each.
+    per_point = max(1, (int(max_rows) - int(present.size)) // int(present.size) + 1)
+    selected = np.zeros(count, dtype=bool)
+    for point_index in present:
+        rows = np.flatnonzero(positive[:, point_index])
+        quality = geometric[rows, point_index]
+        take = min(int(per_point), int(rows.size))
+        if take <= 0:
+            continue
+        candidate_count = min(int(rows.size), max(take * 8, take))
+        order = np.argsort(-quality, kind="stable")[:candidate_count]
+        candidate_rows = rows[order]
+        if candidate_rows.size <= take:
+            selected[candidate_rows] = True
+            continue
+        local = coords[candidate_rows]
+        chosen = [0]
+        nearest = np.full(len(candidate_rows), np.inf)
+        for _ in range(take - 1):
+            step = local[chosen[-1]]
+            dist = np.linalg.norm(local - step[None, :], axis=1)
+            np.minimum(nearest, dist, out=nearest)
+            nearest[chosen] = -1.0
+            nxt = int(np.argmax(nearest))
+            if nearest[nxt] <= 1e-12:
+                break
+            chosen.append(nxt)
+        selected[candidate_rows[np.asarray(chosen, dtype=int)]] = True
+    chosen_count = int(selected.sum())
+    if chosen_count < max_rows:
+        strength = geometric.sum(axis=1)
+        order = np.argsort(-strength, kind="stable")
+        fill = order[~selected[order]][: max_rows - chosen_count]
+        selected[fill] = True
+    elif chosen_count > max_rows:
+        # Defensive: never exceed the kernel budget (keep strongest selected).
+        strength = geometric.sum(axis=1)
+        keep = np.flatnonzero(selected)
+        keep_order = keep[np.argsort(-strength[keep], kind="stable")[:max_rows]]
+        selected = np.zeros(count, dtype=bool)
+        selected[keep_order] = True
+    return np.flatnonzero(selected)
 
 
 def _select_candidates(
@@ -634,7 +758,13 @@ class _NativeKernelEvaluator:
     keeps proposal and verdict consistent.
     """
 
-    def __init__(self, scenario: Any, capability: Any) -> None:
+    def __init__(
+        self,
+        scenario: Any,
+        capability: Any,
+        extra_positions: Optional[np.ndarray] = None,
+        extra_normals: Optional[np.ndarray] = None,
+    ) -> None:
         self.capability = capability
         self.scene = scenario.scene
         self.samples = core.SampleBatch()
@@ -645,6 +775,17 @@ class _NativeKernelEvaluator:
             ids.extend(str(item) for item in target.get("point_ids", []))
             positions.extend(target.get("positions", []))
             normals.extend(target.get("normals", []))
+        #: Number of real target samples; auxiliary surface-coverage probes
+        #: (when supplied) occupy the trailing columns of the quality matrix.
+        self.target_columns = len(ids)
+        if extra_positions is not None and extra_normals is not None:
+            extra_positions_arr = np.asarray(extra_positions, dtype=float).reshape(-1, 3)
+            extra_normals_arr = np.asarray(extra_normals, dtype=float).reshape(-1, 3)
+            if len(extra_positions_arr) == len(extra_normals_arr):
+                for index in range(len(extra_positions_arr)):
+                    ids.append(f"surface_coverage_probe_{index}")
+                    positions.append(extra_positions_arr[index])
+                    normals.append(extra_normals_arr[index])
         self.samples.ids = ids
         self.samples.positions_world_mm = [np.asarray(item, dtype=float) for item in positions]
         self.samples.normals_world = [np.asarray(item, dtype=float) for item in normals]
@@ -652,7 +793,7 @@ class _NativeKernelEvaluator:
         self.samples.validate()
         self.policy = core.MeasurabilityPolicy()
 
-    def _batch(self, poses: Sequence[Any]) -> Any:
+    def _pose_batch(self, poses: Sequence[Any]) -> Any:
         batch = core.PoseBatch()
         batch.ids = [f"candidate_{index}" for index in range(len(poses))]
         batch.scanner_to_base = [pose.to_isometry() for pose in poses]
@@ -660,8 +801,12 @@ class _NativeKernelEvaluator:
         batch.axis_reachable = [1] * len(poses)
         batch.collision_free = [1] * len(poses)
         batch.validate()
+        return batch
+
+    def _batch(self, poses: Sequence[Any]) -> Any:
         return core.evaluate_measurability_batch(
-            self.samples, batch, self.capability, self.scene, self.policy
+            self.samples, self._pose_batch(poses), self.capability,
+            self.scene, self.policy
         )
 
     def evaluate(self, pose: Any) -> Tuple[np.ndarray, np.ndarray]:
@@ -688,7 +833,36 @@ class _NativeKernelEvaluator:
         quality = np.zeros((count, len(self.samples.ids)), dtype=np.float32)
         if count == 0:
             return quality
-        result = self._batch(poses)
+        batch = self._pose_batch(poses)
+        # The kernel can return just the dense sample x pose score matrix
+        # (same numbers, no verdict/evidence objects); this is the hot path of
+        # every smooth-route expansion.
+        fast = getattr(core, "evaluate_measurability_quality_matrix", None)
+        if fast is not None:
+            dense = np.asarray(
+                fast(self.samples, batch, self.capability, self.scene,
+                     self.policy),
+                dtype=np.float32,
+            )
+            rows = min(count, dense.shape[1])
+            cols = min(quality.shape[1], dense.shape[0])
+            if rows > 0 and cols > 0:
+                quality[:rows, :cols] = dense[:cols, :rows].T
+            return quality
+        result = core.evaluate_measurability_batch(
+            self.samples, batch, self.capability, self.scene, self.policy
+        )
+        # The kernel already assembles the dense sample x pose score matrix;
+        # reading it avoids a Python loop over tens of thousands of verdict
+        # objects on every smooth-route expansion.
+        matrix = getattr(result, "quality_matrix", None)
+        if matrix is not None:
+            dense = np.asarray(matrix, dtype=np.float32)
+            rows = min(count, dense.shape[1])
+            cols = min(quality.shape[1], dense.shape[0])
+            if rows > 0 and cols > 0:
+                quality[:rows, :cols] = dense[:cols, :rows].T
+            return quality
         rows = result.all_pose_verdicts
         for sample_index, verdicts in enumerate(rows):
             if sample_index >= quality.shape[1]:
@@ -904,6 +1078,338 @@ def _polish_candidate_joints(
     return np.asarray(polished, dtype=float), changed
 
 
+def _rare_point_anchors(
+    scenario: Any,
+    points: np.ndarray,
+    normals: np.ndarray,
+    geometry: Mapping[str, float],
+    projector_checks: bool,
+    limits: Sequence[Tuple[float, float]],
+    feasible_joints: np.ndarray,
+    kernel_quality: np.ndarray,
+    comfort: np.ndarray,
+    target_indices: Sequence[int],
+    valid: Optional[Callable[[Sequence[float]], bool]],
+    checker: Any,
+    matcher: Any,
+    native: Any,
+    seed: int,
+) -> Tuple[Dict[int, List[np.ndarray]], int]:
+    """Extra gate-approved poses around weakly supported target points.
+
+    Every target keeps at least a handful of candidate cameras after the hard
+    gates, otherwise the continuous joint-space route has only an isolated
+    anchor for it and may never reach it within its bounded step.  This
+    searches a local joint neighbourhood around the existing kernel-verified
+    rows of each rare point and returns up to ``_ANCHOR_PER_POINT`` spread
+    solutions that clear collision, tracker visibility, stereo matching and
+    the native measurability chain -- the same gates the route applies to
+    stations.
+    """
+    anchors: Dict[int, List[np.ndarray]] = {}
+    generated = 0
+    if native is None or len(feasible_joints) == 0:
+        return anchors, generated
+    rng = np.random.default_rng((int(seed) ^ 0x51A7) & 0xFFFFFFFF)
+    dof = int(feasible_joints.shape[1])
+    comfort_arr = np.asarray(comfort, dtype=float)
+    for point_index in target_indices:
+        rows = np.flatnonzero(kernel_quality[:, point_index] > 0.0)
+        if rows.size == 0:
+            continue
+        order = rows[np.argsort(-comfort_arr[rows], kind="stable")]
+        seed_rows = order[:_ANCHOR_PERTURB_SEEDS]
+        base_rows = np.asarray(feasible_joints[seed_rows], dtype=float)
+        bases = np.repeat(base_rows, _ANCHOR_PERTURB_SAMPLES, axis=0)
+        noise = rng.normal(
+            0.0,
+            _ANCHOR_PERTURB_SIGMA_RAD,
+            size=(bases.shape[0], dof),
+        )
+        batch = _canonical_joints(bases + noise, limits)
+        poses = [scenario.chain.forward_kinematics(row) for row in batch]
+        single_point = points[int(point_index) : int(point_index) + 1]
+        single_normal = normals[int(point_index) : int(point_index) + 1]
+        geom = _quality_batch(
+            poses,
+            single_point,
+            single_normal,
+            geometry,
+            projector_checks and native is None,
+        ).reshape(-1)
+        candidates = np.flatnonzero(geom > 0.0)
+        if candidates.size == 0:
+            continue
+        batch_comfort = _comfort(batch[candidates], limits)
+        score = geom[candidates].astype(float) * (0.1 + batch_comfort)
+        ranked = candidates[np.argsort(-score, kind="stable")][
+            :_ANCHOR_CANDIDATE_LIMIT
+        ]
+        accepted: List[np.ndarray] = []
+        for candidate_index in ranked:
+            index = int(candidate_index)
+            q = np.asarray(batch[index], dtype=float)
+            try:
+                if not bool(scenario.chain.within_limits(q)):
+                    continue
+            except Exception:
+                continue
+            if valid is not None and not bool(valid(q)):
+                continue
+            pose = poses[index]
+            if checker is not None:
+                try:
+                    verdict = checker.is_pose_visible(
+                        pose, scenario.scene, scenario.profile
+                    )
+                except Exception:
+                    continue
+                if not bool(getattr(verdict, "ok", False)):
+                    continue
+            covered, values = native.evaluate(pose)
+            if not (
+                bool(np.asarray(covered)[point_index])
+                and float(np.asarray(values)[point_index]) > 0.0
+            ):
+                continue
+            if matcher is not None:
+                fast = getattr(matcher, "ok", None)
+                try:
+                    if callable(fast):
+                        if not bool(fast(q)):
+                            continue
+                    else:
+                        result = matcher.evaluate_many([q])
+                        if not result or not bool(result[0].ok):
+                            continue
+                except Exception:
+                    continue
+            if accepted and min(
+                float(np.linalg.norm(q - previous)) for previous in accepted
+            ) < _ANCHOR_MIN_SEPARATION:
+                continue
+            accepted.append(q)
+            if len(accepted) >= _ANCHOR_PER_POINT:
+                break
+        if accepted:
+            anchors[int(point_index)] = accepted
+            generated += len(accepted)
+    return anchors, generated
+
+
+def _directed_view_anchors(
+    scenario: Any,
+    points: np.ndarray,
+    normals: np.ndarray,
+    geometry: Mapping[str, float],
+    limits: Sequence[Tuple[float, float]],
+    feasible_joints: np.ndarray,
+    kernel_quality: np.ndarray,
+    comfort: np.ndarray,
+    target_indices: Sequence[int],
+    seed_joints: Optional[np.ndarray],
+    valid: Optional[Callable[[Sequence[float]], bool]],
+    checker: Any,
+    matcher: Any,
+    native: Any,
+) -> Tuple[Dict[int, List[np.ndarray]], int]:
+    """Target-facing approach views solved with IK for points short of anchors.
+
+    Some coverable points sit in a corner where random joint sampling finds
+    only one gate-approved camera pose, and local perturbation around it stays
+    trapped behind a collision or visibility barrier.  The scanner geometry
+    itself says where a valid camera must be: in front of the surface point,
+    between the range limits, tilted and rolled around the surface normal.
+    Each such view is solved to joint configurations with IK seeded by the
+    point's existing kernel rows and the selected stations, filtered with the
+    same gates as any station, and kept as a spread anchor set.  Works for any
+    part/robot: the pose follows the target normal and the sensor geometry.
+    """
+    anchors: Dict[int, List[np.ndarray]] = {}
+    generated = 0
+    if native is None or len(feasible_joints) == 0:
+        return anchors, generated
+    chain = scenario.chain
+    if not hasattr(chain, "inverse_kinematics"):
+        return anchors, generated
+    dof = int(feasible_joints.shape[1])
+    working = float(geometry["working"])
+    dof_min = float(geometry["dof_min"])
+    dof_max = float(geometry["dof_max"])
+    max_inc = float(geometry["max_incidence"])
+    distances = [working]
+    for factor in (0.85, 1.15):
+        candidate_dist = working * factor
+        if dof_min + 5.0 <= candidate_dist <= dof_max - 5.0:
+            distances.append(candidate_dist)
+    tilt_cap = max(0.0, min(35.0, 0.8 * max_inc))
+    tilts = [0.0]
+    if tilt_cap > 1.0:
+        tilts.extend([0.5 * tilt_cap, tilt_cap])
+    rolls = (0.0, 45.0, 90.0, 135.0, 180.0, 225.0, 270.0, 315.0)
+    low = np.asarray([pair[0] for pair in limits], dtype=float)
+    high = np.asarray([pair[1] for pair in limits], dtype=float)
+    comfort_arr = np.asarray(comfort, dtype=float)
+    cache: Dict[Tuple[float, ...], Tuple[bool, Optional[np.ndarray]]] = {}
+
+    def _validate(q: np.ndarray, pose: Any) -> Tuple[bool, Optional[np.ndarray]]:
+        key = tuple(round(float(value), 6) for value in q)
+        cached = cache.get(key)
+        if cached is not None:
+            return cached
+        ok = True
+        mask: Optional[np.ndarray] = None
+        try:
+            if not bool(chain.within_limits(q)):
+                ok = False
+        except Exception:
+            ok = False
+        if ok and valid is not None:
+            try:
+                ok = bool(valid(q))
+            except Exception:
+                ok = False
+        if ok and checker is not None:
+            try:
+                ok = bool(
+                    getattr(
+                        checker.is_pose_visible(pose, scenario.scene, scenario.profile),
+                        "ok",
+                        False,
+                    )
+                )
+            except Exception:
+                ok = False
+        if ok:
+            covered, values = native.evaluate(pose)
+            mask = np.asarray(covered, dtype=bool) & (
+                np.asarray(values, dtype=float) > 0.0
+            )
+        if ok and matcher is not None and mask is not None and bool(mask.any()):
+            fast = getattr(matcher, "ok", None)
+            try:
+                if callable(fast):
+                    ok = bool(fast(q))
+                else:
+                    result = matcher.evaluate_many([q])
+                    ok = bool(result and result[0].ok)
+            except Exception:
+                ok = False
+        cache[key] = (ok, mask)
+        return ok, mask
+
+    for point_index in target_indices:
+        point = np.asarray(points[int(point_index)], dtype=float).reshape(3)
+        normal = np.asarray(normals[int(point_index)], dtype=float).reshape(3)
+        normal_length = float(np.linalg.norm(normal))
+        if normal_length <= 1e-12:
+            continue
+        normal = normal / normal_length
+        helper = (
+            np.array([0.0, 0.0, 1.0])
+            if abs(float(normal[2])) < 0.9
+            else np.array([1.0, 0.0, 0.0])
+        )
+        e1 = np.cross(helper, normal)
+        e1 /= max(1e-12, float(np.linalg.norm(e1)))
+        e2 = np.cross(normal, e1)
+        seeds: List[np.ndarray] = []
+        rows = np.flatnonzero(kernel_quality[:, int(point_index)] > 0.0)
+        if rows.size:
+            order = rows[np.argsort(-comfort_arr[rows], kind="stable")][:3]
+            seeds.extend(np.asarray(feasible_joints[row], dtype=float) for row in order)
+        if seed_joints is not None and len(seed_joints):
+            for row in np.asarray(seed_joints, dtype=float)[:2]:
+                seeds.append(np.asarray(row, dtype=float))
+        if not seeds:
+            seeds = [
+                np.zeros(dof, dtype=float),
+                0.5 * (low + high) if low is not None and high is not None else np.zeros(dof),
+            ]
+        accepted: List[np.ndarray] = []
+        trials = 0
+        for distance in distances:
+            for tilt in tilts:
+                azimuths = (0.0,) if tilt <= 0.0 else tuple(np.linspace(0.0, 2.0 * math.pi, 8, endpoint=False))
+                for azimuth in azimuths:
+                    tilt_rad = math.radians(tilt)
+                    direction = math.cos(tilt_rad) * normal + math.sin(tilt_rad) * (
+                        math.cos(azimuth) * e1 + math.sin(azimuth) * e2
+                    )
+                    direction /= max(1e-12, float(np.linalg.norm(direction)))
+                    position = point + distance * direction
+                    z_axis = -direction
+                    reference = np.array([1.0, 0.0, 0.0])
+                    if abs(float(np.dot(reference, z_axis))) > 0.9:
+                        reference = np.array([0.0, 1.0, 0.0])
+                    x0 = np.cross(reference, z_axis)
+                    x0 /= max(1e-12, float(np.linalg.norm(x0)))
+                    y0 = np.cross(z_axis, x0)
+                    for roll in rolls:
+                        if trials >= _ANCHOR_MAX_POSE_TRIALS:
+                            break
+                        if len(accepted) >= _ANCHOR_PER_POINT:
+                            break
+                        roll_rad = math.radians(roll)
+                        xa = math.cos(roll_rad) * x0 + math.sin(roll_rad) * y0
+                        ya = math.cos(roll_rad) * y0 - math.sin(roll_rad) * x0
+                        matrix = np.eye(4, dtype=float)
+                        matrix[:3, 0] = xa
+                        matrix[:3, 1] = ya
+                        matrix[:3, 2] = z_axis
+                        matrix[:3, 3] = position
+                        try:
+                            pose = core.pose_from_matrix(matrix)
+                        except Exception:
+                            continue
+                        trials += 1
+                        for seed_q in seeds:
+                            try:
+                                solved = chain.inverse_kinematics(pose, np.asarray(seed_q, dtype=float))
+                            except Exception:
+                                solved = None
+                            if solved is None:
+                                continue
+                            q = np.asarray(solved, dtype=float).reshape(-1)
+                            if q.size != dof:
+                                continue
+                            try:
+                                pose_fk = chain.forward_kinematics(q)
+                                matrix_fk = np.asarray(pose_fk.to_isometry(), dtype=float)
+                            except Exception:
+                                continue
+                            if (
+                                float(np.linalg.norm(matrix_fk[:3, 3] - position))
+                                > _IK_POSITION_TOL_MM
+                                or not np.allclose(
+                                    matrix_fk[:3, :3], matrix[:3, :3], atol=_IK_ROTATION_TOL
+                                )
+                            ):
+                                continue
+                            if low is not None and high is not None:
+                                if np.any(q < low - 1e-9) or np.any(q > high + 1e-9):
+                                    continue
+                            ok, mask = _validate(q, pose_fk)
+                            if not ok or mask is None or not bool(mask[int(point_index)]):
+                                continue
+                            if accepted and min(
+                                float(np.linalg.norm(q - previous)) for previous in accepted
+                            ) < _ANCHOR_MIN_SEPARATION:
+                                continue
+                            accepted.append(q)
+                            break
+                    if trials >= _ANCHOR_MAX_POSE_TRIALS or len(accepted) >= _ANCHOR_PER_POINT:
+                        break
+                if trials >= _ANCHOR_MAX_POSE_TRIALS or len(accepted) >= _ANCHOR_PER_POINT:
+                    break
+            if trials >= _ANCHOR_MAX_POSE_TRIALS or len(accepted) >= _ANCHOR_PER_POINT:
+                break
+        if accepted:
+            anchors[int(point_index)] = accepted
+            generated += len(accepted)
+    return anchors, generated
+
+
 def _repair_uncovered(
     scenario: Any,
     sensor: Any,
@@ -1043,9 +1549,56 @@ def augment_scenario_with_target_candidates(
     )
     stats["collision_filter"] = bool(valid is not None)
     projector_checks = _profile_level_name(scenario.profile) != "low"
+    # Stereo matched-marker hard gate: the HUD's real stereo detection model
+    # decides whether a candidate station can localise at all.  Building the
+    # matcher is best-effort here (lightweight test doubles without real
+    # geometry leave the historical path intact); the planner re-checks every
+    # surviving candidate with the same matcher in ``_plan_core``.
+    stereo_threshold = 4
+    matcher: Any = None
+    try:
+        from sim.tracker_match import TrackerStereoMatcher
+
+        resolver = getattr(config, "tracker_min_matched", None)
+        if callable(resolver):
+            stereo_threshold = int(resolver())
+        else:
+            stereo_threshold = int(getattr(config, "_tracker_min_matched", 4))
+        matcher = TrackerStereoMatcher(
+            scenario.dataset,
+            urdf_path=urdf_path if isinstance(urdf_path, str) else None,
+            threshold=stereo_threshold,
+        )
+        if not matcher.available:
+            matcher = None
+    except Exception:
+        matcher = None
+    stats["stereo_match"] = bool(matcher is not None)
+    stats["stereo_min_matched"] = int(stereo_threshold)
     native = (
         _NativeKernelEvaluator(scenario, capability) if capability is not None else None
     )
+    surface_probe_points = np.zeros((0, 3), dtype=float)
+    surface_probe_normals = np.zeros((0, 3), dtype=float)
+    if native is not None:
+        try:
+            from .surface_probes import build_surface_probes
+
+            workpiece = (scenario.dataset.get("workpiece") or {})
+            probe_points, probe_normals = build_surface_probes(
+                workpiece.get("vertices"),
+                workpiece.get("triangles"),
+                points,
+                normals,
+                max_points=_SURFACE_GOAL_PROBES,
+            )
+            if len(probe_points):
+                surface_probe_points = probe_points
+                surface_probe_normals = probe_normals
+        except Exception:
+            surface_probe_points = np.zeros((0, 3), dtype=float)
+            surface_probe_normals = np.zeros((0, 3), dtype=float)
+    stats["surface_probes"] = int(len(surface_probe_points))
     rng = np.random.default_rng(
         (int(getattr(config, "seed", lambda: 42)()) ^ 0x5A17C9) & 0xFFFFFFFF
     )
@@ -1076,9 +1629,15 @@ def augment_scenario_with_target_candidates(
 
     feasible_joints = samples[feasible_rows]
     if feasible_joints.shape[0] > _MAX_KERNEL_EVAL:
-        strength = geometric[feasible_rows].sum(axis=1)
-        order = np.argsort(-strength, kind="stable")[:_MAX_KERNEL_EVAL]
-        feasible_joints = feasible_joints[order]
+        # Per-target seat allocation instead of a pure global strength ranking:
+        # border/recess targets stay represented in the kernel-verified pool.
+        keep_rows = _select_kernel_rows(
+            geometric[feasible_rows],
+            feasible_joints,
+            limits,
+            int(_MAX_KERNEL_EVAL),
+        )
+        feasible_joints = feasible_joints[keep_rows]
     kernel_quality = _kernel_masks(
         scenario, scenario.sensor_model(), _evaluator_for_sensor(scenario.sensor_type),
         feasible_joints, len(points), native=native,
@@ -1098,6 +1657,7 @@ def augment_scenario_with_target_candidates(
     allowed = np.zeros(len(feasible_joints), dtype=bool)
     candidate_rows = np.flatnonzero((kernel_quality > 0.0).any(axis=1))
     allowed[candidate_rows] = True
+    checker: Any = None
     try:
         checker = core.make_tracker_visibility_checker_with_profile(
             config.cell_json(), scenario.profile, "cpu"
@@ -1147,14 +1707,70 @@ def augment_scenario_with_target_candidates(
     allowed &= comfort >= comfort_floor
     stats["comfort_floor"] = round(float(comfort_floor), 4)
     stats["candidate_pool"] = int(allowed.sum())
-    chosen, covered, usable = _select_candidates(
-        kernel_quality,
-        feasible_joints,
-        max_candidates=int(max_candidates),
-        comfort=comfort,
-        valid=None,
-        allowed=allowed,
-    )
+    stereo_rejected_rows: List[int] = []
+    selected_stereo_min: Optional[int] = None
+
+    def _select_with_stereo() -> Tuple[List[int], np.ndarray, np.ndarray, List[Any]]:
+        nonlocal stereo_rejected_rows
+        chosen_local, covered_local, usable_local = _select_candidates(
+            kernel_quality,
+            feasible_joints,
+            max_candidates=int(max_candidates),
+            comfort=comfort,
+            valid=None,
+            allowed=allowed,
+        )
+        selected_results: List[Any] = []
+        if matcher is not None:
+            # A candidate that fails the stereo minimum is not usable: remove
+            # it from the pool and re-run the greedy cover so its budget goes
+            # to the next best station instead of being silently dropped later.
+            for _attempt in range(8):
+                if not chosen_local:
+                    selected_results = []
+                    break
+                rows = [int(usable_local[index]) for index in chosen_local]
+                selected_results = matcher.evaluate_many(
+                    [feasible_joints[row] for row in rows]
+                )
+                failures = [
+                    (row, result)
+                    for row, result in zip(rows, selected_results)
+                    if not bool(getattr(result, "ok", False))
+                ]
+                if not failures:
+                    break
+                for row, _result in failures:
+                    allowed[row] = False
+                    stereo_rejected_rows.append(int(row))
+                chosen_local, covered_local, usable_local = _select_candidates(
+                    kernel_quality,
+                    feasible_joints,
+                    max_candidates=int(max_candidates),
+                    comfort=comfort,
+                    valid=None,
+                    allowed=allowed,
+                )
+                selected_results = []
+        return chosen_local, covered_local, usable_local, selected_results
+
+    chosen, covered, usable, selected_results = _select_with_stereo()
+    kernel_counts = (kernel_quality > 0.0).sum(axis=0)
+    pool_counts = ((kernel_quality > 0.0) & allowed[:, None]).sum(axis=0)
+    rare_points = np.flatnonzero(coverable & (pool_counts < 8))
+    stats["rare_pool_points"] = [
+        {
+            "point": int(index),
+            "kernel_rows": int(kernel_counts[index]),
+            "pool_rows": int(pool_counts[index]),
+        }
+        for index in rare_points
+    ]
+    stats["stereo_rejected"] = len(stereo_rejected_rows)
+    stats["candidate_pool"] = int(allowed.sum())
+    if selected_results:
+        selected_stereo_min = min(int(result.matched) for result in selected_results)
+        stats["stereo_selected_min"] = int(selected_stereo_min)
     selected_joints = np.asarray(
         [feasible_joints[usable[index]] for index in chosen], dtype=float
     )
@@ -1166,10 +1782,91 @@ def augment_scenario_with_target_candidates(
             valid,
             int(getattr(config, "seed", lambda: 42)()),
         )
+        if matcher is not None and len(polished_joints):
+            # Re-solving IK can land on a different arm branch for the same
+            # camera pose; self-occlusion of the cage can then change.  Keep a
+            # polished branch only when it still meets the stereo minimum,
+            # otherwise fall back to the collision-valid sampled branch.
+            polished_results = matcher.evaluate_many(polished_joints)
+            kept: List[np.ndarray] = []
+            for index, result in enumerate(polished_results):
+                if bool(result.ok):
+                    kept.append(polished_joints[index])
+                else:
+                    kept.append(selected_joints[index])
+            polished_joints = np.asarray(kept, dtype=float)
+            if selected_results and len(selected_results) == len(polished_results):
+                kept_matches = [
+                    int(polished_results[i].matched)
+                    if bool(polished_results[i].ok)
+                    else int(selected_results[i].matched)
+                    for i in range(len(polished_results))
+                ]
+                stats["stereo_selected_min"] = int(min(kept_matches))
         stats["polished_candidates"] = int(polished_count)
         selected_joints = polished_joints
     else:
         stats["polished_candidates"] = 0
+    extra_anchors: Dict[int, List[np.ndarray]] = {}
+    if native is not None:
+        anchor_pool = ((kernel_quality > 0.0) & allowed[:, None]).any(axis=0)
+        anchor_counts = ((kernel_quality > 0.0) & allowed[:, None]).sum(axis=0)
+        anchor_targets = np.flatnonzero(
+            anchor_pool & (anchor_counts < _ANCHOR_POOL_ROWS)
+        )
+        if anchor_targets.size:
+            extra_anchors, anchor_generated = _rare_point_anchors(
+                scenario,
+                points,
+                normals,
+                geometry,
+                projector_checks,
+                limits,
+                feasible_joints,
+                kernel_quality,
+                comfort,
+                [int(value) for value in anchor_targets],
+                valid,
+                checker,
+                matcher,
+                native,
+                int(getattr(config, "seed", lambda: 42)()),
+            )
+            stats["anchor_seeded_points"] = int(len(extra_anchors))
+            stats["anchors_generated"] = int(anchor_generated)
+            deficit = [
+                int(index)
+                for index in anchor_targets
+                if int(anchor_counts[index])
+                + len(extra_anchors.get(int(index), []))
+                < _ANCHOR_POOL_ROWS
+            ]
+            if deficit:
+                directed, directed_generated = _directed_view_anchors(
+                    scenario,
+                    points,
+                    normals,
+                    geometry,
+                    limits,
+                    feasible_joints,
+                    kernel_quality,
+                    comfort,
+                    deficit,
+                    selected_joints,
+                    valid,
+                    checker,
+                    matcher,
+                    native,
+                )
+                for index, vectors in directed.items():
+                    extra_anchors.setdefault(int(index), []).extend(
+                        np.asarray(vectors, dtype=float)
+                    )
+                stats["anchor_directed_points"] = int(len(directed))
+                stats["anchor_directed"] = int(directed_generated)
+                stats["anchors_generated"] = int(
+                    anchor_generated + directed_generated
+                )
     uncovered = [
         index
         for index in range(len(points))
@@ -1193,6 +1890,15 @@ def augment_scenario_with_target_candidates(
         native=native,
     )
     stats["repaired_candidates"] = len(repaired)
+    if repaired and matcher is not None:
+        repaired_results = matcher.evaluate_many([vector for vector, _target in repaired])
+        accepted = [
+            (vector, target)
+            for (vector, target), result in zip(repaired, repaired_results)
+            if bool(result.ok)
+        ]
+        stats["stereo_repaired_rejected"] = len(repaired) - len(accepted)
+        repaired = accepted
     appended: List[List[float]] = []
     for row in selected_joints:
         q = [float(value) for value in row]
@@ -1216,7 +1922,302 @@ def augment_scenario_with_target_candidates(
         scenario.candidate_joint_angles.append(q)
         scenario.candidate_poses.append(chain.forward_kinematics(np.asarray(q, dtype=float)))
         appended.append(q)
-    stats["selected_candidates"] = len(appended)
+
+    # 5b. Continuous joint-space walk: add a smooth station route at the end of
+    # the candidate list.  Each station is at most one bounded joint step from
+    # the last one and is gated exactly like a normal candidate (collision +
+    # tracker visibility + stereo matched markers).  ``generation["smooth_route"]``
+    # records the appended indices so the planner can prefer the route when it
+    # proves full coverable coverage; otherwise the scattered pool is kept.
+    smooth_record: Dict[str, Any] = {"used": False}
+    chain_appended = 0
+    if native is not None and len(selected_joints):
+        try:
+            from .smooth_route import (
+                DEFAULT_MAX_STATIONS,
+                SmoothRouteSettings,
+                plan_smooth_route,
+            )
+
+            goal_mask = ((kernel_quality > 0.0) & allowed[:, None]).any(axis=0)
+            # Rarely-measurable points (few candidate pool rows can see them)
+            # get a higher walk weight so a station passing near them does not
+            # spend its step on an already-common point and lose the view.
+            point_frequency = ((kernel_quality > 0.0) & allowed[:, None]).sum(axis=0)
+            frequency_peak = max(1, int(point_frequency.max())) if point_frequency.size else 1
+            goal_weights = np.where(
+                goal_mask, 1.0 + (1.0 - point_frequency / float(frequency_peak)), 0.0
+            )
+            # Joint-space anchors per goal point: surviving pool rows that
+            # actually measure it.  The walk steers through zero-gain gaps
+            # towards the nearest remaining anchor instead of drifting.
+            # Among the rows that see a point, prefer the *broad* views (rows
+            # measuring many goal points at once) over comfortable close-ups:
+            # a close-up certifies one point but its small optical footprint
+            # leaves most of the surrounding surface unscanned, and the walk
+            # would need many extra stations to finish.  Comfort only breaks
+            # ties between equally wide views.
+            pool_comfort = _comfort(feasible_joints, limits)
+            row_breadth = (kernel_quality > 0.0).sum(axis=1).astype(float)
+            goal_anchors: List[Any] = [None] * len(points)
+            for point_index in range(len(points)):
+                if not bool(goal_mask[point_index]):
+                    continue
+                rows = np.flatnonzero(
+                    (kernel_quality[:, point_index] > 0.0) & allowed
+                )
+                extra = extra_anchors.get(int(point_index))
+                if rows.size == 0 and not extra:
+                    continue
+                if rows.size > 8:
+                    rank = row_breadth[rows] + 0.25 * pool_comfort[rows]
+                    order = np.argsort(-rank, kind="stable")[:8]
+                    rows = rows[order]
+                base_rows = feasible_joints[rows] if rows.size else None
+                if extra:
+                    added = np.asarray(extra, dtype=float).reshape(-1, int(dof))
+                    base_rows = (
+                        added if base_rows is None else np.vstack((base_rows, added))
+                    )
+                if base_rows is not None:
+                    goal_anchors[point_index] = base_rows
+            seed_rows = [int(usable[index]) for index in chosen]
+            if seed_rows:
+                seed_quality = kernel_quality[seed_rows]
+                seed_cover = (seed_quality > 0.0).sum(axis=1).astype(float)
+                seed_bias = np.asarray(
+                    _comfort(feasible_joints[seed_rows], limits), dtype=float
+                )
+                seed_index = int(np.argmax(seed_cover * seed_bias))
+                seed_q = np.asarray(selected_joints[seed_index], dtype=float)
+                gate_cache: Dict[Tuple[float, ...], bool] = {}
+
+                def _smooth_station_ok(qv: np.ndarray, pose: Any) -> bool:
+                    key = tuple(round(float(value), 6) for value in qv)
+                    cached = gate_cache.get(key)
+                    if cached is not None:
+                        return cached
+                    ok = True
+                    if checker is not None:
+                        try:
+                            verdict = checker.is_pose_visible(
+                                pose, scenario.scene, scenario.profile
+                            )
+                            ok = bool(verdict.ok)
+                        except Exception:
+                            ok = False
+                    if ok and matcher is not None:
+                        fast = getattr(matcher, "ok", None)
+                        if callable(fast):
+                            ok = bool(fast(qv))
+                        else:
+                            ok = bool(matcher.evaluate_many([qv])[0].ok)
+                    gate_cache[key] = ok
+                    return ok
+
+                # Auxiliary surface-coverage goals: the mesh-derived probes are
+                # evaluated by a second native evaluator whose quality matrix
+                # carries them in trailing columns.  Pool rows (already
+                # collision/tracker/stereo approved) decide which probes are
+                # reachable and provide their joint-space anchors.  The walk
+                # covers targets and probes together, so it visits the oblique
+                # views that light up rims and hole borders instead of stopping
+                # as soon as the sparse targets are done.
+                walk_goal_mask = goal_mask
+                walk_weights = goal_weights
+                walk_anchors = goal_anchors
+                walk_evaluate = native.evaluate_many
+                aux_total = 0
+                if len(surface_probe_points):
+                    pooled_rows = np.flatnonzero(allowed)
+                    if pooled_rows.size:
+                        walk_native = _NativeKernelEvaluator(
+                            scenario,
+                            capability,
+                            surface_probe_points,
+                            surface_probe_normals,
+                        )
+                        pooled_poses = [
+                            chain.forward_kinematics(
+                                np.asarray(feasible_joints[row], dtype=float)
+                            )
+                            for row in pooled_rows
+                        ]
+                        pooled_matrix = np.asarray(
+                            walk_native.evaluate_many(pooled_poses), dtype=float
+                        )
+                        aux_count = len(surface_probe_points)
+                        aux_columns = pooled_matrix[:, len(points):len(points) + aux_count]
+                        aux_measure = aux_columns > 0.0
+                        aux_coverable = aux_measure.any(axis=0)
+                        aux_total = int(np.count_nonzero(aux_coverable))
+                        stats["surface_goal_points"] = aux_total
+                        if aux_total:
+                            aux_frequency = aux_measure.sum(axis=0)
+                            aux_peak = max(1, int(aux_frequency.max()))
+                            pooled_comfort = pool_comfort[pooled_rows]
+                            pooled_breadth = (
+                                row_breadth[pooled_rows]
+                                + aux_measure.sum(axis=1).astype(float)
+                            )
+                            probe_anchors: List[Any] = [None] * aux_count
+                            for probe_index in np.flatnonzero(aux_coverable):
+                                local_rows = np.flatnonzero(
+                                    aux_measure[:, int(probe_index)]
+                                )
+                                if local_rows.size > 8:
+                                    rank = (
+                                        pooled_breadth[local_rows]
+                                        + 0.25 * pooled_comfort[local_rows]
+                                    )
+                                    local_rows = local_rows[
+                                        np.argsort(-rank, kind="stable")[:8]
+                                    ]
+                                probe_anchors[int(probe_index)] = feasible_joints[
+                                    pooled_rows[local_rows]
+                                ]
+                            aux_weights = np.where(
+                                aux_coverable,
+                                1.0 + (1.0 - aux_frequency / float(aux_peak)),
+                                0.0,
+                            )
+                            walk_goal_mask = np.concatenate(
+                                [goal_mask, aux_coverable]
+                            )
+                            walk_weights = np.concatenate([goal_weights, aux_weights])
+                            walk_anchors = list(goal_anchors) + probe_anchors
+                            walk_evaluate = walk_native.evaluate_many
+                            # Start the walk at the selected station that sees
+                            # the widest combined set of targets + surface
+                            # probes: a broad first view sets the route on the
+                            # coverage-rich side of the joint space instead of
+                            # starting from a narrow close-up.
+                            row_to_pool = {
+                                int(row): position
+                                for position, row in enumerate(pooled_rows)
+                            }
+                            best_seed_score = -1.0
+                            for selected_index in range(len(selected_joints)):
+                                row = int(usable[int(chosen[selected_index])])
+                                position = row_to_pool.get(row)
+                                if position is None:
+                                    continue
+                                seen = int(
+                                    np.count_nonzero(pooled_matrix[position] > 0.0)
+                                )
+                                score = float(seen) * float(
+                                    pool_comfort[row]
+                                )
+                                if score > best_seed_score:
+                                    best_seed_score = score
+                                    seed_q = np.asarray(
+                                        selected_joints[selected_index], dtype=float
+                                    )
+
+                smooth_seed = (
+                    int(getattr(config, "seed", lambda: 42)()) ^ 0x5A17C9A5
+                ) & 0xFFFFFFFF
+
+                def _run_walk(
+                    walk_mask: np.ndarray,
+                    walk_weight: np.ndarray,
+                    walk_anchor: List[Any],
+                    evaluator: Any,
+                ) -> Any:
+                    goal_count = int(np.count_nonzero(walk_mask))
+                    station_cap = max(
+                        int(DEFAULT_MAX_STATIONS),
+                        min(240, int(math.ceil(goal_count * 0.75)) + 8),
+                    )
+                    return plan_smooth_route(
+                        dof=dof,
+                        limits=limits,
+                        forward=chain.forward_kinematics,
+                        evaluate_many=evaluator,
+                        seed_joint=seed_q,
+                        goal_mask=walk_mask,
+                        goal_weights=walk_weight,
+                        goal_anchors=walk_anchor,
+                        rng=np.random.default_rng(smooth_seed),
+                        valid=(lambda q: bool(valid(q))) if valid is not None else None,
+                        station_ok=_smooth_station_ok,
+                        settings=SmoothRouteSettings(max_stations=station_cap),
+                    )
+
+                smooth = _run_walk(
+                    walk_goal_mask, walk_weights, walk_anchors, walk_evaluate
+                )
+                goal_points = int(np.count_nonzero(walk_goal_mask))
+                covered_goal = int(
+                    np.count_nonzero(
+                        np.asarray(smooth.covered, dtype=bool) & walk_goal_mask
+                    )
+                )
+                surface_fallback = False
+                if (
+                    aux_total
+                    and not (
+                        smooth.reached_goal
+                        and covered_goal >= goal_points
+                    )
+                ):
+                    # A probe the sampled pool saw once but the bounded walk
+                    # could not reach must not cost the plan its target
+                    # coverage: retry with the sparse targets alone.
+                    stats["surface_walk_fallback"] = True
+                    surface_fallback = True
+                    smooth = _run_walk(
+                        goal_mask, goal_weights, goal_anchors, native.evaluate_many
+                    )
+                    goal_points = int(np.count_nonzero(goal_mask))
+                    covered_goal = int(
+                        np.count_nonzero(
+                            np.asarray(smooth.covered, dtype=bool) & goal_mask
+                        )
+                    )
+                smooth_record = smooth.summary(goal_points)
+                smooth_record["enabled"] = True
+                smooth_record["surface_goal_points"] = int(
+                    0 if surface_fallback else aux_total
+                )
+                smooth_record["surface_covered"] = int(np.count_nonzero(smooth.covered))
+                smooth_record["used"] = bool(
+                    smooth.reached_goal and covered_goal >= goal_points
+                )
+                chain_indices: List[int] = []
+                if smooth_record["used"]:
+                    joint_index: Dict[Tuple[float, ...], int] = {
+                        tuple(round(float(value), 6) for value in joint): index
+                        for index, joint in enumerate(scenario.candidate_joint_angles)
+                    }
+                    for station in smooth.stations:
+                        key = tuple(round(float(value), 6) for value in station)
+                        index = joint_index.get(key)
+                        if index is None:
+                            q = [float(value) for value in station]
+                            if not bool(chain.within_limits(np.asarray(q, dtype=float))):
+                                continue
+                            scenario.candidate_joint_angles.append(q)
+                            scenario.candidate_poses.append(chain.forward_kinematics(np.asarray(q, dtype=float)))
+                            index = len(scenario.candidate_joint_angles) - 1
+                            chain_appended += 1
+                            joint_index[key] = index
+                        if index not in chain_indices:
+                            chain_indices.append(int(index))
+                smooth_record["indices"] = chain_indices
+                if not chain_indices:
+                    smooth_record["used"] = False
+                stats["smooth_route"] = dict(smooth_record)
+        except Exception as exc:  # pragma: no cover - defensive fallback
+            smooth_record = {
+                "enabled": False,
+                "used": False,
+                "error": f"{type(exc).__name__}: {exc}",
+            }
+            stats["smooth_route"] = dict(smooth_record)
+    else:
+        stats["smooth_route"] = dict(smooth_record)
+    stats["selected_candidates"] = len(appended) + chain_appended
     covered_total = int(np.count_nonzero(covered > 0))
     if repaired:
         covered_total = int(
@@ -1231,8 +2232,9 @@ def augment_scenario_with_target_candidates(
         {
             "source": "urdf_chain_with_target_oriented_candidates",
             "lattice_count": base_count,
-            "target_oriented_count": len(appended),
+            "target_oriented_count": len(appended) + chain_appended,
             "target_oriented_sampling": dict(stats),
+            "smooth_route": dict(smooth_record),
         }
     )
     return stats

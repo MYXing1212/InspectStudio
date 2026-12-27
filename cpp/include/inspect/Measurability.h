@@ -211,6 +211,11 @@ struct MeasurabilityBatchResult {
   /// order.  This is the authoritative source for coverage_count and
   /// selected_pose_ids; `verdicts` remains the backward-compatible best view.
   std::vector<std::vector<MeasurabilityVerdict>> allPoseVerdicts;
+  /// Dense quality scores, sample-major: entry ``s * poses + p`` equals
+  /// ``verdict.qualityScore`` when that (sample, pose) pair is measurable with
+  /// a positive score and 0 otherwise.  Mirrors the Python verdict loop
+  /// without constructing tens of thousands of verdict objects per call.
+  std::vector<double> qualityMatrix;
   std::string backendName = "cpu-ref-v1";
   nlohmann::json dispatch = nlohmann::json::object();
   nlohmann::json effectiveThresholds = nlohmann::json::object();
@@ -224,21 +229,37 @@ struct MeasurabilityBatchResult {
 // Evaluation
 // ---------------------------------------------------------------------------
 
+class RayCaster;
+
 /// Evaluates one (sample, pose) pair through the whole chain. `scene` may be
-/// null, in which case occlusion is reported as not evaluated.
+/// null, in which case occlusion is reported as not evaluated.  ``occluder``
+/// is an optional prebuilt BVH over the same scene geometry; when given, the
+/// occlusion rays use it (same predicate, same endpoint rule, same triangle
+/// budget) instead of the brute-force scan.
 MeasurabilityVerdict EvaluateMeasurability(
     const Vec3& positionWorldMm, const Vec3& normalWorld,
     const Isometry3d& scannerToBase, const ScannerCapability& capability,
     const EffectiveFov& fov, const Scene* scene,
     const MeasurabilityPolicy& policy, std::int8_t ikReachable,
     std::int8_t axisReachable, std::int8_t collisionFree,
-    const std::string& poseId = std::string());
+    const std::string& poseId = std::string(),
+    const RayCaster* occluder = nullptr);
 
 /// Per sample: evaluates every pose and keeps the best measurable one
 /// (highest effective score; ties resolve to the lowest pose index so the
 /// result is deterministic). A point no pose can measure keeps the union of
 /// the reasons seen, so the report can say *why*.
 MeasurabilityBatchResult EvaluateMeasurabilityBatch(
+    const SampleBatch& samples, const PoseBatch& poses,
+    const ScannerCapability& capability, const Scene& scene,
+    const MeasurabilityPolicy& policy);
+
+/// Dense quality matrix only: entry ``s * poses + p`` equals
+/// ``EvaluateMeasurabilityBatch(...).qualityMatrix[s * poses + p]`` (the same
+/// decision chain, thresholds and numbers), but no per-pair verdict or
+/// evidence objects are constructed.  Planning hot loops score thousands of
+/// candidate poses per step and only consume the score matrix.
+std::vector<double> EvaluateMeasurabilityQualityMatrix(
     const SampleBatch& samples, const PoseBatch& poses,
     const ScannerCapability& capability, const Scene& scene,
     const MeasurabilityPolicy& policy);

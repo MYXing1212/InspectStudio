@@ -217,20 +217,143 @@ def _tint(geometry: Any, colour: Sequence[float]) -> Any:
     return geometry
 
 
-def _box(o3d: Any, size: Sequence[float], centre: Sequence[float]) -> Any:
-    mesh = o3d.geometry.TriangleMesh.create_box(
-        width=float(size[0]), height=float(size[1]), depth=float(size[2])
+def _mesh_with_normals(
+    o3d: Any,
+    vertices: np.ndarray,
+    triangles: np.ndarray,
+    normals: np.ndarray,
+) -> Any:
+    """Builds a triangle mesh carrying explicit per-vertex normals.
+
+    Open3D's ``create_box`` / ``create_cylinder`` share their primitive
+    corners, so ``compute_vertex_normals`` blends adjacent faces: a box face
+    gets diagonal corner normals (a brightness wedge sweeping across the face
+    as the camera moves) and a cylinder cap leans towards its wall.  Lit in
+    Filament those tilted normals read as blocky light/dark patches on the
+    checking fixture.  Explicit normals pin every face flat / every cap planar
+    while keeping the barrel smooth around its circumference.
+    """
+    mesh = o3d.geometry.TriangleMesh()
+    mesh.vertices = o3d.utility.Vector3dVector(
+        np.asarray(vertices, dtype=float).reshape(-1, 3)
     )
-    mesh.translate(np.asarray(centre, dtype=float) - np.asarray(size, dtype=float) / 2.0)
+    mesh.triangles = o3d.utility.Vector3iVector(
+        np.asarray(triangles, dtype=np.int32).reshape(-1, 3)
+    )
+    mesh.vertex_normals = o3d.utility.Vector3dVector(
+        np.asarray(normals, dtype=float).reshape(-1, 3)
+    )
     return mesh
 
 
-def _cylinder_z(o3d: Any, radius: float, length: float, centre: Sequence[float]) -> Any:
-    """Cylinder whose axis is local +Z, centred at ``centre``."""
-    mesh = o3d.geometry.TriangleMesh.create_cylinder(
-        radius=float(radius), height=float(length), resolution=24
+def _box(o3d: Any, size: Sequence[float], centre: Sequence[float]) -> Any:
+    """Axis-aligned box with flat per-face normals (24 vertices / 12 tris).
+
+    Four vertices per face carry the same outward normal, so each side is lit
+    as one true plane.  A shared-corner box (Open3D's ``create_box``) averages
+    the three meeting face normals into diagonal corner normals, which is what
+    made the fixture boxes show view-dependent light/dark wedges.
+    """
+    sx, sy, sz = (float(value) for value in size)
+    cx, cy, cz = (float(value) for value in centre)
+    hx, hy, hz = 0.5 * sx, 0.5 * sy, 0.5 * sz
+    x0, x1 = cx - hx, cx + hx
+    y0, y1 = cy - hy, cy + hy
+    z0, z1 = cz - hz, cz + hz
+    faces = (
+        ((1.0, 0.0, 0.0), ((x1, y0, z0), (x1, y1, z0), (x1, y1, z1), (x1, y0, z1))),
+        ((-1.0, 0.0, 0.0), ((x0, y1, z0), (x0, y0, z0), (x0, y0, z1), (x0, y1, z1))),
+        ((0.0, 1.0, 0.0), ((x1, y1, z0), (x0, y1, z0), (x0, y1, z1), (x1, y1, z1))),
+        ((0.0, -1.0, 0.0), ((x0, y0, z0), (x1, y0, z0), (x1, y0, z1), (x0, y0, z1))),
+        ((0.0, 0.0, 1.0), ((x0, y0, z1), (x1, y0, z1), (x1, y1, z1), (x0, y1, z1))),
+        ((0.0, 0.0, -1.0), ((x0, y1, z0), (x1, y1, z0), (x1, y0, z0), (x0, y0, z0))),
     )
-    mesh.translate(np.asarray(centre, dtype=float))
+    vertices: List[Sequence[float]] = []
+    normals: List[Sequence[float]] = []
+    triangles: List[List[int]] = []
+    for normal, corners in faces:
+        base = len(vertices)
+        vertices.extend(corners)
+        normals.extend([normal] * 4)
+        triangles.append([base, base + 1, base + 2])
+        triangles.append([base, base + 2, base + 3])
+    return _mesh_with_normals(
+        o3d,
+        np.asarray(vertices, dtype=float),
+        np.asarray(triangles, dtype=int),
+        np.asarray(normals, dtype=float),
+    )
+
+
+def _capped_cylinder_mesh(
+    o3d: Any, radius: float, length: float, resolution: int = 24
+) -> Any:
+    """Closed cylinder along +Z: smooth barrel, flat caps, crisp rim normals.
+
+    Side rings carry pure radial normals and the two end caps own separate rim
+    copies with exact +-Z normals, so a cap never bends its shading towards
+    the wall (the Open3D primitive shares the rim and tilts every cap normal
+    to ~0.55 Z on a 24-gon).
+    """
+    r = float(radius)
+    half = 0.5 * float(length)
+    segments = max(3, int(resolution))
+    angles = np.arange(segments, dtype=float) * (2.0 * math.pi / segments)
+    cos_a = np.cos(angles)
+    sin_a = np.sin(angles)
+    nxt = (np.arange(segments) + 1) % segments
+
+    radial = np.column_stack([cos_a, sin_a, np.zeros(segments)])
+    bottom_ring = np.column_stack(
+        [r * cos_a, r * sin_a, np.full(segments, -half)]
+    )
+    top_ring = np.column_stack([r * cos_a, r * sin_a, np.full(segments, half)])
+    rows = np.arange(segments)
+    side_vertices = np.vstack([bottom_ring, top_ring])
+    side_normals = np.vstack([radial, radial])
+    side_triangles = np.vstack(
+        [
+            np.column_stack([rows, nxt, segments + nxt]),
+            np.column_stack([rows, segments + nxt, segments + rows]),
+        ]
+    )
+
+    vertices_parts = [side_vertices]
+    normals_parts = [side_normals]
+    triangle_parts = [side_triangles]
+    offset = len(side_vertices)
+    for z_value, normal_z, flip in ((half, 1.0, False), (-half, -1.0, True)):
+        rim = np.column_stack(
+            [r * cos_a, r * sin_a, np.full(segments, z_value)]
+        )
+        cap_vertices = np.vstack([np.array([[0.0, 0.0, z_value]]), rim])
+        cap_normals = np.tile(np.array([0.0, 0.0, normal_z]), (segments + 1, 1))
+        center = np.zeros(segments, dtype=int)
+        first = 1 + (nxt if flip else rows)
+        second = 1 + (rows if flip else nxt)
+        cap_triangles = np.column_stack([center, first, second]) + offset
+        vertices_parts.append(cap_vertices)
+        normals_parts.append(cap_normals)
+        triangle_parts.append(cap_triangles)
+        offset += len(cap_vertices)
+    return _mesh_with_normals(
+        o3d,
+        np.vstack(vertices_parts),
+        np.vstack(triangle_parts),
+        np.vstack(normals_parts),
+    )
+
+
+def _cylinder_z(
+    o3d: Any,
+    radius: float,
+    length: float,
+    centre: Sequence[float],
+    resolution: int = 24,
+) -> Any:
+    """Cylinder whose axis is local +Z, centred at ``centre``."""
+    mesh = _capped_cylinder_mesh(o3d, radius, length, resolution)
+    mesh.translate(np.asarray(centre, dtype=float).reshape(3))
     return mesh
 
 
@@ -1327,9 +1450,7 @@ def _oriented_tube(
     resolution: int,
 ) -> Any:
     """Cylinder centred at ``centre`` with its axis along ``direction``."""
-    mesh = o3d.geometry.TriangleMesh.create_cylinder(
-        radius=float(radius), height=float(length), resolution=int(resolution)
-    )
+    mesh = _capped_cylinder_mesh(o3d, radius, length, resolution=int(resolution))
     axis = np.asarray(direction, dtype=float).reshape(3)
     axis /= np.linalg.norm(axis)
     helper = (

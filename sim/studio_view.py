@@ -34,6 +34,7 @@ DIRTY_KIND_DOMAINS: Dict[str, Tuple[DirtyDomain, str]] = {
     "target_coverage": (DirtyDomain.TARGET, "planner.target_coverage"),
     "safety_margin": (DirtyDomain.ROBOT, "robot.collision.safety_margin_mm"),
     "tracker_n_min": (DirtyDomain.TRACKER, "fidelity.tracker_n_min"),
+    "tracker_min_matched": (DirtyDomain.TRACKER, "fidelity.tracker_min_matched"),
     "occlusion": (DirtyDomain.SCANNER, "scanner.occlusion_enabled"),
     # The imported part and its placement are planner inputs (the Studio
     # routes them into cell.scene.workpiece_mesh_path); the tracker pose and
@@ -347,6 +348,11 @@ class StudioViewMixin:
         except (TypeError, ValueError):
             return
         self._vm_queue_sim("speed", speed)
+        # Keep the trajectory replay's speed slider in step with this combo:
+        # both control the same playback rate state.
+        apply_action = getattr(self, "_apply", None)
+        if callable(apply_action):
+            apply_action({"kind": "playback_speed", "value": speed})
 
     def _on_sim_view(self, _sender: Any = None, value: Any = "自由") -> None:
         modes = {

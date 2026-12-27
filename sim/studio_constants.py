@@ -148,10 +148,14 @@ _PANEL_STRETCH_TAGS: Dict[str, str] = {
     "sim_timeline": "field",
     "combo_sim_speed": "half",
     "combo_sim_view": "half",
-    # 规划 tab: plan transport row
+    # 规划 tab: plan transport row + trajectory position/speed controls
     "btn_plan_play": "third",
     "btn_plan_prev": "third",
     "btn_plan_next": "third",
+    "btn_plan_first": "half",
+    "btn_plan_last": "half",
+    "combo_plan_station": "field",
+    "slider_plan_speed": "field",
     # 视图 tab: feed-group row + full-row helpers
     "btn_views_tracker": "quarter",
     "btn_views_scanner": "quarter",
@@ -234,6 +238,7 @@ _PLAN_INPUT_KEYS = (
     "target_coverage",
     "safety_margin_mm",
     "tracker_n_min",
+    "tracker_min_matched",
     "occlusion",
     # The imported part and its placement are planned (cli._route_studio_part).
     "part_plan",

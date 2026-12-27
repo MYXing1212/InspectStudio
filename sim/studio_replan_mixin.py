@@ -362,6 +362,26 @@ class StudioReplanMixin:
         if new_level in studio_state.FIDELITY_LEVELS:
             self.state.fidelity = str(new_level)
         self.payload.update(dict(replacement))
+        # Keep the HUD tracker threshold aligned with the plan that was just
+        # accepted: the plan's configured minimum matched-marker gate is the
+        # same hard criterion the HUD should grade against.
+        params = replacement.get("parameters") or {}
+        engine = getattr(self, "_score_engine", None)
+        if engine is not None and isinstance(params, Mapping):
+            raw = params.get("tracker_min_matched")
+            if (
+                isinstance(raw, (int, float))
+                and not isinstance(raw, bool)
+                and int(raw) >= 1
+            ):
+                try:
+                    from dataclasses import replace as _replace_score_config
+
+                    engine.config = _replace_score_config(
+                        engine.config, tracker_min_matched=int(raw)
+                    )
+                except Exception:  # pragma: no cover - defensive
+                    pass
         # A replan mutates the payload in place, so its ``id`` (part of the
         # scene signature) is unchanged. Invalidate explicitly to avoid
         # serving stale geometry from the cache.

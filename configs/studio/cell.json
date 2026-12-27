@@ -162,15 +162,15 @@
           "fov_deg": 60.0,
           "extrinsic": {
             "translation_mm": {
-              "x": 220.0,
-              "y": -1080.0,
-              "z": 1250.0
+              "x": -800.0,
+              "y": -240.0,
+              "z": 1500.0
             },
             "rotation_quat": {
-              "qx": 0.121062,
-              "qy": 0.790316,
-              "qz": 0.593695,
-              "qw": 0.090943
+              "qx": 0.54087,
+              "qy": 0.636569,
+              "qz": 0.418956,
+              "qw": 0.355971
             }
           }
         },
@@ -180,15 +180,15 @@
           "fov_deg": 60.0,
           "extrinsic": {
             "translation_mm": {
-              "x": 220.0,
-              "y": -720.0,
-              "z": 1250.0
+              "x": -800.0,
+              "y": 120.0,
+              "z": 1500.0
             },
             "rotation_quat": {
-              "qx": 0.18654,
-              "qy": 0.812313,
-              "qz": 0.538567,
-              "qw": 0.123677
+              "qx": 0.636569,
+              "qy": 0.54087,
+              "qz": 0.355971,
+              "qw": 0.418956
             }
           }
         }
@@ -226,7 +226,7 @@
     "tracker.deployment": "D4 固定式双目；接口预留 arm_mounted | multi_camera，不得在本文件写成随臂。",
     "tracker.n_min": "可见标志点数下限；与 ball_cage.n_min 二选一回填，最终以 fidelity.json 对应档位为准。",
     "tracker.noncoplanarity_threshold": "非共面判据阈值（协方差最小特征值 / 四面体体积），Q5 待确认。",
-    "simulation_assumptions.tracker.cameras": "Studio 默认工位：Tracker 三脚架位于机械臂侧前方 (220,-900,1250) mm，横杆沿 Y 向 ±180 mm，光轴瞄准立式车门/工具作业区 (540,-60,940) mm；与 configs/cell.json 的原始平面工位相互独立，避免影响离线规划黄金用例。",
+    "simulation_assumptions.tracker.cameras": "Studio 默认工位：Tracker 三脚架正对作业区前方 (-800,-60,1500) mm，横杆沿 Y 向 ±180 mm（左目 y=-240、右目 y=120），两目光轴对称内收并共同瞄准立式车门/工具作业区 (300,-60,1020) mm（水平方向各向内偏航约 ±9.3°、俯角约 23.2°）；与 configs/cell.json 的原始平面工位相互独立，避免影响离线规划黄金用例。",
     "tracker.cameras": "恰好 2 项对应固定式双目（D4）；后续多目扩展追加元素即可，不改结构。",
     "tracker.cameras[].attached_to_arm": "D4 固定式 => false；预留随臂时置 true。",
     "tracker.cameras[].intrinsic": "fx/fy 焦距像素，cx/cy 主点像素，k1/k2 径向畸变；Q5 待确认。",

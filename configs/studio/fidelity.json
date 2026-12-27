@@ -26,6 +26,7 @@
         "rotation_sigma_rad": null
       },
       "tracker_n_min": null,
+      "tracker_min_matched": null,
       "noncoplanarity_threshold": null,
       "coverage_tolerance": null
     },
@@ -52,6 +53,7 @@
         "rotation_sigma_rad": null
       },
       "tracker_n_min": null,
+      "tracker_min_matched": null,
       "noncoplanarity_threshold": null,
       "coverage_tolerance": null
     },
@@ -78,6 +80,7 @@
         "rotation_sigma_rad": null
       },
       "tracker_n_min": null,
+      "tracker_min_matched": null,
       "noncoplanarity_threshold": null,
       "coverage_tolerance": null
     }
@@ -92,6 +95,7 @@
       "probabilistic_visibility_min": 0.5
     },
     "tracker_n_min": 4,
+    "tracker_min_matched": 4,
     "noncoplanarity_threshold_mm": 1.0,
     "coverage_tolerance": 1e-6
   },
@@ -108,6 +112,7 @@
     "levels[].calibration_error.translation_sigma_mm": "手眼/Tracker/球笼标定平移误差标准差（mm），Q7 待确认。",
     "levels[].calibration_error.rotation_sigma_rad": "标定旋转误差标准差（rad），Q7 待确认。",
     "levels[].tracker_n_min": "该档位生效的可见标志点数下限，D3 建议 4~6 且非共面；覆盖 cell.json 的同名字段，Q5 待确认。",
+    "levels[].tracker_min_matched": "该档位生效的 Tracker 真实双目匹配标志点数下限（硬指标：低于该值的候选轨迹点不可用）；null 时回退 simulation_assumptions.tracker_min_matched，最终默认 4（与 score.json 的 tracker.min_matched 一致）。",
     "levels[].noncoplanarity_threshold": "该档位非共面判据阈值，覆盖 cell.json 同名字段；Q5 待确认。",
     "levels[].coverage_tolerance": "CPU/CUDA 对拍与覆盖率比较容差，架构 §4.5 建议 1e-6（配置项）；待确认。"
   }

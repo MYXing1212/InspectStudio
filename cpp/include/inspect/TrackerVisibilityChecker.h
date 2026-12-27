@@ -17,11 +17,14 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <vector>
 
 namespace inspect_studio {
+
+class RayCaster;
 
 /// Per-pose Tracker verdict. The five base fields match the class diagram in
 /// architecture §3.1; the remaining fields expose FIM/GDOP diagnostics that
@@ -144,6 +147,13 @@ class TrackerVisibilityChecker {
 
   std::vector<CameraFrame> BuildCameraFrames(const Scene& scene) const;
   Result DispatchRays(const KernelParams& params) const;
+  VisibilityResult IsPoseVisibleImpl(const Pose& sensorPose, const Scene& scene,
+                                     const FidelityProfile& fp,
+                                     const RayCaster* occluder) const;
+  /// Cached BVH over the scene workpiece + obstacles, keyed by the Scene
+  /// address and a byte-level geometry signature so repeated visibility calls
+  /// on the same scene share one build.
+  const RayCaster* SceneOccluder(const Scene& scene) const;
 
   TrackerCameraVec cameras_;
   std::shared_ptr<ComputeBackend> backend_;
@@ -156,6 +166,9 @@ class TrackerVisibilityChecker {
   double noncoplanarityOverride_ = -1.0;
   double markerDropoutProbability_ = 0.0;
   mutable nlohmann::json dispatch_ = nlohmann::json::object();
+  mutable const Scene* cachedScene_ = nullptr;
+  mutable std::uint64_t cachedSceneSignature_ = 0;
+  mutable std::shared_ptr<RayCaster> cachedOccluder_;
 };
 
 /// FidelityProfile with visibility-quality thresholds overlaid from the

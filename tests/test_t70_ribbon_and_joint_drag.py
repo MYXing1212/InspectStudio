@@ -51,7 +51,7 @@ def test_ribbon_pages_cover_the_task_tabs_with_unique_grouped_controls():
         for group in page.groups:
             assert group.caption and group.items
             for item in group.items:
-                assert item.kind in ("button", "check", "status")
+                assert item.kind in ("button", "check", "slider", "status")
                 assert item.tag and item.label
                 assert item.command
                 tags.append(item.tag)
@@ -81,6 +81,16 @@ def test_ribbon_pages_cover_the_task_tabs_with_unique_grouped_controls():
     assert catalog["chk_ribbon_tool_rotate"].command == "gizmo_rotate"
     assert catalog["chk_ribbon_view_tracker_left"].command == "view:tracker_left"
     assert catalog["btn_ribbon_views_all"].command == "views:all"
+    # Playback page: a discrete speed gear slider next to play/prev/next.
+    speed = catalog["slider_ribbon_speed"]
+    assert speed.kind == "slider"
+    assert speed.command == "playback_speed"
+    assert (speed.minimum, speed.maximum, speed.step) == (0.25, 4.0, 0.25)
+    assert speed.tag in {
+        item.tag
+        for group in studio_ui.ribbon_page("plan").groups
+        for item in group.items
+    }
 
 
 def test_ribbon_command_tokens_are_known_and_noop_is_not_a_command():
@@ -184,6 +194,47 @@ def test_ribbon_command_callbacks_take_no_arguments_and_emit_the_token():
     # A placeholder token never becomes a command.
     studio_ribbon_qt.StudioRibbonShell._emit_command(host, "noop")()
     assert len(host.command.emitted) == 3
+
+
+def test_ribbon_slider_tokens_apply_playback_speed():
+    ws = object.__new__(studio_gui._StudioWorkspace)
+    applied: list = []
+    ws._apply = lambda action: applied.append(dict(action))
+    ws._pending_keys = []
+    ws._pending_commands = ["ribbon_slider:playback_speed:2.0000"]
+    studio_gui._StudioWorkspace._pump_commands(ws)
+    assert applied == [{"kind": "playback_speed", "value": 2.0}]
+
+    ws._pending_commands = ["ribbon_slider:playback_speed:0.5000"]
+    studio_gui._StudioWorkspace._pump_commands(ws)
+    assert applied[-1] == {"kind": "playback_speed", "value": 0.5}
+
+    # Malformed values and unknown slider tokens are ignored.
+    ws._pending_commands = [
+        "ribbon_slider:playback_speed:fast",
+        "ribbon_slider:bogus:1.0",
+    ]
+    studio_gui._StudioWorkspace._pump_commands(ws)
+    assert len(applied) == 2
+
+
+def test_ribbon_sync_mirrors_playback_speed_into_the_slider():
+    class _Shell:
+        def __init__(self):
+            self.states = None
+
+        def set_item_states(self, states):
+            self.states = dict(states)
+
+    ws = object.__new__(studio_gui._StudioWorkspace)
+    ws.state = studio_state.StudioState()
+    ws.state.playback_speed = 1.75
+    ws._ribbon_shell = _Shell()
+    ws._replan_future = None
+    ws._playing = False
+    ws._joint_dock_open = True
+    studio_gui._StudioWorkspace._sync_ribbon_state(ws)
+    assert ws._ribbon_shell.states["slider_ribbon_speed"]["value"] == 1.75
 
 
 def test_ribbon_checkbox_tokens_apply_the_matching_display_flag():
@@ -601,6 +652,39 @@ def test_ribbon_shell_renders_status_labels_and_mirrors_states(monkeypatch):
         assert shell._widgets["btn_tb_play"].text() == "暂停"
         # Programmatic state sync must never echo a command back to the pump.
         assert emitted == []
+    finally:
+        shell.close()
+        app.processEvents()
+
+
+def test_ribbon_shell_slider_gears_and_state_mirror(monkeypatch):
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    if not studio_ribbon_qt.available():
+        pytest.skip("PySide6/pyqtribbon not installed")
+    app = studio_ribbon_qt.ensure_app()
+    shell = studio_ribbon_qt.StudioRibbonShell(initial_tab="plan")
+    try:
+        slider = shell._sliders["slider_ribbon_speed"]
+        assert shell._widgets["slider_ribbon_speed"] is slider
+        # 0.25x..4.00x in 0.25x detents: 16 positions, neutral 1.00x is index 3.
+        assert (slider.minimum(), slider.maximum()) == (0, 15)
+        assert slider.value() == 3
+        caption, _label = shell._slider_captions["slider_ribbon_speed"]
+        assert caption.text() == "速度 1.00×"
+
+        emitted: list = []
+        shell.sliderChanged.connect(lambda token, value: emitted.append((token, value)))
+        # Programmatic sync moves the handle without echoing a command.
+        shell.set_item_states({"slider_ribbon_speed": {"value": 2.0}})
+        assert slider.value() == 7
+        assert caption.text() == "速度 2.00×"
+        assert emitted == []
+
+        # A user drag emits the computed multiplier, not the raw index.
+        slider.setValue(0)
+        assert emitted[-1] == ("playback_speed", 0.25)
+        slider.setValue(15)
+        assert emitted[-1] == ("playback_speed", 4.0)
     finally:
         shell.close()
         app.processEvents()

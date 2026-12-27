@@ -187,6 +187,7 @@ class StudioState:
     planning_method: str = "normal_raster"
     safety_margin_mm: float = 5.0
     tracker_n_min: int = 4
+    tracker_min_matched: int = 4
     occlusion: bool = True
     playback_speed: float = 1.0
     station_index: int = -1
@@ -221,6 +222,17 @@ class StudioState:
     #: layer only highlights the measurable region; the reason map used to be
     #: unconditional and made never-observed faces look highlighted.
     scan_reason_colors: bool = False
+    #: Trajectory playback highlight: measurable surface of already-played
+    #: waypoints and of the active waypoint.  A view-level master switch so the
+    #: operator can turn every replay highlight off or back on without touching
+    #: the plan or the scene layers.
+    replay_highlight: bool = True
+    #: Replay highlight appearance: colours for the already-played set and the
+    #: active waypoint, plus one shared opacity (0 = invisible, 1 = solid).
+    #: Defaults match ``scan_coverage.COLOR_PLAYED`` / ``COLOR_CURRENT``.
+    replay_played_color: Tuple[float, float, float] = (0.05, 0.72, 0.90)
+    replay_current_color: Tuple[float, float, float] = (1.00, 0.48, 0.06)
+    replay_opacity: float = 1.0
     #: Semantic scan-envelope overlay (green optimal work distance, amber DOF
     #: envelope, red DOF limits, cyan grating/normal arrow).  On by default so
     #: the structured-light sensing volume is self-explanatory in the 3D view.
@@ -279,6 +291,7 @@ class StudioState:
             "planning_method": self.planning_method,
             "safety_margin_mm": self.safety_margin_mm,
             "tracker_n_min": self.tracker_n_min,
+            "tracker_min_matched": self.tracker_min_matched,
             "occlusion": self.occlusion,
             "playback_speed": self.playback_speed,
             "station_index": self.station_index,
@@ -295,6 +308,10 @@ class StudioState:
             "show_detections": self.show_detections,
             "show_marker_ids": self.show_marker_ids,
             "scan_reason_colors": self.scan_reason_colors,
+            "replay_highlight": self.replay_highlight,
+            "replay_played_color": list(self.replay_played_color),
+            "replay_current_color": list(self.replay_current_color),
+            "replay_opacity": self.replay_opacity,
             "show_scan_zones": self.show_scan_zones,
             "selected": self.selected,
             "last_action": self.last_action,
@@ -391,6 +408,53 @@ def _clamp(value: float, low: float, high: float) -> float:
     return max(low, min(high, float(value)))
 
 
+def _parse_color(
+    value: Any, fallback: Tuple[float, float, float]
+) -> Tuple[float, float, float]:
+    """Coerces a colour action value to an ``(r, g, b)`` tuple in 0..1.
+
+    Accepts ``#rrggbb`` / ``#rgb`` strings (the text fallback in the view tab)
+    and numeric triples, either normalised 0..1 or 0..255 (DearPyGui colour
+    pickers emit 0..255 RGBA).  Invalid input keeps ``fallback``.
+    """
+    if isinstance(value, str):
+        text = value.strip().lstrip("#")
+        if len(text) == 3:
+            text = "".join(ch * 2 for ch in text)
+        if len(text) >= 6:
+            try:
+                rgb = tuple(int(text[i : i + 2], 16) / 255.0 for i in (0, 2, 4))
+                return (rgb[0], rgb[1], rgb[2])
+            except ValueError:
+                return fallback
+        return fallback
+    if isinstance(value, Mapping):
+        try:
+            value = [value.get("r"), value.get("g"), value.get("b")]
+        except Exception:  # pragma: no cover - defensive
+            return fallback
+    try:
+        components = [float(component) for component in value][:3]
+    except (TypeError, ValueError):
+        return fallback
+    if len(components) < 3 or not all(math.isfinite(c) for c in components):
+        return fallback
+    if max(abs(c) for c in components) > 1.0:
+        components = [c / 255.0 for c in components]
+    return (
+        _clamp(components[0], 0.0, 1.0),
+        _clamp(components[1], 0.0, 1.0),
+        _clamp(components[2], 0.0, 1.0),
+    )
+
+
+def _color_hex(color: Tuple[float, float, float]) -> str:
+    return "#" + "".join(
+        f"{int(round(max(0.0, min(1.0, float(component))) * 255.0)):02x}"
+        for component in color
+    )
+
+
 def _as_int(value: Any, default: int = -1) -> int:
     """Integer coercion that never raises: the ribbon sends strings and None."""
     if value is None:
@@ -453,9 +517,11 @@ def apply_action(state: StudioState, action: Mapping[str, Any]) -> str:
     """Applies one ribbon action and returns a stable description of it.
 
     Supported actions (``kind`` key): ``tab``, ``layer``, ``view``,
-    ``station``, ``station_index``, ``playback_speed``, ``fidelity``, ``sensor``,
+    ``station``, ``station_index``, ``playback_speed``, ``replay_highlight``,
+    ``replay_played_color``, ``replay_current_color``, ``replay_opacity``,
+    ``fidelity``, ``sensor``,
     ``target_coverage``, ``safety_margin``, ``tracker_n_min``,
-    ``occlusion``, ``urdf``, ``view_mode``, ``detections``, ``select``,
+    ``tracker_min_matched``, ``occlusion``, ``urdf``, ``view_mode``, ``detections``, ``select``,
     ``tree_visibility``, ``tree_group``, ``joint_limits``, ``joint``,
     ``joint_vector``, ``joint_home``, ``teach_save``, ``teach_recall``,
     ``teach_clear``, ``ik``, ``part``, ``turntable``, ``turntable_toggle``,
@@ -544,6 +610,12 @@ def apply_action(state: StudioState, action: Mapping[str, Any]) -> str:
         state.tracker_n_min = int(_clamp(action.get("value", 4), 3, 12))
         state.dirty_parameters = True
         description = f"tracker_n_min:{state.tracker_n_min}"
+    elif kind == "tracker_min_matched":
+        state.tracker_min_matched = max(
+            1, min(int(_clamp(action.get("value", 4), 1, 10000)), 10000)
+        )
+        state.dirty_parameters = True
+        description = f"tracker_min_matched:{state.tracker_min_matched}"
     elif kind == "occlusion":
         state.occlusion = bool(action.get("value", not state.occlusion))
         state.dirty_parameters = True
@@ -568,6 +640,27 @@ def apply_action(state: StudioState, action: Mapping[str, Any]) -> str:
         description = (
             f"scan_reason_colors:{'on' if state.scan_reason_colors else 'off'}"
         )
+    elif kind == "replay_highlight":
+        state.replay_highlight = bool(
+            action.get("value", not state.replay_highlight)
+        )
+        description = (
+            f"replay_highlight:{'on' if state.replay_highlight else 'off'}"
+        )
+    elif kind in ("replay_played_color", "replay_current_color"):
+        current_color = getattr(state, kind)
+        parsed = _parse_color(action.get("value", current_color), current_color)
+        setattr(state, kind, parsed)
+        description = f"{kind}:{_color_hex(parsed)}"
+    elif kind == "replay_opacity":
+        try:
+            opacity = float(action.get("value", state.replay_opacity))
+        except (TypeError, ValueError):
+            opacity = state.replay_opacity
+        if not math.isfinite(opacity):
+            opacity = state.replay_opacity
+        state.replay_opacity = _clamp(opacity, 0.0, 1.0)
+        description = f"replay_opacity:{state.replay_opacity:g}"
     elif kind == "scan_zones":
         state.show_scan_zones = bool(
             action.get("value", not state.show_scan_zones)

@@ -10,7 +10,11 @@
 
 #include "inspect/ConfigLoader.h"
 #include "inspect/CoverageEvaluator.h"
+#include "inspect/RayCaster.h"
 #include "inspect/SensorModel.h"
+
+#include <array>
+#include <cstdint>
 
 #include <Eigen/Eigenvalues>
 
@@ -148,6 +152,51 @@ FimMetrics ComputeFim(const std::vector<Vec3>& directions,
   return metrics;
 }
 
+/// O(1) geometry signature: counts plus evenly sampled vertices/triangles.
+/// A cached BVH is keyed by the Scene address and this signature; a rebuilt
+/// or edited scene changes the address, the counts, or the sampled data.  A
+/// full byte hash was measured at ~0.7 ms per pose on the door cell, which
+/// would swallow the savings of a single-pose visibility call, so the sample
+/// is capped at 32 vertices and 32 triangles per mesh (microseconds).
+std::uint64_t SceneGeometrySignature(const Scene& scene) {
+  std::uint64_t hash = 1469598103934665603ULL;
+  const auto mix = [&hash](const void* data, std::size_t bytes) {
+    const unsigned char* bytesPtr = static_cast<const unsigned char*>(data);
+    for (std::size_t i = 0; i < bytes; ++i) {
+      hash ^= static_cast<std::uint64_t>(bytesPtr[i]);
+      hash *= 1099511628211ULL;
+    }
+  };
+  const auto addMesh = [&mix](const Mesh& mesh) {
+    const std::size_t vertexCount = mesh.vertices.size();
+    const std::size_t triangleCount = mesh.triangles.size();
+    mix(&vertexCount, sizeof(vertexCount));
+    mix(&triangleCount, sizeof(triangleCount));
+    constexpr std::size_t kSamples = 32;
+    if (vertexCount > 0) {
+      const std::size_t stride =
+          vertexCount > kSamples ? vertexCount / kSamples : 1;
+      for (std::size_t i = 0; i < vertexCount; i += stride) {
+        mix(&mesh.vertices[i], sizeof(Vec3));
+      }
+      mix(&mesh.vertices.back(), sizeof(Vec3));
+    }
+    if (triangleCount > 0) {
+      const std::size_t stride =
+          triangleCount > kSamples ? triangleCount / kSamples : 1;
+      for (std::size_t i = 0; i < triangleCount; i += stride) {
+        mix(&mesh.triangles[i], sizeof(std::array<int, 3>));
+      }
+      mix(&mesh.triangles.back(), sizeof(std::array<int, 3>));
+    }
+  };
+  addMesh(scene.workpiece);
+  const std::size_t obstacleCount = scene.obstacles.size();
+  mix(&obstacleCount, sizeof(obstacleCount));
+  for (const Mesh& mesh : scene.obstacles) addMesh(mesh);
+  return hash;
+}
+
 }  // namespace
 
 // ---------------------------------------------------------------------------
@@ -201,8 +250,64 @@ Result TrackerVisibilityChecker::DispatchRays(const KernelParams& params) const 
 // Single-pose visibility (contract §2.2 signature)
 // ---------------------------------------------------------------------------
 
+const RayCaster* TrackerVisibilityChecker::SceneOccluder(
+    const Scene& scene) const {
+  const std::uint64_t signature = SceneGeometrySignature(scene);
+  if (cachedScene_ == &scene && cachedSceneSignature_ == signature &&
+      cachedOccluder_ != nullptr) {
+    return cachedOccluder_->empty() ? nullptr : cachedOccluder_.get();
+  }
+  cachedScene_ = &scene;
+  cachedSceneSignature_ = signature;
+  cachedOccluder_ = std::make_shared<RayCaster>();
+  std::size_t vertexTotal = 0;
+  std::size_t triangleTotal = 0;
+  if (!scene.workpiece.triangles.empty()) {
+    vertexTotal += scene.workpiece.vertices.size();
+    triangleTotal += scene.workpiece.triangles.size();
+  }
+  for (const Mesh& mesh : scene.obstacles) {
+    if (mesh.triangles.empty()) continue;
+    vertexTotal += mesh.vertices.size();
+    triangleTotal += mesh.triangles.size();
+  }
+  if (triangleTotal == 0) return nullptr;
+  Eigen::Matrix<double, Eigen::Dynamic, 3> vertices(
+      static_cast<Eigen::Index>(vertexTotal), 3);
+  Eigen::Matrix<int, Eigen::Dynamic, 3> triangles(
+      static_cast<Eigen::Index>(triangleTotal), 3);
+  std::size_t vBase = 0;
+  std::size_t tBase = 0;
+  const auto append = [&](const Mesh& mesh) {
+    if (mesh.triangles.empty()) return;
+    for (std::size_t i = 0; i < mesh.vertices.size(); ++i) {
+      vertices.row(static_cast<Eigen::Index>(vBase + i)) =
+          mesh.vertices[i].transpose();
+    }
+    for (std::size_t i = 0; i < mesh.triangles.size(); ++i) {
+      const std::array<int, 3>& tri = mesh.triangles[i];
+      triangles.row(static_cast<Eigen::Index>(tBase + i)) <<
+          static_cast<int>(vBase) + tri[0],
+          static_cast<int>(vBase) + tri[1],
+          static_cast<int>(vBase) + tri[2];
+    }
+    vBase += mesh.vertices.size();
+    tBase += mesh.triangles.size();
+  };
+  if (!scene.workpiece.triangles.empty()) append(scene.workpiece);
+  for (const Mesh& mesh : scene.obstacles) append(mesh);
+  cachedOccluder_->Build(vertices, triangles);
+  return cachedOccluder_->empty() ? nullptr : cachedOccluder_.get();
+}
+
 VisibilityResult TrackerVisibilityChecker::isPoseVisible(
     const Pose& sensorPose, const Scene& scene, const FidelityProfile& fp) const {
+  return IsPoseVisibleImpl(sensorPose, scene, fp, SceneOccluder(scene));
+}
+
+VisibilityResult TrackerVisibilityChecker::IsPoseVisibleImpl(
+    const Pose& sensorPose, const Scene& scene, const FidelityProfile& fp,
+    const RayCaster* occluder) const {
   VisibilityResult result;
   const EffectiveThresholds thresholds = ResolveThresholds(fp);
   result.effectiveThresholds = thresholds;
@@ -251,8 +356,17 @@ VisibilityResult TrackerVisibilityChecker::isPoseVisible(
         continue;
       }
       // Positive scalar == ray reached the marker; negative == occluded.
-      const bool blocked = thresholds.occlusionEnabled && thresholds.occlusionRayCast &&
-                           SegmentBlocked(origin, marker, scene, margin);
+      bool blocked = false;
+      if (thresholds.occlusionEnabled && thresholds.occlusionRayCast) {
+        if (occluder != nullptr) {
+          const double maxT = distance - margin - 1e-4 * distance;
+          if (maxT > 0.0) {
+            blocked = occluder->BlockedBefore(origin, delta / distance, maxT);
+          }
+        } else {
+          blocked = SegmentBlocked(origin, marker, scene, margin);
+        }
+      }
       rayParams.primary.push_back(blocked ? -1.0 : distance);
       rayDirections.push_back(delta);
       double dropout = markerDropoutProbability_;
@@ -445,8 +559,9 @@ VisibilityFilterReport TrackerVisibilityChecker::filterCandidatesDetailed(
   VisibilityFilterReport report;
   report.effectiveThresholds = ResolveThresholds(fp);
   report.warnings = report.effectiveThresholds.warnings;
+  const RayCaster* occluder = SceneOccluder(scene);
   for (std::size_t i = 0; i < poses.size(); ++i) {
-    const VisibilityResult verdict = isPoseVisible(poses[i], scene, fp);
+    const VisibilityResult verdict = IsPoseVisibleImpl(poses[i], scene, fp, occluder);
     if (verdict.ok) {
       report.visible.push_back(poses[i]);
       report.rejectedReasons.push_back("");

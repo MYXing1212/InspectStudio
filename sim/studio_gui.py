@@ -295,6 +295,14 @@ _TAB_LABELS = {tag: label for label, tag in _TAB_TAGS.items()}
 #: x ~ 0..520 and the crossbar Tracker at (600, 0, 1200). The previous
 #: (250, -150, 350) at 1650 mm pushed the Tracker head above the viewport.
 _CENTER = np.array([350.0, -60.0, 520.0])
+#: Default orbit yaw, mirrored to the sensor-facing side of the workcell.
+#: The arm and the Tracker both stand on the -X side and measure the -X face
+#: of the door panel; the old ``-0.85`` looked at the blank +X back face, so
+#: the live scan / replay highlight painted on the measured surface was
+#: hidden from the operator until they manually orbited around.  Rotating by
+#: 180 degrees (``-0.85 + pi``) keeps the same framing and elevation while
+#: looking at the measured face from the -X/+Y quadrant.
+_ISO_YAW = math.pi - 0.85
 #: Extensions accepted by the workpiece import dialog.
 _PART_EXTENSIONS = (".stl", ".obj", ".ply", ".step", ".stp", ".iges", ".igs")
 #: Native Windows Explorer file-dialog titles per import kind.
@@ -450,7 +458,7 @@ _DISABLED_THEME = "studio_theme_disabled"
 #: report "参数未同步" until a plan built from the new values is applied.
 _PARAM_KINDS = frozenset(
     {"fidelity", "sensor", "target_coverage", "planning_method", "safety_margin",
-     "tracker_n_min", "occlusion"}
+     "tracker_n_min", "tracker_min_matched", "occlusion"}
 )
 
 
@@ -933,9 +941,9 @@ def _wrap_angle(angle: float) -> float:
     try:
         value = float(angle)
     except Exception:  # pragma: no cover - defensive
-        return -0.85
+        return _ISO_YAW
     if not math.isfinite(value):
-        return -0.85
+        return _ISO_YAW
     return float(math.remainder(value, 2.0 * math.pi))
 
 
@@ -1238,7 +1246,7 @@ class _StudioWorkspace(
         self._init_view_model(view_model)
         self._urdf: Optional[urdf_visual.UrdfRobotVisual] = None
         self._robot_kin: Optional[robot_kinematics.RobotKinematics] = None
-        self._yaw = -0.85
+        self._yaw = _ISO_YAW
         self._pitch = 0.42
         self._distance = 2250.0
         self._playing = False
@@ -1604,10 +1612,12 @@ class _StudioWorkspace(
         # frame; ``_scan_last_pose`` memoises it so a joint drag does not pay
         # the evaluation cost on every frame, and ``_scan_refined_pose``
         # remembers which pose already got the (slow) exact-occlusion pass.
+        scan_capability = self._payload_scan_capability()
         self._scan = scan_coverage.ScanOverlay(
             str(self.payload.get("sensors_json") or ""),
             str(self.payload.get("fidelity_json") or ""),
             str(self.payload.get("fidelity_level") or "mid"),
+            capability=scan_capability,
         )
         # Second sensor instance for the coverage-area overview card.  It must
         # not share the live overlay: that one owns the current manual pose and
@@ -1616,6 +1626,7 @@ class _StudioWorkspace(
             str(self.payload.get("sensors_json") or ""),
             str(self.payload.get("fidelity_json") or ""),
             str(self.payload.get("fidelity_level") or "mid"),
+            capability=scan_capability,
         )
         self._coverage_panel = coverage_panel.CoveragePanelModel()
         self._coverage_mode = "cumulative"
@@ -1628,6 +1639,10 @@ class _StudioWorkspace(
         self._coverage_panel_rect: Optional[Tuple[int, int, int, int]] = None
         self._scan_mesh: Any = None
         self._scan_mesh_key: Tuple[int, int] = (0, 0)
+        #: Trajectory playback highlight: repainted from the coverage model's
+        #: per-waypoint masks when the active station or masks change.
+        self._replay_highlight_dirty = True
+        self._replay_highlight_key: Optional[Tuple[Any, ...]] = None
         self._scan_result: Optional[scan_coverage.ScanResult] = None
         self._scan_last_tick = 0.0
         self._scan_last_pose: Optional[Tuple[float, ...]] = None
@@ -1656,6 +1671,7 @@ class _StudioWorkspace(
             target_coverage=float(initial.get("target_coverage", 1.0)),
             safety_margin_mm=float(initial.get("safety_margin_mm", 5.0)),
             tracker_n_min=int(initial.get("tracker_n_min", 4)),
+            tracker_min_matched=max(1, int(initial.get("tracker_min_matched", 4))),
             occlusion=bool(initial.get("occlusion", True)),
             station_count=stations,
             station_index=0 if stations else -1,
@@ -1697,8 +1713,18 @@ class _StudioWorkspace(
         # history ring; the panel below only ever renders the snapshot it
         # returns.  Created before ``_build_ui`` because the layout pass sizes
         # the card from ``_score_open`` on the very first frame.
+        try:
+            from dataclasses import replace as _replace_score_config
+
+            score_config = _replace_score_config(
+                pose_score.load_config(),
+                tracker_min_matched=max(1, int(self.state.tracker_min_matched)),
+            )
+        except Exception:  # pragma: no cover - bare test workspace
+            score_config = None
         self._score_engine = pose_probe.ScoreEngine(
-            forward_kinematics=self._score_forward_kinematics
+            forward_kinematics=self._score_forward_kinematics,
+            config=score_config,
         )
         self._score_snapshot: Optional[pose_score.PoseStateSnapshot] = None
         self._score_last_tick = 0.0
@@ -3338,6 +3364,16 @@ class _StudioWorkspace(
             else:
                 self._refresh_labels()
 
+    def _apply_ribbon_slider(self, token: str, value: Any) -> None:
+        """Applies a Ribbon slider value queued by the Qt shell (pump only)."""
+        token = str(token)
+        try:
+            numeric = float(value)
+        except (TypeError, ValueError):
+            return
+        if token == "playback_speed":
+            self._apply({"kind": "playback_speed", "value": numeric})
+
     def _sync_ribbon_state(self) -> None:
         """Mirrors workspace state into the Qt Ribbon (pump/render thread).
 
@@ -3372,6 +3408,15 @@ class _StudioWorkspace(
                 "enabled": has_stations,
                 "text": "暂停" if playing else "播放",
                 "icon": "pause" if playing else "play",
+            },
+            "slider_ribbon_speed": {
+                "value": max(
+                    0.25,
+                    min(
+                        4.0,
+                        float(getattr(self.state, "playback_speed", 1.0) or 1.0),
+                    ),
+                ),
             },
             "btn_tb_replan": {
                 "enabled": bool(
@@ -5250,6 +5295,14 @@ class _StudioWorkspace(
                         body[len("ribbon_check:"):],
                         flag in ("1", "true", "True"),
                     )
+            elif str(command).startswith("ribbon_slider:"):
+                # Body is the command token; the trailing segment is the
+                # numeric value, so split from the right.
+                body, _sep, raw_value = str(command).rpartition(":")
+                if body.startswith("ribbon_slider:"):
+                    self._apply_ribbon_slider(
+                        body[len("ribbon_slider:"):], raw_value
+                    )
             elif str(command).startswith("ribbon_tab:"):
                 self._set_ribbon_tab(str(command).split(":", 1)[1])
             elif str(command).startswith("ribbon:"):
@@ -5837,6 +5890,25 @@ class _StudioWorkspace(
                     nmin_field,
                     "Tracker N_min：双目同时可见的最少球笼标志点数",
                 )
+                matched_field = self._form_row(
+                    "最少匹配点",
+                    lambda width: dpg.add_input_int(
+                        min_value=1,
+                        max_value=240,
+                        default_value=max(1, int(state.tracker_min_matched)),
+                        width=width,
+                        step=1,
+                        callback=lambda _s, v: self._apply(
+                            {"kind": "tracker_min_matched", "value": v}
+                        ),
+                    ),
+                    mono=True,
+                )
+                self._add_tip(
+                    matched_field,
+                    "Tracker 最少双目匹配标志点：真实双目投影/遮挡/三角化后成功配对"
+                    "的点数低于此值的轨迹点不可用（硬指标，待应用）",
+                )
                 self._toggle_row(
                     "启用遮挡判据", "chk_occlusion", bool(state.occlusion),
                     "occlusion", lambda st: bool(st.occlusion),
@@ -5850,6 +5922,11 @@ class _StudioWorkspace(
             # -- ③ / ④ execution & output ----------------------------------
             with self._section("③ 执行与输出", "sect_plan", open_it=True):
                 dpg.add_text("规划状态：—", tag="param_state", wrap=self._wrap())
+                dpg.add_text(
+                    "轨迹回放：共 0 个轨迹点",
+                    tag="replay_status",
+                    wrap=self._wrap(),
+                )
                 with dpg.group(horizontal=True):
                     dpg.add_button(
                         label="» 播放 / ‖",
@@ -5857,15 +5934,59 @@ class _StudioWorkspace(
                         callback=self._toggle_playback,
                     )
                     dpg.add_button(
-                        label="« 上一站",
+                        label="« 上一位置",
                         tag="btn_plan_prev",
-                        callback=lambda: self._apply({"kind": "station", "value": -1}),
+                        callback=lambda: self._replay_step(-1),
                     )
                     dpg.add_button(
-                        label="下一站 »",
+                        label="下一位置 »",
                         tag="btn_plan_next",
-                        callback=lambda: self._apply({"kind": "station", "value": 1}),
+                        callback=lambda: self._replay_step(1),
                     )
+                with dpg.group(horizontal=True):
+                    first = dpg.add_button(
+                        label="|« 首位置",
+                        tag="btn_plan_first",
+                        callback=self._replay_first,
+                    )
+                    self._stretch(first, "half")
+                    last = dpg.add_button(
+                        label="尾位置 »|",
+                        tag="btn_plan_last",
+                        callback=self._replay_last,
+                    )
+                    self._stretch(last, "half")
+                self._form_row(
+                    "具体位置",
+                    lambda width: dpg.add_combo(
+                        items=["（无测量站点）"],
+                        default_value="（无测量站点）",
+                        width=width,
+                        tag="combo_plan_station",
+                        callback=self._on_plan_station_change,
+                    ),
+                )
+                self._form_row(
+                    "播放速度",
+                    lambda width: dpg.add_slider_float(
+                        min_value=0.25,
+                        max_value=4.0,
+                        default_value=float(
+                            getattr(state, "playback_speed", 1.0) or 1.0
+                        ),
+                        width=width,
+                        format="%.2f×",
+                        clamped=True,
+                        tag="slider_plan_speed",
+                        callback=self._on_plan_speed,
+                    ),
+                    mono=True,
+                )
+                dpg.add_text(
+                    "当前 1.00× · 范围 0.25×–4.00×",
+                    tag="text_plan_speed",
+                    wrap=self._wrap(),
+                )
 
 
         # The three import commands open the native Windows Explorer dialog
@@ -5887,6 +6008,58 @@ class _StudioWorkspace(
         """
         dpg = self.dpg
         with self._tab_page("视图", "tab_view"):
+            with self._section("轨迹回放高亮", "sect_replay", open_it=True):
+                self._toggle_row(
+                    "回放高亮显示",
+                    "chk_replay_highlight",
+                    bool(getattr(self.state, "replay_highlight", True)),
+                    "replay_highlight",
+                    lambda st: bool(getattr(st, "replay_highlight", True)),
+                    "开启：已播放轨迹点可测表面与当前激活轨迹点可测表面分色高亮；关闭：全部高亮关闭并恢复实时扫描着色",
+                )
+                self._hint_line(
+                    "已播放轨迹点可测表面与当前激活轨迹点可测表面分色显示；"
+                    "此处可一键全部开启/全部关闭，与场景图层开关相互独立。"
+                )
+                self._replay_color_row(
+                    "已播放高亮色",
+                    "picker_replay_played",
+                    "replay_played_color",
+                    getattr(
+                        self.state, "replay_played_color", scan_coverage.COLOR_PLAYED
+                    ),
+                )
+                self._replay_color_row(
+                    "当前激活高亮色",
+                    "picker_replay_current",
+                    "replay_current_color",
+                    getattr(
+                        self.state, "replay_current_color", scan_coverage.COLOR_CURRENT
+                    ),
+                )
+                opacity = max(
+                    0.0,
+                    min(1.0, float(getattr(self.state, "replay_opacity", 1.0))),
+                )
+                self._form_row(
+                    "高亮透明度",
+                    lambda width: dpg.add_slider_float(
+                        min_value=0.0,
+                        max_value=1.0,
+                        default_value=opacity,
+                        width=width,
+                        format="%.2f",
+                        clamped=True,
+                        tag="slider_replay_opacity",
+                        callback=self._on_replay_opacity,
+                    ),
+                    mono=True,
+                )
+                dpg.add_text(
+                    f"透明度 {opacity:.2f}（0=完全透明，1=完全不透明）",
+                    tag="text_replay_opacity",
+                    wrap=self._wrap(),
+                )
             with self._section("显示诊断", "sect_view_diag", open_it=True):
                 dpg.add_checkbox(
                     label="不可测原因着色（诊断）",
@@ -7780,6 +7953,8 @@ class _StudioWorkspace(
             self._coverage_history_index = 0
         self._coverage_last_ui = None
         self._coverage_panel_dirty = True
+        self._replay_highlight_dirty = True
+        self._replay_highlight_key = None
 
     def _sync_coverage_geometry(
         self,
@@ -7810,6 +7985,8 @@ class _StudioWorkspace(
         self._coverage_waypoints_stale = True
         self._coverage_last_ui = None
         self._coverage_panel_dirty = True
+        self._replay_highlight_dirty = True
+        self._replay_highlight_key = None
 
     def _coverage_info_text(self) -> Tuple[str, List[str], str, bool]:
         """Info caption + history combo state for the current mode."""
@@ -7964,6 +8141,11 @@ class _StudioWorkspace(
                     needed = []
             else:
                 needed = list(range(0, current + 1))
+            if self._replay_highlight_active():
+                # The 3D replay highlight needs every played point plus the
+                # active point, even while the coverage card is in history
+                # mode (which otherwise evaluates only one earlier point).
+                needed = sorted(set(needed) | set(range(0, current + 1)))
             pending = model.pending_indices(needed)
             if pending:
                 overlay = getattr(self, "_coverage_scan", None)
@@ -7978,6 +8160,7 @@ class _StudioWorkspace(
                     if result is not None and bool(getattr(result, "available", False)):
                         if model.set_coverage(index, result.coverage):
                             self._coverage_panel_dirty = True
+                            self._replay_highlight_dirty = True
                 self._coverage_last_ui = None
         self._sync_coverage_controls()
         if getattr(self, "_coverage_panel_dirty", False):
@@ -10147,7 +10330,7 @@ class _StudioWorkspace(
         A preset must not jump into that region when a manual drag cannot.
         """
         presets = {
-            "iso": (-0.85, 0.42, 2250.0),
+            "iso": (_ISO_YAW, 0.42, 2250.0),
             "top": (-0.90, _PITCH_DRAG_LIMIT, 2300.0),
             "bottom": (-0.90, -_PITCH_DRAG_LIMIT, 2300.0),
             "front": (-math.pi / 2.0, 0.05, 2250.0),
@@ -10677,7 +10860,7 @@ class _StudioWorkspace(
         fitting legitimately choose their own framing.
         """
         changed = False
-        old_yaw = getattr(self, "_yaw", -0.85)
+        old_yaw = getattr(self, "_yaw", _ISO_YAW)
         yaw = _wrap_angle(old_yaw)
         if yaw != old_yaw:
             self._yaw = yaw
@@ -12293,6 +12476,31 @@ class _StudioWorkspace(
         vertices, triangles = self._raw_surface()
         return self._rotate_surface_points(vertices), triangles
 
+    def _payload_scan_capability(self) -> Any:
+        """Reconstructs the native scanner capability the plan was built with.
+
+        ``_studio_payload`` strips the live kernel object from
+        ``scanner_contract`` (the payload travels through JSON-facing code),
+        but keeps the schema-2 ``template`` it was parsed from.  Re-parsing
+        that template yields the exact ``ScannerCapability`` the planner's
+        native coverage report used, so the viewport highlight and replay
+        masks grade with the same chain.  Compatibility-only runs (explicit
+        legacy ``sensors.json``, no template) return ``None`` and keep the
+        legacy sensor overlay path.
+        """
+        try:
+            contract = self.payload.get("scanner_contract") or {}
+            template = (
+                contract.get("template") if isinstance(contract, Mapping) else None
+            )
+            if not isinstance(template, Mapping) or not template:
+                return None
+            from inspect_studio import scanner_templates
+
+            return scanner_templates.kernel_capability(template)
+        except Exception:
+            return None
+
     def _sync_scan_geometry(self) -> None:
         """Rebuilds the probe set after an import / replan / layer reset."""
         overlay = getattr(self, "_scan", None)
@@ -12342,6 +12550,8 @@ class _StudioWorkspace(
         self._scan_mesh_key = (0, 0)
         self._scan_last_pose = None
         self._scan_refined_pose = None
+        self._replay_highlight_dirty = True
+        self._replay_highlight_key = None
         self._sync_coverage_geometry(vertices, triangles, occluders)
 
     def _scan_active(self) -> bool:
@@ -12581,6 +12791,180 @@ class _StudioWorkspace(
         except Exception:  # pragma: no cover - bare test workspaces
             pass
 
+    def _replay_highlight_active(self) -> bool:
+        state = getattr(self, "state", None)
+        if state is None:
+            return False
+        if not bool(getattr(state, "replay_highlight", True)):
+            return False
+        return int(getattr(state, "station_count", 0) or 0) > 0
+
+    def _replay_colors(self, vertex_count: Optional[int] = None) -> Optional[np.ndarray]:
+        """Vertex colours for the trajectory replay highlight, or ``None``.
+
+        Reads the per-waypoint masks the coverage panel model already built
+        from the trajectory's sensor poses: cyan for surface measurable from
+        already-played points, orange for the active point.  Returns ``None``
+        until at least one waypoint mask exists or when the geometry length
+        does not match, so the caller can fall back to the live scan colours.
+        """
+        if not self._replay_highlight_active():
+            return None
+        model = getattr(self, "_coverage_panel", None)
+        if model is None or not bool(getattr(model, "has_geometry", False)):
+            return None
+        current = self._coverage_current_index()
+        if current < 0:
+            return None
+        replay_masks = getattr(model, "replay_masks", None)
+        if replay_masks is None:
+            return None
+        try:
+            masks = replay_masks(current)
+        except Exception:  # pragma: no cover - malformed model
+            return None
+        if masks is None:
+            return None
+        played, active = masks
+        state = getattr(self, "state", None)
+        played_color = getattr(
+            state, "replay_played_color", scan_coverage.COLOR_PLAYED
+        )
+        current_color = getattr(
+            state, "replay_current_color", scan_coverage.COLOR_CURRENT
+        )
+        opacity = getattr(state, "replay_opacity", 1.0)
+        try:
+            colors = scan_coverage.replay_vertex_colors(
+                played,
+                active,
+                played_color=played_color,
+                current_color=current_color,
+                opacity=opacity,
+            )
+        except Exception:  # pragma: no cover - malformed mask
+            return None
+        if vertex_count is not None and len(colors) != int(vertex_count):
+            return None
+        return colors
+
+    def _paint_scan_mesh(self, mesh: Any, colors: np.ndarray) -> None:
+        """Writes ``colors`` onto the cached scan mesh and keeps the scene live."""
+        mesh.vertex_colors = self.o3d.utility.Vector3dVector(colors)
+        self._scene_dirty = True
+        # When nothing else changed, swap the recoloured mesh into the live
+        # scene *in place*. Forcing ``_populate_scene`` here re-tessellated the
+        # arm, cage and part on every coverage evaluation (~25/s during a
+        # drag) -- that full rebuild was the dominant stutter source.
+        try:
+            signature_stale = (
+                getattr(self, "_scene_signature_cache", None)
+                != self._scene_signature()
+            )
+        except Exception:  # partially built workspace (tests)
+            signature_stale = True
+        if not signature_stale and self._scan_active():
+            slot = (
+                "__imported_part__"
+                if getattr(self, "_imported_mesh", None) is not None
+                else "workpiece"
+            )
+            if slot == "__imported_part__":
+                visible = self.state.layers.get("workpiece", True)
+            else:
+                group = _layer_group(slot)
+                visible = bool(group) and self.state.layers.get(group, True)
+            if visible:
+                scene = getattr(self, "scene", None)
+                if scene is not None:
+                    try:
+                        scene.remove_geometry(slot)
+                    except Exception:  # pragma: no cover - first paint
+                        pass
+                self._add_material(
+                    slot,
+                    mesh,
+                    highlight=(
+                        studio_state.selected_layer(self.state) == "workpiece"
+                    ),
+                    matte=True,
+                )
+
+    def _refresh_replay_highlight(self) -> bool:
+        """Recolours the cached scan mesh with the replay highlight masks."""
+        if bool(getattr(getattr(self, "state", None), "scan_reason_colors", False)):
+            return False
+        mesh = getattr(self, "_scan_mesh", None)
+        if mesh is None:
+            return False
+        try:
+            vertex_count = len(mesh.vertices)
+        except Exception:  # pragma: no cover - malformed mesh
+            return False
+        colors = self._replay_colors(vertex_count)
+        if colors is None:
+            return False
+        self._paint_scan_mesh(mesh, colors)
+        return True
+
+    def _fallback_live_scan_colors(self) -> None:
+        cached = getattr(self, "_scan_result", None)
+        if cached is None or getattr(self, "_scan", None) is None:
+            return
+        try:
+            self._apply_scan_colors(cached)
+        except Exception:  # pragma: no cover - bare test workspaces
+            pass
+
+    def _pump_replay_highlight(self) -> bool:
+        """Repaints the replay highlight on the render thread when needed."""
+        state = getattr(self, "state", None)
+        if state is None:
+            return False
+        model = getattr(self, "_coverage_panel", None)
+        version = int(getattr(model, "coverage_version", 0) or 0)
+        try:
+            station = int(getattr(state, "station_index", -1))
+        except (TypeError, ValueError):
+            station = -1
+        key = (
+            bool(getattr(state, "replay_highlight", True)),
+            bool(getattr(state, "scan_reason_colors", False)),
+            bool((getattr(state, "layers", None) or {}).get("scan_coverage", True)),
+            station,
+            version,
+            id(model),
+            id(getattr(self, "_scan", None)),
+            tuple(
+                round(float(component), 4)
+                for component in getattr(
+                    state, "replay_played_color", scan_coverage.COLOR_PLAYED
+                )
+            ),
+            tuple(
+                round(float(component), 4)
+                for component in getattr(
+                    state, "replay_current_color", scan_coverage.COLOR_CURRENT
+                )
+            ),
+            round(float(getattr(state, "replay_opacity", 1.0)), 4),
+        )
+        if not getattr(self, "_replay_highlight_dirty", False) and key == getattr(
+            self, "_replay_highlight_key", None
+        ):
+            return False
+        self._replay_highlight_dirty = False
+        self._replay_highlight_key = key
+        if not bool(getattr(state, "replay_highlight", True)):
+            self._fallback_live_scan_colors()
+            return False
+        if self._refresh_replay_highlight():
+            return True
+        # Replay masks are not evaluated yet -> keep the live scan colouring
+        # visible instead of greying the workpiece out.
+        self._fallback_live_scan_colors()
+        return False
+
     def _apply_scan_colors(self, result: scan_coverage.ScanResult) -> None:
         """Writes the coverage colours onto the mesh the viewport will draw."""
         overlay = getattr(self, "_scan", None)
@@ -12590,8 +12974,12 @@ class _StudioWorkspace(
         if vertices is None or triangles is None or len(triangles) == 0:
             return
         key = (int(len(vertices)), int(len(triangles)))
-        mesh = self._scan_mesh
-        if mesh is None or key != self._scan_mesh_key or len(mesh.vertices) != key[0]:
+        mesh = getattr(self, "_scan_mesh", None)
+        if (
+            mesh is None
+            or key != getattr(self, "_scan_mesh_key", None)
+            or len(mesh.vertices) != key[0]
+        ):
             # Topology changed (first evaluation, or the mesh was subdivided
             # because it was too coarse to resolve the boundary): rebuild once.
             mesh = visualizer._make_mesh(
@@ -12624,60 +13012,42 @@ class _StudioWorkspace(
             # operator asks for the "why not" map.
             colors = scan_coverage.vertex_colors_by_reason(result.coverage, codes)
         if colors is None:
+            # Trajectory playback highlight takes precedence over the live
+            # single-pose coverage once waypoint masks are available.
+            replay_colors = getattr(self, "_replay_colors", None)
+            if callable(replay_colors):
+                try:
+                    colors = replay_colors(key[0])
+                except Exception:  # pragma: no cover - bare test workspaces
+                    colors = None
+        if colors is None:
             colors = scan_coverage.vertex_colors(result.coverage)
         if len(colors) != key[0]:
             # Defence in depth: a mismatched colour array would raise inside
             # Open3D and take the whole viewport down.
             return
-        mesh.vertex_colors = self.o3d.utility.Vector3dVector(colors)
-        self._scene_dirty = True
-        # When nothing else changed, swap the recoloured mesh into the live
-        # scene *in place*. Forcing ``_populate_scene`` here re-tessellated the
-        # arm, cage and part on every coverage evaluation (~25/s during a
-        # drag) -- that full rebuild was the dominant stutter source.
-        try:
-            signature_stale = (
-                getattr(self, "_scene_signature_cache", None)
-                != self._scene_signature()
-            )
-        except Exception:  # partially built workspace (tests)
-            signature_stale = True
-        if not signature_stale and self._scan_active():
-            slot = (
-                "__imported_part__" if self._imported_mesh is not None else "workpiece"
-            )
-            if slot == "__imported_part__":
-                visible = self.state.layers.get("workpiece", True)
-            else:
-                group = _layer_group(slot)
-                visible = bool(group) and self.state.layers.get(group, True)
-            if visible:
-                scene = getattr(self, "scene", None)
-                if scene is not None:
-                    try:
-                        scene.remove_geometry(slot)
-                    except Exception:  # pragma: no cover - first paint
-                        pass
-                self._add_material(
-                    slot,
-                    mesh,
-                    highlight=(
-                        studio_state.selected_layer(self.state) == "workpiece"
-                    ),
-                    matte=True,
-                )
+        # Resolve on the class: bare test workspaces override only the
+        # methods they list, so attribute lookup on ``self`` may miss it.
+        paint = getattr(self, "_paint_scan_mesh", None)
+        if paint is None:
+            _StudioWorkspace._paint_scan_mesh(self, mesh, colors)
+        else:
+            paint(mesh, colors)
 
     def _reset_scan_overlay(self) -> None:
         """Rebuilds the kernel objects after a fidelity/sensor change."""
         sensors_json = str(self.payload.get("sensors_json") or "")
         fidelity_json = str(self.payload.get("fidelity_json") or "")
         level = str(self.payload.get("fidelity_level") or "mid")
+        capability = self._payload_scan_capability()
         self._scan = scan_coverage.ScanOverlay(
-            sensors_json, fidelity_json, level
+            sensors_json, fidelity_json, level, capability=capability
         )
         self._coverage_scan = scan_coverage.ScanOverlay(
-            sensors_json, fidelity_json, level
+            sensors_json, fidelity_json, level, capability=capability
         )
+        self._replay_highlight_dirty = True
+        self._replay_highlight_key = None
         self._sync_scan_geometry()
 
     def _set_scene_camera(self) -> None:
@@ -12840,7 +13210,7 @@ class _StudioWorkspace(
 
             image = Image.new("RGB", (_SCENE_W, _SCENE_H), _SCENE_BG_RGB)
             draw = ImageDraw.Draw(image)
-            yaw = float(getattr(self, "_yaw", -0.85))
+            yaw = float(getattr(self, "_yaw", _ISO_YAW))
             pitch = float(getattr(self, "_pitch", 0.42))
             distance = float(getattr(self, "_distance", 2250.0))
             center = np.asarray(getattr(self, "_center", _CENTER), dtype=float)
@@ -14467,6 +14837,7 @@ class _StudioWorkspace(
             ("chk_detections", "show_detections"),
             ("chk_marker_ids", "show_marker_ids"),
             ("chk_scan_zones", "show_scan_zones"),
+            ("chk_replay_highlight", "replay_highlight"),
         ):
             if self._has_item(tag):
                 self._sync_switch(tag, bool(getattr(self.state, attr, True)))
@@ -14656,6 +15027,9 @@ class _StudioWorkspace(
         if sync_capture is not None:
             sync_capture()
         self._sync_action_states()
+        sync_replay = getattr(self, "_sync_replay_controls", None)
+        if sync_replay is not None:
+            sync_replay()
 
     def _sync_action_states(self) -> None:
         """Disables controls that cannot act, and mirrors the play state.
@@ -14678,14 +15052,16 @@ class _StudioWorkspace(
                 return
             configure(tag, **kwargs)
 
-        for tag in ("btn_tb_prev", "btn_tb_next"):
+        for tag in ("btn_tb_prev", "btn_tb_next", "btn_plan_prev", "btn_plan_next"):
             update(tag)
+            self._set_disabled_look(tag, not has_stations)
+        for tag in ("btn_plan_first", "btn_plan_last"):
             self._set_disabled_look(tag, not has_stations)
         playing = bool(getattr(self, "_playing", False))
         play_label = "‖ 暂停" if playing else "» 播放"
         # The Ribbon playback group mirrors the playback state and carries
         # the same disabled look when there are no measurement stations.
-        for tag in ("btn_tb_play",):
+        for tag in ("btn_tb_play", "btn_plan_play"):
             update(tag, label=play_label)
             self._set_disabled_look(tag, not has_stations)
         # Step gate: viewpoint generation needs a workpiece.
@@ -14712,6 +15088,196 @@ class _StudioWorkspace(
             bind(tag, _DISABLED_THEME if disabled else 0)
         except Exception:  # pragma: no cover - depends on DPG build
             pass
+
+    def _replay_color_row(
+        self,
+        label: str,
+        tag: str,
+        kind: str,
+        color: Any,
+    ) -> Any:
+        """One editable replay-highlight colour row.
+
+        Uses DearPyGui's colour picker when available; bare test doubles
+        without ``add_color_picker`` get a hex text field bound to the same
+        action so the state/refresh contract stays testable.
+        """
+        dpg = self.dpg
+        try:
+            components = [float(value) for value in color][:3]
+        except (TypeError, ValueError):
+            components = [0.5, 0.5, 0.5]
+        rgb = [
+            max(0, min(255, int(round(max(0.0, min(1.0, c)) * 255.0))))
+            for c in components
+        ]
+        picker = getattr(dpg, "add_color_picker", None)
+        if picker is not None:
+            self._replay_color_mode = "picker"
+
+            def adder(width: int) -> Any:
+                return picker(
+                    default_value=[rgb[0], rgb[1], rgb[2], 255],
+                    width=width,
+                    no_alpha=True,
+                    display_hex=True,
+                    tag=tag,
+                    callback=lambda _s, value, _k=kind: self._on_replay_color(
+                        _k, value
+                    ),
+                )
+        else:
+            self._replay_color_mode = "text"
+            hex_value = "#" + "".join(f"{c:02x}" for c in rgb)
+
+            def adder(width: int) -> Any:
+                return dpg.add_input_text(
+                    default_value=hex_value,
+                    width=width,
+                    tag=tag,
+                    callback=lambda _s, value, _k=kind: self._on_replay_color(
+                        _k, value
+                    ),
+                )
+
+        return self._form_row(label, adder)
+
+    @staticmethod
+    def _replay_color_hex(color: Any) -> str:
+        try:
+            components = [float(value) for value in color][:3]
+        except (TypeError, ValueError):
+            components = [0.0, 0.0, 0.0]
+        return "#" + "".join(
+            f"{max(0, min(255, int(round(max(0.0, min(1.0, c)) * 255.0)))):02x}"
+            for c in components
+        )
+
+    def _on_replay_color(self, kind: str, value: Any) -> None:
+        if kind not in ("replay_played_color", "replay_current_color"):
+            return
+        self._apply({"kind": kind, "value": value})
+
+    def _on_replay_opacity(self, _sender: Any = None, value: Any = 1.0) -> None:
+        try:
+            opacity = float(value)
+        except (TypeError, ValueError):
+            return
+        self._apply({"kind": "replay_opacity", "value": opacity})
+
+    def _sync_replay_controls(self) -> None:
+        """Mirrors replay position/speed into the planning tab controls.
+
+        Covers the position combo, the speed slider and the status caption,
+        plus the view-tab highlight colour fields and opacity slider.
+        Missing widgets are skipped so fake/bare workspaces stay quiet.
+        """
+        dpg = getattr(self, "dpg", None)
+        state = getattr(self, "state", None)
+        if dpg is None or state is None:
+            return
+        set_value = getattr(dpg, "set_value", None)
+        configure = getattr(dpg, "configure_item", None)
+        count = int(getattr(state, "station_count", 0) or 0)
+        try:
+            raw_index = int(getattr(state, "station_index", -1))
+        except (TypeError, ValueError):
+            raw_index = -1
+        if count > 0:
+            current = max(0, min(raw_index if raw_index >= 0 else 0, count - 1))
+        else:
+            current = -1
+        if self._has_item("combo_plan_station"):
+            if count > 0:
+                items = [f"P{pos + 1:02d}" for pos in range(count)]
+                value = items[current]
+            else:
+                items = ["（无测量站点）"]
+                value = items[0]
+            if configure is not None:
+                try:
+                    configure("combo_plan_station", items=items)
+                except Exception:  # pragma: no cover - depends on DPG build
+                    pass
+            if set_value is not None:
+                try:
+                    set_value("combo_plan_station", value)
+                except Exception:  # pragma: no cover - item gone
+                    pass
+        try:
+            speed = float(getattr(state, "playback_speed", 1.0))
+        except (TypeError, ValueError):
+            speed = 1.0
+        speed = max(0.25, min(4.0, speed))
+        if self._has_item("slider_plan_speed") and set_value is not None:
+            try:
+                set_value("slider_plan_speed", speed)
+            except Exception:  # pragma: no cover - item gone
+                pass
+        if self._has_item("text_plan_speed") and set_value is not None:
+            try:
+                set_value(
+                    "text_plan_speed",
+                    f"当前 {speed:.2f}× · 范围 0.25×–4.00×",
+                )
+            except Exception:  # pragma: no cover - item gone
+                pass
+        if self._has_item("replay_status") and set_value is not None:
+            if count <= 0:
+                text = "轨迹回放：尚无测量站点"
+            elif current < 0:
+                text = f"轨迹回放：共 {count} 个轨迹点 · 尚未定位"
+            else:
+                text = (
+                    f"轨迹回放：P{current + 1:02d}/{count:02d} · "
+                    f"已播放 {current} 点 · 当前激活 P{current + 1:02d}"
+                )
+            try:
+                set_value("replay_status", text)
+            except Exception:  # pragma: no cover - item gone
+                pass
+        # View-tab highlight appearance: two colours + one opacity.
+        color_mode = getattr(self, "_replay_color_mode", "picker")
+        for tag, attr, default in (
+            ("picker_replay_played", "replay_played_color", scan_coverage.COLOR_PLAYED),
+            ("picker_replay_current", "replay_current_color", scan_coverage.COLOR_CURRENT),
+        ):
+            if not self._has_item(tag) or set_value is None:
+                continue
+            color = getattr(state, attr, default)
+            if color_mode == "picker":
+                try:
+                    rgb = [
+                        max(0, min(255, int(round(max(0.0, min(1.0, float(c))) * 255.0))))
+                        for c in list(color)[:3]
+                    ]
+                except (TypeError, ValueError):
+                    rgb = [128, 128, 128]
+                payload_color: Any = [rgb[0], rgb[1], rgb[2], 255]
+            else:
+                payload_color = self._replay_color_hex(color)
+            try:
+                set_value(tag, payload_color)
+            except Exception:  # pragma: no cover - item gone
+                pass
+        try:
+            opacity = float(getattr(state, "replay_opacity", 1.0))
+        except (TypeError, ValueError):
+            opacity = 1.0
+        opacity = max(0.0, min(1.0, opacity))
+        if self._has_item("slider_replay_opacity") and set_value is not None:
+            try:
+                set_value("slider_replay_opacity", opacity)
+            except Exception:  # pragma: no cover - item gone
+                pass
+        if self._has_item("text_replay_opacity") and set_value is not None:
+            try:
+                set_value(
+                    "text_replay_opacity",
+                    f"透明度 {opacity:.2f}（0=完全透明，1=完全不透明）",
+                )
+            except Exception:  # pragma: no cover - item gone
+                pass
 
     def _apply(self, action: Mapping[str, Any]) -> None:
         studio_state.apply_action(self.state, action)
@@ -14748,6 +15314,19 @@ class _StudioWorkspace(
                 self._sync_station_pose(align_cursor=False)
             else:
                 self._sync_station_pose()
+            # The active waypoint defines both the "current" and "played" sets
+            # of the trajectory replay highlight; repaint on the next pump.
+            self._replay_highlight_dirty = True
+        if kind in (
+            "replay_highlight",
+            "replay_played_color",
+            "replay_current_color",
+            "replay_opacity",
+        ):
+            # Master switch / appearance change for the replay highlight:
+            # repaint the cached scan mesh on the next pump.
+            self._replay_highlight_dirty = True
+            self._scene_dirty = True
         kinematics_kinds = (
             "joint_limits", "joint", "joint_vector", "joint_home",
             "teach_save", "teach_recall", "teach_clear", "ik", "traj_recall",
@@ -14847,6 +15426,9 @@ class _StudioWorkspace(
             self._gizmo_last_camera = None
         if kind in ("layer", "tree_visibility", "tree_group"):
             self._sync_tree_checks()
+            # Toggling the scan-coverage layer changes whether the replay mesh
+            # is shown at all; force the highlight refresh on the next pump.
+            self._replay_highlight_dirty = True
         if kind == "gizmo_toggle":
             # The 运动学 tab's "显示 Gizmo" switch mirrors the same state; the
             # rail's 选择 / 手柄 buttons and the right-click menu change the
@@ -14918,11 +15500,29 @@ class _StudioWorkspace(
             ),
             "station": f"站点 {self.state.station_index + 1}/{self.state.station_count}"
             if self.state.station_count > 0 else "无测量站点",
+            "station_index": (
+                f"轨迹位置 P{self.state.station_index + 1:02d}/"
+                f"{self.state.station_count:02d}"
+                if self.state.station_count > 0
+                else "无测量站点"
+            ),
+            "playback_speed": f"播放速度 {self.state.playback_speed:.2f}×",
+            "replay_highlight": (
+                "轨迹回放高亮已全部开启"
+                if getattr(self.state, "replay_highlight", True)
+                else "轨迹回放高亮已全部关闭"
+            ),
+            "replay_played_color": "已播放高亮颜色已更新",
+            "replay_current_color": "当前激活高亮颜色已更新",
+            "replay_opacity": (
+                f"高亮透明度 {float(getattr(self.state, 'replay_opacity', 1.0)) * 100.0:.0f}%"
+            ),
             "fidelity": "保真度已修改（待应用）",
             "sensor": "传感器已修改（待应用）",
             "target_coverage": "目标覆盖率已修改（待应用）",
             "safety_margin": "碰撞余量已修改（待应用）",
             "tracker_n_min": "Tracker N_min 已修改（待应用）",
+            "tracker_min_matched": "Tracker 最少匹配点已修改（待应用）",
             "occlusion": "遮挡判据已切换（待应用）",
             "urdf": "URDF 已加载" if self.state.urdf_path else "",
             "view_mode": "预览模式已切换",
@@ -14996,13 +15596,89 @@ class _StudioWorkspace(
             self._status_hint = hint
         self._refresh_labels()
 
+    @staticmethod
+    def _replay_index_from_label(label: Any) -> Optional[int]:
+        """Parses a combo label like ``"P07"`` into a 0-based waypoint index."""
+        text = str(label or "").strip()
+        if text.upper().startswith("P"):
+            text = text[1:]
+        try:
+            return int(text) - 1
+        except (TypeError, ValueError):
+            return None
+
+    def _replay_go(self, index: Any) -> bool:
+        """Jumps to one trajectory point (0-based, clamped to the plan)."""
+        count = int(getattr(self.state, "station_count", 0) or 0)
+        if count <= 0:
+            self._status_hint = "无测量站点，无法定位轨迹位置"
+            self._refresh_labels()
+            return False
+        try:
+            target = int(index)
+        except (TypeError, ValueError):
+            return False
+        target = max(0, min(target, count - 1))
+        self._apply({"kind": "station_index", "value": target})
+        return True
+
+    def _replay_step(self, delta: int) -> None:
+        """Moves one trajectory point forward/backward without wrapping."""
+        count = int(getattr(self.state, "station_count", 0) or 0)
+        if count <= 0:
+            self._status_hint = "无测量站点，无法切换轨迹位置"
+            self._refresh_labels()
+            return
+        try:
+            current = int(getattr(self.state, "station_index", -1))
+        except (TypeError, ValueError):
+            current = -1
+        if current < 0:
+            current = 0
+        self._replay_go(max(0, min(current + int(delta), count - 1)))
+
+    def _replay_first(self) -> None:
+        self._replay_go(0)
+
+    def _replay_last(self) -> None:
+        count = int(getattr(self.state, "station_count", 0) or 0)
+        if count <= 0:
+            self._status_hint = "无测量站点，无法定位轨迹位置"
+            self._refresh_labels()
+            return
+        self._replay_go(count - 1)
+
+    def _on_plan_station_change(
+        self, _sender: Any = None, value: Any = None
+    ) -> None:
+        index = self._replay_index_from_label(value)
+        if index is not None:
+            self._replay_go(index)
+
+    def _on_plan_speed(self, _sender: Any = None, value: Any = 1.0) -> None:
+        try:
+            speed = float(value)
+        except (TypeError, ValueError):
+            return
+        self._apply({"kind": "playback_speed", "value": speed})
+
     def _toggle_playback(self) -> None:
-        if self.state.station_count <= 0:
+        count = int(getattr(self.state, "station_count", 0) or 0)
+        if count <= 0:
             # The button is greyed out; this guard is what makes the greying
             # honest instead of relying on DearPyGui's invisible enabled flag.
             self._status_hint = "无测量站点，无法回放"
             self._refresh_labels()
             return
+        if not self._playing:
+            # Playing from the tail would finish on the first tick; restart at
+            # the head so "play" always shows a sequential trajectory run.
+            try:
+                index = int(getattr(self.state, "station_index", -1))
+            except (TypeError, ValueError):
+                index = -1
+            if index < 0 or index >= count - 1:
+                self._apply({"kind": "station_index", "value": 0})
         self._playing = not self._playing
         self._last_playback_tick = 0.0  # advance on the very next pump
         self.state.last_action = f"playback:{'on' if self._playing else 'off'}"
@@ -15097,7 +15773,7 @@ class _StudioWorkspace(
             self._sync_timeline_to_station(index)
 
     def _playback_step(self) -> None:
-        """Advance one station during playback without touching the 3D GPU scene.
+        """Advance one trajectory point without touching the 3D GPU scene.
 
         Playback is driven from :meth:`pump` inside the manual render loop, so
         no DearPyGui ``set_frame_callback`` is ever queued. DPG 2.x cannot
@@ -15107,8 +15783,27 @@ class _StudioWorkspace(
 
         The 3D scene is refreshed only on explicit user actions (parameter
         change, replan, camera drag); playback repaints the CPU previews only.
+
+        Sequential replay stops at the last waypoint instead of wrapping back
+        to the first: an operator watching the trajectory play expects it to
+        finish once, not loop silently forever.
         """
-        self._apply({"kind": "station", "value": 1})
+        count = int(getattr(self.state, "station_count", 0) or 0)
+        try:
+            current = int(getattr(self.state, "station_index", -1))
+        except (TypeError, ValueError):
+            current = -1
+        if count > 0:
+            if current >= count - 1:
+                self._playing = False
+                self._status_hint = "回放完成（已到最后一个轨迹点）"
+                self._refresh_labels()
+                return
+            self._apply({"kind": "station_index", "value": max(0, current + 1)})
+        else:
+            # Bare workspaces with no planned stations still exercise the
+            # legacy station step (and its skeleton repaint fallback).
+            self._apply({"kind": "station", "value": 1})
         if getattr(self, "_robot_kin", None) is None:
             # A-06: without a URDF teaching model, the 3D arm skeleton is the
             # fallback and follows the station frame. Mark it dirty so the
@@ -16172,6 +16867,12 @@ class _StudioWorkspace(
         pump_coverage = getattr(self, "_pump_coverage_panel", None)
         if pump_coverage is not None:
             pump_coverage()
+        # Trajectory playback highlight: recolours the workpiece from the
+        # per-waypoint coverage masks once the active point (or the masks)
+        # change.  Runs on the render thread right before the scene paint.
+        pump_replay = getattr(self, "_pump_replay_highlight", None)
+        if pump_replay is not None:
+            pump_replay()
         # Score the pose the canvas is about to paint, on its own >= 10 Hz
         # cadence.  Guarded like every other pump stage: tests drive a bare
         # workspace that stubs only the steps they exercise.
@@ -16313,7 +17014,7 @@ class _StudioWorkspace(
         if not getattr(self, "_playing", False):
             return
         now = time.monotonic()
-        interval = 1.0 / max(0.5, min(8.0, float(self.state.playback_speed)))
+        interval = 1.0 / max(0.25, min(8.0, float(self.state.playback_speed)))
         if self._last_playback_tick and (now - self._last_playback_tick) < interval:
             return
         self._last_playback_tick = now
@@ -17068,6 +17769,7 @@ class _StudioWorkspace(
                 ("target_coverage", "target_coverage"),
                 ("safety_margin", "safety_margin_mm"),
                 ("tracker_n_min", "tracker_n_min"),
+                ("tracker_min_matched", "tracker_min_matched"),
                 ("occlusion", "occlusion"),
             ):
                 if key in params and params[key] is not None:
@@ -18069,8 +18771,18 @@ def _start_ribbon_shell(
             queue(f"ribbon_tab:{key}")
             _focus_later()
 
+        def _on_slider(token: str, value: Any) -> None:
+            try:
+                numeric = float(value)
+            except (TypeError, ValueError):
+                return
+            # No focus steal while dragging: moving focus to the embedded
+            # viewport mid-drag would abort the slider grab.
+            queue(f"ribbon_slider:{token}:{numeric:.4f}")
+
         shell.command.connect(_on_command)
         shell.checkToggled.connect(_on_check)
+        shell.sliderChanged.connect(_on_slider)
         shell.tabChanged.connect(_on_tab)
         workspace._ribbon_shell = shell
         embedder = studio_ribbon_qt.ViewportEmbedder(shell, title=viewport_title)

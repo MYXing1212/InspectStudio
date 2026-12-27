@@ -189,6 +189,26 @@ void BindMeasurability(py::module_& m) {
       .def(py::init<>())
       .def_readonly("verdicts", &MeasurabilityBatchResult::verdicts)
       .def_readonly("all_pose_verdicts", &MeasurabilityBatchResult::allPoseVerdicts)
+      .def_property_readonly("quality_matrix",
+                             [](const MeasurabilityBatchResult& r) {
+                               const Eigen::Index samples =
+                                   static_cast<Eigen::Index>(r.verdicts.size());
+                               Eigen::Index poses = 0;
+                               if (!r.allPoseVerdicts.empty()) {
+                                 poses = static_cast<Eigen::Index>(
+                                     r.allPoseVerdicts.front().size());
+                               }
+                               Eigen::Matrix<double, Eigen::Dynamic,
+                                             Eigen::Dynamic>
+                                   out(samples, poses);
+                               for (Eigen::Index s = 0; s < samples; ++s) {
+                                 for (Eigen::Index p = 0; p < poses; ++p) {
+                                   out(s, p) = r.qualityMatrix[static_cast<std::size_t>(
+                                       s * poses + p)];
+                                 }
+                               }
+                               return out;
+                             })
       .def_readonly("backend_name", &MeasurabilityBatchResult::backendName)
       .def_property_readonly("classification_counts",
                              [](const MeasurabilityBatchResult& r) {
@@ -238,6 +258,32 @@ void BindMeasurability(py::module_& m) {
         py::arg("scene"), py::arg("policy"),
         "Per sample: evaluate every pose, keep the best measurable one "
         "(highest effective score, ties to the lowest pose index).");
+
+  m.def(
+      "evaluate_measurability_quality_matrix",
+      [](const SampleBatch& samples, const PoseBatch& poses,
+         const ScannerCapability& capability, const Scene& scene,
+         const MeasurabilityPolicy& policy) {
+        const std::vector<double> flat = EvaluateMeasurabilityQualityMatrix(
+            samples, poses, capability, scene, policy);
+        const Eigen::Index sampleCount =
+            static_cast<Eigen::Index>(samples.Size());
+        const Eigen::Index poseCount = static_cast<Eigen::Index>(poses.Size());
+        Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic> out(sampleCount,
+                                                                  poseCount);
+        for (Eigen::Index s = 0; s < sampleCount; ++s) {
+          for (Eigen::Index p = 0; p < poseCount; ++p) {
+            out(s, p) =
+                flat[static_cast<std::size_t>(s * poseCount + p)];
+          }
+        }
+        return out;
+      },
+      py::arg("samples"), py::arg("poses"), py::arg("capability"),
+      py::arg("scene"), py::arg("policy"),
+      "Dense quality matrix only (identical numbers to "
+      "evaluate_measurability_batch().quality_matrix, sample-major), skipping "
+      "verdict/evidence construction for planning hot loops.");
 
   // --- Heat map (§6.5) ------------------------------------------------------
   py::class_<HeatmapDataset>(m, "HeatmapDataset")

@@ -302,6 +302,66 @@ _RAY_PROBE_RADIUS_FRACTION = 0.7
 _RAY_PROBE_TOLERANCE_MM = 0.8
 
 
+def visible_fractions_from_first_hit(
+    first_hit: Any,
+    origin: Sequence[float],
+    centres: np.ndarray,
+    normals: Optional[np.ndarray],
+    radii_mm: np.ndarray,
+) -> np.ndarray:
+    """Visibility fractions for a generic ``first_hit(origin, probes)`` caster.
+
+    Shared by :class:`RayOccluder` (world-space triangle soup) and composite
+    occluders that carry several rigid-body BVHs (see ``sim.tracker_match``).
+    The probe layout is the contract: nine samples per disc -- centre plus an
+    eight-point ring at 70 % of the radius laid out in the disc plane.
+    """
+    count = len(centres)
+    if count == 0:
+        return np.zeros(0)
+    centres = np.asarray(centres, dtype=np.float64).reshape(-1, 3)
+    radii = np.asarray(radii_mm, dtype=np.float64).reshape(-1)
+    eye = np.asarray(origin, dtype=np.float64).reshape(3)
+    view = eye - centres
+    view_len = np.linalg.norm(view, axis=1)
+    view = view / np.where(view_len > 1e-9, view_len, 1.0)[:, None]
+    axis = view if normals is None else np.asarray(normals, dtype=np.float64).reshape(-1, 3)
+    helper = np.where(
+        (np.abs(axis[:, 2]) < 0.9)[:, None],
+        np.array([[0.0, 0.0, 1.0]]),
+        np.array([[1.0, 0.0, 0.0]]),
+    )
+    e1 = np.cross(helper, axis)
+    e1 /= np.maximum(np.linalg.norm(e1, axis=1), 1e-12)[:, None]
+    e2 = np.cross(axis, e1)
+    angles = np.arange(_RAY_PROBE_RING) * (2.0 * math.pi / _RAY_PROBE_RING)
+    offsets = np.vstack([
+        [0.0, 0.0],
+        _RAY_PROBE_RADIUS_FRACTION * np.stack([np.cos(angles), np.sin(angles)], axis=1),
+    ])
+    probes = (
+        centres[:, None, :]
+        + radii[:, None, None]
+        * (offsets[None, :, 0:1] * e1[:, None, :] + offsets[None, :, 1:2] * e2[:, None, :])
+    ).reshape(-1, 3)
+    length = np.linalg.norm(probes - eye, axis=1)
+    threshold = length - _RAY_PROBE_TOLERANCE_MM - 1e-4 * length
+    # Occluded probes only need "is anything closer than the limit", not the
+    # nearest distance; occluders expose an exact early-exit query for that.
+    owner = getattr(first_hit, "__self__", None)
+    blocked_query = getattr(owner, "blocked_before", None) if owner is not None else None
+    if callable(blocked_query):
+        try:
+            blocked = np.asarray(blocked_query(eye, probes, threshold), dtype=bool)
+            if blocked.shape == (len(probes),):
+                return (~blocked).reshape(count, len(offsets)).mean(axis=1)
+        except Exception:
+            pass
+    hit = first_hit(eye, probes)
+    seen = hit >= threshold
+    return seen.reshape(count, len(offsets)).mean(axis=1)
+
+
 class RayOccluder:
     """Exact line-of-sight test against the geometry the cell really draws.
 
@@ -315,9 +375,6 @@ class RayOccluder:
     """
 
     def __init__(self, vertices: Any, triangles: Any) -> None:
-        o3d = _import_raycast()
-        if o3d is None:
-            raise RuntimeError("Open3D raycasting is unavailable")
         verts = np.ascontiguousarray(np.asarray(vertices, dtype=np.float32).reshape(-1, 3))
         tris = np.asarray(triangles, dtype=np.int64).reshape(-1, 3)
         if len(tris):
@@ -332,13 +389,37 @@ class RayOccluder:
             tris = tris[area2 > 1e-12]
         if len(tris) == 0:
             raise ValueError("occluder has no usable triangles")
+        self.triangle_count = int(len(tris))
+        #: Local-frame AABB of the mesh (used to prune query rays per body
+        #: before they reach the BVH).
+        self.bounds = (
+            verts.reshape(-1, 3).min(axis=0).astype(np.float64),
+            verts.reshape(-1, 3).max(axis=0).astype(np.float64),
+        )
+        self._o3d = None
+        self._scene = None
+        self._native = None
+        core = _import_inspect_core()
+        if core is not None:
+            try:
+                caster = core.RayCaster()
+                caster.build(
+                    np.ascontiguousarray(verts, dtype=np.float64),
+                    np.ascontiguousarray(tris, dtype=np.int32),
+                )
+                self._native = caster
+                return
+            except Exception:  # pragma: no cover - fall back to Open3D
+                self._native = None
+        o3d = _import_raycast()
+        if o3d is None:
+            raise RuntimeError("Open3D raycasting is unavailable")
         mesh = o3d.t.geometry.TriangleMesh(
             o3d.core.Tensor(verts), o3d.core.Tensor(np.ascontiguousarray(tris, dtype=np.uint32))
         )
         self._o3d = o3d
         self._scene = o3d.t.geometry.RaycastingScene()
         self._scene.add_triangles(mesh)
-        self.triangle_count = int(len(tris))
 
     @classmethod
     def from_meshes(cls, meshes: Sequence[Tuple[Any, Any]]) -> Optional["RayOccluder"]:
@@ -370,6 +451,8 @@ class RayOccluder:
         """
         points = np.asarray(targets, dtype=np.float64).reshape(-1, 3)
         start = np.asarray(origin, dtype=np.float64).reshape(3)
+        if self._native is not None:
+            return np.asarray(self._native.first_hit(start, points), dtype=np.float64)
         delta = points - start
         length = np.linalg.norm(delta, axis=1)
         direction = delta / np.where(length > 1e-9, length, 1.0)[:, None]
@@ -378,6 +461,29 @@ class RayOccluder:
         rays[:, 3:] = direction.astype(np.float32)
         answer = self._scene.cast_rays(self._o3d.core.Tensor(rays))
         return np.asarray(answer["t_hit"].numpy(), dtype=np.float64)
+
+    def blocked_before(
+        self,
+        origin: Sequence[float],
+        targets: np.ndarray,
+        thresholds: np.ndarray,
+    ) -> np.ndarray:
+        """Per target: True when the first surface lies strictly below its limit.
+
+        Same predicate as ``first_hit(origin, targets) < thresholds``, but the
+        kernel traversal returns at the first blocking triangle instead of
+        finishing the nearest-hit search.
+        """
+        points = np.asarray(targets, dtype=np.float64).reshape(-1, 3)
+        start = np.asarray(origin, dtype=np.float64).reshape(3)
+        limits = np.ascontiguousarray(np.asarray(thresholds, dtype=np.float64).reshape(-1))
+        if len(limits) != len(points):
+            raise ValueError("thresholds must match targets")
+        if self._native is not None:
+            return np.asarray(
+                self._native.any_hit_before(start, points, limits), dtype=bool
+            )
+        return self.first_hit(start, points) < limits
 
     def visible_fractions(
         self,
@@ -393,36 +499,9 @@ class RayOccluder:
         occupies), not in the image plane.  A probe counts as seen when the
         first surface along its ray is not meaningfully in front of it.
         """
-        count = len(centres)
-        if count == 0:
-            return np.zeros(0)
-        eye = np.asarray(origin, dtype=np.float64).reshape(3)
-        view = eye - centres
-        view_len = np.linalg.norm(view, axis=1)
-        view = view / np.where(view_len > 1e-9, view_len, 1.0)[:, None]
-        axis = view if normals is None else normals
-        helper = np.where(
-            (np.abs(axis[:, 2]) < 0.9)[:, None],
-            np.array([[0.0, 0.0, 1.0]]),
-            np.array([[1.0, 0.0, 0.0]]),
+        return visible_fractions_from_first_hit(
+            self.first_hit, origin, centres, normals, radii_mm
         )
-        e1 = np.cross(helper, axis)
-        e1 /= np.maximum(np.linalg.norm(e1, axis=1), 1e-12)[:, None]
-        e2 = np.cross(axis, e1)
-        angles = np.arange(_RAY_PROBE_RING) * (2.0 * math.pi / _RAY_PROBE_RING)
-        offsets = np.vstack([
-            [0.0, 0.0],
-            _RAY_PROBE_RADIUS_FRACTION * np.stack([np.cos(angles), np.sin(angles)], axis=1),
-        ])
-        probes = (
-            centres[:, None, :]
-            + radii_mm[:, None, None]
-            * (offsets[None, :, 0:1] * e1[:, None, :] + offsets[None, :, 1:2] * e2[:, None, :])
-        ).reshape(-1, 3)
-        length = np.linalg.norm(probes - eye, axis=1)
-        hit = self.first_hit(eye, probes)
-        seen = hit >= length - _RAY_PROBE_TOLERANCE_MM - 1e-4 * length
-        return seen.reshape(count, len(offsets)).mean(axis=1)
 
 
 @dataclass
@@ -483,6 +562,7 @@ def stereo_detections(
     model: Optional[MarkerDetectionModel] = None,
     depth_frames: Optional[Sequence[Any]] = None,
     ray_occluder: Optional[RayOccluder] = None,
+    ray_fractions: Optional[Sequence[Any]] = None,
 ) -> Dict[str, Any]:
     """Detects ball markers in both cameras and pairs them by marker ID.
 
@@ -564,8 +644,10 @@ def stereo_detections(
         rotation = sensor_views.quaternion_to_matrix(
             camera.get("quaternion_wxyz", [1.0, 0.0, 0.0, 0.0])
         )
-        ray_fractions: Optional[np.ndarray] = None
-        if ray_occluder is not None:
+        side_fractions: Optional[Any] = None
+        if ray_fractions is not None and side_index < len(ray_fractions):
+            side_fractions = ray_fractions[side_index]
+        elif ray_occluder is not None:
             try:
                 radii = np.asarray(
                     [
@@ -574,15 +656,15 @@ def stereo_detections(
                     ],
                     dtype=float,
                 )
-                ray_fractions = ray_occluder.visible_fractions(
+                side_fractions = ray_occluder.visible_fractions(
                     origin,
                     np.asarray(positions, dtype=float).reshape(-1, 3),
                     normals,
                     radii,
                 )
             except Exception:  # pragma: no cover - raycast failure fallback
-                ray_fractions = None
-        use_rays = ray_fractions is not None
+                side_fractions = None
+        use_rays = side_fractions is not None
         if use_rays:
             side_depth = None
         occlusion_depth: Optional[np.ndarray] = None
@@ -672,7 +754,7 @@ def stereo_detections(
             # --- partial occlusion ----------------------------------------------
             visible_fraction = 1.0
             if use_rays:
-                visible_fraction = float(ray_fractions[index])
+                visible_fraction = float(side_fractions[index])
                 if visible_fraction < model.min_visible_fraction:
                     rejected["occluded"] += 1
                     continue
@@ -1244,6 +1326,20 @@ def _import_raycast() -> Optional[Any]:
     if geometry is None or not hasattr(geometry, "RaycastingScene"):
         return None
     return o3d
+
+
+def _import_inspect_core() -> Optional[Any]:
+    """Kernel BVH ray caster (``inspect_core.RayCaster``) when available.
+
+    It answers the same first-hit query as the Open3D raycasting scene but
+    avoids building a fresh Embree scene per robot pose, which dominated the
+    stereo tracker evaluation time.
+    """
+    try:
+        import inspect_core as core  # type: ignore
+    except Exception:  # pragma: no cover - optional native accelerator
+        return None
+    return core if hasattr(core, "RayCaster") else None
 
 
 def _pixel_directions(fov_deg: float, width: int, height: int) -> np.ndarray:

@@ -1144,7 +1144,7 @@ def _infeasibility(
         return (
             "VISIBILITY_FAIL",
             "no candidate pose passed the Tracker visibility gate; check "
-            "tracker_n_min, occlusion and marker layout",
+            "tracker_n_min, tracker_min_matched, occlusion and marker layout",
         )
     if any(item.startswith("collision_detected") for item in warnings):
         return (
@@ -2394,6 +2394,87 @@ def _plan_core(
     visible_indices = [
         index for index in range(len(scenario.candidate_poses)) if index not in rejected
     ]
+    # 1b. Stereo matched-marker hard gate (fidelity.tracker_min_matched).
+    # The kernel visibility checker only knows geometric marker visibility;
+    # the HUD's real stereo model additionally requires incidence/ellipse/size
+    # and triangulation consistency.  A trajectory point with fewer matched
+    # markers than the configured minimum cannot localise the tool, so it is
+    # rejected here before coverage/planning -- the same hard-filter layer as
+    # the kernel visibility gate.
+    tracker_match: Dict[str, Any] = {
+        "threshold": int(config.tracker_min_matched(config.fidelity_level)),
+        "available": False,
+        "expected": 0,
+        "evaluated": 0,
+        "rejected_indices": [],
+        "rejected": [],
+        "matched": {},
+    }
+    stereo_matcher: Any = None
+    stereo_cache: Dict[Tuple[float, ...], Any] = {}
+    urdf_path = getattr(args, "urdf", None) or (
+        scenario.dataset.get("candidate_generation") or {}
+    ).get("urdf_path")
+    try:
+        from sim.tracker_match import TrackerStereoMatcher
+
+        stereo_matcher = TrackerStereoMatcher(
+            scenario.dataset,
+            urdf_path=str(urdf_path) if urdf_path else None,
+            threshold=int(tracker_match["threshold"]),
+        )
+        if not stereo_matcher.available:
+            tracker_match["detail"] = stereo_matcher.error
+            stereo_matcher = None
+    except Exception as exc:  # pragma: no cover - defensive fallback
+        tracker_match["detail"] = f"{type(exc).__name__}: {exc}"
+        stereo_matcher = None
+    if stereo_matcher is not None:
+        candidate_joints = [
+            [float(value) for value in scenario.candidate_joint_angles[index]]
+            for index in visible_indices
+        ]
+        results = stereo_matcher.evaluate_many(candidate_joints)
+        tracker_match["available"] = True
+        tracker_match["expected"] = int(getattr(results[0], "expected", 0)) if results else 0
+        tracker_match["evaluated"] = len(results)
+        kept: List[int] = []
+        matched_by_pose: Dict[str, int] = {}
+        for index, result in zip(visible_indices, results):
+            matched_by_pose[str(int(index))] = int(result.matched)
+            if bool(result.ok):
+                kept.append(int(index))
+            else:
+                tracker_match["rejected_indices"].append(int(index))
+                entry = result.to_dict()
+                entry["pose_index"] = int(index)
+                tracker_match["rejected"].append(entry)
+            stereo_cache[tuple(round(value, 6) for value in scenario.candidate_joint_angles[index])] = result
+        tracker_match["matched"] = matched_by_pose
+        if results:
+            tracker_match["min_matched"] = int(min(int(r.matched) for r in results))
+        visible_indices = kept
+    # 1c. Smooth route preference: when the joint-space walk in the sampler
+    # produced a gate-approved station chain that covers every coverable point,
+    # plan over that chain alone so consecutive stations stay within one
+    # bounded joint step.  Falls back to the full pool when the chain is absent
+    # or partially rejected above.
+    smooth_route = (
+        (scenario.dataset.get("candidate_generation") or {}).get("smooth_route") or {}
+    )
+    if smooth_route.get("used"):
+        route_indices = [int(index) for index in smooth_route.get("indices") or []]
+        kept_set = set(visible_indices)
+        chain_indices = [index for index in route_indices if index in kept_set]
+        if chain_indices:
+            visible_indices = chain_indices
+            tracker_match["smooth_route"] = {
+                "used": True,
+                "stations": len(chain_indices),
+                "dropped_indices": [
+                    index for index in route_indices if index not in kept_set
+                ],
+            }
     visible_poses = [scenario.candidate_poses[index] for index in visible_indices]
 
     # 2. Scanner-capable runs build the planner report from the native
@@ -2418,6 +2499,26 @@ def _plan_core(
         )
     else:
         coverage = native_coverage
+    if (
+        native_coverage is not None
+        and smooth_route.get("used")
+        and smooth_route.get("indices")
+    ):
+        # The smooth chain is a continuous walk: every station is at most one
+        # bounded joint step from its neighbours.  Greedy set-cover only keeps
+        # stations that certify a new target and drops zero-gain bridge
+        # stations, which would reconnect the remaining stations with jumps of
+        # several steps.  Keep the whole chain in the report as explicit
+        # zero-gain certificate stations so the planner visits it in order.
+        selected_indices = [int(value) for value in native_coverage.selected_pose_indices]
+        per_pose_gain = [float(value) for value in native_coverage.per_pose_gain]
+        already = set(selected_indices)
+        for pose_index in range(len(visible_poses)):
+            if pose_index not in already:
+                selected_indices.append(pose_index)
+                per_pose_gain.append(0.0)
+        native_coverage.selected_pose_indices = selected_indices
+        native_coverage.per_pose_gain = per_pose_gain
     deadline.check("coverage_complete")
 
     # 3. Planning with the single collision configuration (contract §2.3).
@@ -2470,6 +2571,44 @@ def _plan_core(
 
     trajectory = planner.plan(scenario.targets, visible_poses, scenario.scene, policy)
     deadline.check("planner_complete")
+    if stereo_matcher is not None:
+        station_joints = [
+            [float(value) for value in waypoint.q]
+            for waypoint in trajectory.waypoints
+            if getattr(waypoint, "is_measurement", True)
+        ]
+        station_results: List[Any] = []
+        missing_eval: List[int] = []
+        for index, joint in enumerate(station_joints):
+            key = tuple(round(value, 6) for value in joint)
+            result = stereo_cache.get(key)
+            if result is None:
+                missing_eval.append(index)
+                result = None
+            station_results.append(result)
+        if missing_eval:
+            computed = stereo_matcher.evaluate_many(
+                [station_joints[index] for index in missing_eval]
+            )
+            for index, result in zip(missing_eval, computed):
+                station_results[index] = result
+        tracker_match["stations"] = {
+            "count": len(station_results),
+            "matched": [int(result.matched) for result in station_results],
+            "expected": int(station_results[0].expected) if station_results else 0,
+            "ratio": [round(float(result.ratio), 4) for result in station_results],
+            "min_matched": (
+                int(min(int(result.matched) for result in station_results))
+                if station_results
+                else 0
+            ),
+            "ok": all(bool(result.ok) for result in station_results),
+            "failed_station_indices": [
+                int(index)
+                for index, result in enumerate(station_results)
+                if not bool(result.ok)
+            ],
+        }
     planned = {
         "policies": [policy],
         "scenario": scenario,
@@ -2479,6 +2618,7 @@ def _plan_core(
         "trajectory": trajectory,
         "timing": dict(planner.last_timing()),
         "marker_visibility": _marker_visibility(checker, scenario, trajectory.waypoints),
+        "tracker_match": tracker_match,
     }
     return _enrich_plan_with_scanner(args, config, planned, backend)
 
@@ -2631,6 +2771,7 @@ def _replan_payload(args: argparse.Namespace, level: str) -> Optional[Dict[str, 
         planned.get("native_measurability"),
         simulation_preview,
         gate_preview,
+        tracker_match=planned.get("tracker_match"),
     )
     # Every planning execution leaves a portable export behind, including the
     # F5 replans triggered from the Studio ribbon.
@@ -2664,6 +2805,7 @@ def _studio_payload(
     simulation: Optional[Mapping[str, Any]] = None,
     export_gate: Optional[Mapping[str, Any]] = None,
     plan_diagnostic: Optional[Mapping[str, Any]] = None,
+    tracker_match: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
 
     profile_payload = build_fidelity_profile(config, fidelity_level)[1]
@@ -2680,6 +2822,7 @@ def _studio_payload(
         "target_coverage": float(getattr(args, "target_coverage", 1.0)),
         "safety_margin_mm": float(config.safety_margin_mm()),
         "tracker_n_min": int(profile_payload.get("tracker_n_min") or 4),
+        "tracker_min_matched": int(config.tracker_min_matched(fidelity_level)),
         "occlusion": bool(profile_payload.get("occlusion_enabled", True)),
         "sensor": str(sensor),
         # The teach sliders must expose the *same* limits the planner assumes;
@@ -2791,6 +2934,7 @@ def _studio_payload(
         # Diagnostic mode: an infeasible plan is still worth inspecting in the
         # GUI, but the view model keeps the banner red and the export closed.
         "plan_diagnostic": dict(plan_diagnostic or {}),
+        "tracker_match": dict(tracker_match or {}),
         "readiness": readiness,
     }
 
@@ -3023,6 +3167,13 @@ def _studio_replan(
         studio_args.sensor = str(sensor)
     safety = float(params.get("safety_margin_mm", 5.0))
     n_min = int(params.get("tracker_n_min", 4))
+    matched_raw = params.get("tracker_min_matched")
+    matched_min = (
+        int(matched_raw)
+        if isinstance(matched_raw, (int, float)) and not isinstance(matched_raw, bool)
+        and int(matched_raw) >= 1
+        else None
+    )
     base_overrides = [str(value) for value in (getattr(args, "overrides", None) or [])]
     part_plan = params.get("part_plan")
     part_provenance: Optional[Dict[str, Any]] = None
@@ -3048,6 +3199,16 @@ def _studio_replan(
         base_overrides += external_overrides
     safety_override = f"robot.collision.safety_margin_mm={safety}"
     tracker_override = f"fidelity.levels.{level}.tracker_n_min={n_min}"
+    matched_override = (
+        f"fidelity.levels.{level}.tracker_min_matched={matched_min}"
+        if matched_min is not None
+        else None
+    )
+    tracker_overrides = (
+        [tracker_override, matched_override]
+        if matched_override is not None
+        else [tracker_override]
+    )
     # The ribbon's 「启用遮挡判据」 switch marks the plan dirty and promises
     # "关闭后退化为仅视场/景深筛选", but the value was never forwarded: every
     # replan silently used the tier's configured occlusion setting.
@@ -3058,15 +3219,15 @@ def _studio_replan(
             f"fidelity.levels.{level}.occlusion.enabled={occlusion}"
         )
     studio_args.overrides = (
-        base_overrides + [safety_override, tracker_override] + occlusion_overrides
+        base_overrides + [safety_override] + tracker_overrides + occlusion_overrides
     )
     try:
         planned = _replan_payload(studio_args, level)
     except (CliError, ValueError, KeyError):
-        # The tracker threshold may be absent from a custom fidelity file;
-        # retry without it.  The occlusion switch is kept: every tier carries
-        # an ``occlusion`` block, and dropping it here would plan with a
-        # setting the operator explicitly turned off.
+        # The tracker thresholds may be absent from a custom fidelity file;
+        # retry without them.  The occlusion switch is kept: every tier
+        # carries an ``occlusion`` block, and dropping it here would plan with
+        # a setting the operator explicitly turned off.
         studio_args.overrides = base_overrides + [safety_override] + occlusion_overrides
         planned = _replan_payload(studio_args, level)
     if planned is not None and part_provenance is not None:
@@ -3161,6 +3322,7 @@ def _run_studio_workbench(args: argparse.Namespace, config: LoadedConfig) -> int
         "target_coverage": float(getattr(args, "target_coverage", 1.0)),
         "safety_margin_mm": float(config.safety_margin_mm()),
         "tracker_n_min": int(tier.get("tracker_n_min") or 4),
+        "tracker_min_matched": int(config.tracker_min_matched(level)),
         "occlusion": bool(tier.get("occlusion_enabled", True)),
         "sensor": str(sensor),
         "joint_limits": [list(pair) for pair in _joint_limits(config)],
@@ -3194,6 +3356,7 @@ def _run_studio_workbench(args: argparse.Namespace, config: LoadedConfig) -> int
         "simulation": {},
         "export_gate": {"allowed": False, "blocking_reasons": ["PLAN_REQUIRED"]},
         "plan_diagnostic": {},
+        "tracker_match": {},
     }
     result = studio_gui.run_studio(
         payload,
@@ -3472,6 +3635,7 @@ def _command_run(args: argparse.Namespace) -> int:
         simulation_preview,
         gate_preview,
         plan_diagnostic,
+        tracker_match=planned.get("tracker_match"),
     )
     if part_provenance is not None:
         export_payload["studio_part_plan"] = part_provenance

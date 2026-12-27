@@ -8,6 +8,8 @@
 
 #include "inspect/Measurability.h"
 
+#include "inspect/RayCaster.h"
+
 #include "inspect/GeometryPrimitives.h"
 
 #include <algorithm>
@@ -442,7 +444,7 @@ MeasurabilityVerdict EvaluateMeasurability(
     const EffectiveFov& fov, const Scene* scene,
     const MeasurabilityPolicy& policy, std::int8_t ikReachable,
     std::int8_t axisReachable, std::int8_t collisionFree,
-    const std::string& poseId) {
+    const std::string& poseId, const RayCaster* occluder) {
   MeasurabilityVerdict verdict;
   verdict.poseId = poseId;
   verdict.classification = MeasurabilityClass::kUnmeasurable;
@@ -615,12 +617,23 @@ MeasurabilityVerdict EvaluateMeasurability(
   if (scene != nullptr && policy.maxTriangleTests > 0) {
     std::size_t tests = 0;
     bool budgetExhausted = false;
+    // Both backends share the exact predicate, endpoint rule and budget
+    // accounting; the BVH only skips triangles whose AABB cannot intersect.
+    const auto trace = [&](const Vec3& origin, const Vec3& endpoint) -> RayResult {
+      if (occluder != nullptr) {
+        const SegmentStatus status = occluder->BlockedSegment(
+            origin, endpoint, policy.maxTriangleTests, &tests);
+        if (status == SegmentStatus::kBudgetExhausted) return RayResult::kUnknown;
+        return status == SegmentStatus::kBlocked ? RayResult::kBlocked
+                                                 : RayResult::kClear;
+      }
+      return CastRay(*scene, true, true, origin, endpoint,
+                     policy.maxTriangleTests, &tests);
+    };
     const Vec3 sensorOrigin = scannerToBase.translation();
     const Vec3 cameraEndpoint = OcclusionEndpoint(
         sensorOrigin, positionWorldMm, capability.occlusionMarginMm);
-    const RayResult cameraRay =
-        CastRay(*scene, true, true, sensorOrigin, cameraEndpoint,
-                policy.maxTriangleTests, &tests);
+    const RayResult cameraRay = trace(sensorOrigin, cameraEndpoint);
     if (cameraRay == RayResult::kUnknown) {
       budgetExhausted = true;
     } else {
@@ -635,9 +648,7 @@ MeasurabilityVerdict EvaluateMeasurability(
           scannerToBase * Vec3(-capability.projectorBaselineMm, 0.0, 0.0);
       const Vec3 projectorEndpoint = OcclusionEndpoint(
           projectorOrigin, positionWorldMm, capability.occlusionMarginMm);
-      const RayResult projectorRay =
-          CastRay(*scene, true, true, projectorOrigin, projectorEndpoint,
-                  policy.maxTriangleTests, &tests);
+      const RayResult projectorRay = trace(projectorOrigin, projectorEndpoint);
       if (projectorRay == RayResult::kUnknown) {
         budgetExhausted = true;
       } else {
@@ -820,6 +831,57 @@ nlohmann::json MeasurabilityBatchResult::reasonCounts() const {
   return counts;
 }
 
+namespace {
+
+// One occlusion BVH for the whole batch: every (pose, sample) query of the
+// call shares the same scene, so its build cost is amortised over the
+// entire pose batch instead of paying brute-force triangle scans per ray.
+const RayCaster* BuildSceneRayCaster(const Scene& scene,
+                                     const MeasurabilityPolicy& policy,
+                                     RayCaster* accel) {
+  if (!(policy.maxTriangleTests > 0)) return nullptr;
+  std::size_t vertexTotal = 0;
+  std::size_t triangleTotal = 0;
+  if (!scene.workpiece.triangles.empty()) {
+    vertexTotal += scene.workpiece.vertices.size();
+    triangleTotal += scene.workpiece.triangles.size();
+  }
+  for (const Mesh& mesh : scene.obstacles) {
+    if (mesh.triangles.empty()) continue;
+    vertexTotal += mesh.vertices.size();
+    triangleTotal += mesh.triangles.size();
+  }
+  if (triangleTotal == 0) return nullptr;
+  Eigen::Matrix<double, Eigen::Dynamic, 3> vertices(
+      static_cast<Eigen::Index>(vertexTotal), 3);
+  Eigen::Matrix<int, Eigen::Dynamic, 3> triangles(
+      static_cast<Eigen::Index>(triangleTotal), 3);
+  std::size_t vBase = 0;
+  std::size_t tBase = 0;
+  const auto append = [&](const Mesh& mesh) {
+    if (mesh.triangles.empty()) return;
+    for (std::size_t i = 0; i < mesh.vertices.size(); ++i) {
+      vertices.row(static_cast<Eigen::Index>(vBase + i)) =
+          mesh.vertices[i].transpose();
+    }
+    for (std::size_t i = 0; i < mesh.triangles.size(); ++i) {
+      const std::array<int, 3>& tri = mesh.triangles[i];
+      triangles.row(static_cast<Eigen::Index>(tBase + i)) <<
+          static_cast<int>(vBase) + tri[0],
+          static_cast<int>(vBase) + tri[1],
+          static_cast<int>(vBase) + tri[2];
+    }
+    vBase += mesh.vertices.size();
+    tBase += mesh.triangles.size();
+  };
+  if (!scene.workpiece.triangles.empty()) append(scene.workpiece);
+  for (const Mesh& mesh : scene.obstacles) append(mesh);
+  accel->Build(vertices, triangles);
+  return accel->triangle_count() > 0 ? accel : nullptr;
+}
+
+}  // namespace
+
 MeasurabilityBatchResult EvaluateMeasurabilityBatch(
     const SampleBatch& samples, const PoseBatch& poses,
     const ScannerCapability& capability, const Scene& scene,
@@ -834,6 +896,9 @@ MeasurabilityBatchResult EvaluateMeasurabilityBatch(
   ValidatePolicy(policy);
   const EffectiveFov fov = MakeEffectiveFov(capability);
 
+  RayCaster accel;
+  const RayCaster* occluder = BuildSceneRayCaster(scene, policy, &accel);
+
   MeasurabilityBatchResult result;
   result.verdicts.reserve(samples.Size());
   result.allPoseVerdicts.reserve(samples.Size());
@@ -842,6 +907,7 @@ MeasurabilityBatchResult EvaluateMeasurabilityBatch(
                      {"effective_backend", "cpu-ref-v1"},
                      {"fallback_reason", nullptr}};
   result.effectiveThresholds = policy.ToJson();
+  result.qualityMatrix.assign(samples.Size() * poses.Size(), 0.0);
 
   for (std::size_t s = 0; s < samples.Size(); ++s) {
     MeasurabilityVerdict best;
@@ -854,8 +920,11 @@ MeasurabilityBatchResult EvaluateMeasurabilityBatch(
           samples.positionsWorldMm[s], samples.normalsWorld[s],
           poses.scannerToBase[p], capability, fov, &scene, policy,
           poses.ikReachable[p], poses.axisReachable[p], poses.collisionFree[p],
-          poses.ids[p]);
+          poses.ids[p], occluder);
       unionMask |= verdict.reasonMask;
+      if (verdict.Measurable() && verdict.qualityScore > 0.0) {
+        result.qualityMatrix[s * poses.Size() + p] = verdict.qualityScore;
+      }
       poseVerdicts.push_back(verdict);
       // Highest effective score wins; ties keep the earlier pose so the
       // result never depends on evaluation order.
@@ -879,6 +948,235 @@ MeasurabilityBatchResult EvaluateMeasurabilityBatch(
     result.verdicts.push_back(std::move(best));
   }
   return result;
+}
+
+namespace {
+
+/// Score of one (sample, pose) pair on the same chain as
+/// `EvaluateMeasurability`, with every per-pair validation, evidence string
+/// and verdict bookkeeping hoisted out (the batch entry points already
+/// validate the whole batch, and the caller only consumes `quality > 0`).
+/// Returns `qualityScore` when the pair is measurable with a positive score,
+/// `0.0` otherwise.  Every early return corresponds to a reason bit that makes
+/// the verdict unmeasurable; the quality formula is kept verbatim.
+double FastPairScore(const Vec3& positionWorldMm, const Vec3& normalWorld,
+                     const Isometry3d& scannerToBase,
+                     const Isometry3d& baseToScanner,
+                     const ScannerCapability& capability,
+                     const EffectiveFov& fov, const Scene* scene,
+                     const MeasurabilityPolicy& policy,
+                     const RayCaster* occluder, std::int8_t ikReachable,
+                     std::int8_t axisReachable, std::int8_t collisionFree) {
+  const Vec3 p = baseToScanner * positionWorldMm;
+  const Vec3 n = (baseToScanner.linear() * normalWorld).normalized();
+
+  // --- 2. sensor frame and minimum scan distance --------------------------
+  const double depth = p.z();
+  if (!(depth > 0.0)) return 0.0;
+  if (capability.minScanDistanceMm > 0.0 &&
+      depth < capability.minScanDistanceMm) {
+    return 0.0;
+  }
+
+  // --- 3. working distance / DOF ------------------------------------------
+  if (!(capability.dofMm.min > 0.0 && capability.dofMm.max > 0.0)) return 0.0;
+  if (!(depth >= capability.dofMm.min)) return 0.0;
+  if (!(depth <= capability.dofMm.max)) return 0.0;
+
+  // --- 4. FOV shape / profile ---------------------------------------------
+  const FovEvaluation fovEvaluation = EvaluateFov(fov, p.x(), p.y(), depth);
+  if (!fovEvaluation.inside) return 0.0;
+
+  // --- 5. camera and projector incidence ----------------------------------
+  const Vec3 cameraDirection = p.normalized();
+  const double cameraIncidence = IncidenceRad(n, cameraDirection);
+  const double bestIncidence = capability.BestIncidenceRad();
+  const double maxIncidence = capability.MaxIncidenceRad();
+  if (!(maxIncidence > 0.0)) return 0.0;
+  if (!(cameraIncidence <= maxIncidence)) return 0.0;
+  const bool incidenceDegraded =
+      bestIncidence > 0.0 && cameraIncidence > bestIncidence;
+
+  // --- 6. projector reach and incidence ----------------------------------
+  bool projectorDegraded = false;
+  if (capability.projectorBaselineMm > 0.0) {
+    const Vec3 projectorInScanner(-capability.projectorBaselineMm, 0.0, 0.0);
+    const Vec3 toSurface = p - projectorInScanner;
+    bool projectorInside = toSurface.z() > 0.0;
+    if (projectorInside) {
+      const double aimDepth =
+          capability.bestWorkingDistanceMm > 0.0
+              ? capability.bestWorkingDistanceMm
+              : toSurface.z();
+      const Vec3 aimPoint(0.0, 0.0, aimDepth);
+      const Vec3 axis = (aimPoint - projectorInScanner).normalized();
+      const Vec3 right = Vec3::UnitY().cross(axis).normalized();
+      const Vec3 up = axis.cross(right).normalized();
+      const Vec3 local(right.dot(toSurface), up.dot(toSurface),
+                       axis.dot(toSurface));
+      const double localDepth = local.z();
+      projectorInside = localDepth > 0.0;
+      if (projectorInside) {
+        const FovEvaluation projectorFov =
+            EvaluateFov(fov, local.x(), local.y(), localDepth);
+        projectorInside = projectorFov.inside;
+      }
+    }
+    if (!projectorInside) return 0.0;
+    const double projectorIncidence =
+        IncidenceRad(n, toSurface.normalized());
+    if (!(projectorIncidence <= maxIncidence)) return 0.0;
+    projectorDegraded =
+        bestIncidence > 0.0 && projectorIncidence > bestIncidence;
+  }
+
+  // --- 7. ray occlusion ---------------------------------------------------
+  if (scene == nullptr || !(policy.maxTriangleTests > 0)) return 0.0;
+  int raysTested = 0;
+  int raysBlocked = 0;
+  bool cameraBlocked = false;
+  bool projectorBlocked = false;
+  {
+    std::size_t tests = 0;
+    const auto trace = [&](const Vec3& origin, const Vec3& endpoint) -> RayResult {
+      if (occluder != nullptr) {
+        const SegmentStatus status = occluder->BlockedSegment(
+            origin, endpoint, policy.maxTriangleTests, &tests);
+        if (status == SegmentStatus::kBudgetExhausted) return RayResult::kUnknown;
+        return status == SegmentStatus::kBlocked ? RayResult::kBlocked
+                                                 : RayResult::kClear;
+      }
+      return CastRay(*scene, true, true, origin, endpoint,
+                     policy.maxTriangleTests, &tests);
+    };
+    const Vec3 sensorOrigin = scannerToBase.translation();
+    const Vec3 cameraEndpoint = OcclusionEndpoint(
+        sensorOrigin, positionWorldMm, capability.occlusionMarginMm);
+    // A budget-exhausted ray raises PROOF_INCOMPLETE -> unmeasurable.
+    const RayResult cameraRay = trace(sensorOrigin, cameraEndpoint);
+    if (cameraRay == RayResult::kUnknown) return 0.0;
+    ++raysTested;
+    cameraBlocked = cameraRay == RayResult::kBlocked;
+    if (cameraBlocked) ++raysBlocked;
+
+    if (policy.projectShadow && capability.projectorBaselineMm > 0.0) {
+      const Vec3 projectorOrigin =
+          scannerToBase * Vec3(-capability.projectorBaselineMm, 0.0, 0.0);
+      const Vec3 projectorEndpoint = OcclusionEndpoint(
+          projectorOrigin, positionWorldMm, capability.occlusionMarginMm);
+      const RayResult projectorRay = trace(projectorOrigin, projectorEndpoint);
+      if (projectorRay == RayResult::kUnknown) return 0.0;
+      ++raysTested;
+      projectorBlocked = projectorRay == RayResult::kBlocked;
+      if (projectorBlocked) ++raysBlocked;
+    }
+  }
+  const double occlusionRatio =
+      raysTested > 0
+          ? static_cast<double>(raysBlocked) / static_cast<double>(raysTested)
+          : 0.0;
+  const double occlusionTolerance = capability.occlusionTolerance;
+  const bool occlusionWithinTolerance = occlusionRatio <= occlusionTolerance;
+  const bool blocked = cameraBlocked || projectorBlocked;
+  if (blocked && (capability.occlusionPolicy == OcclusionPolicy::kReject ||
+                  (capability.occlusionPolicy == OcclusionPolicy::kTolerance &&
+                   !occlusionWithinTolerance))) {
+    return 0.0;
+  }
+
+  // --- 8./9. pose reachability and collision ------------------------------
+  if (ikReachable == 0 || axisReachable == 0 || collisionFree == 0) return 0.0;
+  if (ikReachable < 0 || axisReachable < 0 || collisionFree < 0) return 0.0;
+
+  // --- 10. quality ---------------------------------------------------------
+  const double bestWd = capability.bestWorkingDistanceMm;
+  const bool bestWdKnown = bestWd > 0.0;
+  double distanceScore = 1.0;
+  if (bestWdKnown) {
+    const double halfSpan =
+        std::max((capability.dofMm.max - capability.dofMm.min) * 0.5, 1e-9);
+    distanceScore = Clamp01(1.0 - std::abs(depth - bestWd) / halfSpan);
+  }
+  const bool withinBestWindow =
+      bestWdKnown && std::abs(depth - bestWd) <= policy.wdBestWindowMm;
+
+  const double incidenceWorst = maxIncidence > 0.0 ? maxIncidence : kPi * 0.5;
+  double incidenceScore = LinearScore(cameraIncidence, bestIncidence, incidenceWorst);
+  if (projectorDegraded) incidenceScore = std::min(incidenceScore, 0.5);
+  // Occlusion was evaluated on every surviving path above.
+  const double occlusionScore = Clamp01(1.0 - occlusionRatio);
+
+  double resolutionScore = 1.0;
+  if (capability.resolution.pointSpacingMm > 0.0) {
+    // `EvaluateFov` above already filled the footprint for this depth.
+    const double dimension = std::max(fovEvaluation.footprint.MaxDimension(), 1e-9);
+    resolutionScore = Clamp01(1.0 - capability.resolution.pointSpacingMm / dimension);
+  }
+
+  const double weightSum = policy.weightDistance + policy.weightIncidence +
+                           policy.weightOcclusion + policy.weightResolution;
+  const double qualityScore =
+      (policy.weightDistance * distanceScore +
+       policy.weightIncidence * incidenceScore +
+       policy.weightOcclusion * occlusionScore +
+       policy.weightResolution * resolutionScore) /
+      weightSum;
+
+  // --- classification ------------------------------------------------------
+  if (!(qualityScore > 0.0)) return 0.0;
+  const bool incidenceBest = !incidenceDegraded && !projectorDegraded;
+  const bool qualityBest = qualityScore >= policy.qualityBestThreshold;
+  if (withinBestWindow && incidenceBest && qualityBest && occlusionWithinTolerance) {
+    return qualityScore;
+  }
+  if (qualityScore >= policy.qualityMinThreshold) return qualityScore;
+  return 0.0;
+}
+
+}  // namespace
+
+std::vector<double> EvaluateMeasurabilityQualityMatrix(
+    const SampleBatch& samples, const PoseBatch& poses,
+    const ScannerCapability& capability, const Scene& scene,
+    const MeasurabilityPolicy& policy) {
+  samples.Validate();
+  poses.Validate();
+  if (poses.Size() == 0) {
+    throw InspectError(ErrorCode::kConfigInvalid,
+                       "pose batch is empty: nothing can be measured");
+  }
+  ValidateScannerCapability(capability, CapabilityValidation::kDraft);
+  ValidatePolicy(policy);
+
+  const std::size_t sampleCount = samples.Size();
+  const std::size_t poseCount = poses.Size();
+  std::vector<double> matrix(sampleCount * poseCount, 0.0);
+  // Matches the per-pair `kConfigIncomplete` branch of EvaluateMeasurability:
+  // a capability with missing fields measures nothing.
+  if (!ScannerCapabilityMissingFields(capability).empty()) return matrix;
+
+  const EffectiveFov fov = MakeEffectiveFov(capability);
+  RayCaster accel;
+  const RayCaster* occluder = BuildSceneRayCaster(scene, policy, &accel);
+
+  std::vector<Isometry3d> baseToScanner(poseCount);
+  for (std::size_t p = 0; p < poseCount; ++p) {
+    baseToScanner[p] = poses.scannerToBase[p].inverse();
+  }
+  for (std::size_t p = 0; p < poseCount; ++p) {
+    const Isometry3d& scannerToBase = poses.scannerToBase[p];
+    const Isometry3d& inverse = baseToScanner[p];
+    const std::int8_t ik = poses.ikReachable[p];
+    const std::int8_t axis = poses.axisReachable[p];
+    const std::int8_t collision = poses.collisionFree[p];
+    for (std::size_t s = 0; s < sampleCount; ++s) {
+      matrix[s * poseCount + p] =
+          FastPairScore(samples.positionsWorldMm[s], samples.normalsWorld[s],
+                        scannerToBase, inverse, capability, fov, &scene,
+                        policy, occluder, ik, axis, collision);
+    }
+  }
+  return matrix;
 }
 
 }  // namespace inspect_studio

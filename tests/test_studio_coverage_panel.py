@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import sys
 from pathlib import Path
 
@@ -93,6 +94,44 @@ def test_coverage_panel_render_and_viewcube_camera_controls():
     assert not np.allclose(model.target, model._center)
     model.fit_view()
     assert model.distance == pytest.approx(model._home_distance)
+
+
+def test_panel_raycast_interpolates_highlight_at_the_hit_barycentric_weights():
+    pytest.importorskip("open3d")
+    model = coverage_panel.CoveragePanelModel()
+    vertices = np.array([[0.0, 0.0, 0.0], [20.0, 0.0, 0.0], [0.0, 20.0, 0.0]])
+    model.set_geometry(vertices, np.array([[0, 1, 2]], dtype=int))
+    model.set_waypoints([np.eye(4)])
+    width = height = 160
+    eye = np.array([0.0, 0.0, 80.0])
+    forward = np.array([0.0, 0.0, -1.0])
+    right = np.array([1.0, 0.0, 0.0])
+    up = np.array([0.0, 1.0, 0.0])
+    # A point inside the face sitting 70% of the way to vertex 1.
+    point = 0.7 * vertices[1] + 0.15 * vertices[0] + 0.15 * vertices[2]
+    delta = point - eye
+    tan_half = math.tan(math.radians(coverage_panel.CAMERA_FOV_DEG) * 0.5)
+    x = (delta @ right) / (delta @ forward) / (tan_half * width / height)
+    y = (delta @ up) / (delta @ forward) / tan_half
+    column = int(round(((x + 1.0) / 2.0) * width - 0.5))
+    row = int(round(((1.0 - y) / 2.0) * height - 0.5))
+
+    def pixel(covered: int) -> np.ndarray:
+        mask = np.zeros(3)
+        mask[covered] = 1.0
+        model.set_coverage(0, mask)
+        image = model._raycast_image(
+            model._mesh, width, height, eye, forward, right, up,
+            mode="cumulative", current_index=0, history_index=0,
+        )
+        return image[row, column].astype(float)
+
+    near = pixel(1)
+    far = pixel(0)
+    # At 70% weight on vertex 1, covering vertex 1 must paint the pixel much
+    # hotter than covering vertex 0.  A cyclic mix-up of Open3D's primitive_uvs
+    # (weight of vertex 1, weight of vertex 2) would swap the two.
+    assert near[0] > far[0] + 30.0
 
 
 def test_workspace_coverage_modes_and_history_selector():
@@ -234,7 +273,20 @@ def test_default_studio_command_uses_door_fixture_workcell_tracker(monkeypatch, 
          round(float(cam["position_mm"][2]), 1))
         for cam in cameras
     )
-    assert positions == [(220.0, -1080.0, 1250.0), (220.0, -720.0, 1250.0)]
+    assert positions == [(-800.0, -240.0, 1500.0), (-800.0, 120.0, 1500.0)]
+    # The stereo pair must face the workcell symmetrically (both optical axes
+    # point forward into the cell instead of both looking off to one side).
+    from sim import sensor_views
+
+    forward = []
+    for cam in cameras:
+        quat = [float(v) for v in cam["quaternion_wxyz"]]
+        forward.append(sensor_views.quaternion_to_matrix(quat)[:, 2])
+    axis_mid = 0.5 * (forward[0] + forward[1])
+    axis_mid /= np.linalg.norm(axis_mid)
+    assert axis_mid[0] > 0.85, "both cameras must look into the +X workcell"
+    assert abs(float(forward[0][1] + forward[1][1])) < 1e-3
+    assert float(forward[0][1]) * float(forward[1][1]) < 0.0
 
 
 def test_door_fixture_is_floor_standing_with_clamps_and_locator_pins():
@@ -258,6 +310,81 @@ def test_door_fixture_is_floor_standing_with_clamps_and_locator_pins():
     # The fixture surrounds the door in Y instead of covering its front face.
     assert float(vertices[:, 1].min()) < -520.0
     assert float(vertices[:, 1].max()) > 400.0
+
+
+def test_door_fixture_props_carry_flat_face_normals():
+    """The checking fixture must not shade with diagonal corner wedges.
+
+    Open3D's ``create_box`` shares its 8 corners between the 6 faces, so
+    ``compute_vertex_normals`` blends the meeting face normals into
+    (+-0.577, +-0.577, +-0.577) corners: every box face then carries a
+    light/dark wedge that slides across the panel as the camera orbits.
+    ``create_cylinder`` likewise tilts each cap normal towards the wall.
+    The fixture builder therefore emits explicit normals: one plane normal
+    per box face, exact +-Z cap normals and purely radial barrel normals.
+    """
+    o3d = pytest.importorskip("open3d")
+    from sim import scene_props
+
+    box = scene_props._box(o3d, (10.0, 20.0, 30.0), (1.0, 2.0, 3.0))
+    box_normals = np.asarray(box.vertex_normals)
+    unique = np.unique(np.round(box_normals, 6), axis=0)
+    assert len(unique) == 6
+    assert np.allclose(np.abs(unique).sum(axis=1), 1.0)
+    # Face winding still matches the outward normal (no inside-out faces).
+    triangles = np.asarray(box.triangles)
+    vertices = np.asarray(box.vertices)
+    face_normals = np.cross(
+        vertices[triangles[:, 1]] - vertices[triangles[:, 0]],
+        vertices[triangles[:, 2]] - vertices[triangles[:, 0]],
+    )
+    face_normals /= np.linalg.norm(face_normals, axis=1, keepdims=True)
+    assert float(
+        np.einsum("ij,ij->i", face_normals, box_normals[triangles[:, 0]]).min()
+    ) > 0.9999
+
+    cylinder = scene_props._capped_cylinder_mesh(o3d, 20.0, 40.0, 24)
+    cyl_normals = np.asarray(cylinder.vertex_normals)
+    assert np.allclose(np.linalg.norm(cyl_normals, axis=1), 1.0, atol=1e-9)
+    # Side rings (first 48 vertices) carry radial normals; cap vertices
+    # (centre + rim copies of each end) carry exact +-Z normals.
+    side = cyl_normals[:48]
+    caps = cyl_normals[48:]
+    assert np.allclose(side[:, 2], 0.0, atol=1e-9)
+    assert np.allclose(np.linalg.norm(side[:, :2], axis=1), 1.0, atol=1e-9)
+    assert np.allclose(np.abs(caps[:, 2]), 1.0, atol=1e-9)
+
+    axis = np.array([1.0, 2.0, 3.0])
+    axis /= np.linalg.norm(axis)
+    tube = scene_props._oriented_tube(
+        o3d, 11.0, 90.0, (5.0, 6.0, 7.0), axis, 14
+    )
+    tube_normals = np.asarray(tube.vertex_normals)
+    # Open3D's rotate() must rotate the explicit normals with the vertices.
+    along = tube_normals @ axis
+    cap_mask = np.abs(along) > 0.999
+    assert int(cap_mask.sum()) == 2 * (14 + 1)
+    assert np.allclose(tube_normals[~cap_mask] @ axis, 0.0, atol=1e-6)
+
+    props = scene_props.build_door_fixture_props(
+        o3d, [642.0, -520.0, 650.0], [658.0, 400.0, 1190.0]
+    )
+    for name, geometry, _colour in props:
+        vertices = np.asarray(geometry.vertices)
+        normals = np.asarray(geometry.vertex_normals)
+        triangles = np.asarray(geometry.triangles)
+        assert len(normals) == len(vertices), name
+        assert np.allclose(np.linalg.norm(normals, axis=1), 1.0, atol=1e-6), name
+        geometric = np.cross(
+            vertices[triangles[:, 1]] - vertices[triangles[:, 0]],
+            vertices[triangles[:, 2]] - vertices[triangles[:, 0]],
+        )
+        geometric /= np.linalg.norm(geometric, axis=1, keepdims=True)
+        dots = np.einsum("ij,ij->i", geometric, normals[triangles[:, 0]])
+        # Smooth barrels are allowed their inscribed-polygon tilt; caps and
+        # flat box faces must align exactly.  A shared-corner box would show
+        # ~0.58 here.
+        assert float(dots.min()) > 0.97, (name, float(dots.min()))
 
 
 def test_workspace_activates_fixture_for_upright_door_only():

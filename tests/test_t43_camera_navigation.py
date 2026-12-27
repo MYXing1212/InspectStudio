@@ -16,6 +16,7 @@ because the old geometry fallback was ~138 px off the visible picture.
 
 from __future__ import annotations
 
+import math
 import sys
 import types
 from pathlib import Path
@@ -254,7 +255,8 @@ def test_reset_view_restores_a_panned_center_and_the_iso_preset():
     assert not np.allclose(ws._center, ws._center_home)
     ws._on_reset_view()
     assert np.allclose(ws._center, ws._center_home)
-    assert (ws._yaw, ws._pitch, ws._distance) == (-0.85, 0.42, 2250.0)
+    assert (ws._yaw, ws._pitch, ws._distance) == (studio_gui._ISO_YAW, 0.42, 2250.0)
+    assert ws._yaw == pytest.approx(math.pi - 0.85)
 
 
 # ---------------------------------------------------------------------------

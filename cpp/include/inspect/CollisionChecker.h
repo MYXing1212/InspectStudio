@@ -262,6 +262,29 @@ class CollisionChecker {
 
   CollisionHit query(const CollisionQuery& query) const;
 
+  /// Same capsule-vs-scene pass as ``query`` without the robot self-collision
+  /// pass (``AddSelfCollision``) or proof bookkeeping.  Boolean callers that
+  /// run their own geometric adjacency test (``sim.pose_probe.CollisionProbe``)
+  /// need the pure scene clearance so a self hit cannot mask a scene hit in
+  /// the single minimum distance.
+  CollisionHit querySceneOnly(const CollisionQuery& query) const;
+
+  /// Boolean scene clearance: true when no capsule comes within
+  /// ``query.safetyMarginMm`` of the scene.  Same predicate as
+  /// ``querySceneOnly(query).collided`` but the branch-and-bound prunes by the
+  /// safety margin instead of tracking the exact global minimum distance, so a
+  /// clearance query stops as soon as the margin is proven clear (planning
+  /// gates call this thousands of times per route).
+  bool sceneClear(const CollisionQuery& query) const;
+
+  /// Geometric self-collision boolean: true when no pair of non-connected
+  /// capsules touches within ``max(0, marginMm)``.  Capsules that share an
+  /// endpoint (distance <= 1e-6) are connected at a joint and skipped; every
+  /// other pair uses the same Ericson segment distance as the Python reference
+  /// in ``sim.pose_probe.CollisionProbe._self_collision``.
+  bool selfCollisionClear(const std::vector<LinkCapsule>& capsules,
+                          double marginMm) const;
+
   /// Continuous collision detection approximation between two configurations.
   ///
   /// For every link the sweep of the capsule between `prev` and `curr` is
@@ -328,6 +351,9 @@ class CollisionChecker {
   void BuildRecursive(int nodeIndex, int start, int count);
   CapsuleHit QueryCapsule(const LinkCapsule& capsule, double marginMm,
                           CollisionMode mode) const;
+  /// True when some scene triangle lies within ``marginMm`` of the capsule
+  /// surface.  Exact predicate, margin-pruned traversal.
+  bool CapsuleWithinMargin(const LinkCapsule& capsule, double marginMm) const;
   CapsuleHit QueryCapsuleBruteForce(const LinkCapsule& capsule,
                                     double marginMm, CollisionMode mode) const;
   void ValidateQuery(const CollisionQuery& query) const;

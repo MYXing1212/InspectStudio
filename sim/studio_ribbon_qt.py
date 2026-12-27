@@ -176,6 +176,31 @@ RibbonPanel QLabel {{
     font-size: 12px;
     padding: 3px 8px;
 }}
+RibbonPanel QSlider::groove:horizontal {{
+    height: 4px;
+    background: {BORDER};
+    border-radius: 2px;
+}}
+RibbonPanel QSlider::sub-page:horizontal {{
+    background: {ACCENT};
+    border-radius: 2px;
+}}
+RibbonPanel QSlider::handle:horizontal {{
+    width: 12px;
+    height: 12px;
+    margin: -5px 0;
+    border-radius: 6px;
+    background: {ICON_COLOR};
+    border: 1px solid {ACCENT_HOVER};
+}}
+RibbonPanel QSlider::handle:horizontal:hover {{
+    background: #ffffff;
+    border-color: {ACCENT};
+}}
+RibbonPanel QSlider::handle:horizontal:disabled {{
+    background: {ICON_DISABLED};
+    border-color: {BORDER_STRONG};
+}}
 RibbonSeparator {{
     background: transparent;
 }}
@@ -332,6 +357,7 @@ _VECTOR_ICONS = {
     "select",
     "focus",
     "points",
+    "speed",
 }
 
 _ICON_CACHE: Dict[Tuple[str, int, str], Any] = {}
@@ -514,6 +540,28 @@ def _draw_vector_icon(painter: Any, name: str, size: float, color: str) -> None:
                     2.0 * radius * size,
                 )
             )
+    elif name == "speed":
+        # Speedometer dial: open arc + needle, the universal playback-rate
+        # metaphor (never a text "×" baked into the pictogram).
+        ring = QtGui.QPen(QtGui.QColor(color))
+        ring.setWidthF(max(1.4, size * 0.07))
+        ring.setCapStyle(QtCore.Qt.PenCapStyle.RoundCap)
+        painter.setPen(ring)
+        painter.setBrush(QtCore.Qt.BrushStyle.NoBrush)
+        painter.drawArc(
+            QtCore.QRectF(0.12 * size, 0.20 * size, 0.76 * size, 0.76 * size),
+            int(35 * 16),
+            int(110 * 16),
+        )
+        painter.drawLine(
+            QtCore.QPointF(0.50 * size, 0.60 * size),
+            QtCore.QPointF(0.72 * size, 0.34 * size),
+        )
+        painter.setPen(QtCore.Qt.PenStyle.NoPen)
+        painter.setBrush(QtGui.QBrush(QtGui.QColor(color)))
+        painter.drawEllipse(
+            QtCore.QRectF(0.44 * size, 0.54 * size, 0.12 * size, 0.12 * size)
+        )
 
 
 def _render_icon_pixmap(name: str, size: int, color: str) -> Any:
@@ -606,6 +654,8 @@ class StudioRibbonShell(QtWidgets.QMainWindow if _QT_READY else object):
         command = QtCore.Signal(str)
         #: Ribbon check toggled: (command token, checked).
         checkToggled = QtCore.Signal(str, bool)
+        #: Ribbon slider dragged: (command token, numeric value).
+        sliderChanged = QtCore.Signal(str, float)
         #: User selected a Ribbon tab by clicking it.
         tabChanged = QtCore.Signal(str)
         #: The window (or the ribbon collapse button) changed the host size.
@@ -623,6 +673,9 @@ class StudioRibbonShell(QtWidgets.QMainWindow if _QT_READY else object):
         self._widgets: Dict[str, Any] = {}
         self._checks: Dict[str, Any] = {}
         self._labels: Dict[str, Any] = {}
+        self._sliders: Dict[str, Any] = {}
+        self._slider_captions: Dict[str, Tuple[Any, str]] = {}
+        self._slider_specs: Dict[str, Tuple[float, float, float]] = {}
         self._pages: Dict[str, Any] = {}
         self._tab_labels: Dict[str, str] = {}
         self._syncing_tab = False
@@ -716,6 +769,9 @@ class StudioRibbonShell(QtWidgets.QMainWindow if _QT_READY else object):
             self._widgets[item.tag] = button
             self._checks[item.tag] = button
             return
+        if item.kind == "slider":
+            self._add_slider(panel, item)
+            return
         if large:
             button = panel.addLargeButton(
                 item.label,
@@ -748,6 +804,73 @@ class StudioRibbonShell(QtWidgets.QMainWindow if _QT_READY else object):
 
         return callback
 
+    def _add_slider(self, panel: Any, item: studio_ui.RibbonItem) -> None:
+        """Adds a captioned discrete slider (e.g. playback-speed gears).
+
+        QSlider is integer-only, so the track is laid out in detents of
+        ``item.step`` between ``minimum`` and ``maximum``; every drag lands on
+        a real gear (0.25x steps for playback speed).  The caption is updated
+        by :meth:`set_item_states` from live workspace state.
+        """
+        minimum = float(item.minimum)
+        maximum = float(item.maximum)
+        if maximum <= minimum:
+            maximum = minimum + 1.0
+        step = float(item.step)
+        if step <= 0.0:
+            step = (maximum - minimum) / 20.0
+        steps = max(1, int(round((maximum - minimum) / step)))
+        top_value = minimum + steps * step
+        # Start on the neutral 1.0x gear when the range covers it.
+        initial = 1.0 if minimum <= 1.0 <= top_value else minimum
+        initial_index = max(0, min(steps, int(round((initial - minimum) / step))))
+
+        container = QtWidgets.QWidget()
+        layout = QtWidgets.QVBoxLayout(container)
+        layout.setContentsMargins(4, 2, 4, 2)
+        layout.setSpacing(1)
+        caption = QtWidgets.QLabel(f"{item.label} {initial:.2f}×")
+        caption.setAlignment(
+            QtCore.Qt.AlignmentFlag.AlignLeft | QtCore.Qt.AlignmentFlag.AlignVCenter
+        )
+        slider = QtWidgets.QSlider(QtCore.Qt.Orientation.Horizontal)
+        slider.setObjectName(f"ribbon_{item.tag}")
+        slider.setRange(0, steps)
+        slider.setSingleStep(1)
+        slider.setPageStep(max(1, steps // 4))
+        slider.setFocusPolicy(QtCore.Qt.FocusPolicy.StrongFocus)
+        slider.setValue(initial_index)
+        layout.addWidget(caption)
+        layout.addWidget(slider)
+        width = max(176, int(item.width or 0))
+        container.setMinimumWidth(width)
+        container.setToolTip(str(item.tip or item.label))
+        slider.setToolTip(str(item.tip or item.label))
+        panel.addWidget(
+            container,
+            rowSpan=panel.largeRows(),
+            colSpan=4,
+            alignment=QtCore.Qt.AlignmentFlag.AlignCenter,
+        )
+        command = str(item.command)
+        slider.valueChanged.connect(
+            lambda index, _c=command, _lo=minimum, _st=step: self._emit_slider(
+                _c, index, _lo, _st
+            )
+        )
+        self._widgets[item.tag] = slider
+        self._sliders[item.tag] = slider
+        self._slider_captions[item.tag] = (caption, str(item.label))
+        self._slider_specs[item.tag] = (minimum, step, top_value)
+
+    def _emit_slider(
+        self, command: str, index: int, minimum: float, step: float
+    ) -> None:
+        if command and command != "noop":
+            self.sliderChanged.emit(
+                command, round(float(minimum) + int(index) * float(step), 4)
+            )
+
     # ------------------------------------------------------------------
     # State sync (called from the workspace pump, same GUI thread)
     # ------------------------------------------------------------------
@@ -756,11 +879,12 @@ class StudioRibbonShell(QtWidgets.QMainWindow if _QT_READY else object):
         return self._widgets.get(tag)
 
     def set_item_states(self, states: Mapping[str, Mapping[str, Any]]) -> None:
-        """Applies ``{tag: {enabled/checked/text/icon/tone}}`` patches atomically."""
+        """Applies ``{tag: {enabled/checked/text/icon/tone/value}}`` patches atomically."""
         for tag, patch in states.items():
             widget = self._widgets.get(tag)
             if widget is None:
                 continue
+            is_slider = isinstance(widget, QtWidgets.QSlider)
             if "enabled" in patch:
                 widget.setEnabled(bool(patch["enabled"]))
             is_checkable = getattr(widget, "isCheckable", None)
@@ -772,11 +896,33 @@ class StudioRibbonShell(QtWidgets.QMainWindow if _QT_READY else object):
                 previous = widget.blockSignals(True)
                 widget.setChecked(bool(patch["checked"]))
                 widget.blockSignals(previous)
+            if "value" in patch and is_slider:
+                spec = self._slider_specs.get(tag)
+                try:
+                    numeric = float(patch["value"])
+                except (TypeError, ValueError):
+                    numeric = None
+                if spec is not None and numeric is not None:
+                    minimum, step, _top = spec
+                    index = int(round((numeric - minimum) / step)) if step else 0
+                    index = max(widget.minimum(), min(widget.maximum(), index))
+                    previous = widget.blockSignals(True)
+                    widget.setValue(index)
+                    widget.blockSignals(previous)
+                    caption_pair = self._slider_captions.get(tag)
+                    if caption_pair is not None and "text" not in patch:
+                        caption, label = caption_pair
+                        caption.setText(f"{label} {numeric:.2f}×")
             if "text" in patch:
-                widget.setText(str(patch["text"]))
-                update_geometry = getattr(widget, "updateGeometry", None)
-                if update_geometry is not None:
-                    update_geometry()
+                if is_slider:
+                    caption_pair = self._slider_captions.get(tag)
+                    if caption_pair is not None:
+                        caption_pair[0].setText(str(patch["text"]))
+                else:
+                    widget.setText(str(patch["text"]))
+                    update_geometry = getattr(widget, "updateGeometry", None)
+                    if update_geometry is not None:
+                        update_geometry()
             if "icon" in patch and hasattr(widget, "setIcon"):
                 icon_name = str(patch["icon"])
                 color = "#ffffff" if widget.property("primary") else ICON_COLOR

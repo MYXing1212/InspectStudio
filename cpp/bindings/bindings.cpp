@@ -18,6 +18,7 @@
 #include "inspect/GeometryPrimitives.h"
 #include "inspect/KinematicChain.h"
 #include "inspect/Planner.h"
+#include "inspect/RayCaster.h"
 #include "inspect/RlPolicy.h"
 #include "inspect/Scene.h"
 #include "inspect/SensorModel.h"
@@ -1573,6 +1574,19 @@ PYBIND11_MODULE(inspect_core, m) {
              return self.query(query);
            },
            py::arg("query"))
+      .def("query_scene_only",
+           [](const CollisionChecker& self, const CollisionQuery& query) {
+             ValidateCollisionMode(query.mode);
+             return self.querySceneOnly(query);
+           },
+           py::arg("query"))
+      .def("query_scene_clear", [](const CollisionChecker& self, const CollisionQuery& query) {
+        ValidateCollisionMode(query.mode);
+        return self.sceneClear(query);
+      }, py::arg("query"))
+      .def("self_collision_clear", [](const CollisionChecker& self, const std::vector<LinkCapsule>& capsules, double marginMm) {
+        return self.selfCollisionClear(capsules, marginMm);
+      }, py::arg("capsules"), py::arg("margin_mm") = 0.0)
       .def("query_brute_force",
            [](const CollisionChecker& self, const CollisionQuery& query) {
              ValidateCollisionMode(query.mode);
@@ -1888,6 +1902,70 @@ PYBIND11_MODULE(inspect_core, m) {
            },
            "Performance attribution for the most recent plan() call. "
            "queries_by_mode is indexed [fast, balanced, precise].");
+
+  // Self-built BVH ray caster (stereo tracker + overlay occlusion queries).
+  py::class_<RayCaster>(m, "RayCaster")
+      .def(py::init<>())
+      .def(
+          "build",
+          [](RayCaster& self, const Eigen::Ref<const Eigen::MatrixXd>& vertices,
+             const Eigen::Ref<const Eigen::MatrixXi>& triangles) {
+            if (vertices.cols() != 3 || triangles.cols() != 3) {
+              throw std::invalid_argument(
+                  "RayCaster.build expects vertices (N,3) and triangles (M,3)");
+            }
+            self.Build(vertices, triangles);
+          },
+          py::arg("vertices"), py::arg("triangles"),
+          "Indexes a triangle soup (vertices Nx3, triangles Mx3).")
+      .def(
+          "first_hit",
+          [](const RayCaster& self, const Eigen::Vector3d& origin,
+             const Eigen::Ref<const Eigen::Matrix<double, Eigen::Dynamic, 3>>& targets) {
+            return self.FirstHit(origin, targets);
+          },
+          py::arg("origin"), py::arg("targets"),
+          "Distance to the first surface along each unit ray towards targets "
+          "(+inf when clear).")
+      .def(
+          "any_hit_before",
+          [](const RayCaster& self, const Eigen::Vector3d& origin,
+             const Eigen::Ref<const Eigen::Matrix<double, Eigen::Dynamic, 3>>& targets,
+             const Eigen::Ref<const Eigen::VectorXd>& thresholds) {
+            return self.AnyHitBeforeTargets(origin, targets, thresholds);
+          },
+          py::arg("origin"), py::arg("targets"), py::arg("thresholds"),
+          "Per target 1 when a surface lies strictly before its threshold "
+          "(early-exit twin of first_hit < thresholds).")
+      .def_property_readonly("triangle_count", &RayCaster::triangle_count)
+      .def_property_readonly("node_count", &RayCaster::node_count);
+
+  py::class_<PosedRayCaster>(m, "PosedRayCaster")
+      .def(py::init<>())
+      .def("clear", &PosedRayCaster::Clear)
+      .def("add_static", &PosedRayCaster::AddStatic, py::arg("caster"),
+           py::keep_alive<1, 2>())
+      .def("add_body", &PosedRayCaster::AddBody, py::arg("caster"),
+           py::arg("rotation"), py::arg("translation"), py::keep_alive<1, 2>())
+      .def_property_readonly("body_count", &PosedRayCaster::body_count)
+      .def(
+          "first_hit",
+          [](const PosedRayCaster& self, const Eigen::Vector3d& origin,
+             const Eigen::Ref<const Eigen::Matrix<double, Eigen::Dynamic, 3>>& targets) {
+            return self.FirstHit(origin, targets);
+          },
+          py::arg("origin"), py::arg("targets"),
+          "Minimum first-hit distance over all bodies, each rigidly posed.")
+      .def(
+          "any_hit_before",
+          [](const PosedRayCaster& self, const Eigen::Vector3d& origin,
+             const Eigen::Ref<const Eigen::Matrix<double, Eigen::Dynamic, 3>>& targets,
+             const Eigen::Ref<const Eigen::VectorXd>& thresholds) {
+            return self.AnyHitBeforeTargets(origin, targets, thresholds);
+          },
+          py::arg("origin"), py::arg("targets"), py::arg("thresholds"),
+          "Per target 1 when any posed body blocks the ray strictly before "
+          "its threshold (early-exit twin of first_hit < thresholds).");
 
   // GPU-first scanner design §5: capability contract + effective FOV.
   BindScannerCapability(m);

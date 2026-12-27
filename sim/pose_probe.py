@@ -184,6 +184,7 @@ def marker_visibility(
     margin_px: int = 14,
     min_diameter_px: float = 5.0,
     ray_occluder: Optional[camera_sim.RayOccluder] = None,
+    ray_fractions: Optional[Sequence[Any]] = None,
 ) -> Dict[str, Any]:
     """Projects every marker into every camera and ray-casts the scene.
 
@@ -229,7 +230,7 @@ def marker_visibility(
     smallest: Optional[float] = None
     visible_ids: List[str] = []
     worst_seen = np.zeros(len(ids), dtype=bool)
-    for camera in list(cameras)[:2]:
+    for side_index, camera in enumerate(list(cameras)[:2]):
         fov = float(camera.get("fov_deg") or 60.0)
         u, v, depth = camera_sim.project_with_distortion(
             points, camera, fov, width, height
@@ -251,7 +252,9 @@ def marker_visibility(
             )
         origin = np.asarray(camera.get("position_mm") or (0.0, 0.0, 0.0), dtype=float).reshape(3)
         blocked = np.zeros(len(ids), dtype=bool)
-        if ray_occluder is not None:
+        if ray_fractions is not None and side_index < len(ray_fractions):
+            blocked = np.asarray(ray_fractions[side_index]) < RAY_MIN_VISIBLE_FRACTION
+        elif ray_occluder is not None:
             raw_normals = markers.get("normals")
             facing = (
                 np.asarray(raw_normals, dtype=float).reshape(-1, 3)
@@ -1040,6 +1043,72 @@ class CollisionProbe:
             link_source="link_frames",
         )
 
+    def clear(
+        self,
+        link_frames: Sequence[Any],
+        *,
+        safety_margin_mm: float = 5.0,
+        sensor_offset_mm: float = 0.0,
+    ) -> bool:
+        """Boolean form of the ``measure(...)`` clearance verdict.
+
+        ``measure`` enumerates every offending link pair for the HUD and pays
+        one collision query per capsule for that list.  The planner only needs
+        ``available and not collided and not pairs``, which is equivalent to
+        "no capsule comes within ``margin + 2 mm`` of the scene and no
+        non-adjacent capsule pair self-collides within ``margin``".  One scene
+        query (``query_scene_only``, no self-collision override) plus the
+        geometric self pass decides exactly that without the per-capsule
+        enumeration.
+        """
+        if self._checker is None:
+            return False
+        try:
+            frames = [
+                np.asarray(frame, dtype=float).reshape(4, 4).tolist()
+                for frame in link_frames
+            ]
+        except Exception:
+            return False
+        if len(frames) < 2:
+            return False
+        core = self._core
+        mode = _collision_mode(core, self.mode_name)
+        margin = float(safety_margin_mm)
+        threshold = max(margin, 0.0) + 2.0
+        try:
+            capsules = self._checker.build_link_capsules(frames, float(sensor_offset_mm))
+            query = self._checker.make_query(capsules)
+            query.safety_margin_mm = threshold
+            if mode is not None:
+                query.mode = mode
+            scene_clear = getattr(self._checker, "query_scene_clear", None)
+            if callable(scene_clear):
+                # Margin-pruned boolean traversal: same predicate as
+                # ``querySceneOnly(...).collided`` without tracking the exact
+                # minimum distance over the whole scene.
+                if not bool(scene_clear(query)):
+                    return False
+            else:
+                hit = self._checker.query_scene_only(query)
+                distance = float(hit.min_distance_mm)
+                if bool(hit.collided) or (math.isfinite(distance) and distance <= threshold):
+                    return False
+        except Exception:
+            return False
+        if self._visual is not None:
+            rows = self._visual.measure(frames, tolerance_mm=_VISUAL_CLASH_TOLERANCE_MM)
+            if rows is not None:
+                return not rows
+        try:
+            self_clear = getattr(self._checker, "self_collision_clear", None)
+            if callable(self_clear):
+                return bool(self_clear(capsules, margin))
+            pairs, _minimum, _note = self._self_collision(capsules, margin)
+        except Exception:
+            return False
+        return not pairs
+
     @staticmethod
     def _segment_distance(
         first: Tuple[np.ndarray, np.ndarray], second: Tuple[np.ndarray, np.ndarray]
@@ -1098,39 +1167,91 @@ class CollisionProbe:
         at a joint -- everything else must clear the margin.  The capsule set is
         still the kernel's (``build_link_capsules``), so the envelope is the one
         the planner uses; only the adjacency test is refined.
+
+        The pairwise geometry is evaluated for all capsule pairs at once; the
+        Ericson closest-point branches run element-wise with the same
+        operations as the scalar reference.
         """
-        pairs: List[pose_score.CollisionPair] = []
-        minimum: Optional[float] = None
         rows = list(capsules)
-        for i in range(len(rows)):
+        count = len(rows)
+        if count < 2:
+            return [], None, ""
+
+        def xyz(value: Any) -> np.ndarray:
+            return np.asarray(value, dtype=float).reshape(3)
+
+        a = np.asarray([xyz(getattr(row, "a", (0.0, 0.0, 0.0))) for row in rows])
+        b = np.asarray([xyz(getattr(row, "b", (0.0, 0.0, 0.0))) for row in rows])
+        radii = np.asarray(
+            [float(getattr(row, "radius_mm", 0.0) or 0.0) for row in rows], dtype=float
+        )
+        first_idx, second_idx = np.triu_indices(count, 1)
+        p1 = a[first_idx]
+        q1 = b[first_idx]
+        p2 = a[second_idx]
+        q2 = b[second_idx]
+        connected = (
+            (np.linalg.norm(p1 - p2, axis=1) <= 1e-6)
+            | (np.linalg.norm(p1 - q2, axis=1) <= 1e-6)
+            | (np.linalg.norm(q1 - p2, axis=1) <= 1e-6)
+            | (np.linalg.norm(q1 - q2, axis=1) <= 1e-6)
+        )
+        d1 = q1 - p1
+        d2 = q2 - p2
+        r = p1 - p2
+        aa = np.einsum("ij,ij->i", d1, d1)
+        ee = np.einsum("ij,ij->i", d2, d2)
+        ff = np.einsum("ij,ij->i", d2, r)
+        cc = np.einsum("ij,ij->i", d1, r)
+        bb = np.einsum("ij,ij->i", d1, d2)
+        tiny = 1e-12
+        both = (aa <= tiny) & (ee <= tiny)
+        a_small = (aa <= tiny) & ~both
+        e_small = (ee <= tiny) & ~both
+        general = ~both & ~a_small & ~e_small
+        safe_a = np.where(aa > tiny, aa, 1.0)
+        safe_e = np.where(ee > tiny, ee, 1.0)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            t_a = np.clip(ff / safe_e, 0.0, 1.0)
+            s_e = np.clip(-cc / safe_a, 0.0, 1.0)
+            denom = aa * ee - bb * bb
+            s_g = np.where(denom > tiny, (bb * ff - cc * ee) / np.where(denom > tiny, denom, 1.0), 0.0)
+            s_g = np.clip(s_g, 0.0, 1.0)
+            t_g = (bb * s_g + ff) / safe_e
+            t_neg = t_g < 0.0
+            t_pos = t_g > 1.0
+            s_neg = np.clip(-cc / safe_a, 0.0, 1.0)
+            s_pos = np.clip((bb - cc) / safe_a, 0.0, 1.0)
+        s_g = np.where(t_neg, s_neg, s_g)
+        t_g = np.where(t_neg, 0.0, t_g)
+        s_g = np.where(t_pos, s_pos, s_g)
+        t_g = np.where(t_pos, 1.0, t_g)
+        s = np.select([both, a_small, e_small, general], [0.0, 0.0, s_e, s_g], default=0.0)
+        t = np.select([both, a_small, e_small, general], [0.0, t_a, 0.0, t_g], default=0.0)
+        delta = (p1 + d1 * s[:, None]) - (p2 + d2 * t[:, None])
+        distance = (
+            np.linalg.norm(delta, axis=1) - radii[first_idx] - radii[second_idx]
+        )
+        valid = ~connected
+        minimum = float(np.min(distance[valid])) if bool(np.any(valid)) else None
+        hit = valid & (distance <= max(0.0, float(margin_mm)))
+        pairs: List[pose_score.CollisionPair] = []
+        for index in np.flatnonzero(hit):
+            i = int(first_idx[index])
+            j = int(second_idx[index])
             first = rows[i]
-            a0 = np.asarray(getattr(first, "a", (0.0, 0.0, 0.0)), dtype=float).reshape(3)
-            a1 = np.asarray(getattr(first, "b", (0.0, 0.0, 0.0)), dtype=float).reshape(3)
-            r_first = float(getattr(first, "radius_mm", 0.0) or 0.0)
-            for j in range(i + 1, len(rows)):
-                second = rows[j]
-                b0 = np.asarray(getattr(second, "a", (0.0, 0.0, 0.0)), dtype=float).reshape(3)
-                b1 = np.asarray(getattr(second, "b", (0.0, 0.0, 0.0)), dtype=float).reshape(3)
-                if np.linalg.norm(a0 - b0) <= 1e-6 or np.linalg.norm(a0 - b1) <= 1e-6:
-                    continue  # connected at a joint
-                if np.linalg.norm(a1 - b0) <= 1e-6 or np.linalg.norm(a1 - b1) <= 1e-6:
-                    continue
-                distance = self._segment_distance((a0, a1), (b0, b1))
-                distance -= r_first + float(getattr(second, "radius_mm", 0.0) or 0.0)
-                if minimum is None or distance < minimum:
-                    minimum = distance
-                if distance <= max(0.0, float(margin_mm)):
-                    first_link = int(getattr(first, "link_index", i)) + 1
-                    second_link = int(getattr(second, "link_index", j)) + 1
-                    pairs.append(
-                        pose_score.CollisionPair(
-                            link_index=int(getattr(first, "link_index", i)),
-                            target=f"自碰撞（连杆 {first_link} 与连杆 {second_link}）",
-                            distance_mm=float(distance),
-                            self_collision=True,
-                            other_link_index=int(getattr(second, "link_index", j)),
-                        )
-                    )
+            second = rows[j]
+            first_link = int(getattr(first, "link_index", i)) + 1
+            second_link = int(getattr(second, "link_index", j)) + 1
+            pairs.append(
+                pose_score.CollisionPair(
+                    link_index=int(getattr(first, "link_index", i)),
+                    target=f"自碰撞（连杆 {first_link} 与连杆 {second_link}）",
+                    distance_mm=float(distance[index]),
+                    self_collision=True,
+                    other_link_index=int(getattr(second, "link_index", j)),
+                )
+            )
         note = ""
         if pairs:
             note = "自碰撞按几何相邻性判定（共享端点的连杆视为连接，不计碰撞）"
@@ -1540,6 +1661,241 @@ class ScoreEngine:
             frames, safety_margin_mm=margin_mm, sensor_offset_mm=sensor_offset_mm
         )
 
+    def tracker_at_least(
+        self,
+        markers: Mapping[str, Any],
+        cameras: Sequence[Mapping[str, Any]],
+        *,
+        required: int,
+        ray_occluder: Any = None,
+    ) -> bool:
+        """Cheap boolean form of ``measure_tracker(...).matched >= required``.
+
+        ``matched`` is a per-marker conjunction -- both cameras' visibility
+        gates, the stereo detection gates and triangulation consistency -- so
+        the count can stop as soon as ``required`` markers are proven, and the
+        expensive 9-probe occlusion rays are only cast for the few markers that
+        first pass every projection / incidence / size gate.  Returns the same
+        boolean as the full report; callers that need the counts keep using
+        :meth:`measure_tracker`.
+        """
+        ids = [str(value) for value in (markers.get("ids") or [])]
+        expected = len(ids)
+        required = max(1, int(required))
+        if expected == 0 or required > expected:
+            return False
+        positions = np.asarray(markers.get("positions"), dtype=float).reshape(-1, 3)
+        if len(positions) != expected or ray_occluder is None:
+            return False
+        raw_normals = markers.get("normals")
+        normals: Optional[np.ndarray] = None
+        if raw_normals is not None and len(raw_normals) == expected:
+            normals = np.asarray(raw_normals, dtype=float).reshape(-1, 3)
+            lengths = np.linalg.norm(normals, axis=1)
+            normals = np.divide(
+                normals,
+                np.where(lengths > 1e-9, lengths, 1.0)[:, None],
+                out=np.zeros_like(normals),
+                where=lengths[:, None] > 1e-9,
+            )
+        diameter = float(markers.get("diameter_mm") or 8.0)
+        diameters = list(markers.get("diameters_mm") or [])
+        radii = np.asarray(
+            [
+                0.5 * (float(diameters[i]) if len(diameters) == expected else diameter)
+                for i in range(expected)
+            ],
+            dtype=float,
+        )
+        camera_list = list(cameras)[:2]
+        if len(camera_list) < 2:
+            return False
+        model = camera_sim.MarkerDetectionModel()
+        width, height = DEFAULT_CAMERA_SIZE
+        margin_px = 14
+        min_px = float(self.config.tracker_min_marker_px)
+        min_cosine = math.cos(math.radians(float(model.max_incidence_deg)))
+        detector_focal = model.detector_focal()
+        # Per-camera cheap geometry: everything except the occlusion rays and
+        # the stereo triangulation.  Each tuple holds arrays aligned to ids.
+        geometry: List[Tuple[Any, ...]] = []
+        for camera in camera_list:
+            fov = float(camera.get("fov_deg") or 60.0)
+            origin = np.asarray(
+                camera.get("position_mm") or (0.0, 0.0, 0.0), dtype=float
+            ).reshape(3)
+            u, v, depth = camera_sim.project_with_distortion(
+                positions,
+                camera,
+                fov,
+                width,
+                height,
+                float(camera.get("k1", 0.0)),
+                float(camera.get("k2", 0.0)),
+                float(camera.get("p1", 0.0)),
+                float(camera.get("p2", 0.0)),
+            )
+            _fx, fy, _cx, _cy = camera_sim.camera_intrinsics(fov, width, height)
+            # The visibility pass projects with the ideal pinhole (no lens
+            # coefficients) exactly like ``marker_visibility``.
+            vu, vv, vdepth = camera_sim.project_with_distortion(
+                positions, camera, fov, width, height
+            )
+            _vfx, vfy, _vcx, _vcy = camera_sim.camera_intrinsics(fov, width, height)
+            inside = (
+                (vdepth > 1.0)
+                & (vu >= margin_px)
+                & (vu < width - margin_px)
+                & (vv >= margin_px)
+                & (vv < height - margin_px)
+            )
+            vis_diameters = np.where(
+                inside,
+                np.maximum(1.0, vfy * diameter / np.maximum(1.0, vdepth)),
+                0.0,
+            )
+            vis_ok = inside & ~(vis_diameters < min_px)
+            stereo_ok = (
+                (depth > 1.0)
+                & (depth <= float(model.max_range_mm))
+                & (u >= margin_px)
+                & (u < width - margin_px)
+                & (v >= margin_px)
+                & (v < height - margin_px)
+            )
+            shape_score = np.ones(expected, dtype=float)
+            if normals is not None:
+                to_camera = origin[None, :] - positions
+                distance = np.linalg.norm(to_camera, axis=1)
+                safe = np.where(distance > 1e-9, distance, 1.0)
+                view = to_camera / safe[:, None]
+                cosine = np.einsum("ij,ij->i", normals, view)
+                near = distance <= 1e-9
+                stereo_ok &= near | (
+                    (cosine >= min_cosine)
+                    & (np.abs(cosine) >= model.min_ellipse_ratio)
+                )
+                shape_score = np.where(
+                    near,
+                    1.0,
+                    np.clip(
+                        (np.abs(cosine) - model.min_ellipse_ratio)
+                        / max(1e-6, 1.0 - model.min_ellipse_ratio),
+                        0.0,
+                        1.0,
+                    ),
+                )
+            blob_px = detector_focal * diameter / np.maximum(1.0, depth)
+            stereo_ok &= blob_px >= model.min_blob_px
+            size_score = np.clip(
+                (blob_px - model.min_blob_px)
+                / max(1e-6, 3.0 * model.min_blob_px),
+                0.0,
+                1.0,
+            )
+            geometry.append(
+                (origin, fov, u, v, shape_score, size_score, vis_ok & stereo_ok)
+            )
+        left, right = geometry
+        # A marker can only match when both sides pass every non-occlusion
+        # condition and even perfect visibility clears the quality gate.
+        upper_left = 0.40 * left[4] + 0.35 * left[5] + 0.25
+        upper_right = 0.40 * right[4] + 0.35 * right[5] + 0.25
+        candidates = np.flatnonzero(
+            left[6]
+            & right[6]
+            & (upper_left >= model.min_quality)
+            & (upper_right >= model.min_quality)
+        )
+        if candidates.size < required:
+            return False
+        # Strongest-looking markers first so the early exit triggers after a
+        # handful of ray casts; the count itself is order-independent.
+        strength = upper_left[candidates] + upper_right[candidates]
+        order = candidates[np.argsort(-strength, kind="stable")]
+        matched = 0
+        cursor = 0
+        total = int(order.size)
+        min_visible = float(model.min_visible_fraction)
+        while cursor < total:
+            # Cast rays for a small chunk of markers at once (one call per
+            # camera) so the numpy/BVH call overhead is amortised while the
+            # early exit still stops after about ``required`` matches.
+            need = required - matched
+            chunk_size = max(1, min(total - cursor, max(need, 4)))
+            chunk = order[cursor : cursor + chunk_size]
+            cursor += chunk_size
+            fractions: List[np.ndarray] = []
+            for origin, _fov, _u, _v, _shape, _size, _ok in geometry:
+                fractions.append(
+                    np.asarray(
+                        ray_occluder.visible_fractions(
+                            origin,
+                            positions[chunk],
+                            normals[chunk] if normals is not None else None,
+                            radii[chunk],
+                        ),
+                        dtype=float,
+                    )
+                )
+            for local_index in range(len(chunk)):
+                index = int(chunk[local_index])
+                if any(
+                    float(side[local_index]) < min_visible for side in fractions
+                ):
+                    continue
+                accepted = True
+                for side_index, side in enumerate(geometry):
+                    value = float(fractions[side_index][local_index])
+                    shape_score = float(side[4][index])
+                    size_score = float(side[5][index])
+                    visibility_score = float(
+                        np.clip(
+                            (value - model.min_visible_fraction)
+                            / max(1e-6, 1.0 - model.min_visible_fraction),
+                            0.0,
+                            1.0,
+                        )
+                    )
+                    quality = (
+                        0.40 * shape_score + 0.35 * size_score + 0.25 * visibility_score
+                    )
+                    if quality < model.min_quality:
+                        accepted = False
+                        break
+                if not accepted:
+                    continue
+                left_geom, right_geom = geometry
+                u0 = float(left_geom[2][index])
+                v0 = float(left_geom[3][index])
+                u1 = float(right_geom[2][index])
+                v1 = float(right_geom[3][index])
+                ray_left = camera_sim._pixel_ray(
+                    camera_list[0], u0, v0, left_geom[1], width, height
+                )
+                ray_right = camera_sim._pixel_ray(
+                    camera_list[1], u1, v1, right_geom[1], width, height
+                )
+                model_point = np.asarray(positions[index], dtype=float).reshape(3)
+                miss = max(
+                    camera_sim._ray_point_distance(ray_left, model_point),
+                    camera_sim._ray_point_distance(ray_right, model_point),
+                )
+                if miss > float(model.max_triangulation_mm):
+                    continue
+                point, _residual = camera_sim._triangulate(ray_left, ray_right)
+                error = (
+                    float(np.linalg.norm(point - model_point))
+                    if point is not None
+                    else miss
+                )
+                if error > float(model.max_triangulation_mm):
+                    continue
+                matched += 1
+                if matched >= required:
+                    return True
+        return False
+
     def measure_tracker(
         self,
         markers: Mapping[str, Any],
@@ -1552,12 +1908,48 @@ class ScoreEngine:
         expected = len(markers.get("ids") or [])
         if expected == 0:
             return pose_score.TrackerReport(available=False, detail="没有可识别的标志点")
+        # Both passes below need the same per-camera visibility fractions:
+        # ``marker_visibility`` gates the marker map and ``stereo_detections``
+        # scores each blob.  Computing the rays once instead of twice halves
+        # the occlusion cost of every evaluated pose without changing either
+        # verdict (same probe layout, same radii).
+        shared_fractions: Optional[List[Any]] = None
+        if ray_occluder is not None:
+            try:
+                marker_ids = [str(value) for value in (markers.get("ids") or [])]
+                positions = np.asarray(markers.get("positions"), dtype=float).reshape(-1, 3)
+                diameters = list(markers.get("diameters_mm") or [])
+                diameter = float(markers.get("diameter_mm") or 8.0)
+                raw_normals = markers.get("normals")
+                facing = (
+                    np.asarray(raw_normals, dtype=float).reshape(-1, 3)
+                    if raw_normals is not None and len(raw_normals) == len(marker_ids)
+                    else None
+                )
+                radii = np.asarray(
+                    [
+                        0.5 * (float(diameters[i]) if len(diameters) == len(marker_ids) else diameter)
+                        for i in range(len(marker_ids))
+                    ],
+                    dtype=float,
+                )
+                shared_fractions = []
+                for camera in list(cameras)[:2]:
+                    origin = np.asarray(
+                        camera.get("position_mm") or (0.0, 0.0, 0.0), dtype=float
+                    ).reshape(3)
+                    shared_fractions.append(
+                        ray_occluder.visible_fractions(origin, positions, facing, radii)
+                    )
+            except Exception:  # pragma: no cover - fall back to per-pass rays
+                shared_fractions = None
         visibility = marker_visibility(
             markers,
             cameras,
             occluders,
             min_diameter_px=self.config.tracker_min_marker_px,
             ray_occluder=ray_occluder,
+            ray_fractions=shared_fractions,
         )
         visible_ids = list(visibility.get("visible") or [])
         # Recognition *geometry* comes from the same function the Tracker
@@ -1575,6 +1967,7 @@ class ScoreEngine:
             DEFAULT_CAMERA_SIZE[0],
             DEFAULT_CAMERA_SIZE[1],
             ray_occluder=ray_occluder,
+            ray_fractions=shared_fractions,
         )
         per_camera = list(visibility.get("per_camera") or [])
         candidates = [

@@ -781,6 +781,160 @@ CollisionHit CollisionChecker::query(const CollisionQuery& query) const {
   return hit;
 }
 
+CollisionHit CollisionChecker::querySceneOnly(const CollisionQuery& query) const {
+  ValidateQuery(query);
+  if (!built_) {
+    throw InspectError(
+        ErrorCode::kInternal,
+        "CollisionChecker::build() must be called before query()",
+        nlohmann::json{{"field", "bvh"}});
+  }
+
+  CollisionHit hit;
+  for (const LinkCapsule& capsule : query.capsules) {
+    const CapsuleHit capsuleHit =
+        QueryCapsule(capsule, query.safetyMarginMm, query.mode);
+    hit.collided = hit.collided || capsuleHit.collided;
+    if (capsuleHit.distanceMm < hit.minDistanceMm) {
+      hit.minDistanceMm = capsuleHit.distanceMm;
+      hit.linkIndex = capsule.linkIndex;
+      hit.meshIndex = capsuleHit.meshIndex;
+      hit.triangleIndex = capsuleHit.triangleIndex;
+    }
+  }
+  if (hit.minDistanceMm <= query.safetyMarginMm) hit.collided = true;
+  return hit;
+}
+
+bool CollisionChecker::CapsuleWithinMargin(const LinkCapsule& capsule,
+                                           double marginMm) const {
+  if (nodes_.empty()) return false;
+  const double radius = std::max(capsule.radiusMm, 0.0);
+  const double margin = std::max(marginMm, 0.0);
+  const double broadRadius = radius + margin;
+  std::vector<int> stack;
+  stack.reserve(64);
+  stack.push_back(0);
+  while (!stack.empty()) {
+    const int nodeIndex = stack.back();
+    stack.pop_back();
+    const Node& node = nodes_[static_cast<std::size_t>(nodeIndex)];
+    // A node whose exact segment-AABB lower bound already exceeds the margin
+    // cannot contain a triangle within the margin.  Strict `>` keeps a
+    // triangle sitting exactly at the margin (distance == margin counts).
+    const double lower =
+        geom::SegmentAabbDistanceLowerBound(capsule.a, capsule.b, node.minimum,
+                                            node.maximum) -
+        radius;
+    if (lower > margin) continue;
+    if (node.count == 0) {
+      const int leftChild = nodeIndex + 1;
+      const int rightChild = node.right;
+      if (rightChild < 0) continue;
+      stack.push_back(leftChild);
+      stack.push_back(rightChild);
+      continue;
+    }
+    const int leafEnd = node.start + node.count;
+    for (int i = node.start; i < leafEnd; ++i) {
+      const Primitive& primitive =
+          primitives_[static_cast<std::size_t>(indices_[static_cast<std::size_t>(i)])];
+      if (!geom::CapsuleAabbOverlap(capsule.a, capsule.b, broadRadius,
+                                    primitive.minimum, primitive.maximum)) {
+        continue;
+      }
+      if (geom::CapsuleTriangleDistance(capsule.a, capsule.b, radius,
+                                        primitive.a, primitive.b,
+                                        primitive.c) <= margin) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+bool CollisionChecker::sceneClear(const CollisionQuery& query) const {
+  ValidateQuery(query);
+  if (!built_) {
+    throw InspectError(
+        ErrorCode::kInternal,
+        "CollisionChecker::build() must be called before query()",
+        nlohmann::json{{"field", "bvh"}});
+  }
+  for (const LinkCapsule& capsule : query.capsules) {
+    if (CapsuleWithinMargin(capsule, query.safetyMarginMm)) return false;
+  }
+  return true;
+}
+
+namespace {
+
+double SegmentSegmentDistance(const Vec3& p1, const Vec3& q1, const Vec3& p2,
+                              const Vec3& q2) {
+  const Vec3 d1 = q1 - p1;
+  const Vec3 d2 = q2 - p2;
+  const Vec3 r = p1 - p2;
+  const double a = d1.squaredNorm();
+  const double e = d2.squaredNorm();
+  const double f = d2.dot(r);
+  const double tiny = 1e-12;
+  if (a <= tiny && e <= tiny) return r.norm();
+  double s = 0.0;
+  double t = 0.0;
+  if (a <= tiny) {
+    s = 0.0;
+    t = std::min(1.0, std::max(0.0, f / e));
+  } else {
+    const double c = d1.dot(r);
+    if (e <= tiny) {
+      t = 0.0;
+      s = std::min(1.0, std::max(0.0, -c / a));
+    } else {
+      const double b = d1.dot(d2);
+      const double denominator = a * e - b * b;
+      s = (denominator > tiny)
+              ? std::min(1.0, std::max(0.0, (b * f - c * e) / denominator))
+              : 0.0;
+      t = (b * s + f) / e;
+      if (t < 0.0) {
+        t = 0.0;
+        s = std::min(1.0, std::max(0.0, -c / a));
+      } else if (t > 1.0) {
+        t = 1.0;
+        s = std::min(1.0, std::max(0.0, (b - c) / a));
+      }
+    }
+  }
+  return ((p1 + d1 * s) - (p2 + d2 * t)).norm();
+}
+
+}  // namespace
+
+bool CollisionChecker::selfCollisionClear(
+    const std::vector<LinkCapsule>& capsules, double marginMm) const {
+  const std::size_t count = capsules.size();
+  if (count < 2) return true;
+  const double margin = std::max(marginMm, 0.0);
+  const double connectedEps = 1e-6;
+  for (std::size_t i = 0; i < count; ++i) {
+    for (std::size_t j = i + 1; j < count; ++j) {
+      const LinkCapsule& first = capsules[i];
+      const LinkCapsule& second = capsules[j];
+      if ((first.a - second.a).norm() <= connectedEps ||
+          (first.a - second.b).norm() <= connectedEps ||
+          (first.b - second.a).norm() <= connectedEps ||
+          (first.b - second.b).norm() <= connectedEps) {
+        continue;
+      }
+      const double distance = SegmentSegmentDistance(first.a, first.b,
+                                                    second.a, second.b) -
+                              first.radiusMm - second.radiusMm;
+      if (distance <= margin) return false;
+    }
+  }
+  return true;
+}
+
 CollisionHit CollisionChecker::queryBruteForce(const CollisionQuery& query) const {
   ValidateQuery(query);
   if (!built_) {

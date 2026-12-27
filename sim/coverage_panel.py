@@ -236,6 +236,9 @@ class CoveragePanelModel:
         self._coverage: Dict[int, np.ndarray] = {}
         self._face_masks: Dict[int, np.ndarray] = {}
         self._coverage_version = 0
+        #: Cached per-vertex highlight colours for pixel-interpolated shading.
+        self._vertex_style_key: Optional[Tuple[Any, ...]] = None
+        self._vertex_style: Optional[Tuple[np.ndarray, np.ndarray]] = None
         # --- orbit camera -------------------------------------------------
         self._center = np.zeros(3, dtype=float)
         self._radius = 500.0
@@ -372,6 +375,84 @@ class CoveragePanelModel:
 
     def face_mask(self, index: int) -> Optional[np.ndarray]:
         return self._face_masks.get(int(index))
+
+    def _vertex_highlight_style(
+        self,
+        mode: str,
+        current_index: int,
+        history_index: int,
+    ) -> Optional[Tuple[np.ndarray, np.ndarray]]:
+        """Per-vertex ``(colours, hot_weight)`` for barycentric pixel shading.
+
+        The card used to colour whole triangles from a majority face state,
+        which is why a stretched STL facet showed up as a hard coloured
+        block.  Interpolating per-vertex highlight weights across each hit
+        triangle keeps the boundary smooth and matches how the main 3D view
+        blends its vertex colours.  ``hot_weight`` (0 base .. 1 highlight)
+        drives the gentler highlight lighting factor.
+        """
+        mesh = self._mesh
+        if mesh is None:
+            return None
+        count = len(mesh.vertices)
+        key = (
+            str(mode),
+            int(current_index),
+            int(history_index),
+            int(self._coverage_version),
+            id(mesh),
+        )
+        if key == self._vertex_style_key and self._vertex_style is not None:
+            return self._vertex_style
+        played = np.zeros(count, dtype=bool)
+        active = np.zeros(count, dtype=bool)
+        if mode == "history":
+            mask = self._coverage.get(int(history_index))
+            if mask is not None and len(mask) == count:
+                played = mask
+        else:
+            current = int(current_index)
+            for index in range(0, current):
+                mask = self._coverage.get(index)
+                if mask is not None and len(mask) == count:
+                    played |= mask
+            mask = self._coverage.get(current)
+            if mask is not None and len(mask) == count:
+                active = mask
+        colors = np.empty((count, 3), dtype=np.float32)
+        colors[:] = np.asarray(COLOR_BASE, dtype=np.float32)
+        colors[played] = np.asarray(COLOR_HISTORY, dtype=np.float32)
+        colors[active] = np.asarray(COLOR_CURRENT, dtype=np.float32)
+        hot = np.zeros(count, dtype=np.float32)
+        hot[played | active] = 1.0
+        self._vertex_style_key = key
+        self._vertex_style = (colors, hot)
+        return self._vertex_style
+
+    def replay_masks(
+        self, current_index: int
+    ) -> Optional[Tuple[np.ndarray, np.ndarray]]:
+        """Per-vertex (played, current) masks for the 3D replay highlight.
+
+        ``played`` unions every trajectory point before ``current_index``;
+        ``current`` is the active point's mask.  Returns ``None`` before any
+        waypoint coverage was evaluated or when the mesh is not installed, so
+        the caller can keep the live scan overlay instead of greying the part.
+        """
+        mesh = self._mesh
+        if mesh is None or len(mesh.vertices) == 0 or not self._coverage:
+            return None
+        vertex_count = len(mesh.vertices)
+        current = max(0, int(current_index))
+        played = np.zeros(vertex_count, dtype=bool)
+        for index in range(0, current):
+            mask = self._coverage.get(index)
+            if mask is not None and len(mask) == vertex_count:
+                played |= mask
+        active = self._coverage.get(current)
+        if active is None or len(active) != vertex_count:
+            active = np.zeros(vertex_count, dtype=bool)
+        return played, np.asarray(active, dtype=bool)
 
     def union_ratio(self, indices: Sequence[int]) -> float:
         mesh = self._mesh
@@ -578,6 +659,12 @@ class CoveragePanelModel:
             primitive_ids = answer["primitive_ids"].numpy().astype(np.int64).reshape(-1)
             t_hit = answer["t_hit"].numpy().astype(np.float32).reshape(-1)
             normals = answer["primitive_normals"].numpy().astype(np.float32).reshape(-1, 3)
+            try:
+                primitive_uvs = (
+                    answer["primitive_uvs"].numpy().astype(np.float32).reshape(-1, 2)
+                )
+            except Exception:  # pragma: no cover - older Open3D without uvs
+                primitive_uvs = None
         except Exception:  # pragma: no cover - Open3D build dependent
             return image
 
@@ -585,39 +672,73 @@ class CoveragePanelModel:
             np.isfinite(t_hit)
             & (primitive_ids >= 0)
             & (primitive_ids < len(mesh.triangles))
+            & (primitive_ids < (1 << 31))
         )
-        if not bool(np.any(hit)):
+        hit_rows = np.nonzero(hit)[0]
+        if len(hit_rows) == 0:
             return image
 
-        states = self._face_states(mode, current_index, history_index)
-        face_colors = np.empty((len(mesh.triangles), 3), dtype=np.float32)
-        face_colors[:] = np.asarray(COLOR_BASE, dtype=np.float32)
-        face_colors[states == 1] = np.asarray(COLOR_HISTORY, dtype=np.float32)
-        face_colors[states == 2] = np.asarray(COLOR_CURRENT, dtype=np.float32)
+        # Shade only the hit pixels: most of the card is background, and the
+        # whole-frame gathers used to touch every pixel for nothing.
+        tri_ids = primitive_ids[hit_rows]
+        tri_verts = mesh.triangles[tri_ids]
+        style = self._vertex_highlight_style(mode, current_index, history_index)
+        if (
+            primitive_uvs is not None
+            and len(primitive_uvs) == len(hit)
+            and style is not None
+        ):
+            # Barycentric interpolation of per-vertex highlight colours: the
+            # highlight boundary becomes a smooth gradient across each face
+            # instead of a staircase of whole-triangle colour blocks.
+            uv = primitive_uvs[hit_rows]
+            # Open3D reports barycentric uv as (weight of vertex 1, weight of
+            # vertex 2); vertex 0 gets the remainder.
+            w1 = uv[:, 0]
+            w2 = uv[:, 1]
+            w0 = np.clip(1.0 - w1 - w2, 0.0, 1.0)
+            vertex_colors, vertex_hot = style
+            c0 = vertex_colors[tri_verts[:, 0]]
+            c1 = vertex_colors[tri_verts[:, 1]]
+            c2 = vertex_colors[tri_verts[:, 2]]
+            colors = (
+                c0 * w0[:, None] + c1 * w1[:, None] + c2 * w2[:, None]
+            )
+            hot = (
+                vertex_hot[tri_verts[:, 0]] * w0
+                + vertex_hot[tri_verts[:, 1]] * w1
+                + vertex_hot[tri_verts[:, 2]] * w2
+            )
+        else:
+            states = self._face_states(mode, current_index, history_index)
+            face_colors = np.empty((len(mesh.triangles), 3), dtype=np.float32)
+            face_colors[:] = np.asarray(COLOR_BASE, dtype=np.float32)
+            face_colors[states == 1] = np.asarray(COLOR_HISTORY, dtype=np.float32)
+            face_colors[states == 2] = np.asarray(COLOR_CURRENT, dtype=np.float32)
+            colors = face_colors[tri_ids]
+            hot = (states[tri_ids] > 0).astype(np.float32)
 
-        # Misses carry the uint32 sentinel 0xffffffff; only hit pixels are
-        # looked up, so clamp the indices to a valid triangle for the gathers.
-        safe_ids = np.where(hit, primitive_ids, 0)
         # Camera-relative key light so the part stays readable from every side.
         light = _unit(-forward + 0.48 * up - 0.32 * right).astype(np.float32)
-        normals = normals / np.maximum(
-            np.linalg.norm(normals, axis=1, keepdims=True), np.float32(1e-9)
+        hit_normals = normals[hit_rows]
+        hit_normals = hit_normals / np.maximum(
+            np.linalg.norm(hit_normals, axis=1, keepdims=True), np.float32(1e-9)
         )
-        lambert = np.clip(normals @ light, 0.0, 1.0)
+        lambert = np.clip(hit_normals @ light, 0.0, 1.0)
         base_shade = 0.42 + 0.58 * lambert
         hot_shade = 0.66 + 0.34 * lambert
-        shaded = np.where(
-            (states[safe_ids] > 0)[:, None], hot_shade[:, None], base_shade[:, None]
-        )
-        colors = face_colors[safe_ids] * shaded
+        shade = base_shade + hot * (hot_shade - base_shade)
+        colors = colors * shade[:, None]
         # Gentle depth cue keeps the far side of the CAD body from flattening.
         near = float(self.distance) - float(self._radius)
         far = float(self.distance) + float(self._radius)
-        depth_t = np.clip((t_hit - near) / max(1e-6, far - near), 0.0, 1.0)
-        colors *= (0.86 + 0.14 * (1.0 - depth_t))[:, None]
-        pixels = np.clip(colors * 255.0, 0.0, 255.0).astype(np.uint8)
-        flat = image.reshape(-1, 3)
-        flat[hit] = pixels[hit]
+        depth_t = np.clip(
+            (t_hit[hit_rows] - near) / max(1e-6, far - near), 0.0, 1.0
+        )
+        colors = colors * (0.86 + 0.14 * (1.0 - depth_t))[:, None]
+        image.reshape(-1, 3)[hit_rows] = np.clip(
+            colors * 255.0, 0.0, 255.0
+        ).astype(np.uint8)
         return image
 
     # -- 2D overlays ---------------------------------------------------

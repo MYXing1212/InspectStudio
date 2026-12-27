@@ -909,6 +909,40 @@ def validate_structure(documents: Mapping[str, Mapping[str, Any]]) -> None:
                             "message": "required key is missing",
                         }
                     )
+            matched = block.get("tracker_min_matched")
+            if matched is not None and (
+                isinstance(matched, bool)
+                or not _is_number(matched)
+                or float(matched) < 1.0
+            ):
+                violations.append(
+                    {
+                        "field": f"fidelity.levels.{level}.tracker_min_matched",
+                        "message": (
+                            "must be null or a finite number >= 1 "
+                            f"(minimum stereo-matched markers), got {matched!r}"
+                        ),
+                    }
+                )
+        assumed_matched = (
+            fidelity.get("simulation_assumptions", {}) or {}
+        ).get("tracker_min_matched") if isinstance(
+            fidelity.get("simulation_assumptions"), Mapping
+        ) else None
+        if assumed_matched is not None and (
+            isinstance(assumed_matched, bool)
+            or not _is_number(assumed_matched)
+            or float(assumed_matched) < 1.0
+        ):
+            violations.append(
+                {
+                    "field": "fidelity.simulation_assumptions.tracker_min_matched",
+                    "message": (
+                        "must be null or a finite number >= 1 "
+                        f"(minimum stereo-matched markers), got {assumed_matched!r}"
+                    ),
+                }
+            )
 
     # ---- quaternions, across all four documents ---------------------------
     for root in CONFIG_ROOT_KEYS:
@@ -1066,6 +1100,41 @@ class LoadedConfig:
         """Conservative flange/tool envelope length; zero means unmodeled."""
         value = _get(self.documents["robot"], "collision.tool_envelope_length_mm")
         return 0.0 if value is None else float(value)
+
+    def tracker_min_matched(self, level: Optional[str] = None) -> int:
+        """Minimum stereo-matched Tracker markers for a usable station.
+
+        Resolution order mirrors the kernel's fidelity resolution:
+
+        1. ``fidelity.levels.<tier>.tracker_min_matched`` when explicitly set;
+        2. ``fidelity.simulation_assumptions.tracker_min_matched``;
+        3. the fail-closed built-in minimum ``4`` (same value the HUD's
+           ``score.json`` uses for localisation, and the kernel's
+           ``tracker_n_min`` default).
+
+        The value is a hard criterion on every planned measurement station:
+        the planner evaluates each candidate's real stereo matched count and
+        rejects poses below this threshold instead of proposing stations the
+        operator cannot localise.  Reading it from the fidelity document keeps
+        it configurable per tier through ``--set`` and the Studio ribbon.
+        """
+        tier = str(level or self.fidelity_level)
+        levels = _get(self.documents["fidelity"], "levels", {})
+        block = levels.get(tier) if isinstance(levels, Mapping) else None
+        candidates = []
+        if isinstance(block, Mapping):
+            candidates.append(block.get("tracker_min_matched"))
+        assumptions = _get(
+            self.documents["fidelity"], "simulation_assumptions", {}
+        )
+        if isinstance(assumptions, Mapping):
+            candidates.append(assumptions.get("tracker_min_matched"))
+        for raw in candidates:
+            if raw is None or isinstance(raw, bool):
+                continue
+            if isinstance(raw, (int, float)) and _is_number(raw) and float(raw) >= 1.0:
+                return int(round(float(raw)))
+        return 4
 
     def collision_mode(self) -> str:
         """Collision accuracy tier.
