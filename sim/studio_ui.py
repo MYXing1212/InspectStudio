@@ -766,6 +766,19 @@ RIBBON_PAGES: Tuple[RibbonPage, ...] = (
                 ),
             ),
             RibbonGroup(
+                "信息场视点",
+                (
+                    RibbonItem(
+                        "button",
+                        "btn_ribbon_infofield",
+                        "InfoField3D",
+                        "infofield",
+                        "打开 InfoField3D：任务加权可微信息场视点规划与四阶段可视化",
+                        icon="points",
+                    ),
+                ),
+            ),
+            RibbonGroup(
                 "视频",
                 (
                     RibbonItem(

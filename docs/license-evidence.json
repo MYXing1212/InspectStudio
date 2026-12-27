@@ -11,6 +11,14 @@
       "status": "green"
     },
     {
+      "name": "scipy",
+      "version": "1.18.1",
+      "license": "BSD-3-Clause",
+      "evidence": "pyproject.toml; docs/许可证审查记录.md",
+      "status": "green",
+      "usage": "InfoField3D analytic ray integrals (erf/erfc) and constrained SLSQP viewpoint optimization (sim/infofield3d.py)"
+    },
+    {
       "name": "open3d",
       "version": "0.20.0",
       "license": "MIT",
@@ -103,6 +111,16 @@
   "release_gate": {
     "unknown_red_pending_fail": true
   },
+  "third_party_algorithms": [
+    {
+      "name": "InfoField3D",
+      "version": "upstream snapshot 2026-12-26 (arXiv:2611.29230)",
+      "license": "MIT",
+      "evidence": "third_party/InfoField3D-LICENSE.txt; docs/许可证审查记录.md",
+      "usage": "sim/infofield3d.py (adapted core: local Gaussians, SH directional response, analytic ray integrals, SLSQP recommend); sim/infofield_planner.py sampling/adaptation; InfoField3D demo visual concept only",
+      "status": "green"
+    }
+  ],
   "native_dependencies": [
     {
       "name": "eigen",

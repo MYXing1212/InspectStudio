@@ -34,6 +34,47 @@ DEFAULT_BREP_TOLERANCE_MM = 0.02
 _TRISTEP_FORMATS = {"STEP", "STP", "IGES", "IGS"}
 _MESH_FORMATS = {"STL", "PLY", "OBJ"}
 
+#: Vendor extension fields in AUBO's public URDF exports.  ``urdf_parser_py``
+#: implements the ROS URDF schema only, so it prints one "Unknown ..." line
+#: for every such field (15 lines for aubo_i10: 6x start_stop, 6x property,
+#: dh_type, safety_para, friction_coeff).  The planner never reads these
+#: fields; leaving the noise on stderr made a normal launch look like a list
+#: of errors.  Only this known set is silenced -- any other parser warning
+#: still reaches the original handler.
+_URDF_VENDOR_WARNING_PREFIXES = (
+    'Unknown attribute "start_stop" in ',
+    'Unknown tag "property" in ',
+    'Unknown tag "dh_type" in ',
+    'Unknown tag "safety_para" in ',
+    'Unknown tag "friction_coeff" in ',
+)
+
+
+@contextmanager
+def _quiet_urdf_vendor_extensions() -> Iterator[None]:
+    """Suppress only the documented AUBO vendor-extension parser warnings."""
+    try:
+        from urdf_parser_py.xml_reflection import core as _urdf_core
+    except Exception:  # pragma: no cover - urdf_parser_py is a declared dep
+        yield
+        return
+    original = getattr(_urdf_core, "on_error", None)
+    if original is None:  # pragma: no cover - unexpected parser version
+        yield
+        return
+
+    def _filtered(message: str) -> None:
+        text = str(message)
+        if any(text.startswith(prefix) for prefix in _URDF_VENDOR_WARNING_PREFIXES):
+            return
+        original(message)
+
+    _urdf_core.on_error = _filtered
+    try:
+        yield
+    finally:
+        _urdf_core.on_error = original
+
 
 class SceneBuildError(RuntimeError):
     """Raised for unreadable geometry, missing optional backends or bad input."""
@@ -132,10 +173,11 @@ class SceneBuilder:
                 "urdf_parser_py is not installed; URDF import unavailable"
             ) from exc
         try:
-            if os.path.isfile(source):
-                robot = URDF.from_xml_file(source)
-            else:
-                robot = URDF.from_xml_string(source)
+            with _quiet_urdf_vendor_extensions():
+                if os.path.isfile(source):
+                    robot = URDF.from_xml_file(source)
+                else:
+                    robot = URDF.from_xml_string(source)
         except Exception as exc:  # urdf_parser_py raises several exception types
             raise SceneBuildError(f"URDF parse failed: {exc}") from exc
 

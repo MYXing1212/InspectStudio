@@ -56,6 +56,22 @@
 - `audit_views()` 输出可见 / 被挡 / 朝向点数、平均入射角、GSD 与景深判定，解释「为什么这个站位测不到」。
 - Studio 规划面板可切换方法并「生成视点规划」，摘要显示视点数量、覆盖率、行程与淘汰原因（仅预览，不改变内核已提交的轨迹）。
 
+#### InfoField3D：任务加权可微信息场视点（集成）
+
+来自 `arXiv:2611.29230`（Lyu & Luo, *InfoField3D: Differentiable Information Field for Embodied Task-Oriented View Planning*，MIT 算法实现）的 **任务导向观察位置推荐** 已集成到 Studio（独立于上面的扫描覆盖方法，不改变既有规划链路）：
+
+- **算法**（`sim/infofield3d.py`，上游核心适配）：把当前工件网格采样为面积加权的有向表面点；按检查任务给出非负权重；`build_scene` 做 PCA 局部单元 → 各向异性高斯占用 + 4 阶实球谐方向响应；`value_and_gradient(x, field)` 用高斯射线积分 / Beer–Lambert 透射率建模遮挡，返回连续信息场 `J(x)` 及其**解析三维梯度**；`recommend` 在「工作空间盒 − 禁入球」内用解析梯度 + SLSQP 连续优化相机位置。`sim/infofield_planner.py` 负责 InspectStudio 的网格采样、任务权重、可行域与完整运行；`sim/infofield_view.py` 用 Pillow 绘制四阶段面板。
+- **任务条件**：`高曲率棱边`（邻域法向夹角）/ `全表面均匀` / `检测目标附近`（载荷 `scene_dataset.targets` 的位置）/ `朝上表面`（法向·Z）。InspectStudio 没有 VLM/CLIP 语义编码器，所以用这些确定性的检查任务先验替代论文中的文本相似度；**信息场构造、方向响应、遮挡积分、解析梯度与约束优化均为 InfoField3D 算法本身**。
+- **四阶段可视化**（`规划与仿真 → InfoField3D`，或右侧「规划」页签 → 信息场视点 → `InfoField3D 可视化…`；旧版 DPG 回退模式在 `规划` 菜单）：
+  1. **任务权重**：900 个表面采样点按任务相关性着色（热色 = 高相关）；
+  2. **信息场 J(x)**：在工作空间盒内采样 J(x) 体积粒子（蓝→红），直观看到「相机站在哪里能看到更多任务信息」；
+  3. **可行域**：工作空间盒 − 禁入球（紫线球）内仅保留合法粒子；
+  4. **视点优化**：起点 → 最优机位的梯度引导路径、最优相机视锥、起点/最优 J 值与迭代曲线。
+  也可用窗口内「视图」下拉放大任一阶段；底部/摘要显示 `J 起始 → 最优`、提升百分比、迭代次数、路径长度、最优机位坐标。
+- **主画布叠加**：默认开启「叠加到主画布」：任务权重点云、优化路径、起点/最优标记、最优与起始相机视锥直接画在当前 3D 场景中；关闭 InfoField3D 窗口后仍保留，可在 Ribbon / 右侧按钮重新打开或关闭「叠加到主画布」。窗口本身与其它浮动窗一样登记为浮动视图，点击/拖动窗口不旋转主画布。
+- **参数与约束**：相机工作空间由工件 AABB + 现场 scanner 的 `working_distance`（`_planning_cone()`）推导；禁入球半径 `max(包围球半径+80 mm, 0.9×工作距)`；起始机位来自当前 3D 视角方向（或左/右偏 60°、正上方），始终投影回可行域。导入/更换工件或规划数据后旧结果自动失效（覆盖层同步移除），需重新运行。
+- **依赖/许可**：`scipy==1.18.1`（BSD-3-Clause，解析误差函数 `erf/erfc` 与 SLSQP）；InfoField3D 上游 MIT 许可原文见 `third_party/InfoField3D-LICENSE.txt`，`sim/infofield3d.py` 文件头保留出处/版权/修改说明；未引入上游示例数据、VLM/ONNX 模型与 OpenGL 查看器。详见 `docs/许可证审查记录.md` §十二。
+
 ### 1.6 3DGS 辐射场
 
 - **标准格式**：读写 INRIA 3DGS `.ply`（`f_dc_0..2 / opacity / scale_0..2 / rot_0..3`），与 gsplat、LichtFeld、gaussian-splatting 产物互通。
@@ -72,6 +88,7 @@ Ribbon 工作台（`--studio`）：顶部 6 页 Ribbon（文件 / 工作流 / �
 - **选择**：单击画布对象即选中（与场景树、Gizmo 共用同一选择模型），双击取景，拖拽超过 6 px 判为视角操作。
 - **相机预览**：Tracker 左 / 右目、Scanner 相机、Scanner 视场点云四路，可切 RGB / 灰度 / 深度 / 点云；在 Ribbon「视图」页勾选 1–4 路预览（可并排停靠）或独立弹出窗口（1 路单画面 / 2 路并排 / 3–4 路 2×2），支持滚轮缩放、左键平移、双击重置。
 - **可扫描区域高亮**：直接调用内核 `SensorModel.is_measurable`，当前位姿可测表面实时染琥珀色，百分比按三角面积加权。
+- **InfoField3D 信息场视点**：独立浮动窗「InfoField3D · 任务信息场视点规划」展示任务权重 → 信息场 J(x) → 可行域 → 解析梯度/SLSQP 视点优化四阶段，并可把权重点云、优化路径、起点/最优点与相机视锥叠加回主画布（见 §1.5 末）。
 - **位姿得分卡片**：0–100 总分与四个分项（碰撞、Tracker 标志点、Scanner 有效覆盖、姿态连贯性），阈值与权重见 `configs/score.json`。
 - **仿真与回放**：逐站点播放 / 暂停 / 单帧 / 跳站 / 倍速 / 循环，回放只用于观察，不会把规划标成「仿真通过」。
 - **取图工作台（F6）**：来源 → 定位 → 预览 → 捕获四步向导，导出 PNG 只对冻结结果有效。
@@ -120,6 +137,10 @@ InspectStudio/
 │   ├── scan_coverage.py    #   覆盖评估
 │   ├── planning_methods.py #   可切换视点规划方法
 │   ├── gsplat_scene.py     #   3DGS 场景、PLY 读写与光栅器
+│   ├── infofield3d.py      #   InfoField3D 上游算法核心（MIT 适配）
+│   ├── infofield_planner.py#   工件采样 / 任务权重 / 可行域 / 运行结果
+│   ├── infofield_view.py   #   四阶段 InfoField3D 可视化（NumPy + Pillow）
+│   ├── studio_infofield_mixin.py # 窗口 / 命令 / 纹理 / 主画布叠加
 │   └── ...                 #   机器人学 / 场景构建 / Gizmo / 轨迹 / 标定
 ├── configs/                # robot / sensors / cell / fidelity / score / demo_arm.urdf / scanners
 ├── tests/                  # pytest 全量回归
@@ -141,10 +162,15 @@ InspectStudio/
 | Python | `>=3.10`（已验证 3.13） |
 | 编译器 | VS2022（Community 或 BuildTools），MSVC 14.44 |
 | CMake / Ninja | 无需系统安装，由 pip wheel 提供 |
-| 可视化 | `open3d==0.20.0`、`dearpygui==2.3.1` |
+| 可视化 | `open3d==0.20.0`、`dearpygui==2.3.1`、`Pillow==11.3.0` |
+| 信息场视点 | `scipy==1.18.1`（BSD-3-Clause；InfoField3D 解析射线积分 / SLSQP） |
 | 可选 GPU | CUDA 12.8 / sm_89（3DGS GPU 后端与 CUDA kernel 构建） |
 
 `cl.exe` 不在 PATH 时 CMake 一般能自动发现 MSVC；报找不到编译器先执行 `vcvars64.bat`。
+
+> **启动控制台提示说明**：stdout 中的 `FEngine ... / FEngine resolved backend: OpenGL / Feature level` 是 Open3D 渲染后端的正常初始化横幅，不是错误。AUBO 官方 URDF（`resources/URDF/aubo_i*`）带厂商扩展字段（`<limit start_stop>`、`<property>`、`<dh_type>`、`<safety_para>`、`<friction_coeff>`），`urdf_parser_py` 原本会为每个字段向 stderr 打一行 `Unknown attribute/tag`；这些字段不参与运动学/规划，现已在 `SceneBuilder.load_urdf` 内按已知集合静默（不修改 URDF 文件，其他未知标签警告仍原样透传）。
+>
+> **没装 Qt 时不会“后台运行但没界面”**：启动时 `run_studio` 先检查 PySide6 / pyqtribbon / 视口嵌入是否真的可用；不可用（当前 `.venv` 即如此）或设置了 `INSPECT_STUDIO_CLASSIC_UI=1` 时，直接创建**可见的经典 DearPyGui 窗口** `InspectStudio Studio`，不会先创建 −8000 离屏 Ribbon 视口。若 Qt 壳在嵌入阶段意外失败，也会把离屏视口恢复为可见经典窗口并写 WARN 日志。
 
 ---
 
@@ -157,8 +183,8 @@ python -m pip install cmake ninja scikit-build-core pybind11
 # 配置 + 编译 + 可编辑安装
 python -m pip install -e .
 
-# 可视化与开发依赖
-python -m pip install "open3d==0.20.0" "Pillow==11.3.0"
+# 可视化与开发依赖（scipy 用于 InfoField3D 信息场视点，已写入 pyproject 依赖）
+python -m pip install "open3d==0.20.0" "Pillow==11.3.0" "scipy==1.18.1"
 python -m pip install -e ".[dev]"
 ```
 
@@ -332,8 +358,9 @@ python scripts/run_tests.py        # 带环境准备的回归入口
 第三方组件与合规义务记录于 `docs/许可证审查记录.md`。
 
 - **Open CASCADE Technology（OCCT）**：经 `cadquery-ocp-novtk` 绑定提供 STEP / IGES 支持；OCCT 为 LGPL-2.1 + OCCT exception，绑定代码 Apache-2.0，动态加载、未修改源码。合规义务与源码获取方式见许可证审查记录。
-- **Qt for Python / PySide6-Essentials 6.12.1 + shiboken6（LGPL-3.0）**：承载 pyqtribbon Ribbon 窗口壳，动态链接、未修改源码、独立 pip 包可替换；pyqtribbon 0.7.8（MIT）、qtpy 2.4.3（MIT）为绿灯依赖。合规义务见许可证审查记录；未安装 Qt 组件或设置 `INSPECT_STUDIO_CLASSIC_UI=1` 时回退纯 DearPyGui 窗口。
-- **绿灯组件**：Eigen 3.4.0（MPL-2.0，构建时定义 `EIGEN_MPL2_ONLY`）、nlohmann/json 3.11.3（MIT）、Open3D 0.20.0（MIT）、pybind11（BSD-3）、urdf_parser_py（BSD-3）、PyYAML（MIT）、lxml（BSD-3）、DearPyGui 2.3.1（MIT）、Pillow 11.3.0（MIT）。
+- **Qt for Python / PySide6-Essentials 6.12.1 + shiboken6（LGPL-3.0）**：承载 pyqtribbon Ribbon 窗口壳，动态链接、未修改源码、独立 pip 包可替换；pyqtribbon 0.7.8（MIT）、qtpy 2.4.3（MIT）为绿灯依赖。合规义务见许可证审查记录；未安装 Qt 组件（启动前自动检测）或设置 `INSPECT_STUDIO_CLASSIC_UI=1` 时自动回退到可见的纯 DearPyGui 窗口。
+- **绿灯组件**：Eigen 3.4.0（MPL-2.0，构建时定义 `EIGEN_MPL2_ONLY`）、nlohmann/json 3.11.3（MIT）、Open3D 0.20.0（MIT）、pybind11（BSD-3）、urdf_parser_py（BSD-3）、PyYAML（MIT）、lxml（BSD-3）、DearPyGui 2.3.1（MIT）、Pillow 11.3.0（MIT）、**SciPy 1.18.1（BSD-3-Clause）**。
+- **InfoField3D 算法来源**：`sim/infofield3d.py` 适配自 Huan Lyu & Yawei Luo, *InfoField3D: Differentiable Information Field for Embodied Task-Oriented View Planning*（arXiv:2611.29230，<https://github.com/lhfbest/InfoField3D>），上游 MIT 许可全文见 `third_party/InfoField3D-LICENSE.txt`，文件头保留版权/出处/本地修改说明；未复制上游示例资产、VLM/ONNX 模型与 OpenGL 查看器。`sim/infofield_planner.py` / `infofield_view.py` / `studio_infofield_mixin.py` 为本项目适配与可视化实现。详见 `docs/许可证审查记录.md` §十二。
 - **可选组件**：PyTorch（BSD-3）、gsplat（Apache-2.0），仅在启用 3DGS GPU 后端时安装。
 - **自有资产**：`cpp/src/GeometryPrimitives.cpp` 中的四个几何谓词复用自本单位内部仓库，已授权以 Apache-2.0 复用，不属于第三方组件（见 `docs/内部资产复用授权记录.md`）。
 - **明确未引入**：hpp-fcl、python-fcl、FCL、OMPL、Boost.Geometry、CGAL。

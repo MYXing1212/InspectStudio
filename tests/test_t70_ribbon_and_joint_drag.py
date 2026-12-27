@@ -278,6 +278,7 @@ def test_every_ribbon_command_token_is_dispatched_from_pump():
         "console": "_toggle_console",
         "errors": "_toggle_error_drawer",
         "help": "_show_help",
+        "infofield": "_toggle_infofield_window",
     }
     extra_expected = {
         "reset_view": (["_ensure_3d_scene", "_on_reset_view"], ()),

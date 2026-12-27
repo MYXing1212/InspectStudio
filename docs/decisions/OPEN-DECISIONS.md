@@ -3070,3 +3070,72 @@ UI 与相机修复」）以自己的分支为准重写了 `studio_gui.py`（4600
 1. **投影器基线符号不统一（D20-1）**：`cpp/src/SensorModel.cpp::AreaStructuredLightSensor::isMeasurable` 与 `EffectiveProjector` 将投影器放在传感器坐标系 `+projector_baseline_mm`（+333 mm），而 `cpp/src/Measurability.cpp::EvaluateMeasurability` 放在 `-projector_baseline_mm`（-333 mm）。已在 Python 侧规避：当 schema-2 capability 存在时，URDF 目标采样器用权威原生链评分并跳过几何预筛的投影器判据；`--sensors` legacy 路径仍用 `+333`。待决策：统一 C++ 两侧符号约定并重建 `inspect_core`，同时核对历史黄金覆盖/轨迹 SHA256。
 2. **自动目标法向阈值（D20-2）**：`target_spec.auto_target_spec_from_mesh` 默认 `AUTO_TARGET_MIN_UP=0.5`（≈60° 侧壁），而 capability `max_incidence_deg=45°`（cos≈0.707）；link_1/link_3 自动目标含侧壁点，覆盖率 0.35~0.44（阈值 0.2 下规划有效，阈值 0.6 会不足）。待决策：是否把 Studio 自动目标的 `min_up` 由 capability 入射角推导，或保留完整上/侧面并靠多站覆盖。
 3. **位姿得分卡与规划目标覆盖率解耦（D20-3）**：得分卡按 `configs/score.json` 固定基准评分，规划 `--target-coverage 0.2` 达 0.354/0.4375 时仍显示「D·不合格」。当前按设计区分「单站位姿质量」与「多站规划目标覆盖率」，待决策是否在 UI 标注评分基准或联动目标覆盖率。
+
+## InfoField3D 任务加权可微信息场视点：算法解读、集成与可视化（2026-12-26）
+
+### 来源与需求
+- 用户：先详细了解 `D:\Desktop\InfoField3D` 的算法，再把它集成到当前 InspectStudio，并在当前项目里看到算法实现的可视化。
+- 上游：Huan Lyu, Yawei Luo（ReLER Lab, 浙江大学），**InfoField3D: Differentiable Information Field for Embodied Task-Oriented View Planning**，arXiv:2611.29230；代码 <https://github.com/lhfbest/InfoField3D>，MIT（`third_party/InfoField3D-LICENSE.txt`）。
+- 上游数据流：有向点云 + 任务相关性 → 局部信息单元 → 可微信息场 J(x) → 解析梯度 → 约束连续优化 → 推荐相机位置；上游 demo 用 VLM（MiniLM）文本相似度产生任务权重，并配 OpenGL 四阶段动画。
+
+### 算法解读（源码级）
+1. **表面与任务权重**：输入 N 个表面点 `p_i`、单位法向 `n_i`、面积 `a_i` 与几何分组 id；任务相关性 `w_i ≥ 0`（N 或 N×C 通道）。上游由文本「任务描述 → 每 patch 的语义描述向量 → 余弦相似度 → softmax 密度」生成；权重决定每个局部区域对 J(x) 的贡献。
+2. **局部信息单元**（`build_scene` / `_partition`）：对每组点做面积加权 PCA，按主方向方差做中位分裂（直到 `max_units` 或组 <16 点）；每个单元：加权质心 `μ_u`、协方差 `Σ_u=(Σ a_i r_i r_i^T)/(Σ a_i)+σ²I`（默认 σ=4 mm）、高斯幅度 `A_u=opacity·Σa_i/√((2π)³|Σ_u|)`。法向射线与球面求交得到映射方向 `d_i`（信息单元的方向分布）；用 4 阶**实球谐**（96 点 Legendre–Gauss 积分 + Funk–Hecke 乘子 K(t)=2exp(2(t−1))）拟合方向响应，得到每个单元的 SH 系数 `B_u`。
+3. **场构造**（`Scene.condition` → `prepare_field`）：把任务权重按面积归并成每个单元的 SH 系数与质量；每个有质量的单元既是高斯源 s_i 也是被积单元 u；预计算 `Q_u`、`Q_u(s_i−μ_u)`、二次型、自排除掩码 `keep`、笛卡尔单项式下的 SH 响应及其解析导数、正部平滑 `ε` 与通道归一化。
+4. **遮挡与信息量**（`value_and_gradient` / `_evaluate`）：对相机 x 与源 s_i，沿射线方向 d_i 解析积分高斯占用（`segment_partials` 用 `erf/erfc` 给出 ∫A exp(−(at²+2bt+c)/2)dt 及对 a,b 的导数）；得到每个单元对源 i 的遮挡光学厚度 `τ_i = Σ_{u≠i} I_{iu}`；有限光学厚度的 Beer–Lambert 透射率 `T_i = exp(−τ_i·(1+(τ_i/τ0)^p)^(−1/p))`（τ0=3, p=4；τ0→∞ 退化为经典 exp(−τ)）；把 SH 方向响应转到射线方向取正部（`positive = ½(raw+√(raw²+ε²))`），乘透射率后按通道求加权和，得到 C 个任务通道值；`J(x) = exp(mean_c log(max(channel_c, ε_score)))`（通道几何平均）。
+5. **解析梯度**：对 J 的相机位置 x 解析求导——包含 SH 响应方向导数、正部导数、透射率对 τ 的导数、τ 对射线方向的导数（`grad -= occlusion·g_d`）、切向投影与端点密度项；不需要有限差分。实测解析梯度与中心差分相对误差 ~6e-11。
+6. **约束视点优化**（`recommend`）：在「相机工作空间盒 B（3×2 上下界）− 禁入球 Ball(c,R)」内最大化 J(x)；给定 start 用带解析 jac 的 SLSQP；不给 start 用 SHGO 全局搜索 + SLSQP。上游 demo 记录 SLSQP 回调迭代点，过滤被线搜索拒绝/不可行的试探点后画优化路径。
+
+### 集成设计（InspectStudio 适配）
+- **核心** `sim/infofield3d.py`：上游 `infofield3d.py` 的算法原样适配（`uild_scene / Scene.condition / prepare_field / value_and_gradient / recommend` 等数学不变），新增单通道快速评分 `field_scores`（源自上游 `semantics.preview_scores` 思路，用于 1k 相机位置的体积可视化；与 `value_and_gradient` 的分数逐点一致到 1e-16）。MIT 头注 + 许可全文随仓。
+- **适配** `sim/infofield_planner.py`：
+  - 工件网格（mm）→ 面积加权有向采样（900 点，固定 RNG seed=7；三角形按面积抽样 + 均匀重心坐标 + 面积加权顶点法向插值；每点面积=总面积/N）；同时计算几何摘要 `workpiece_digest` 供叠加层时效检查。
+  - 任务权重（替代 VLM）：`curvature` 高曲率棱边（13 近邻法向夹角，95 分位归一 + 0.04 下限）；`all` 全表面均匀；`targets` 载荷 `scene_dataset.targets` 点位置的高斯权重（σ=max(25mm, 0.10·包围盒对角线)，共 9 点）；`up` 朝上表面 (normal·Z)²。无目标点时显式回退曲率并注明，绝不编造目标位置。
+  - 相机可行域：工件 AABB + 现场 Scanner 工作距（`_planning_cone()`：standoff≈490 mm、FOV≈38.3°）；工作空间盒 x/y ±max(r+300,1.3·standoff)，z∈[最低点+20mm, 最高点+1.15·standoff]；禁入球半径 max(r+80mm,0.9·standoff)=441 mm；起始距离 max(R+120mm,1.05·standoff)，并按当前 3D 视角 yaw/pitch 方向（或左/右偏 60°、正上方）构造 start，再投影回可行域。
+  - `run_infofield`：`build_scene(max_units=160, degree=4, σ=4mm)` → `condition(weights)` → 局部 SLSQP（解析梯度）→ 过滤可行/改善迭代点成路径 → 12×12×8 相机盒内 `field_scores` 体积 → `InfoFieldResult`（权重、点、法向、路径、起点/终点、梯度、J 网格、可行域、digest、耗时、iterations 等）。
+  - 单次真机运行（900 点/64 单元/12×12×8 网格 + SLSQP）：**≈0.8–0.9 s**（CPU，无需 GPU；未移植上游可选 CUDA / OpenMP 后端）。
+- **可视化** `sim/infofield_view.py`（NumPy+Pillow，无 matplotlib/OpenGL 新依赖）：
+  - 1400×900 四阶段仪表盘：① 任务权重（表面采样点热色 + 权重色条）；② 信息场 J(x)（4 200 个盒内体积粒子 / 三线性插值 + InfoField3D 六色色带）；③ 可行域（仅合法粒子 + 紫线禁入球 + 工作空间盒）；④ 视点优化（J 梯度路径箭头、起点/最优标记、相机视锥、加权表面质心瞄准线、J–迭代曲线内嵌）。另有 `weights/field/feasible/optimize` 单阶段大图与未运行占位页（算法四步 + 公式 + 核心 API 说明）。
+  - 图像经动态纹理 `infofield_tex` 显示；窗口头显示任务/采样/单元/J 指标；底栏汇总。
+- **Studio 集成** `sim/studio_infofield_mixin.py` + `studio_gui.py`：
+  - 入口：Ribbon「规划与仿真 → 信息场视点 → InfoField3D」；右侧「规划」页签「信息场视点 → InfoField3D 可视化…」；旧版 DPG 回退模式菜单「规划 → InfoField3D 信息场视点…」。
+  - 浮动窗 `infofield_window`：「InfoField3D · 任务信息场视点规划」，任务权重/起始机位/视图下拉 + 「运行 InfoField3D」+「关闭」+「叠加到主画布」；命令 `infofield:run/stage/overlay/close/show` 走 `_pump_commands`，计算在 pump 线程（不在回调里）。
+  - 主画布叠加：`infofield_weights`（任务权重着色点云，沿法向抬 1.5 mm 防 z-fight）、`infofield_path`（琥珀→青绿优化路径）、`infofield_camera` / `infofield_camera_start`（最优/起始相机视锥）、`infofield_markers`（起点/最优/瞄准点）；加入 `_populate_scene` 末尾，`_scene_signature` 增加 InfoField 令牌（版本/digest/材料/工件），可随「叠加到主画布」开关重建/移除。
+  - 工件/规划更换：`_load_part` 与规划导入成功后调用 `_invalidate_infofield`，清除旧结果、重置占位与摘要、递增 overlay 版本；叠加层另有 digest 时效检查。
+  - 窗口登记进 `_FLOATING_VIEW_TAGS`（与 console/help/error/preview_popout 同源），点击/拖动窗口不会选中/旋转主画布下对象（实测 yaw/pitch 不变、状态栏 InfoField 提示不被覆盖）。
+- **依赖/许可**：`pyproject.toml` 增 `scipy==1.18.1`（BSD-3，解析 erf/erfc + SLSQP + KDTree）；约束文件 15→16 条精确 pin+sha256、`check_dependency_lock.py`、`test_quality_gates.py`、`docs/license-evidence.json`（scipy green + `third_party_algorithms` InfoField3D green）、`docs/许可证审查记录.md` §十二同步；MIT 全文 `third_party/InfoField3D-LICENSE.txt`。README §1.5/§1.7/§3/§4/§5/§13 更新。
+- **未移植/边界**：上游 VLM 语义检索（onnxruntime/tokenizers 与 LIBERO 示例资产）未引入；上游 examples/assets、OpenGL viewer、CUDA/OpenMP 加速后端未引入；InspectStudio 版本是「任务先验 + 单任务通道 + 本地 SLSQP」，不改变既有扫描覆盖规划方法列表，也不把推荐机位直接写入内核轨迹（独立可视化/研究入口）。
+
+### 验证
+- 新增 `tests/test_t72_infofield3d.py` 12 例（4.98 s）：解析梯度 vs 有限差分、`field_scores` 与 `value_and_gradient` 一致、约束/改进的 `recommend`、面积加权有向采样/退化网格、4 种任务权重与目标回退、相机可行域与起始机位、demo_part 全流程（600 点/9×9×6 网格；J 0.13→0.19+，路径单调，边界/禁入球、确定性、digest、payload、summary）、四阶段图像/占位图非空且阶段各异、Ribbon token 与 `_pump_commands` 路由、`infofield_window` 浮动窗口登记、mixin 运行/纹理/摘要/失效、主画布叠加几何与 digest 时效检查、依赖/许可台账。
+- 真实 DPG（`INSPECT_STUDIO_CLASSIC_UI=1`，1786×968；当前 venv 未安装 PySide6，应用自动回退纯 DPG）流程：
+  - `_load_part(configs/demo_part.stl)` → `ribbon:infofield` 打开窗口：bounds `[363,19,1422,963]` 在 client 内，纹理存在，图片 1023×658；窗口控件改动为可读宽度；
+  - 真实 `PostMessage` 点击窗口内「运行 InfoField3D」：`_floating_view_at=True` / `_in_scene=False`，yaw/pitch 保持 -0.85/0.42；结果：任务=检测目标附近，900 点→64 单元，J 0.1333→0.1849（+38.8%），19 次迭代，路径 1537 mm，0.81 s，最优机位 (351.6,-177.1,772.6) mm，R=441 mm，FOV 38.26°；状态栏保留 InfoField 提示（未被场景点击覆盖）；叠加层 names = infofield_camera/camera_start/markers/path/weights；
+  - 「视图」切「④ 视点优化」重渲染单阶段；「叠加到主画布」关闭→overlay 名称清空、token (0,0)，再开→恢复；关闭窗口后 overlay 仍在；
+  - 截图留档：`results/infofield_app_open2.png`（窗口+四阶段）、`results/infofield_app_optimize2.png`（单阶段优化）、`results/infofield_overlay_main.png`（关闭窗口后的主画布叠加）、`results/infofield_overview.png` / `infofield_weights/field/feasible/optimize.png` / `infofield_placeholder.png`。
+- 相关 UI/规划回归：`test_t70_ribbon_and_joint_drag.py` 更新 `infofield` command 映射；t59/t29/t48/t26/t11/t19 等 101 例通过；t66 旧未跟踪测试的 scanner 部件计数按新外观 18→19 更新；清除了 6 天前 UI 改版前遗留且已失效的未跟踪测试 `test_t67_preview_reopen.py` / `test_t69_tool_rail_modes.py`（引用已删除的 `_on_rail_click` / 旧 toolbar preview picker）。
+- 全量 pytest（清理失效旧测试并更新 t66 计数后）：**2444 passed, 15 skipped, 2 failed + 4 errors**（510.7 s；collect 2465）。全部 6 项失败/错误均位于既有 ``tests/test_t66_urdf_target_sampler.py``：① 4 errors + 1 failure 因本机缺少 ``results/verification/uiux_joint_dock_three_parts/flange_housing_spec.json`` 外部产物；② ``test_station_ordering_prefers_joint_continuity_over_tool_distance`` 断言 ``[2,1,0]`` 不符旧期望 ``[1,0,2]/[2,0,1]``（最近规划排序提交相关，与本次 UI/InfoField 改动无关）；该文件单独运行同样复现（16 passed / 2 failed / 4 errors）。除该文件外其余测试（含新增 t72 12 例）全部通过；同文件 16 例通过。
+- 复核：t72 + t70_ribbon + t66 + quality_gates + t68_command_routing + t70_preview_popout 合并运行 **57 passed / 1 skipped**（7.9 s）。
+
+## 启动控制台：AUBO 厂商扩展 URDF warning 静默（2026-12-26）
+
+- **现象**：用户双击启动后控制台出现 14–15 行 `Unknown attribute "start_stop" in .../limit`、`Unknown tag "property" in .../joint`，以及 aubo_i10 的 `Unknown tag "dh_type"/"safety_para"/"friction_coeff" in /robot`，随后是 Open3D 的 `FEngine ... Feature level` 横幅；用户询问「怎么回事」。
+- **根因**：`urdf_parser_py.xml_reflection.core.on_error`（默认写 stderr）对 AUBO 官方 URDF 的厂商扩展字段逐项报 Unknown；项目只消费标准 URDF 字段（origin/axis/limit lower-upper/visuals/meshes/关节树），这些扩展不参与运动学与规划，**警告非致命**。`FEngine`/`OpenGL` 行是 Open3D 渲染初始化的正常横幅。已用启动参数（`configs/studio/cell.json` + `aubo_i10.urdf` + `car_door_inner_panel.stl`）实测：warnings 之后 first pump 3.65 s、RC 0，应用正常打开。
+- **修改** `sim/scene_builder.py`：新增 `_URDF_VENDOR_WARNING_PREFIXES`（仅 `start_stop` / `property` / `dh_type` / `safety_para` / `friction_coeff` 五个已知前缀）与 `_quiet_urdf_vendor_extensions` 上下文；`SceneBuilder.load_urdf` 在解析期间临时接管 `core.on_error`，仅丢弃上述前缀的消息，其他未知属性/标签仍透传给原 stderr handler；`finally` 恢复原 handler。**未修改 `resources/URDF` 上游文件**，也不改变解析结果（aubo_i10 仍 7 joint、6 转动关节 + world 固定锚点，limit 值不变）。
+- **回归**：新增 `tests/test_t73_urdf_vendor_warning_filter.py`（4 例）：aubo_i10 加载不再出现 Unknown 警告且关节/限位正确；5 个内置 AUBO 变体均无警告且各 7 joint；非厂商未知标签（typo）仍透传；上下文结束后原 handler 已恢复。相关 URDF/AUBO 回归 `test_t07_urdf_visual / test_t09_robot_kinematics / test_t69_external_axes_aubo / t73` 共 **79 passed**（4.9 s）。启动复测：stderr 从 15 行 Unknown 降为 **空**，stdout 仅剩 Open3D FEngine 正常横幅；first pump 3.65 s、RC 0。`README` §4 增加启动控制台提示说明。
+- 全量 pytest（t73 之后重跑）：**2448 passed, 15 skipped, 2 failed + 4 errors**（540.4 s；collect 2469；比 InfoField 那轮 +4 = 新增 t73）。6 项失败/错误仍全部来自既有 `tests/test_t66_urdf_target_sampler.py`（5 项缺 `results/verification/uiux_joint_dock_three_parts/flange_housing_spec.json` 外部产物、1 项既有排序期望 `[2,1,0]` vs `[1,0,2]/[2,0,1]`），与本次 URDF warning 过滤无关；该文件单独运行同样复现。除该文件外全部通过。
+
+## 启动无界面：PySide6 缺失时未回退可见经典窗口（2026-12-26）
+
+- **现象**：用户反馈「程序运行了，但是界面不出来」。现场检查：`.venv` 中运行着 `inspect_studio run --config configs/studio/cell.json --studio --urdf resources/URDF/aubo_i10/aubo_i10.urdf ...` 的两个 python 进程（18:08 启动）；枚举窗口只有 `InspectStudio Studio Viewport` 位于 `(-6400,-6400)`、大小 1117×628，没有可见的 `InspectStudio Studio` 窗口。
+- **根因**：`sim/studio_gui.py::run_studio` 的 `use_ribbon_shell` 只看 `--studio` 且未设 `INSPECT_STUDIO_CLASSIC_UI`，于是**先**创建了离屏无边框视口（`x_pos=-8000, y_pos=-8000, decorated=False, title="InspectStudio Studio Viewport"`）。随后 `_start_ribbon_shell` 检查 `studio_ribbon_qt.available()`：当前 `.venv` 没有 PySide6 / pyqtribbon（`No module named 'PySide6'`），返回 `None`；代码仅把 `use_ribbon_shell=False`，并未重新创建或恢复可见窗口 → 进程正常跑，但唯一视口永远在屏幕外。此前所有手工验收都用 `INSPECT_STUDIO_CLASSIC_UI=1`，因此未覆盖此路径（与 InfoField3D / URDF warning 过滤无关）。
+- **修复** `sim/studio_gui.py`：
+  - 新增 `_ribbon_shell_ready()`（`studio_ribbon_qt.available()` 且 `ViewportEmbedder.supported()`）、`_ribbon_fallback_reason()`、`_use_ribbon_shell(workspace)`（请求条件 + 真实可用性）。
+  - `run_studio` 在 `dpg.create_viewport(...)` **之前**用 `_use_ribbon_shell(workspace)` 决定模式；请求 Ribbon 但不可用时写 INFO 日志「Qt Ribbon 不可用（原因）；使用可见的经典 DearPyGui 窗口」，走可见经典分支（`title="InspectStudio Studio"`, `resizable=True`，由 DPG 居中）。
+  - 兜底：若 Qt 可用但 `_start_ribbon_shell` 仍返回 `None`（嵌入/平台失败），对已创建的离屏视口调用 `set_viewport_title("InspectStudio Studio")` / `set_viewport_decorated(True)` / `set_viewport_resizable(True)` / 宽高与居中位置，并写 WARN 日志，避免再次出现无界面进程。
+  - Qt 可用时行为不变，仍走原 Ribbon/pyqtribbon 壳。
+- **验证**：
+  - 复现（修复前，未设 env）：用户进程窗口 `InspectStudio Studio Viewport` @ `(-6400,-6400)`；无 `InspectStudio Studio` 可见窗。
+  - 修复后同参数、未设 `INSPECT_STUDIO_CLASSIC_UI` 启动：`studio_ribbon_qt.available() == False`、`FIRST_PUMP 4.23 s`、窗口枚举出现可见 `InspectStudio Studio`，rect `(74,80,1517,892)`；`dpg.output_frame_buffer` 抓得完整 1786×968 经典界面（AUBO i10 + car_door 工件 + 四路预览 + 规划面板）存 `results/fallback_classic_check.png`；退出码 0、stderr 空。已结束修复前遗留的 2 个隐藏进程（26140/25092），并清理验证探针进程。
+  - 新增 `tests/test_t74_ribbon_fallback.py`（5 例）：Qt/嵌入能力检查、`_use_ribbon_shell` 对无 queue/无 Qt/显式 classic 的组合、可读回退原因、`run_studio` 在 `create_viewport` 前决策且含兜底恢复、classic 分支标题/resizable。t74 + t72 + t70_ribbon + t70_preview_popout + t69_external_axes_aubo + t73 合并 **98 passed / 1 skipped**（7.7 s）。全量上一轮 2448 passed / 15 skipped（6 项既有 `test_t66_urdf_target_sampler.py` 环境/断言失败与本次无关）；本修复新增 5 例，未重跑全量。
+- `README` §4 / §13 补充「未安装 Qt 启动前自动检测并回退可见经典窗口」说明。

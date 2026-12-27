@@ -6,7 +6,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 CONSTRAINTS = ROOT / "requirements" / "constraints-py313-win-amd64.txt"
 REQUIRED = {
-    "cmake", "ninja", "scikit-build-core", "pybind11", "numpy", "open3d",
+    "cmake", "ninja", "scikit-build-core", "pybind11", "numpy", "scipy", "open3d",
     "urdf-parser-py", "cadquery-ocp-novtk", "dearpygui", "pillow", "pytest",
     "pyside6-essentials", "shiboken6", "qtpy", "pyqtribbon",
 }

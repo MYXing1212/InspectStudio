@@ -103,6 +103,7 @@ from sim.studio_layout_mixin import StudioLayoutMixin  # noqa: E402
 from sim.studio_replan_mixin import StudioReplanMixin  # noqa: E402
 from sim.studio_tree_mixin import StudioTreeMixin  # noqa: E402
 from sim.studio_preview_mixin import StudioPreviewMixin  # noqa: E402
+from sim.studio_infofield_mixin import StudioInfoFieldMixin  # noqa: E402
 
 __all__ = ["run_studio", "studio_available"]
 
@@ -564,6 +565,7 @@ _ORBIT_MIN_REPAINT_S = 0.05
 #: detached preview window is moved across it by its title bar).
 _FLOATING_VIEW_TAGS = (
     "console_window", "help_window", "error_drawer", "preview_popout",
+    "infofield_window",
 )
 #: How far the orbit centre may wander from its home when panning. Bounded so
 #: a long middle-drag cannot lose the workcell entirely; F8 brings it home.
@@ -1198,7 +1200,7 @@ class _SectionCard:
 
 class _StudioWorkspace(
     StudioLayoutMixin, StudioReplanMixin, StudioTreeMixin, StudioPreviewMixin,
-    studio_view.StudioViewMixin,
+    StudioInfoFieldMixin, studio_view.StudioViewMixin,
 ):
     #: Pages are plain groups (not tab items) once ``_init_paged_tabs`` ran.
     _paged_tabs = False
@@ -3297,6 +3299,8 @@ class _StudioWorkspace(
             self._toggle_error_drawer()
         elif token == "help":
             self._show_help()
+        elif token == "infofield":
+            self._toggle_infofield_window()
         elif token == "focus_selection":
             self._run_rail_command("focus_selection")
         elif token == "tree_expand_all":
@@ -4619,6 +4623,19 @@ class _StudioWorkspace(
         self._press_in_import_dialog = False
         #: Last local viewpoint plan (see sim.planning_methods) for the HUD.
         self.view_plan: Dict[str, Any] = {}
+        # ---- InfoField3D task-weighted view planning (studio_infofield_mixin)
+        self._infofield_result: Any = None
+        self._infofield_open: bool = False
+        self._infofield_stage: str = "overview"
+        self._infofield_overlay_enabled: bool = True
+        self._infofield_overlay_version: int = 0
+        self._infofield_task_mode: str = "curvature"
+        self._infofield_start_key: str = "current"
+        self._infofield_image: Any = None
+        self._infofield_last_error: str = ""
+        self._infofield_placeholder_reason: str = ""
+        self._infofield_window_ready: bool = False
+        self._infofield_img_size: Tuple[int, int] = (0, 0)
 
     # ------------------------------------------------------------------
     # Window coexistence
@@ -4729,6 +4746,11 @@ class _StudioWorkspace(
                     label="播放 / 暂停", callback=self._toggle_playback, shortcut="F9"
                 )
                 dpg.add_separator()
+                dpg.add_menu_item(
+                    label="InfoField3D 信息场视点…",
+                    tag="menu_infofield",
+                    callback=lambda: self._queue_command("infofield:toggle"),
+                )
                 dpg.add_menu_item(
                     label="上一测量站点",
                     callback=lambda: self._apply({"kind": "station", "value": -1}),
@@ -5209,6 +5231,8 @@ class _StudioWorkspace(
                 self._close_preview_popout()
             elif command == "popout_reset_zoom":
                 self._reset_popout_previews()
+            elif str(command).startswith("infofield:"):
+                self._handle_infofield_command(str(command).split(":", 1)[1])
             elif str(command).startswith("rail:"):
                 self._run_rail_command(str(command).split(":", 1)[1])
             elif str(command).startswith("wf:"):
@@ -5759,6 +5783,20 @@ class _StudioWorkspace(
                     "视点规划：尚未生成", tag="view_plan_summary", wrap=340
                 )
                 self._apply_item_theme(summary, "studio_theme_status_dim")
+                info_tip = self._form_row(
+                    "信息场视点",
+                    lambda width: dpg.add_button(
+                        label="InfoField3D 可视化…",
+                        tag="btn_infofield_open",
+                        width=width,
+                        callback=lambda: self._queue_command("infofield:show"),
+                    ),
+                )
+                self._add_tip(
+                    info_tip,
+                    "InfoField3D 任务加权可微信息场视点规划：四阶段可视化 + 主画布叠加"
+                    "（表面权重 → 信息场 J(x) → 可行域 → 解析梯度优化）",
+                )
                 # Labels must fit the fixed 110 px label column (~5 CJK glyphs
                 # at the 26 px font): "碰撞余量 (mm)" and "Tracker N_min" were
                 # cut to "碰撞余量 (r" / "Tracker N".  The unit moves into the
@@ -9075,6 +9113,18 @@ class _StudioWorkspace(
             ):
                 dpg.add_text("· " + line, wrap=700)
             dpg.add_separator()
+            dpg.add_text("InfoField3D 信息场视点（规划与仿真 → InfoField3D）")
+            for line in (
+                "InfoField3D：把检查任务变成表面采样点权重，构建对相机位置可微的信息场 J(x)，"
+                "用解析梯度 + SLSQP 在『工作空间盒 − 禁入球』内求最优观察机位（arXiv:2611.29230）。",
+                "四阶段面板：① 任务权重 → ② 信息场 J(x) 体积 → ③ 可行域 → ④ 梯度优化路径与最优相机视锥；"
+                "『视图』下拉可放大任一阶段。",
+                "『叠加到主画布』把任务权重点云、优化路径、起点/最优点与相机视锥画进 3D 场景；"
+                "任务权重可选高曲率棱边 / 全表面 / 检测目标附近 / 朝上表面。",
+                "这是任务加权的观察位置推荐，不改变既有扫描覆盖规划；导入/更换工件后旧结果自动失效，需重新运行。",
+            ):
+                dpg.add_text("· " + line, wrap=700)
+            dpg.add_separator()
             dpg.add_text(
                 "规划参数只影响下一次规划；重新规划被拒绝时当前场景保持不变。",
                 wrap=700,
@@ -11761,6 +11811,10 @@ class _StudioWorkspace(
         external_part = (
             external_part_fn() if callable(external_part_fn) else (True, ())
         )
+        infofield_token_fn = getattr(self, "_infofield_scene_token", None)
+        infofield_token = (
+            infofield_token_fn() if callable(infofield_token_fn) else (0, 0)
+        )
         return (
             id(self.payload),
             pose_key,
@@ -11779,6 +11833,8 @@ class _StudioWorkspace(
             # edits -- selecting a point or switching groups does not, which is
             # what keeps a click in the list from re-tessellating the workcell.
             int(getattr(getattr(self.state, "trajectory", None), "revision", 0)),
+            # InfoField3D overlay result/visibility (student of the same scene).
+            infofield_token,
         )
 
     def _populate_scene(self) -> None:
@@ -12050,6 +12106,11 @@ class _StudioWorkspace(
                     shader,
                     highlight=(highlight == "path" and shader == "defaultUnlit"),
                 )
+        # InfoField3D result overlay: task-weighted surface cloud, optimisation
+        # path and recommended camera frustum, drawn after the cell geometry.
+        add_infofield = getattr(self, "_add_infofield_overlay", None)
+        if callable(add_infofield):
+            add_infofield()
         self.scene.set_background([0.055, 0.062, 0.082, 1.0])
         self.scene.set_lighting(
             self.rendering.Open3DScene.LightingProfile.SOFT_SHADOWS,
@@ -17017,6 +17078,9 @@ class _StudioWorkspace(
         if level in studio_state.FIDELITY_LEVELS:
             self.state.fidelity = str(level)
         self._apply_committed_replan(payload)
+        invalidate = getattr(self, "_invalidate_infofield", None)
+        if callable(invalidate):
+            invalidate("规划数据已更换，请重新运行 InfoField3D")
         studio_state.apply_action(self.state, {"kind": "confirm"})
         try:
             from inspect_studio.studio_view_model import StudioViewModel
@@ -17233,6 +17297,9 @@ class _StudioWorkspace(
                 pass
         self._coverage_waypoints_stale = True
         self._coverage_panel_dirty = True
+        invalidate = getattr(self, "_invalidate_infofield", None)
+        if callable(invalidate):
+            invalidate("工件已更换，请重新运行 InfoField3D")
         # The imported part is what F5 plans (cli._route_studio_part), so a
         # plan built on the previous workpiece no longer describes the scene.
         # The startup import of a --plan-on-start part already IS that plan.
@@ -17908,6 +17975,53 @@ def _focus_embedded_viewport(holder: Mapping[str, Any]) -> None:
 _EMBEDDED_VIEWPORT_TITLE = "InspectStudio Studio Viewport"
 
 
+def _ribbon_shell_ready() -> bool:
+    """Whether the optional Qt/pyqtribbon shell can actually be created.
+
+    The launcher has no way to know if the active interpreter has PySide6 and
+    pyqtribbon installed: inspect_studio always passes ``--studio``.  Before
+    this check, run_studio created a borderless **off-screen** viewport
+    (x=-8000) for embedding, then ``_start_ribbon_shell`` returned ``None``
+    when PySide6 was missing -- leaving a running process with no visible
+    window at all.  Decide up front and use the visible classic DPG window
+    instead; a missing optional Qt dependency must never make the app appear
+    to hang.
+    """
+    try:
+        from sim import studio_ribbon_qt
+    except Exception:
+        return False
+    try:
+        if not studio_ribbon_qt.available():
+            return False
+        return bool(studio_ribbon_qt.ViewportEmbedder.supported())
+    except Exception:
+        return False
+
+
+def _ribbon_fallback_reason() -> str:
+    """Short human-readable reason for logging why the Qt shell is skipped."""
+    try:
+        from sim import studio_ribbon_qt
+
+        if not studio_ribbon_qt.available():
+            return str(studio_ribbon_qt.unavailable_reason() or "Qt Ribbon unavailable")
+        if not studio_ribbon_qt.ViewportEmbedder.supported():
+            return "Qt viewport embedding is not supported on this platform"
+    except Exception as exc:  # pragma: no cover - defensive
+        return f"{type(exc).__name__}: {exc}"
+    return "Qt Ribbon unavailable"
+
+
+def _use_ribbon_shell(workspace: Any) -> bool:
+    """Pick the Qt shell only when requested *and* usable on this machine."""
+    if not callable(getattr(workspace, "_queue_command", None)):
+        return False
+    if os.environ.get("INSPECT_STUDIO_CLASSIC_UI", "").strip():
+        return False
+    return _ribbon_shell_ready()
+
+
 def _start_ribbon_shell(
     workspace: Any, plan: Any, viewport_title: str = _EMBEDDED_VIEWPORT_TITLE
 ) -> Optional[Tuple[Any, Any, Any, Mapping[str, Any], Any]]:
@@ -18122,10 +18236,25 @@ def run_studio(
             desktop = override
         plan = studio_layout.plan_viewport(desktop, 0)
         workspace._plan = plan
-        use_ribbon_shell = (
+        requested_ribbon_shell = (
             callable(getattr(workspace, "_queue_command", None))
             and not os.environ.get("INSPECT_STUDIO_CLASSIC_UI", "").strip()
         )
+        # Only create the off-screen borderless viewport when the Qt shell can
+        # really be built.  Without this pre-check a missing PySide6/pyqtribbon
+        # left the launcher running with no visible window (the viewport was
+        # parked at x=-8000 and never embedded).
+        use_ribbon_shell = _use_ribbon_shell(workspace)
+        if requested_ribbon_shell and not use_ribbon_shell:
+            try:
+                studio_log.LOG.append(
+                    "INFO",
+                    "Qt Ribbon 不可用（" + _ribbon_fallback_reason() + "）；"
+                    "使用可见的经典 DearPyGui 窗口",
+                    source="studio",
+                )
+            except Exception:
+                pass
         if use_ribbon_shell:
             # Borderless and off-screen: :func:`_start_ribbon_shell` re-parents
             # it into the Qt host right after show_viewport, so it must never
@@ -18181,6 +18310,31 @@ def run_studio(
                 qt_app, ribbon_shell, embedder, shell_holder, qt_module = started
             else:
                 use_ribbon_shell = False
+                # Embedding failed *after* the borderless off-screen viewport
+                # already existed.  Turn it back into a normal visible window
+                # so the process never runs invisibly.  (The availability
+                # pre-check above prevents this path for a missing PySide6;
+                # this is the last-resort guard for attach/platform failures.)
+                try:
+                    dpg.set_viewport_title("InspectStudio Studio")
+                    dpg.set_viewport_decorated(True)
+                    dpg.set_viewport_resizable(True)
+                    dpg.set_viewport_width(int(plan.width))
+                    dpg.set_viewport_height(int(plan.height))
+                    if desktop:
+                        fallback_x = max(0, (int(desktop[0]) - int(plan.width)) // 2)
+                        fallback_y = max(0, (int(desktop[1]) - int(plan.height)) // 2)
+                        dpg.set_viewport_pos([fallback_x, fallback_y])
+                except Exception:
+                    pass
+                try:
+                    studio_log.LOG.append(
+                        "WARN",
+                        "Qt Ribbon 壳启动失败；已将离屏视口恢复为可见经典窗口",
+                        source="studio",
+                    )
+                except Exception:
+                    pass
         # Kiosk/CI deep link: captures the current pose once after startup so a
         # headless snapshot can verify the capture pipeline end to end without
         # synthesising DPG mouse input.

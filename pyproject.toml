@@ -24,6 +24,10 @@ requires-python = ">=3.10"
 authors = [{ name = "InspectStudio Team" }]
 dependencies = [
     "numpy>=2.0",
+    # SciPy powers InfoField3D's analytic ray integrals (erf/erfc) and the
+    # constrained SLSQP viewpoint optimizer (sim/infofield3d.py, MIT-adapted).
+    # BSD-3-Clause (green), pinned to the cp313/win_amd64 quality-gate wheel.
+    "scipy==1.18.1",
     "open3d==0.20.0",
     # URDF is the preferred robot input format (开发规则 规则 3); BSD-3 green.
     "urdf_parser_py==0.0.4",
