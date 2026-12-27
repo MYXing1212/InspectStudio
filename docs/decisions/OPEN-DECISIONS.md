@@ -3139,3 +3139,12 @@ UI 与相机修复」）以自己的分支为准重写了 `studio_gui.py`（4600
   - 修复后同参数、未设 `INSPECT_STUDIO_CLASSIC_UI` 启动：`studio_ribbon_qt.available() == False`、`FIRST_PUMP 4.23 s`、窗口枚举出现可见 `InspectStudio Studio`，rect `(74,80,1517,892)`；`dpg.output_frame_buffer` 抓得完整 1786×968 经典界面（AUBO i10 + car_door 工件 + 四路预览 + 规划面板）存 `results/fallback_classic_check.png`；退出码 0、stderr 空。已结束修复前遗留的 2 个隐藏进程（26140/25092），并清理验证探针进程。
   - 新增 `tests/test_t74_ribbon_fallback.py`（5 例）：Qt/嵌入能力检查、`_use_ribbon_shell` 对无 queue/无 Qt/显式 classic 的组合、可读回退原因、`run_studio` 在 `create_viewport` 前决策且含兜底恢复、classic 分支标题/resizable。t74 + t72 + t70_ribbon + t70_preview_popout + t69_external_axes_aubo + t73 合并 **98 passed / 1 skipped**（7.7 s）。全量上一轮 2448 passed / 15 skipped（6 项既有 `test_t66_urdf_target_sampler.py` 环境/断言失败与本次无关）；本修复新增 5 例，未重跑全量。
 - `README` §4 / §13 补充「未安装 Qt 启动前自动检测并回退可见经典窗口」说明。
+
+## 补交 InfoField3D 未跟踪文件与遗漏回归测试（2026-12-27）
+
+- 用户核对远端发现「没有新加的 InfoField3D 文件」。核查：本地 ``941bf2c 1.集成InfoField3D`` 只包含 **已跟踪文件** 的修改（README/docs/依赖锁/`studio_gui.py`/`studio_ui.py`/`scene_builder.py`/`test_t70_ribbon` 等 12 个文件）；新增的 ``sim/infofield3d.py``、``sim/infofield_planner.py``、``sim/infofield_view.py``、``sim/studio_infofield_mixin.py``、``third_party/InfoField3D-LICENSE.txt`` 与测试 ``tests/test_t72_infofield3d.py`` 等仍是 untracked，未被 ``git add``。远端该 commit 的 ``studio_gui.py`` 已 ``from sim.studio_infofield_mixin import StudioInfoFieldMixin``，缺文件会直接 ImportError。
+- 同时本地 master 落后远端 1 个 commit（``06ff664 优化轨迹规划平顺性与表面覆盖率…``，新增自己的 t71–t74 测试）；已 ``git fetch`` + ``git pull --ff-only`` 快进整合，再按原文件名补交 untracked 文件。保留 ``test_t72_infofield3d.py`` / ``t73_urdf_vendor_warning_filter`` / ``t74_ribbon_fallback`` 命名（与远端 ``t72_tracker_min_matched`` 等并存；本仓历来同号多文件，如 t70_ribbon / t70_preview_popout）。
+- 补交内容：
+  1. InfoField3D：4 个 ``sim/infofield*.py`` + ``third_party/InfoField3D-LICENSE.txt`` + ``tests/test_t72_infofield3d.py``；
+  2. 此前同样未跟踪的回归测试：``tests/test_t73_urdf_vendor_warning_filter.py``、``tests/test_t74_ribbon_fallback.py``（对应 941bf2c 中已提交的 URDF 警告静默与启动回退修复），以及更早的 ``tests/test_t66_arm_part_visibility.py``、``tests/test_t68_command_routing.py``、``tests/test_t70_preview_popout.py``。
+- 远端代码上回归：t72_infofield3d + t73_urdf + t74_ribbon + t70_ribbon + quality_gates = **45 passed / 2 skipped**；旧 t66/t68/t70_preview = **23 passed**。补交后 ``git status`` 干净，远端 origin/master 与 local HEAD 一致，并用干净 clone 验证 ``import sim.studio_gui`` 成功（不再缺 InfoField 模块）。
