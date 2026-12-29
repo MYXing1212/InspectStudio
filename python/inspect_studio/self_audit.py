@@ -461,6 +461,95 @@ def _check_studio_contract() -> str:
     return "menu entries, plan import/export/video and placement feedback present"
 
 
+def _check_kinematic_consistency() -> str:
+    from sim import kinematic_audit
+
+    root = _repo_root()
+    targets: List[Any] = [root / "configs" / "demo_arm.urdf"]
+    urdf_root = root / "resources" / "URDF"
+    if urdf_root.is_dir():
+        targets.extend(sorted(urdf_root.glob("*/*.urdf")))
+    elif not targets[0].is_file():
+        raise AssertionError("missing URDF files under configs/ and resources/URDF/")
+    details: List[str] = []
+    failures: List[str] = []
+    for path in targets:
+        if not path.is_file():
+            failures.append(f"{path.name}: missing URDF file")
+            continue
+        report = kinematic_audit.audit_kinematic_consistency(str(path))
+        if not report.get("passed"):
+            codes = sorted(
+                {
+                    str(item.get("code", "error"))
+                    for item in report.get("issues", [])
+                }
+            )
+            failures.append(f"{path.name}: {', '.join(codes) or 'audit failed'}")
+            continue
+        details.append(
+            f"{path.stem}: dof={report.get('dof')} "
+            f"witness_delta={float(report.get('witness_max_delta_mm', 0.0)):.1e}mm"
+        )
+    if failures:
+        raise AssertionError("; ".join(failures))
+    return "; ".join(details)
+
+
+def _check_planning_methods_contract() -> str:
+    """Registry/Studio parity plus a smoke plan for the feature-aware methods."""
+    import numpy as np
+
+    from sim import planning_methods, studio_state
+
+    expected = tuple(planning_methods.PLANNING_METHODS)
+    if tuple(studio_state.PLANNING_METHODS) != expected:
+        raise AssertionError("studio_state.PLANNING_METHODS is out of sync")
+    for method in ("feature_fmq", "degeneracy_nbv"):
+        if method not in expected:
+            raise AssertionError(f"missing planning method: {method}")
+        if not planning_methods.METHOD_LABELS.get(method):
+            raise AssertionError(f"missing label for planning method: {method}")
+    axis = np.linspace(-50.0, 50.0, 3)
+    vertices = np.asarray(
+        [[float(x), float(y), 0.0] for y in axis for x in axis], dtype=float
+    )
+    triangles = np.asarray(
+        [
+            [0, 1, 3], [1, 4, 3], [1, 2, 4], [2, 5, 4],
+            [3, 4, 6], [4, 7, 6], [4, 5, 7], [5, 8, 7],
+        ],
+        dtype=int,
+    )
+    surface = planning_methods.SurfaceModel(vertices, triangles, np.zeros((0, 3)))
+    cone = planning_methods.ScanCone(
+        fov_width_deg=45.0,
+        fov_height_deg=30.0,
+        working_distance_mm=300.0,
+        dof_min_mm=200.0,
+        dof_max_mm=400.0,
+        max_incidence_deg=45.0,
+        detector_width_px=2048,
+        max_gsd_mm=0.6,
+    )
+    scene = planning_methods.PlanningScene(surface, cone)
+    fmq = planning_methods.plan(scene, "feature_fmq", spacing_mm=25.0, max_views=4)
+    if int(fmq.stats.get("feature_total", 0)) < 1 or not fmq.stats.get(
+        "feature_reports"
+    ):
+        raise AssertionError("feature_fmq did not report per-feature FMQ metrics")
+    nbv = planning_methods.plan(scene, "degeneracy_nbv", spacing_mm=25.0, max_views=4)
+    if not isinstance(nbv.stats.get("observability"), dict) or not nbv.stats.get(
+        "reliability"
+    ):
+        raise AssertionError("degeneracy_nbv did not report pose observability")
+    return (
+        f"feature_fmq={len(fmq.viewpoints)} views, "
+        f"degeneracy_nbv={len(nbv.viewpoints)} views, "
+        f"methods={len(expected)}"
+    )
+
+
 BUILTIN_CHECKS: Tuple[Tuple[str, str, Callable[[], str]], ...] = (
     ("core_kernel_import", "内核/CUDA 运行时加载", _check_core_kernel_import),
     ("point_cloud_sampling", "点云 ROI 目标采样", _check_point_cloud_sampling),
@@ -468,6 +557,12 @@ BUILTIN_CHECKS: Tuple[Tuple[str, str, Callable[[], str]], ...] = (
     ("plan_video_render", "规划视频离屏渲染", _check_plan_video),
     ("cli_contract", "CLI 契约/回放偏移/产物路径", _check_cli_contract),
     ("studio_contract", "Studio 菜单与摆放反馈契约", _check_studio_contract),
+    ("kinematic_consistency", "运动学双链单关节 witness 一致性", _check_kinematic_consistency),
+    (
+        "planning_methods_contract",
+        "特征 FMQ / 退化感知 NBV 规划契约",
+        _check_planning_methods_contract,
+    ),
 )
 
 

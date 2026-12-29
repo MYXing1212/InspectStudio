@@ -349,6 +349,12 @@ def test_every_ribbon_command_token_is_dispatched_from_pump():
             ["_set_all_tree_groups", "_refresh_labels"],
             (False,),
         ),
+        "figure:scene": (["_on_export_figures"], ("scene",)),
+        "figure:feature": (["_on_export_figures"], ("feature",)),
+        "figure:compare": (["_on_export_figures"], ("compare",)),
+        "figure:observability": (["_on_export_figures"], ("observability",)),
+        "figure:schematic": (["_on_export_figures"], ("schematic",)),
+        "figure:all": (["_on_export_figures"], ("all",)),
     }
     methods = set(direct.values()) | {
         "_ensure_3d_scene", "_on_reset_view", "_apply", "_open_tab",

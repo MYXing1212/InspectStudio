@@ -36,6 +36,32 @@ Implemented methods (survey sheet "机械臂扫描规划"):
     from the CAD mesh by :func:`sim.gsplat_scene.splat_from_mesh`, so a
     reconstructed splat can replace it without touching this module.
 
+``gain_frontier``
+    IntelX-style local coverage-gain frontier
+    (Dosi et al., arXiv:2612.40651, MIT): estimate the *new* probe coverage of
+    every candidate view from the visibility matrix, clear the most
+    constrained uncovered branch first (``weakest-first``) and aim each next
+    view at that branch's local centroid while scoring gain against travel.
+    Probes no candidate can measure are reported as explicit ``undecidable``
+    blind spots (:mod:`sim.scan_verdict`) instead of being folded into a
+    generic uncovered count.
+
+``feature_fmq``
+    Feature-oriented measurement-quality planning
+    (*Feature-oriented automatic viewpoint planning for structured-light 3D
+    measurement*, Zhang et al., Optics & Laser Technology 203, 2026): cluster
+    feature contours, generate candidates on a cone around each cluster
+    normal, test nominal + depth-offset measurability, and greedily satisfy
+    contour completeness / KS uniformity per feature.
+
+``degeneracy_nbv``
+    Degeneracy-aware next-best-view planning
+    (*Visibility-Constrained Model-Based Point Cloud Registration With
+    Degeneracy-Aware View Planning*, Yang et al., IEEE TVCG 32(12), 2026):
+    score candidate views by novel visibility, D-optimal information gain and
+    worst-mode observability gain while penalising motion; stop adding views
+    once the pose is reliable or no candidate can repair the degenerate modes.
+
 Everything is pure NumPy and deterministic (fixed seeds, stable tie-breaking);
 occlusion is evaluated with one coarse depth buffer per candidate, which keeps
 a 60-view plan in the tens of milliseconds instead of thousands of ray casts.
@@ -49,7 +75,14 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 
-from sim import camera_sim, gsplat_scene, viewpoint_sampling
+from sim import (
+    camera_sim,
+    degeneracy_view,
+    feature_viewpoint,
+    gsplat_scene,
+    scan_verdict,
+    viewpoint_sampling,
+)
 
 __all__ = [
     "ScanCone",
@@ -72,6 +105,9 @@ PLANNING_METHODS: Tuple[str, ...] = (
     "nbv",
     "feature_density",
     "gs_nbv",
+    "gain_frontier",
+    "feature_fmq",
+    "degeneracy_nbv",
 )
 
 #: Human-readable labels for the Studio combo.
@@ -81,6 +117,9 @@ METHOD_LABELS: Dict[str, str] = {
     "nbv": "贪心 NBV（增益/行程）",
     "feature_density": "特征自适应密度",
     "gs_nbv": "3DGS 辐射场 NBV",
+    "gain_frontier": "覆盖增益前沿（weakest-first）",
+    "feature_fmq": "特征测量质量（FMQ）",
+    "degeneracy_nbv": "退化感知 NBV（可观性）",
 }
 
 #: Background sentinel of the coarse depth buffer (same as camera_sim).
@@ -262,6 +301,8 @@ class PlanningScene:
     #: Radiance field for ``gs_nbv``; built from the mesh when omitted.
     splat: Optional[gsplat_scene.GaussianSplatScene] = None
     metadata: Dict[str, Any] = field(default_factory=dict)
+    #: Optional explicit feature contours for ``feature_fmq`` (FeatureRegion-like).
+    features: Tuple[Any, ...] = ()
 
     def occluder(self) -> Tuple[np.ndarray, np.ndarray]:
         return self.surface.vertices, self.surface.triangles
@@ -790,6 +831,391 @@ def _plan_gs_nbv(scene: PlanningScene, options: Mapping[str, Any]) -> PlanResult
                       "render_size": [width, height]})
 
 
+def _component_radius(scene: PlanningScene, spacing_mm: float) -> float:
+    """Neighbourhood radius for a local coverage branch."""
+    vertices = scene.surface.vertices
+    diagonal = (
+        float(np.linalg.norm(vertices.max(axis=0) - vertices.min(axis=0)))
+        if len(vertices)
+        else 0.0
+    )
+    return max(2.5 * float(spacing_mm), min(25.0, 0.02 * diagonal))
+
+
+def _plan_gain_frontier(scene: PlanningScene, options: Mapping[str, Any]) -> PlanResult:
+    """Weakest-first coverage-frontier planning (IntelX rule-layer analogue).
+
+    The visibility matrix is the gain field: ``matrix[:, probe] == True`` means
+    that view adds that probe's coverage.  Each step measures how many
+    remaining candidate views can still cover every uncovered probe, picks the
+    probe with the **fewest** covering views (the most constrained branch),
+    takes the local uncovered component around it as the target branch
+    centroid, and selects the view that maximises ``component_gain * quality /
+    (1 + travel_weight * travel)`` among views that can cover the weakest
+    probe.  Probes no candidate view can cover are reported as explicit
+    ``undecidable`` blind spots instead of being counted as ordinary
+    uncovered points.
+    """
+    audit: Dict[str, int] = {}
+    spacing = float(options.get("spacing_mm", 20.0))
+    target = float(options.get("target_fraction", 0.97))
+    travel_weight = float(options.get("travel_weight", 0.02))
+    max_views = int(options.get("max_views", 32))
+    radius_override = options.get("component_radius_mm")
+    candidates = _raster_stations(scene, spacing, audit)
+    probes, normals = scene.surface.sample(spacing)
+    if not candidates or len(probes) == 0:
+        _empty_codes, verdicts = scan_verdict.classify_scan_verdicts(
+            np.zeros((len(candidates), len(probes)), dtype=bool)
+        )
+        return _finalise(
+            "gain_frontier",
+            [],
+            0.0,
+            audit,
+            {
+                "candidates": len(candidates),
+                "probes": int(len(probes)),
+                "target_fraction": target,
+                "weakest_first": True,
+                "weakest_steps": 0,
+                "components_cleared": 0,
+                "component_radius_mm": 0.0,
+                "undecidable_probes": int(verdicts["undecidable"]),
+                "verdicts": verdicts,
+                "first_branch": {},
+            },
+        )
+    matrix, quality = _visibility_matrix(scene, candidates, probes, normals)
+    positions = np.asarray([item[0] for item in candidates], dtype=float)
+    radius = (
+        max(0.0, float(radius_override))
+        if radius_override is not None
+        else _component_radius(scene, spacing)
+    )
+    covered = np.zeros(len(probes), dtype=bool)
+    # The number of candidate views that can measure a probe does not depend
+    # on selection state (a probe leaves the set only when it becomes
+    # covered), so maintain the full column sum once instead of re-summing
+    # the whole matrix on every weakest-first step.
+    cover_counts_all = matrix.sum(axis=0).astype(int)
+    selected: List[int] = []
+    position = positions.mean(axis=0)
+    components_cleared = 0
+    weakest_events: List[Dict[str, Any]] = []
+    while len(selected) < max_views:
+        remaining = np.flatnonzero(~covered)
+        if len(remaining) == 0:
+            break
+        remaining_counts = cover_counts_all[remaining]
+        coverable = remaining_counts > 0
+        if not bool(np.any(coverable)):
+            break
+        branch = remaining[coverable]
+        counts = remaining_counts[coverable]
+        # Smallest cover count first; ties break on the lower probe index so
+        # the traversal never depends on hash/order side effects.
+        order = np.lexsort((branch, counts))
+        weakest = int(branch[int(order[0])])
+        distances = np.linalg.norm(probes[remaining] - probes[weakest], axis=1)
+        component = (
+            remaining[distances <= radius]
+            if radius > 0.0
+            else remaining[remaining == weakest]
+        )
+        if len(component) == 0:
+            component = np.asarray([weakest], dtype=int)
+        gains = matrix[:, component].sum(axis=1)
+        eligible = matrix[:, weakest] & (gains > 0)
+        if not bool(np.any(eligible)):
+            eligible = matrix[:, weakest]
+        travel = np.linalg.norm(positions - position, axis=1)
+        scores = np.where(
+            eligible,
+            gains.astype(float) * quality / (1.0 + travel_weight * travel),
+            -1.0,
+        )
+        best = int(np.argmax(scores))
+        if scores[best] <= 0.0:
+            break
+        newly = int(np.count_nonzero(matrix[best] & ~covered))
+        selected.append(best)
+        covered |= matrix[best]
+        position = positions[best]
+        components_cleared += 1
+        weakest_events.append(
+            {
+                "weakest_probe": weakest,
+                "cover_count": int(counts[int(order[0])]),
+                "component_probes": int(len(component)),
+                "view_index": best,
+            }
+        )
+        if float(np.count_nonzero(covered)) / len(probes) >= target:
+            break
+    stations = [
+        (candidates[i][0], candidates[i][1], candidates[i][2],
+         float(quality[i]), int(np.count_nonzero(matrix[i])))
+        for i in selected
+    ]
+    fraction = float(np.count_nonzero(covered) / len(probes))
+    _codes, verdicts = scan_verdict.classify_scan_verdicts(matrix, selected)
+    stats = {
+        "candidates": len(candidates),
+        "probes": int(len(probes)),
+        "target_fraction": target,
+        "weakest_first": True,
+        "weakest_steps": len(selected),
+        "components_cleared": components_cleared,
+        "component_radius_mm": float(radius),
+        "undecidable_probes": int(verdicts["undecidable"]),
+        "verdicts": verdicts,
+        "first_branch": weakest_events[0] if weakest_events else {},
+    }
+    return _finalise("gain_frontier", stations, fraction, audit, stats)
+
+
+def _tangent_basis(axis: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Deterministic orthonormal frame ``(t1, t2, unit_axis)``."""
+    normal = np.asarray(axis, dtype=float).reshape(3)
+    norm = float(np.linalg.norm(normal))
+    if norm < 1e-12:
+        raise ValueError("axis must be non-zero")
+    normal = normal / norm
+    reference = np.array([0.0, 0.0, 1.0])
+    if abs(float(normal[2])) >= 0.9:
+        reference = np.array([0.0, 1.0, 0.0])
+    first = np.cross(reference, normal)
+    first = first / max(float(np.linalg.norm(first)), 1e-12)
+    second = np.cross(normal, first)
+    second = second / max(float(np.linalg.norm(second)), 1e-12)
+    return first, second, normal
+
+
+def _spatial_spread_indices(points: np.ndarray, limit: int) -> List[int]:
+    """Deterministically picks sample indices spread over the part surface.
+
+    Farthest-point sampling: start from the sample nearest the centroid, then
+    repeatedly add the sample whose distance to the chosen set is largest
+    (ties resolved by the lower index).  Bucketing by normal instead collapses
+    a planar part -- every normal is identical -- onto the first ``limit``
+    samples, which all sit in one corner of the plate.
+    """
+    count = len(points)
+    budget = max(1, int(limit))
+    if count == 0:
+        return []
+    if count <= budget:
+        return list(range(count))
+    centroid = np.mean(points, axis=0)
+    first = int(np.argmin(np.linalg.norm(points - centroid, axis=1)))
+    chosen = [first]
+    nearest = np.linalg.norm(points - points[first], axis=1)
+    nearest[first] = -1.0
+    while len(chosen) < budget:
+        nxt = int(np.argmax(nearest))
+        if float(nearest[nxt]) < 0.0:
+            break
+        chosen.append(nxt)
+        distance = np.linalg.norm(points - points[nxt], axis=1)
+        nearest = np.minimum(nearest, distance)
+        nearest[chosen] = -1.0
+    return chosen
+
+
+def _option_float(options: Mapping[str, Any], key: str, default: float) -> float:
+    value = options.get(key, default)
+    if isinstance(value, bool) or value is None:
+        raise ValueError(f"{key} must be a number")
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        raise ValueError(f"{key} must be a number") from None
+
+
+def _option_int(
+    options: Mapping[str, Any], key: str, default: int, *, minimum: int = 0
+) -> int:
+    number = _option_float(options, key, default)
+    if not math.isfinite(number) or number != math.floor(number):
+        raise ValueError(f"{key} must be an integer")
+    result = int(number)
+    if result < minimum:
+        raise ValueError(f"{key} must be at least {minimum}")
+    return result
+
+
+def _oblique_stations(
+    scene: PlanningScene,
+    spacing_mm: float,
+    audit: Dict[str, int],
+    options: Mapping[str, Any],
+) -> List[Tuple[np.ndarray, Tuple[float, ...], np.ndarray]]:
+    """Normal-aligned plus tilted stations for observability experiments."""
+    points, normals = scene.surface.sample(spacing_mm, limit=400)
+    if len(points) == 0:
+        return []
+    max_bases = _option_int(options, "max_bases", 18, minimum=1)
+    azimuths = _option_int(options, "azimuth_samples", 4, minimum=1)
+    tilt_levels = _option_int(options, "tilt_levels", 2, minimum=1)
+    capacity = _option_int(options, "max_candidates", 72, minimum=1)
+    if "max_tilt_deg" in options and options["max_tilt_deg"] is not None:
+        requested_tilt = _option_float(options, "max_tilt_deg", 45.0)
+    else:
+        requested_tilt = min(45.0, float(scene.cone.max_incidence_deg) * 0.85)
+    if not math.isfinite(requested_tilt) or requested_tilt < 0.0:
+        raise ValueError("max_tilt_deg must be non-negative and finite")
+    tilt_limit = min(requested_tilt, float(scene.cone.max_incidence_deg) * 0.98)
+    tilt_limit_rad = math.radians(tilt_limit)
+    if tilt_limit_rad <= 1e-6:
+        tilts = [0.0]
+    else:
+        count = max(2, tilt_levels)
+        tilts = [float(v) for v in np.linspace(0.0, tilt_limit_rad, count)]
+    standoff = float(scene.cone.standoff_mm())
+    bases = _spatial_spread_indices(points, max_bases)
+    seen: set = set()
+    stations: List[Tuple[np.ndarray, Tuple[float, ...], np.ndarray]] = []
+    for index in bases:
+        point = points[index]
+        normal = normals[index]
+        first, second, _normal = _tangent_basis(normal)
+        for tilt in tilts:
+            ring = 1 if tilt <= 1e-9 else azimuths
+            for azimuth_index in range(ring):
+                azimuth = (
+                    0.0
+                    if ring == 1
+                    else 2.0 * math.pi * float(azimuth_index) / float(ring)
+                )
+                direction = (
+                    math.cos(tilt) * normal
+                    + math.sin(tilt)
+                    * (math.cos(azimuth) * first + math.sin(azimuth) * second)
+                )
+                direction = direction / max(float(np.linalg.norm(direction)), 1e-12)
+                eye = point + direction * standoff
+                quaternion = _look_at_quaternion(eye, point)
+                accepted, reason = _cone_accepts(scene, point, normal, eye)
+                if not accepted:
+                    audit[reason] = audit.get(reason, 0) + 1
+                    continue
+                if scene.reachable is not None and not scene.reachable(point, eye):
+                    audit["unreachable"] = audit.get("unreachable", 0) + 1
+                    continue
+                key = tuple(round(float(v), 4) for v in eye) + tuple(
+                    round(float(v), 3) for v in point
+                )
+                if key in seen:
+                    continue
+                seen.add(key)
+                stations.append((eye, quaternion, point.copy()))
+    if len(stations) > capacity:
+        keep = np.linspace(0, len(stations) - 1, capacity).round().astype(int)
+        unique: List[int] = []
+        for item in keep.tolist():
+            if not unique or int(item) != unique[-1]:
+                unique.append(int(item))
+        stations = [stations[item] for item in unique]
+    return stations
+
+
+def _plan_feature_fmq(scene: PlanningScene, options: Mapping[str, Any]) -> PlanResult:
+    return feature_viewpoint.plan_feature_fmq(scene, options)
+
+
+def _plan_degeneracy_nbv(scene: PlanningScene, options: Mapping[str, Any]) -> PlanResult:
+    """Next-best-view that targets registration observability as well as coverage."""
+    audit: Dict[str, int] = {}
+    spacing = _option_float(options, "spacing_mm", 20.0)
+    if not math.isfinite(spacing) or spacing <= 0.0:
+        raise ValueError("spacing_mm must be positive and finite")
+    target = _option_float(options, "target_fraction", 0.97)
+    if not math.isfinite(target) or not 0.0 < target <= 1.0:
+        raise ValueError("target_fraction must be in (0, 1]")
+    max_views = _option_int(options, "max_views", 24, minimum=0)
+    probes, normals = scene.surface.sample(spacing)
+    candidates = _oblique_stations(scene, spacing, audit, options)
+    if candidates:
+        matrix, quality = _visibility_matrix(scene, candidates, probes, normals)
+    else:
+        matrix = np.zeros((0, len(probes)), dtype=bool)
+        quality = np.zeros(0, dtype=float)
+    positions = (
+        np.asarray([item[0] for item in candidates], dtype=float)
+        if candidates
+        else np.zeros((0, 3), dtype=float)
+    )
+    reliability_kwargs: Dict[str, Any] = {}
+    for key in (
+        "min_overlap",
+        "min_normal_diversity",
+        "max_condition",
+        "degeneracy_ratio",
+        "absolute_floor",
+    ):
+        if key in options and options[key] is not None:
+            reliability_kwargs[key] = _option_float(options, key, 0.0)
+    selection_kwargs: Dict[str, Any] = {}
+    for key in ("rotation_center", "start_position"):
+        value = options.get(key)
+        if value is not None:
+            selection_kwargs[key] = value
+    for key in ("length_scale_mm", "travel_scale_mm"):
+        if key in options and options[key] is not None:
+            selection_kwargs[key] = _option_float(options, key, 1.0)
+    selected, selection_stats = degeneracy_view.select_degeneracy_views(
+        positions,
+        matrix,
+        probes,
+        normals,
+        quality=quality,
+        target_fraction=target,
+        max_views=max_views,
+        novel_weight=_option_float(options, "novel_weight", 1.0),
+        observability_weight=_option_float(options, "observability_weight", 1.0),
+        degeneracy_weight=_option_float(options, "degeneracy_weight", 2.0),
+        travel_weight=_option_float(options, "travel_weight", 0.05),
+        ridge=_option_float(options, "ridge", 1e-2),
+        min_degeneracy_gain=_option_float(options, "min_degeneracy_gain", 1e-6),
+        stop_when_reliable=bool(options.get("stop_when_reliable", True)),
+        reliability_kwargs=reliability_kwargs,
+        **selection_kwargs,
+    )
+    events_by_index = {
+        int(event["view_index"]): event
+        for event in selection_stats.get("events", [])
+        if isinstance(event, Mapping)
+    }
+    covered = np.zeros(len(probes), dtype=bool)
+    stations: List[Tuple[np.ndarray, Tuple[float, ...], np.ndarray, float, int]] = []
+    for index in selected:
+        eye, quaternion, target_point = candidates[index]
+        covered |= matrix[index]
+        event = events_by_index.get(int(index), {})
+        stations.append(
+            (
+                eye,
+                quaternion,
+                target_point,
+                float(event.get("score", 0.0)),
+                int(matrix[index].sum()),
+            )
+        )
+    coverage = float(covered.mean()) if len(probes) else 0.0
+    stats = dict(selection_stats)
+    stats.update(
+        {
+            "candidates": int(len(candidates)),
+            "candidate_views": int(len(candidates)),
+            "probes": int(len(probes)),
+            "spacing_mm": spacing,
+            "coverage_fraction": coverage,
+        }
+    )
+    return _finalise("degeneracy_nbv", stations, coverage, audit, stats)
+
+
 def _render_confidence(
     scene: PlanningScene,
     eye: np.ndarray,
@@ -821,6 +1247,9 @@ _METHODS = {
     "nbv": _plan_nbv,
     "feature_density": _plan_feature_density,
     "gs_nbv": _plan_gs_nbv,
+    "gain_frontier": _plan_gain_frontier,
+    "feature_fmq": _plan_feature_fmq,
+    "degeneracy_nbv": _plan_degeneracy_nbv,
 }
 
 
@@ -831,11 +1260,59 @@ def plan(scene: PlanningScene, method: str = "normal_raster", **options: Any) ->
         raise ValueError(
             f"unknown planning method {key!r}; available: {', '.join(PLANNING_METHODS)}"
         )
-    for name in ("spacing_mm", "min_spacing_mm", "travel_weight", "target_fraction"):
-        if name in options and float(options[name]) < 0.0:
-            raise ValueError(f"{name} must be non-negative")
-    if "target_fraction" in options and not 0.0 < float(options["target_fraction"]) <= 1.0:
-        raise ValueError("target_fraction must be in (0, 1]")
+    for name in (
+        "spacing_mm",
+        "min_spacing_mm",
+        "travel_weight",
+        "target_fraction",
+        "component_radius_mm",
+        "depth_threshold_mm",
+        "completeness_threshold",
+        "uniformity_threshold",
+        "feature_weight",
+        "point_weight",
+        "view_angle_step_deg",
+        "directions_per_cluster",
+        "max_tilt_deg",
+        "jitter_deg",
+        "max_candidates",
+        "depth_layer_mm",
+        "novel_weight",
+        "observability_weight",
+        "degeneracy_weight",
+        "ridge",
+        "min_degeneracy_gain",
+        "min_overlap",
+        "min_normal_diversity",
+        "max_condition",
+        "degeneracy_ratio",
+        "absolute_floor",
+        "max_bases",
+        "azimuth_samples",
+        "tilt_levels",
+        "length_scale_mm",
+        "travel_scale_mm",
+        "max_features",
+        "curvature_percentile",
+        "min_curvature_deg",
+        "max_points_per_feature",
+        "cluster_radius_mm",
+    ):
+        if name in options and options[name] is not None:
+            try:
+                numeric = float(options[name])
+            except (TypeError, ValueError):
+                raise ValueError(f"{name} must be a number") from None
+            if numeric < 0.0:
+                raise ValueError(f"{name} must be non-negative")
+    if "max_views" in options and options["max_views"] is not None:
+        views = _option_float(options, "max_views", 0.0)
+        if not math.isfinite(views) or views != math.floor(views) or views < 0:
+            raise ValueError("max_views must be a non-negative integer")
+    if "target_fraction" in options and options["target_fraction"] is not None:
+        target = _option_float(options, "target_fraction", 1.0)
+        if not 0.0 < target <= 1.0:
+            raise ValueError("target_fraction must be in (0, 1]")
     return _METHODS[key](scene, options)
 
 

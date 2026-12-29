@@ -315,16 +315,211 @@ def _station_frame(origin: Sequence[float], quaternion_wxyz: Sequence[float]) ->
 # ---------------------------------------------------------------------------
 # Layer construction
 # ---------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
+# Crisp / smooth normals (crease-aware shading)
+# ---------------------------------------------------------------------------
+#: Faces meeting at an angle sharper than this keep separate vertex normals.
+#: Shared-vertex meshes (welded STL, subdivided scan-overlay meshes, B-rep
+#: tessellations) normally go through Open3D's ``compute_vertex_normals``,
+#: which blends *every* meeting face into one normal.  Around a hole rim or a
+#: stamped flange that pulls the whole surrounding plane's corner normals off
+#: axis and shades it as a wedge/stripe that slides with the camera -- the
+#: "fabric-like streaks on the part" report.  Splitting normals above this
+#: angle keeps hard edges crisp while gentle curvature stays smooth.
+CREASE_ANGLE_DEG = 35.0
+
+
+def _unit_rows(vectors: Any) -> Any:
+    """Row-wise normalisation that maps zero-length rows to +Z."""
+    import numpy as np
+
+    lengths = np.linalg.norm(vectors, axis=1, keepdims=True)
+    safe = np.where(lengths > 1e-12, lengths, 1.0)
+    unit = vectors / safe
+    zero = (lengths[:, 0] <= 1e-12)
+    if np.any(zero):
+        unit[zero] = (0.0, 0.0, 1.0)
+    return unit
+
+
+def _crease_normals(vertices: Any, triangles: Any, structure: Mapping[str, Any]) -> Any:
+    """Area-weighted normals for the split vertices described by ``structure``."""
+    import numpy as np
+
+    corner_face = structure["corner_face"]
+    corner_slot = structure["corner_slot"]
+    slot_count = int(structure["slot_count"])
+    corners = vertices[triangles]
+    face_cross = np.cross(
+        corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0]
+    )
+    accumulated = np.zeros((slot_count, 3), dtype=float)
+    np.add.at(accumulated, corner_slot, face_cross[corner_face])
+    return _unit_rows(accumulated)
+
+
+def crease_surface(
+    vertices: Sequence[Sequence[float]],
+    triangles: Sequence[Sequence[int]],
+    *,
+    angle_deg: float = CREASE_ANGLE_DEG,
+) -> Dict[str, Any]:
+    """Builds a split-normal surface from shared-vertex geometry.
+
+    Returns a dict with
+
+    * ``vertices`` / ``triangles``: the render mesh (vertices split only where
+      faces meet sharper than ``angle_deg``);
+    * ``normals``: one unit normal per split vertex, area-weighted over the
+      faces assigned to that vertex's smooth cluster;
+    * ``source``: for every split vertex, its original vertex index (used to
+      project per-vertex colours onto the split mesh);
+    * ``structure``: the corner-to-slot table :func:`refresh_crease_normals`
+      needs to recompute normals in place when the vertices move (turntable).
+
+    Pure NumPy and deterministic: corner order is face order, so repeated calls
+    on the same mesh return identical arrays.
+    """
+    import numpy as np
+
+    raw_vertices = np.asarray(vertices, dtype=float).reshape(-1, 3)
+    raw_triangles = np.asarray(triangles, dtype=np.int64).reshape(-1, 3)
+    vertex_count = len(raw_vertices)
+    triangle_count = len(raw_triangles)
+    if vertex_count == 0 or triangle_count == 0:
+        return {
+            "vertices": raw_vertices.copy(),
+            "triangles": raw_triangles.copy(),
+            "normals": np.tile((0.0, 0.0, 1.0), (vertex_count, 1)),
+            "source": np.arange(vertex_count, dtype=np.int64),
+            "structure": {
+                "corner_face": np.zeros(0, dtype=np.int64),
+                "corner_slot": np.zeros(0, dtype=np.int64),
+                "slot_count": vertex_count,
+            },
+        }
+    corners = raw_vertices[raw_triangles]                     # (M, 3, 3)
+    face_cross = np.cross(
+        corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0]
+    )                                                          # 2*area*normal
+    areas = 0.5 * np.linalg.norm(face_cross, axis=1)
+    face_unit = _unit_rows(face_cross)
+    degenerate = areas <= 1e-12
+    if np.any(degenerate):
+        face_unit[degenerate] = (0.0, 0.0, 1.0)
+    corner_face = np.repeat(np.arange(triangle_count, dtype=np.int64), 3)
+    corner_vertex = raw_triangles.reshape(-1)                 # (3M,)
+    cos_limit = math.cos(math.radians(min(180.0, max(0.0, float(angle_deg)))))
+    # Conservative softness test: if every corner normal lies within half the
+    # crease angle of the vertex mean, every pair is within the full angle.
+    mean_accumulated = np.zeros((vertex_count, 3), dtype=float)
+    np.add.at(mean_accumulated, corner_vertex, face_cross[corner_face])
+    mean_unit = _unit_rows(mean_accumulated)
+    corner_dots = np.einsum(
+        "ij,ij->i", face_unit[corner_face], mean_unit[corner_vertex]
+    )
+    min_dots = np.ones(vertex_count, dtype=float)
+    np.minimum.at(min_dots, corner_vertex, corner_dots)
+    smooth_limit = math.cos(math.radians(min(90.0, max(0.0, angle_deg * 0.5))))
+    corner_cluster = np.zeros(len(corner_vertex), dtype=np.int64)
+    # Only vertices that fail the conservative test need a greedy clustering
+    # pass; in a CAD mesh those are the edges, hole rims and corners.
+    hard_vertices = np.flatnonzero(min_dots < smooth_limit - 1e-9)
+    if len(hard_vertices):
+        order = np.argsort(corner_vertex, kind="stable")
+        sorted_vertex = corner_vertex[order]
+        known, starts, counts = np.unique(
+            sorted_vertex, return_index=True, return_counts=True
+        )
+        positions = np.searchsorted(known, hard_vertices)
+        for position, vertex in zip(positions.tolist(), hard_vertices.tolist()):
+            start = int(starts[position])
+            count = int(counts[position])
+            incident = order[start:start + count]
+            representatives: List[Any] = []
+            assignments: List[int] = []
+            for corner in incident.tolist():
+                normal = face_unit[corner_face[corner]]
+                chosen = -1
+                for index, representative in enumerate(representatives):
+                    if float(np.dot(normal, representative)) >= cos_limit - 1e-9:
+                        chosen = index
+                        break
+                if chosen < 0:
+                    chosen = len(representatives)
+                    representatives.append(normal)
+                assignments.append(chosen)
+            corner_cluster[incident] = assignments
+    stride = int(corner_cluster.max()) + 1
+    keys = corner_vertex * stride + corner_cluster
+    unique_keys, corner_slot = np.unique(keys, return_inverse=True)
+    source = (unique_keys // stride).astype(np.int64)
+    split_triangles = corner_slot.reshape(-1, 3).astype(np.int64)
+    structure: Dict[str, Any] = {
+        "corner_face": corner_face,
+        "corner_slot": corner_slot.astype(np.int64),
+        "slot_count": int(len(source)),
+    }
+    split_vertices = raw_vertices[source].copy()
+    normals = _crease_normals(split_vertices, split_triangles, structure)
+    return {
+        "vertices": split_vertices,
+        "triangles": split_triangles,
+        "normals": normals,
+        "source": source,
+        "structure": structure,
+    }
+
+
+def refresh_crease_normals(
+    vertices: Sequence[Sequence[float]],
+    triangles: Sequence[Sequence[int]],
+    structure: Mapping[str, Any],
+) -> Any:
+    """Recomputes the normals of a crease surface after its vertices moved."""
+    import numpy as np
+
+    moved = np.asarray(vertices, dtype=float).reshape(-1, 3)
+    faces = np.asarray(triangles, dtype=np.int64).reshape(-1, 3)
+    return _crease_normals(moved, faces, structure)
+
+
+def build_crease_mesh(
+    o3d: Any,
+    surface: Mapping[str, Any],
+    color: Sequence[float],
+) -> Any:
+    """Creates an Open3D mesh from :func:`crease_surface` output."""
+    import numpy as np
+
+    mesh = o3d.geometry.TriangleMesh()
+    mesh.vertices = o3d.utility.Vector3dVector(
+        np.ascontiguousarray(surface["vertices"], dtype=float)
+    )
+    mesh.triangles = o3d.utility.Vector3iVector(
+        np.ascontiguousarray(surface["triangles"], dtype=np.int64)
+    )
+    rgb = [float(channel) for channel in list(color)[:3]]
+    mesh.vertex_colors = o3d.utility.Vector3dVector(
+        np.tile(np.asarray(rgb, dtype=float), (len(surface["vertices"]), 1))
+    )
+    mesh.vertex_normals = o3d.utility.Vector3dVector(
+        np.ascontiguousarray(surface["normals"], dtype=float)
+    )
+    return mesh
+
+
 def _make_mesh(o3d: Any, vertices: Sequence[Sequence[float]],
                triangles: Sequence[Sequence[int]],
                color: Sequence[float]) -> Any:
-    """Builds a uniformly coloured triangle mesh."""
-    mesh = o3d.geometry.TriangleMesh()
-    mesh.vertices = o3d.utility.Vector3dVector([[float(v) for v in row] for row in vertices])
-    mesh.triangles = o3d.utility.Vector3iVector([[int(i) for i in row] for row in triangles])
-    mesh.paint_uniform_color(list(color))
-    mesh.compute_vertex_normals()
-    return mesh
+    """Builds a uniformly coloured triangle mesh with crease-aware normals.
+
+    A shared-vertex mesh handed to ``compute_vertex_normals`` blends every
+    meeting face, so hole rims and folded edges drag whole planes' normals off
+    axis and light them as wedges/stripes.  The crease split keeps those edges
+    sharp (see :func:`crease_surface`); single-plane meshes are unchanged.
+    """
+    return build_crease_mesh(o3d, crease_surface(vertices, triangles), color)
 
 
 def _make_lines(o3d: Any, segments: Sequence[Sequence[Sequence[float]]],

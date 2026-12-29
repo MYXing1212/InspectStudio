@@ -565,6 +565,36 @@ def _rgb(color: Tuple[int, int, int], alpha: int) -> Tuple[int, int, int, int]:
     return int(color[0]), int(color[1]), int(color[2]), int(alpha)
 
 
+_LABEL_FONT: Any = None
+_LABEL_FONT_READY = False
+
+
+def _handle_label_font() -> Any:
+    """Cached label font for :func:`draw_handles`.
+
+    Resolving ``arialbd.ttf`` walks the system font directories (~0.7 ms per
+    call on Windows); the gizmo draws twice per frame, so the lookup alone
+    cost ~1.4 ms of every orbit tick.  The font object is stateless between
+    draws, so one cached instance serves every call.
+    """
+    global _LABEL_FONT, _LABEL_FONT_READY
+    if _LABEL_FONT_READY:
+        return _LABEL_FONT
+    from PIL import ImageFont
+
+    font = None
+    try:
+        font = ImageFont.truetype("arialbd.ttf", 15)
+    except Exception:  # pragma: no cover - no TTF on this machine
+        try:
+            font = ImageFont.load_default()
+        except Exception:  # pragma: no cover - PIL without a font at all
+            font = None
+    _LABEL_FONT = font
+    _LABEL_FONT_READY = True
+    return font
+
+
 def draw_handles(
     rgb: np.ndarray,
     camera: GizmoCamera,
@@ -574,6 +604,7 @@ def draw_handles(
     active_axis: Optional[int] = None,
     origin_radius: float = 4.0,
     labels: bool = False,
+    in_place: bool = False,
 ) -> np.ndarray:
     """Composites the handles into an ``H x W x 3`` uint8 buffer.
 
@@ -581,6 +612,11 @@ def draw_handles(
     last-good fallback, and drawing into that would leave handle trails across
     a dropped frame.  When PIL is unavailable the input is returned untouched
     (the gizmo is an aid, never a reason to fail a render).
+
+    ``in_place`` is an internal fast path for callers that already own a fresh
+    buffer (the second overlay pass in ``_compose_gizmo``): it skips the
+    3.9 MB full-frame copy when the input cannot alias the cached fallback
+    frame.  Keep it ``False`` for anything else.
 
     ``labels`` writes X / Y / Z just past each shaft tip.  Colour alone is
     ambiguous once two axes project close together (a wrist-down view), and a
@@ -605,15 +641,7 @@ def draw_handles(
     height, width = rgb.shape[:2]
     origin = np.asarray(origin, dtype=float).reshape(3)
     origin_depth = camera.depth_of(origin)
-    font = None
-    if labels:
-        try:
-            font = ImageFont.truetype("arialbd.ttf", 15)
-        except Exception:  # pragma: no cover - no TTF on this machine
-            try:
-                font = ImageFont.load_default()
-            except Exception:  # pragma: no cover - PIL without a font at all
-                font = None
+    font = _handle_label_font() if labels else None
 
     # One projection pass, kept so the drawing pass below does not repeat it.
     projected: List[Tuple[Handle, np.ndarray, np.ndarray, Optional[Tuple[np.ndarray, np.ndarray]]]] = []
@@ -705,6 +733,6 @@ def draw_handles(
 
     crop = np.ascontiguousarray(rgb[y0:y1, x0:x1, :3])
     composited = Image.alpha_composite(Image.fromarray(crop).convert("RGBA"), overlay)
-    out = np.array(rgb, dtype=np.uint8, copy=True)
+    out = rgb if in_place else np.array(rgb, dtype=np.uint8, copy=True)
     out[y0:y1, x0:x1] = np.asarray(composited.convert("RGB"), dtype=np.uint8)
     return out

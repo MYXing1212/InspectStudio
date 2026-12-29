@@ -234,12 +234,38 @@ class StudioReplanMixin:
                 ("不可达", result.audit.get("unreachable", 0)),
             ) if count
         )
+        stats = result.stats if isinstance(getattr(result, "stats", None), Mapping) else {}
+        verdicts = stats.get("verdicts") if isinstance(stats.get("verdicts"), Mapping) else {}
+        undecidable = int(
+            verdicts.get("undecidable", stats.get("undecidable_probes", 0)) or 0
+        )
         label = result.to_payload().get("label") or result.method
+        feature_total = int(stats.get("feature_total", 0) or 0)
+        feature_ok = int(stats.get("feature_feasible", 0) or 0)
+        feature_note = (
+            f" · 特征可测 {feature_ok}/{feature_total}" if feature_total > 0 else ""
+        )
+        observability = (
+            stats.get("observability")
+            if isinstance(stats.get("observability"), Mapping)
+            else {}
+        )
+        observability_note = ""
+        if observability:
+            if observability.get("reliable"):
+                observability_note = " · 位姿可观"
+            else:
+                modes = observability.get("degenerate_modes") or []
+                count = len(modes) if isinstance(modes, (list, tuple)) else 0
+                observability_note = f" · 位姿退化 {int(count)} 向"
         return (
             f"视点规划：{label} · {len(result.viewpoints)} 个视点"
             f" · 覆盖率 {result.coverage_fraction * 100:.1f}%"
             f" · 行程 {result.path_length_mm:.0f} mm"
             + (f" · 淘汰 {audit}" if audit else "")
+            + (f" · 无法判定 {undecidable}" if undecidable else "")
+            + feature_note
+            + observability_note
         )
 
     def _set_view_plan_summary(self, text: str) -> None:

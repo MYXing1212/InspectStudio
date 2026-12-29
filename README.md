@@ -50,9 +50,16 @@
 | `nbv` | 贪心 NBV | 增益 × 测量质量 ÷（1 + 行程代价），逐步补盲 |
 | `feature_density` | 特征自适应密度 | 邻域法向夹角作曲率权重，棱边加密并加切向补视 |
 | `gs_nbv` | 3DGS 辐射场 NBV | 用泼溅渲染的 alpha 置信度替代射线判定 |
+| `gain_frontier` | 覆盖增益前沿（weakest-first） | IntelX 式最弱探针优先 + 局部覆盖分量增益/行程打分；无候选视图可测的探针单独标为「无法判定」盲区 |
+| `feature_fmq` | 特征测量质量（FMQ） | 针对特征轮廓：深度一致性（偏移点可测）+ 完整性 + KS 均匀性；特征簇分层候选视点 + `λ_f·新变可行特征数 + λ_p·新增可测点` 贪心 |
+| `degeneracy_nbv` | 退化感知 NBV（可观性） | 点-面配准信息矩阵 6×6 + 退化模式标签；覆盖率达标后仅在位姿退化且候选能提升最小特征值时才补视点 |
+
+- `feature_fmq`（`sim/feature_viewpoint.py`，思想来源 Zhang et al., *Optics and Laser Technology* 203 (2026) 116282）：特征可显式经 `PlanningScene.features` 传入（`FeatureRegion` 或 JSON 映射），否则自动提取高曲率区域（折板棱边/闭合环按 PCA 与单链接聚类），平面回退为整表面特征。候选视点按法向角分组 → 深度分层 → 传感器 footprint 平面格聚类，在 `max_tilt_deg` 半锥内环状采样 + 确定性抖动；`stats` 暴露 `feature_total/feature_feasible/feature_reports(auto_features,candidates,angular_groups,depth_groups,planar_cells,probes,selection_steps,fmq_all_feasible,events)`，`coverage_basis="feature_points"`（覆盖率按特征采样点而非整面）。Studio 视点规划摘要追加「· 特征可测 m/n」。
+- `degeneracy_nbv`（`sim/degeneracy_view.py`，思想来源 Yang, Gai & Da, *IEEE TVCG* 32(12):10642–10656 (2026)）：每视点按入射余弦加权的 `H = Σ w JᵀJ`（`J=[n, ((p−c)×n)/L]`，固定旋转中心与长度尺度方可跨视角累加）；`stats` 暴露 `observability(rank/condition_number/eigenvalues/degenerate_modes/...)、final_rank、final_reliable、degeneracy_repair_events、stop_reason、coverage_basis="surface_probes"`。物理不可观场景（如单平面）覆盖率达标后停止而不烧完视点预算；Studio 摘要追加「· 位姿可观 / 位姿退化 k 向」。
 
 - 统一的 `ScanCone`：宽 / 高 FOV、工作距、景深、最大入射角、检测器像素、GSD 上限，可由内核传感器参数构造。
 - 遮挡判定用每相机一张低分辨率深度缓冲 + 3×3 邻域容差，避免逐点射线造成卡顿。
+- `sim/scan_verdict.py` 把覆盖分成 covered / uncovered / undecidable 三态：uncovered 是候选视图能测但计划未选，undecidable 是任何候选视图都测不到的结构性盲区；`gain_frontier` 在 `stats["verdicts"]` 输出三态计数，Studio 视点规划摘要会追加「无法判定 N」。
 - `audit_views()` 输出可见 / 被挡 / 朝向点数、平均入射角、GSD 与景深判定，解释「为什么这个站位测不到」。
 - Studio 规划面板可切换方法并「生成视点规划」，摘要显示视点数量、覆盖率、行程与淘汰原因（仅预览，不改变内核已提交的轨迹）。
 
@@ -72,6 +79,22 @@
 - **参数与约束**：相机工作空间由工件 AABB + 现场 scanner 的 `working_distance`（`_planning_cone()`）推导；禁入球半径 `max(包围球半径+80 mm, 0.9×工作距)`；起始机位来自当前 3D 视角方向（或左/右偏 60°、正上方），始终投影回可行域。导入/更换工件或规划数据后旧结果自动失效（覆盖层同步移除），需重新运行。
 - **依赖/许可**：`scipy==1.18.1`（BSD-3-Clause，解析误差函数 `erf/erfc` 与 SLSQP）；InfoField3D 上游 MIT 许可原文见 `third_party/InfoField3D-LICENSE.txt`，`sim/infofield3d.py` 文件头保留出处/版权/修改说明；未引入上游示例数据、VLM/ONNX 模型与 OpenGL 查看器。详见 `docs/许可证审查记录.md` §十二。
 
+#### 论文同款配图与画布外观（`sim.paper_figures` / `sim.figure_style`）
+
+- **外观预设**（`sim/figure_style.py`）：`dark`（默认工作界面）/ `light`（浅灰）/ `white`（白底论文），每套统一给出背景 RGBA、地面网格与轴线、面板/边框/文字层级、工件网格与 8 色系列色板；Studio 实时视口、状态校验与配图渲染共用同一份纯数据。
+- **实时画布**：Ribbon「配图」页可切换 3D 画布背景（`scene_bg` 动作）与显示/隐藏地面网格（`layer:grid`）；场景重建签名包含主题，切换后立即重绘背景与按主题着色的地面网格，导出的场景配图跟随当前背景与网格开关。
+- **论文式配图**（`sim/paper_figures.py`，纯 **Pillow + NumPy** 软件渲染，无 matplotlib，确定性）：
+  | 类别 | 文件 | 内容 / 对应论文图 |
+  |---|---|---|
+  | `scene` | `scene.png` | 干净场景图：工件实心网格、机械臂骨架、夹具/障碍淡色、轨迹/站点 `S1…`、图例、X/Y/Z 轴与题注 |
+  | `feature` | `feature_sheet.png` | 2×2 特征配图（Fig.12 同款）：(a) 特征簇与采样点 (b) 候选视点 (c) 规划视点与路径 (d) 各特征完整性 C / 均匀性 K 柱状与 `c_thr`/`k_thr` 阈值 |
+  | `compare` | `method_comparison.png` | 全部 8 种规划方法在同一工件、同一传感器锥下的覆盖率 / 视点数 / 路径长度对比柱状图 |
+  | `observability` | `observability.png` | 退化感知 NBV：(a) 选中视点与路径 (b) 对数刻度位姿信息矩阵特征值谱与退化模式 (c) 秩/条件数/覆盖率/修复事件/停止原因摘要 |
+  | `schematic` | `framework.png` / `clustering.png` / `candidate_viewpoints.png` / `measurability.png` | 方法原理示意图（Fig.4–7 同款）：算法框架、特征点四步聚类、局部坐标系与锥环候选视点、深度一致性可测判定（遮挡射线与辅助轮廓） |
+- **命令行**：`python -m sim.paper_figures --figure all|scene|feature|compare|observability|schematic --part <mesh> --out results/figures --theme white|light|dark --grid --language en|zh [--width N --height N]`；成功输出单份 JSON（`status/kind/files/out_dir`），缺工件或未知类别返回码 2，渲染失败返回 1。
+- **Studio 导出**：Ribbon「配图」页的「场景配图 / 特征配图 / 方法对比 / 可观性图 / 原理示意 / 全部导出」按当前工件（含转台姿态）、传感器锥、画布主题与「英文标注」开关导出到 `results/figures/<时间戳>-<类别>/`，状态栏与 Console 日志给出路径/文件数；未导入工件时提示先导入网格。
+- **许可**：所有配图由本项目用 Pillow 自绘（几何与数据来自现有规划/特征/可观性模块），未复制论文中的任何图像或表格；详见 `docs/许可证审查记录.md` §十四。
+
 ### 1.6 3DGS 辐射场
 
 - **标准格式**：读写 INRIA 3DGS `.ply`（`f_dc_0..2 / opacity / scale_0..2 / rot_0..3`），与 gsplat、LichtFeld、gaussian-splatting 产物互通。
@@ -81,13 +104,14 @@
 
 ### 1.7 3D 工作台
 
-Ribbon 工作台（`--studio`）：顶部 6 页 Ribbon（文件 / 工作流 / 装配 / 视图 / 规划与仿真 / 工具，含工作流步骤与就绪灯、交互工具、四路预览开关、场景树展开/收起、播放与视频命令）与嵌入的 3D 场景，左侧场景树，右侧分组折叠的控制面板，底部全局状态栏；主窗口不再另设工具轨/工作流条/播放条。
+Ribbon 工作台（`--studio`）：顶部 7 页 Ribbon（文件 / 工作流 / 装配 / 视图 / 配图 / 规划与仿真 / 工具，含工作流步骤与就绪灯、交互工具、四路预览开关、画布主题/网格与论文配图导出、场景树展开/收起、播放与视频命令）与嵌入的 3D 场景，左侧场景树，右侧分组折叠的控制面板，底部全局状态栏；主窗口不再另设工具轨/工作流条/播放条。
 
 - **布局**：三栏自适应（宽屏双列 → 中宽保留画布与控件栏 → 极窄单列）；场景树 / 画布 / 面板之间的分隔条可拖动，尺寸按最小宽高收敛。
 - **导航**：左键旋转、中键平移、滚轮缩放，`F8` 复位；`Shift` 不改变左键语义；Windows 水平滚轮并入同一缩放路径；拖拽结束在窗口外由物理按键对账自愈。
 - **选择**：单击画布对象即选中（与场景树、Gizmo 共用同一选择模型），双击取景，拖拽超过 6 px 判为视角操作。
 - **相机预览**：Tracker 左 / 右目、Scanner 相机、Scanner 视场点云四路，可切 RGB / 灰度 / 深度 / 点云；在 Ribbon「视图」页勾选 1–4 路预览（可并排停靠）或独立弹出窗口（1 路单画面 / 2 路并排 / 3–4 路 2×2），支持滚轮缩放、左键平移、双击重置。
 - **可扫描区域高亮**：直接调用内核 `SensorModel.is_measurable`，当前位姿可测表面实时染琥珀色，百分比按三角面积加权。
+- **零件表面法线与实时帧性能**：工件、外部轴体与扫描覆盖网格统一使用折痕感知法线（`sim.visualizer.crease_surface`，硬边阈值 35°，按「顶点 + 法线簇」拆分并面积加权），避免焊接 / 细化网格在孔口与翻边处把相邻面法线混入整片平面、产生随视角滑移的条纹；转台 / 位姿移动时原地刷新拆分顶点与法线，覆盖色按拆分映射投影到渲染顶点。实时链路另含判帧抽样（空白帧均值与未照亮比例）、位姿与对象变换 / 传感器帧缓存、Gizmo 字体缓存与第二遍原地合成（详见 `docs/工业零件测量路径规划测试报告.md` 迭代二十七）。
 - **InfoField3D 信息场视点**：独立浮动窗「InfoField3D · 任务信息场视点规划」展示任务权重 → 信息场 J(x) → 可行域 → 解析梯度/SLSQP 视点优化四阶段，并可把权重点云、优化路径、起点/最优点与相机视锥叠加回主画布（见 §1.5 末）。
 - **位姿得分卡片**：0–100 总分与四个分项（碰撞、Tracker 标志点、Scanner 有效覆盖、姿态连贯性），阈值与权重见 `configs/score.json`。
 - **仿真与回放**：逐站点播放 / 暂停 / 单帧 / 跳站 / 倍速 / 循环，回放只用于观察，不会把规划标成「仿真通过」。
@@ -257,6 +281,8 @@ python -m inspect_studio run --config configs/studio/cell.json \
 | `calibrate --samples PATH [--convention ...] [--exclude ...] [--out PATH]` | 手眼标定 |
 | `quality --samples PATH [--no-fit] [--out PATH]` | 拟合 dropout 模型并报告有效覆盖率 |
 
+**论文配图导出**：`python -m sim.paper_figures --figure all --part <mesh> --out results/figures --theme white --language zh`（类别与参数见 §1.5「论文同款配图与画布外观」）。
+
 **退出码**
 
 | 码 | 含义 | 典型 `code` |
@@ -276,6 +302,7 @@ python -m inspect_studio run --config configs/studio/cell.json \
 | 路径 | 说明 |
 |---|---|
 | `results/plans/plan_<digest16>/` | 每次规划完成后的自动导出（`plan_bundle.json`、`trajectory.json`、`coverage.json`、`summary.md`）；可用 `INSPECT_STUDIO_EXPORT_DIR` 覆盖根目录 |
+| `results/figures/<时间戳>-<类别>/` | Ribbon「配图」页导出的论文式配图 PNG（`scene` / `feature` / `compare` / `observability` / `schematic` / `all`）
 | `results/studio/` | 启动脚本（`--out results/studio`）的当前运行产物 |
 | `results/verification/<主题>/` | 各轮验证 / 测试产物与脚本 |
 | `results/archive/legacy/` | 历史截图、日志与扫描候选目录 |

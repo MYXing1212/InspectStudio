@@ -36,7 +36,9 @@ from sim import (  # noqa: E402
     coverage_panel,
     external_axes,
     file_drop,
+    figure_style,
     native_file_dialog,
+    paper_figures,
     planning_methods,
     pose_probe,
     pose_score,
@@ -880,7 +882,14 @@ def _small_texture(rgb: np.ndarray) -> np.ndarray:
     return texture.reshape(-1)
 
 
-def _grid_lineset(o3d: Any, half: float = 1600.0, step: float = 200.0) -> Any:
+def _grid_lineset(
+    o3d: Any,
+    half: float = 1600.0,
+    step: float = 200.0,
+    *,
+    grid_rgb: Any = None,
+    axis_rgb: Any = None,
+) -> Any:
     """Builds a receding, low-contrast XY grid.
 
     Open3D's built-in ``show_ground_plane`` draws a dense high-frequency grid
@@ -915,8 +924,12 @@ def _grid_lineset(o3d: Any, half: float = 1600.0, step: float = 200.0) -> Any:
     # as pure black -- the "ground disappeared" symptom.  A 0.55 floor still
     # fades towards the edge but stays visible.
     fade = np.clip(1.10 - 0.75 * radial, 0.55, 1.0)
-    base = np.asarray(studio_ui.PALETTE["grid"], dtype=float) / 255.0
-    axis_rgb = np.asarray(studio_ui.PALETTE["grid_axis"], dtype=float) / 255.0
+    base = np.asarray(
+        studio_ui.PALETTE["grid"] if grid_rgb is None else grid_rgb, dtype=float
+    ) / 255.0
+    axis_rgb = np.asarray(
+        studio_ui.PALETTE["grid_axis"] if axis_rgb is None else axis_rgb, dtype=float
+    ) / 255.0
     # LineSet.colors is **per line**, not per vertex.  The earlier code gave
     # it one colour per endpoint; Open3D then discarded the array and drew the
     # default light grey, which is why darkening PALETTE["grid"] changed
@@ -1377,6 +1390,16 @@ class _StudioWorkspace(
         self._pose_ref_frames: Optional[List[np.ndarray]] = None
         self._pose_ref_inverse: Optional[List[np.ndarray]] = None
         self._pose_moved = 0
+        #: Joint vector the arm bindings were last positioned for.  Camera-only
+        #: repaints re-enter :meth:`_update_pose_transforms` with an unchanged
+        #: pose; skipping the FK solve there saves ~0.5 ms per frame.  Cleared
+        #: whenever geometry is re-added at its build pose (scene rebuild,
+        #: preview restore) or a setter fails.
+        self._pose_applied_joints: Optional[Tuple[float, ...]] = None
+        self._pose_last_links = 0
+        #: Last object transform applied per target ("tracker", "workpiece",
+        #: "fixture").  Identical matrices skip the per-prop setter calls.
+        self._object_transforms_applied: Optional[Dict[str, np.ndarray]] = None
         self._render_retries = 0
         #: Paints, damaged reads, and paints that had to keep the previous
         #: frame.  Surfaced in the diagnostic tab and the snapshot payload:
@@ -1639,6 +1662,11 @@ class _StudioWorkspace(
         self._coverage_panel_rect: Optional[Tuple[int, int, int, int]] = None
         self._scan_mesh: Any = None
         self._scan_mesh_key: Tuple[int, int] = (0, 0)
+        #: Split-vertex map + corner table of ``_scan_mesh`` (crease normals).
+        #: ``source`` projects display-mesh per-vertex colours onto the split
+        #: render mesh; ``crease`` lets moved parts refresh normals in place.
+        self._scan_mesh_source: Any = None
+        self._scan_crease: Any = None
         #: Trajectory playback highlight: repainted from the coverage model's
         #: per-waypoint masks when the active station or masks change.
         self._replay_highlight_dirty = True
@@ -3290,6 +3318,8 @@ class _StudioWorkspace(
             self._on_play_plan_video()
         elif token == "error_report":
             self._on_export_error_report()
+        elif token.startswith("figure:"):
+            self._on_export_figures(token.split(":", 1)[1])
         elif token == "import_urdf":
             self._on_import_urdf()
         elif token == "load_demo_urdf":
@@ -3357,6 +3387,18 @@ class _StudioWorkspace(
             self._apply({"kind": "marker_ids", "value": bool(value)})
         elif token == "external_show_axes":
             self._apply({"kind": "external_show_axes", "value": bool(value)})
+        elif token == "scene_grid":
+            self._apply({"kind": "layer", "name": "grid", "value": bool(value)})
+        elif token == "figure_english":
+            self._apply({"kind": "figure_english", "value": bool(value)})
+        elif token.startswith("scene_bg:"):
+            # Exclusive radio group: clicking the active preset asks to uncheck
+            # it, which must keep the current background; state sync restores
+            # the check mark on the next pump.
+            if value:
+                self._apply({"kind": "scene_bg", "value": token.split(":", 1)[1]})
+            else:
+                self._refresh_labels()
         elif token.startswith("wf:"):
             self._apply_workflow_step(token.split(":", 1)[1])
         elif token.startswith("view:"):
@@ -3473,6 +3515,22 @@ class _StudioWorkspace(
             states[f"chk_ribbon_view_{name}"] = {
                 "checked": bool(views.get(name, False))
             }
+        # Figure page: canvas theme radio group, ground-grid switch and the
+        # annotation-language toggle mirror the state.
+        active_theme = figure_style.normalize_scene_theme(
+            getattr(self.state, "scene_bg", figure_style.DEFAULT_SCENE_THEME)
+        )
+        for theme_name in figure_style.SCENE_THEME_NAMES:
+            states[f"chk_ribbon_scene_bg_{theme_name}"] = {
+                "checked": active_theme == theme_name
+            }
+        layers = getattr(self.state, "layers", None) or {}
+        states["chk_ribbon_scene_grid"] = {
+            "checked": bool(layers.get("grid", True))
+        }
+        states["chk_ribbon_figure_en"] = {
+            "checked": bool(getattr(self.state, "figure_english", True))
+        }
         try:
             apply_states(states)
         except Exception:  # pragma: no cover - cosmetic mirror only
@@ -5875,7 +5933,7 @@ class _StudioWorkspace(
                 self._add_tip(
                     method_tip,
                     "按所选方法在工件表面生成扫描视点，并给出覆盖率/行程/淘汰原因"
-                    "（法向光栅 / 可视性锥+覆盖贪心 / 贪心 NBV / 特征自适应 / 3DGS-NBV）",
+                    "（法向光栅 / 可视性锥+覆盖贪心 / 贪心 NBV / 特征自适应 / 3DGS-NBV / 覆盖增益前沿 / 特征FMQ / 退化感知NBV）",
                 )
                 summary = dpg.add_text(
                     "视点规划：尚未生成", tag="view_plan_summary", wrap=340
@@ -9207,6 +9265,85 @@ class _StudioWorkspace(
         self._log_event("INFO", self._status_hint, source="errors")
         self._refresh_labels()
 
+    def _on_export_figures(self, kind: str = "all") -> List[str]:
+        """Renders paper-style figures for the current part into ``results/figures``.
+
+        The figure exporter is pure Pillow + NumPy (no matplotlib), so it works
+        in the packaged GUI.  Background theme follows the canvas preset and
+        the clean scene figure also follows the ground-grid switch; the
+        analytical figures stay on a clean canvas.
+        """
+        requested = str(kind or "").strip().lower()
+        label = (
+            "全部配图"
+            if requested == "all"
+            else paper_figures.FIGURE_LABELS.get(requested, requested)
+        )
+        try:
+            payload = self.payload if isinstance(getattr(self, "payload", None), Mapping) else {}
+            workpiece: Dict[str, Any] = {}
+            getter = getattr(self, "_preview_workpiece", None)
+            if callable(getter):
+                workpiece = dict(getter() or {})
+            if not workpiece:
+                dataset = payload.get("scene_dataset") or {}
+                workpiece = dict(dataset.get("workpiece") or {})
+            has_mesh = bool(workpiece.get("vertices")) and bool(workpiece.get("triangles"))
+            if requested != "schematic" and not has_mesh:
+                self._status_hint = f"导出{label}失败：请先导入工件网格"
+                logger = getattr(self, "_log_event", None)
+                if callable(logger):
+                    logger("WARN", self._status_hint, source="figures")
+                self._refresh_labels()
+                return []
+            state = getattr(self, "state", None)
+            theme = figure_style.normalize_scene_theme(
+                getattr(state, "scene_bg", figure_style.DEFAULT_SCENE_THEME)
+            )
+            language = "en" if bool(getattr(state, "figure_english", True)) else "zh"
+            layers = getattr(state, "layers", None) or {}
+            grid = bool(layers.get("grid", True)) if requested == "scene" else False
+            cone_getter = getattr(self, "_planning_cone", None)
+            cone = None
+            if callable(cone_getter):
+                try:
+                    cone = cone_getter()
+                except Exception:  # pragma: no cover - cone optional in tests
+                    cone = None
+            stamp = time.strftime("%Y%m%d-%H%M%S")
+            root = Path(_ROOT) / "results" / "figures"
+            out_dir = root / f"{stamp}-{requested}"
+            suffix = 2
+            while out_dir.exists():
+                out_dir = root / f"{stamp}-{requested}-{suffix}"
+                suffix += 1
+            self._status_hint = f"正在导出{label}…"
+            self._refresh_labels()
+            paths = paper_figures.export_figures(
+                requested,
+                out_dir,
+                workpiece=workpiece,
+                payload=payload,
+                cone=cone,
+                theme=theme,
+                grid=grid,
+                language=language,
+            )
+        except Exception as exc:
+            self._status_hint = f"导出{label}失败：{type(exc).__name__}: {exc}"
+            logger = getattr(self, "_log_event", None)
+            if callable(logger):
+                logger("ERROR", self._status_hint, source="figures")
+            self._refresh_labels()
+            return []
+        self._last_figure_dir = str(out_dir)
+        self._status_hint = f"{label}已导出：{out_dir}（{len(paths)} 个文件）"
+        logger = getattr(self, "_log_event", None)
+        if callable(logger):
+            logger("INFO", self._status_hint, source="figures")
+        self._refresh_labels()
+        return [str(path) for path in paths]
+
     def _build_console_window(self) -> None:
         """Floating console that mirrors the runtime log and stderr.
 
@@ -9848,7 +9985,34 @@ class _StudioWorkspace(
         coverage overlay must all share.  The URDF path ends at the flange, so
         ``flange_to_sensor`` is composed here; the payload path already carries
         it on the last link frame.
+
+        On the URDF path the result depends only on the joint vector and the
+        tool offset, so it is cached: the gizmo alone asked for it twice per
+        repaint and each ``link_frames`` pass cost ~0.3 ms (measured 0.6 ms
+        per orbit frame).  The key includes the joint values and the composed
+        tool matrix, so a pose or tool change misses immediately.
         """
+        kin = getattr(self, "_robot_kin", None)
+        joints = getattr(getattr(self, "state", None), "joint_angles", None)
+        cache_key: Optional[Tuple[Any, ...]] = None
+        flange: Optional[np.ndarray] = None
+        if kin is not None and joints is not None and len(joints) == kin.dof:
+            try:
+                flange = self._flange_to_sensor_matrix()
+                cache_key = (
+                    tuple(round(float(value), 9) for value in joints),
+                    id(kin),
+                    flange.tobytes(),
+                )
+                cached = getattr(self, "_sensor_frame_cache", None)
+                if (
+                    cached is not None
+                    and cached[0] == cache_key
+                    and cached[1] is not None
+                ):
+                    return np.array(cached[1], dtype=float, copy=True)
+            except Exception:  # pragma: no cover - partial test workspaces
+                cache_key = None
         try:
             frames = self._current_frames()
         except Exception:  # pragma: no cover - partially built workspace
@@ -9859,7 +10023,11 @@ class _StudioWorkspace(
         if matrix.shape != (4, 4) or not np.all(np.isfinite(matrix)):
             return None
         if self._using_urdf_kinematics():
-            matrix = matrix @ self._flange_to_sensor_matrix()
+            if flange is None:
+                flange = self._flange_to_sensor_matrix()
+            matrix = matrix @ flange
+        if cache_key is not None:
+            self._sensor_frame_cache = (cache_key, matrix.copy())
         return matrix
 
     # ------------------------------------------------------------------
@@ -9996,7 +10164,7 @@ class _StudioWorkspace(
         )
         return tool_gizmo.draw_handles(
             rgb, camera, tool_gizmo.build_handles(frame, self.state.gizmo_mode),
-            origin, active_axis=active, labels=True,
+            origin, active_axis=active, labels=True, in_place=True,
         )
 
     def _gizmo_drag_begin(self, pixel: Sequence[float]) -> bool:
@@ -10444,11 +10612,10 @@ class _StudioWorkspace(
                 continue
             vertices, triangles = geometry_data
             colour = body_colours.get(kind, (0.5, 0.5, 0.5))
-            mesh = o3d.geometry.TriangleMesh()
-            mesh.vertices = o3d.utility.Vector3dVector(vertices)
-            mesh.triangles = o3d.utility.Vector3iVector(triangles.astype(np.int32))
-            mesh.compute_vertex_normals()
-            mesh.paint_uniform_color(list(colour))
+            # Crease-aware normals: an external body loaded from a shared-
+            # vertex mesh used to go through compute_vertex_normals and could
+            # show the same blended-normal wedge stripes as the workpiece.
+            mesh = visualizer._make_mesh(o3d, vertices, triangles, colour)
             props.append((f"ext:{object_id}:body", mesh, colour, "defaultLit", object_id, "body"))
             if not show_axes or kind not in external_axes.AXIS_KINDS:
                 continue
@@ -12220,6 +12387,12 @@ class _StudioWorkspace(
             int(getattr(getattr(self.state, "trajectory", None), "revision", 0)),
             # InfoField3D overlay result/visibility (student of the same scene).
             infofield_token,
+            # Canvas appearance preset (background + ground-grid tint).  Part
+            # of the rebuild signature because both are applied once when the
+            # scene is populated, not per frame.
+            figure_style.normalize_scene_theme(
+                getattr(self.state, "scene_bg", figure_style.DEFAULT_SCENE_THEME)
+            ),
         )
 
     def _populate_scene(self) -> None:
@@ -12498,7 +12671,16 @@ class _StudioWorkspace(
         add_infofield = getattr(self, "_add_infofield_overlay", None)
         if callable(add_infofield):
             add_infofield()
-        self.scene.set_background([0.055, 0.062, 0.082, 1.0])
+        canvas_theme = figure_style.scene_theme(
+            getattr(self.state, "scene_bg", figure_style.DEFAULT_SCENE_THEME)
+        )
+        self.scene.set_background(
+            list(
+                figure_style.scene_background_rgba(
+                    getattr(self.state, "scene_bg", figure_style.DEFAULT_SCENE_THEME)
+                )
+            )
+        )
         self.scene.set_lighting(
             self.rendering.Open3DScene.LightingProfile.SOFT_SHADOWS,
             np.array([0.45, -0.65, -0.61], dtype=np.float32),
@@ -12507,13 +12689,21 @@ class _StudioWorkspace(
         self.scene.show_ground_plane(False, self.rendering.Scene.GroundPlane.XY)
         if self.state.layers.get("grid", True):
             self._add_material(
-                "__grid__", _grid_lineset(self.o3d),
+                "__grid__",
+                _grid_lineset(
+                    self.o3d,
+                    grid_rgb=canvas_theme["grid_rgb"],
+                    axis_rgb=canvas_theme["grid_axis_rgb"],
+                ),
                 "unlitLine", line_width=1.0,
             )
         # Capture the transform table the geometry was built with. From here on
         # a pose change is ``frame_now @ inv(frame_built)`` per object -- no
         # tessellation, no material creation, no scene clearing.
         self._pose_bindings = bindings
+        self._pose_applied_joints = None
+        self._pose_last_links = 0
+        self._object_transforms_applied = None
         self._external_bindings = external_bindings
         self._tracker_prop_names = tracker_names
         self._workpiece_prop_names = workpiece_names
@@ -12569,6 +12759,9 @@ class _StudioWorkspace(
         the layer is hidden; the next rebuild records the live name set again.
         """
         moved = 0
+        cache = getattr(self, "_object_transforms_applied", None)
+        if cache is None:
+            cache = self._object_transforms_applied = {}
         for target, names in (
             ("tracker", getattr(self, "_tracker_prop_names", None) or ()),
             ("workpiece", getattr(self, "_workpiece_prop_names", None) or ()),
@@ -12586,12 +12779,25 @@ class _StudioWorkspace(
                 matrix = self._object_transform(target)
             if np.allclose(matrix, np.eye(4), atol=1e-12) and not names:
                 continue
+            matrix = np.asarray(matrix, dtype=float)
+            last = cache.get(target)
+            if last is not None and np.array_equal(matrix, last):
+                # Fixture racks and the static tracker hold ~70 props that do
+                # not move between joint drags; re-setting the same transform
+                # on all of them cost ~0.7 ms of every repaint.
+                continue
+            failed = False
             for name in names:
                 try:
                     setter(name, matrix)
                 except Exception:  # pragma: no cover - name gone from scene
+                    failed = True
                     continue
                 moved += 1
+            if failed:
+                cache.pop(target, None)
+            else:
+                cache[target] = matrix.copy()
         return moved
 
     def _update_pose_transforms(self) -> int:
@@ -12626,6 +12832,22 @@ class _StudioWorkspace(
         bindings = getattr(self, "_pose_bindings", None) or []
         if reference is None or inverse is None or not bindings:
             return moved
+        kin = getattr(self, "_robot_kin", None)
+        kinematics_dof = int(getattr(kin, "dof", -1)) if kin is not None else -1
+        joint_values = getattr(self.state, "joint_angles", None)
+        applied_joints: Optional[Tuple[float, ...]] = None
+        if (
+            kinematics_dof > 0
+            and joint_values is not None
+            and len(joint_values) == kinematics_dof
+            and getattr(self, "_pose_ref_source", "") == "kinematics"
+        ):
+            applied_joints = tuple(round(float(value), 9) for value in joint_values)
+            if applied_joints == getattr(self, "_pose_applied_joints", None):
+                # Same joints, same table, geometry already moved: nothing to
+                # do on a camera-only repaint.
+                self._pose_moved = moved + int(getattr(self, "_pose_last_links", 0))
+                return self._pose_moved
         frames = self._current_frames()
         if not frames:
             return moved
@@ -12641,6 +12863,7 @@ class _StudioWorkspace(
             # has to be re-armed or the rebuild never happens.
             self._scene_signature_cache = None
             self._scene_dirty = True
+            self._pose_applied_joints = None
             return moved
         for name, index in bindings:
             delta = np.asarray(frames[index], dtype=float) @ inverse[index]
@@ -12652,9 +12875,12 @@ class _StudioWorkspace(
                 # (pump() already cleared the flag for this tick).
                 self._scene_signature_cache = None
                 self._scene_dirty = True
+                self._pose_applied_joints = None
                 return moved
             moved += 1
         self._pose_moved = moved
+        self._pose_applied_joints = applied_joints
+        self._pose_last_links = len(bindings) if applied_joints is not None else 0
         return moved
 
     def _scene_focus(self) -> np.ndarray:
@@ -12775,6 +13001,8 @@ class _StudioWorkspace(
         overlay.set_occluders(occluders)
         self._scan_mesh = None
         self._scan_mesh_key = (0, 0)
+        self._scan_mesh_source = None
+        self._scan_crease = None
         self._scan_last_pose = None
         self._scan_refined_pose = None
         self._replay_highlight_dirty = True
@@ -13078,7 +13306,25 @@ class _StudioWorkspace(
 
     def _paint_scan_mesh(self, mesh: Any, colors: np.ndarray) -> None:
         """Writes ``colors`` onto the cached scan mesh and keeps the scene live."""
-        mesh.vertex_colors = self.o3d.utility.Vector3dVector(colors)
+        palette = np.asarray(colors, dtype=float)
+        # The rendered mesh carries crease-split vertices (hole rims and folded
+        # edges keep their own normal) while the coverage array is indexed by
+        # the display mesh's shared vertices; project through the saved map.
+        source = getattr(self, "_scan_mesh_source", None)
+        try:
+            rendered_count = len(mesh.vertices)
+        except Exception:
+            rendered_count = len(palette)
+        if len(palette) != rendered_count:
+            if source is None or rendered_count != len(source) or len(palette) == 0:
+                # A foreign / stale palette must never reach Open3D (a length
+                # mismatch raises a native exception inside the render loop).
+                return
+            indices = np.asarray(source, dtype=np.int64)
+            if int(indices.min()) < 0 or int(indices.max()) >= len(palette):
+                return
+            palette = palette[indices]
+        mesh.vertex_colors = self.o3d.utility.Vector3dVector(palette)
         self._scene_dirty = True
         # When nothing else changed, swap the recoloured mesh into the live
         # scene *in place*. Forcing ``_populate_scene`` here re-tessellated the
@@ -13117,6 +13363,12 @@ class _StudioWorkspace(
                     ),
                     matte=True,
                 )
+                # The swapped-in geometry was just added at the origin; its
+                # world transform must be re-applied even if the turntable has
+                # not moved since the cached entry was recorded.
+                applied = getattr(self, "_object_transforms_applied", None)
+                if isinstance(applied, dict):
+                    applied.pop("workpiece", None)
 
     def _refresh_replay_highlight(self) -> bool:
         """Recolours the cached scan mesh with the replay highlight masks."""
@@ -13125,8 +13377,16 @@ class _StudioWorkspace(
         mesh = getattr(self, "_scan_mesh", None)
         if mesh is None:
             return False
+        source = getattr(self, "_scan_mesh_source", None)
         try:
-            vertex_count = len(mesh.vertices)
+            # Replay masks are indexed by the display mesh's shared vertices,
+            # not by the crease-split render vertices: the cached key carries
+            # that display vertex count.
+            key = getattr(self, "_scan_mesh_key", None)
+            if key and int(key[0]) > 0:
+                vertex_count = int(key[0])
+            else:
+                vertex_count = len(source) if source is not None else len(mesh.vertices)
         except Exception:  # pragma: no cover - malformed mesh
             return False
         colors = self._replay_colors(vertex_count)
@@ -13203,32 +13463,53 @@ class _StudioWorkspace(
             return
         key = (int(len(vertices)), int(len(triangles)))
         mesh = getattr(self, "_scan_mesh", None)
+        source = getattr(self, "_scan_mesh_source", None)
+        crease = getattr(self, "_scan_crease", None)
+        crease_cached = (
+            mesh is not None
+            and source is not None
+            and crease is not None
+            and len(source) == len(mesh.vertices)
+            and len(mesh.triangles) == key[1]
+        )
         if (
             mesh is None
             or key != getattr(self, "_scan_mesh_key", None)
-            or len(mesh.vertices) != key[0]
+            or (not crease_cached and len(mesh.vertices) != key[0])
         ):
             # Topology changed (first evaluation, or the mesh was subdivided
             # because it was too coarse to resolve the boundary): rebuild once.
-            mesh = visualizer._make_mesh(
-                self.o3d, vertices, triangles, scan_coverage.COLOR_UNSCANNABLE
+            # Normals are crease-aware: the subdivided overlay welds vertices,
+            # and plain compute_vertex_normals would blend hole rims / folded
+            # flanges into the surrounding plane, lighting it as streaks that
+            # slide across the part as the camera orbits.
+            surface = visualizer.crease_surface(vertices, triangles)
+            mesh = visualizer.build_crease_mesh(
+                self.o3d, surface, scan_coverage.COLOR_UNSCANNABLE
             )
             self._scan_mesh = mesh
             self._scan_mesh_key = key
+            self._scan_mesh_source = surface["source"]
+            self._scan_crease = surface["structure"]
         else:
             # Same topology but a moved part (turntable / fixture pose): the
             # cached mesh must follow the new vertices or the coloured surface
             # stays behind while the plain workpiece moves.  Recompute the
-            # normals too: Open3D caches them at construction, so a rotated
-            # part kept the old lighting while the highlight moved to the new
-            # pose (iteration 5).
+            # crease normals too: Open3D caches them at construction, so a
+            # rotated part kept the old lighting while the highlight moved to
+            # the new pose (iteration 5).
             try:
-                mesh.vertices = self.o3d.utility.Vector3dVector(
-                    np.asarray(vertices, dtype=float).reshape(-1, 3)
-                )
-                compute_normals = getattr(mesh, "compute_vertex_normals", None)
-                if compute_normals is not None:
-                    compute_normals()
+                moved = np.asarray(vertices, dtype=float).reshape(-1, 3)
+                faces = np.asarray(triangles, dtype=int).reshape(-1, 3)
+                if source is not None and crease is not None:
+                    mesh.vertices = self.o3d.utility.Vector3dVector(moved[source])
+                    mesh.vertex_normals = self.o3d.utility.Vector3dVector(
+                        visualizer.refresh_crease_normals(moved, faces, crease)
+                    )
+                else:
+                    # Lightweight mesh doubles in tests carry display vertices
+                    # only; keep the historical plain vertex update.
+                    mesh.vertices = self.o3d.utility.Vector3dVector(moved)
             except Exception:  # pragma: no cover - immutable fallback mesh
                 pass
         codes = getattr(result, "reason_codes", None)
@@ -13309,7 +13590,16 @@ class _StudioWorkspace(
         array = np.asarray(rgb)
         if array.ndim < 3 or array.size == 0:
             return True
-        return float(np.mean(array[:, :, :3])) < 1.5
+        pixels = array[:, :, :3]
+        # A full-frame mean over 1.3 M pixels cost ~2.8 ms of every paint (the
+        # second-largest CPU cost after the GL read-back).  An all-black frame
+        # is uniform, so sampling every fourth row/column gives the same
+        # decision in ~0.1 ms -- the same coarse grid :meth:`_unlit_fraction`
+        # already uses.  Small frames (unit tests, previews) stay exhaustive
+        # so threshold-boundary checks keep their exact arithmetic.
+        if pixels.shape[0] * pixels.shape[1] > 4096:
+            pixels = pixels[::4, ::4]
+        return float(np.mean(pixels)) < 1.5
 
     @staticmethod
     def _placeholder_frame() -> np.ndarray:
@@ -13387,7 +13677,15 @@ class _StudioWorkspace(
         if array.ndim < 3 or array.size == 0:
             return 1.0
         sample = array[::4, ::4, :3]
-        return float(np.mean(np.max(sample, axis=2) < 3))
+        if sample.ndim < 3 or sample.shape[2] < 3:
+            return float(np.mean(np.max(sample, axis=-1) < 3))
+        # "brightest channel < 3" is the same as "all three channels < 3".
+        # Three boolean masks cost 0.14 ms where ``np.max(axis=2)`` on uint8
+        # cost 1.0 ms -- it reduces through a generic loop per pixel.
+        dark = sample[..., 0] < 3
+        dark &= sample[..., 1] < 3
+        dark &= sample[..., 2] < 3
+        return float(np.mean(dark))
 
     def _frame_problem(self, rgb: Any) -> str:
         """``""`` when the frame is complete, otherwise what is wrong with it.
@@ -14110,6 +14408,10 @@ class _StudioWorkspace(
         # had been moved to the current pose is now back at the pose it was
         # built in. Re-apply the table before the next render sees it, or a
         # hidden-then-restored scanner would snap back to the build pose.
+        # The joints did not change, so the skip-if-unchanged cache must be
+        # dropped explicitly or the re-applied props would keep identity.
+        self._pose_applied_joints = None
+        self._object_transforms_applied = None
         self._update_pose_transforms()
 
     def _image_for_frame(
@@ -15566,6 +15868,7 @@ class _StudioWorkspace(
             "traj_remove", "traj_clear", "traj_group_new", "traj_group_select",
             "traj_group_remove", "gizmo_mode", "gizmo_toggle",
             "gizmo_target", "gizmo_frame", "object_pose", "object_pose_reset",
+            "scene_bg",
         ):
             self._scene_dirty = True
             if kind in ("station", "station_index", "tree_visibility", "tree_group"):
@@ -16670,6 +16973,7 @@ class _StudioWorkspace(
                 self._pose_bindings = [
                     entry for entry in bindings if entry[0] not in dead
                 ]
+                self._pose_applied_joints = None
         self._collision_highlight_names = []
 
     def _apply_collision_highlight(self) -> bool:
@@ -16757,6 +17061,9 @@ class _StudioWorkspace(
             added.append(highlight_name)
         self._collision_highlight_names = added
         if added:
+            # New shells start at the reference pose; force the transform
+            # table to run even when the joints did not change.
+            self._pose_applied_joints = None
             self._update_pose_transforms()
         return bool(added)
 

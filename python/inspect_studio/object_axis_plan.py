@@ -1141,6 +1141,7 @@ def _joint_rrt_connect(
     step_rad: float = 0.3,
     dense_step: float = 0.05,
     max_iterations: int = 140,
+    stats: Optional[Dict[str, Any]] = None,
 ) -> Optional[List[np.ndarray]]:
     """Bounded bidirectional RRT-Connect between two joint configurations.
 
@@ -1148,16 +1149,76 @@ def _joint_rrt_connect(
     the parking pose is blocked.  Every node and sampled midpoint is checked
     against the carried/fixed scene at the fixed turntable angle, and the
     returned path is re-checked densely before it is accepted.
+
+    Sampling adapts to the observed invalid-sample rate (FLIT*-inspired rule,
+    no learned policy): a high rejection rate shrinks the steer step and
+    batches several independent samples per iteration to find a narrow passage,
+    while a low rejection rate widens the step and uses one sample.  The
+    behaviour stays fully deterministic for a given RNG state.
     """
+    base_step = max(1e-6, float(step_rad))
+    current_step = base_step
+    window: List[bool] = []
+    sample_count = 0
+    rejected_count = 0
+    max_batch = 1
+    iterations_run = 0
+    dense_rejections = 0
+    trees: List[Dict[str, Any]] = []
+
+    def note_sample(accepted: bool) -> None:
+        nonlocal sample_count, rejected_count
+        sample_count += 1
+        if not accepted:
+            rejected_count += 1
+        window.append(bool(accepted))
+        if len(window) > 12:
+            del window[0]
+
+    def invalid_rate() -> float:
+        if not window:
+            return 0.0
+        return float(sum(1 for ok in window if not ok)) / float(len(window))
+
+    def adapt_step() -> None:
+        nonlocal current_step
+        rate = invalid_rate()
+        factor = max(0.55, min(1.35, 1.35 - 0.85 * rate))
+        current_step = base_step * factor
+
+    def write_stats(succeeded: bool, stop: str) -> None:
+        if stats is None:
+            return
+        rate = float(rejected_count) / float(sample_count) if sample_count else 0.0
+        stats.update(
+            {
+                "succeeded": bool(succeeded),
+                "stop_reason": stop,
+                "iterations": int(iterations_run),
+                "samples": int(sample_count),
+                "rejected_samples": int(rejected_count),
+                "invalid_sample_rate": float(rate),
+                "base_step_rad": float(base_step),
+                "final_step_rad": float(current_step),
+                "max_batch": int(max_batch),
+                "dense_rejections": int(dense_rejections),
+                "nodes": int(
+                    len(trees[0]["nodes"]) + len(trees[1]["nodes"])
+                ) if trees else 0,
+            }
+        )
+
     start_arr = np.asarray(start, dtype=float).reshape(-1)
     goal_arr = np.asarray(goal, dtype=float).reshape(-1)
     if len(start_arr) != len(goal_arr):
+        write_stats(False, "dimension_mismatch")
         return None
     low, high = _joint_limits(chain)
     if len(low) != len(start_arr):
         low = np.full(len(start_arr), -math.pi, dtype=float)
         high = np.full(len(start_arr), math.pi, dtype=float)
     if not sweep.free_at(start_arr, theta) or not sweep.free_at(goal_arr, theta):
+        write_stats(False, "endpoint_collision")
         return None
 
     trees = [
@@ -1169,17 +1230,17 @@ def _joint_rrt_connect(
         distances = np.linalg.norm(np.asarray(nodes) - target[None, :], axis=1)
         return int(np.argmin(distances))
 
-    def steer(source: np.ndarray, target: np.ndarray) -> np.ndarray:
+    def steer(source: np.ndarray, target: np.ndarray, step: float) -> np.ndarray:
         diff = target - source
         distance = float(np.max(np.abs(diff)))
-        if distance <= step_rad:
+        if distance <= step:
             return target.copy()
-        return source + diff * (step_rad / distance)
+        return source + diff * (step / distance)
 
-    def extend(tree: Dict[str, Any], target: np.ndarray) -> Optional[int]:
+    def extend(tree: Dict[str, Any], target: np.ndarray, step: float) -> Optional[int]:
         index = nearest(tree["nodes"], target)
         source = tree["nodes"][index]
-        candidate = steer(source, target)
+        candidate = steer(source, target, step)
         if not sweep.free_at(candidate, theta):
             return None
         if not sweep.free_at((source + candidate) * 0.5, theta):
@@ -1198,22 +1259,37 @@ def _joint_rrt_connect(
 
     active_index = 0
     for _ in range(max_iterations):
-        active = trees[active_index]
-        passive = trees[1 - active_index]
-        if rng.random() < 0.1:
-            q_rand = goal_arr if active_index == 0 else start_arr
+        iterations_run += 1
+        adapt_step()
+        rate = invalid_rate()
+        if rate < 0.35:
+            batch = 1
+        elif rate < 0.65:
+            batch = 2
         else:
-            q_rand = rng.uniform(low, high)
-        new_index = extend(active, q_rand)
+            batch = 3
+        max_batch = max(max_batch, batch)
+        active = trees[active_index]
+        new_index = None
+        for _attempt in range(batch):
+            if rng.random() < 0.1:
+                q_rand = goal_arr if active_index == 0 else start_arr
+            else:
+                q_rand = rng.uniform(low, high)
+            new_index = extend(active, q_rand, current_step)
+            note_sample(new_index is not None)
+            if new_index is not None:
+                break
         if new_index is None:
             active_index = 1 - active_index
             continue
+        passive = trees[1 - active_index]
         connected_index = None
         while True:
             target = active["nodes"][new_index]
             passive_index = nearest(passive["nodes"], target)
             source = passive["nodes"][passive_index]
-            candidate = steer(source, target)
+            candidate = steer(source, target, current_step)
             if not sweep.free_at(candidate, theta):
                 break
             if not sweep.free_at((source + candidate) * 0.5, theta):
@@ -1232,11 +1308,22 @@ def _joint_rrt_connect(
             else:
                 full = passive_path + active_path[::-1][1:]
             dense = _shortcut_joint_path(sweep, full, theta, dense_step, rng)
+            densely_valid = True
             for left, right in zip(dense[:-1], dense[1:]):
                 if not _segment_frames_free(sweep, left, right, theta, dense_step):
-                    return None
+                    densely_valid = False
+                    break
+            if not densely_valid:
+                # A coarse RRT edge can clip a thin forbidden band between its
+                # midpoint samples.  Reject this connection and keep growing
+                # both trees instead of throwing the whole search away.
+                dense_rejections += 1
+                active_index = 1 - active_index
+                continue
+            write_stats(True, "connected")
             return dense
         active_index = 1 - active_index
+    write_stats(False, "max_iterations")
     return None
 
 
@@ -1248,12 +1335,20 @@ def _plan_arm_leg(
     theta: Sequence[float],
     rng: np.random.Generator,
     joint_step_rad: float,
+    stats: Optional[Dict[str, Any]] = None,
 ) -> Optional[tuple[List[List[float]], bool]]:
     """Free path (optionally via RRT) between two arm configurations."""
     if _segment_frames_free(sweep, start, end, theta, joint_step_rad):
         return [], False
     path = _joint_rrt_connect(
-        sweep, chain, start, end, theta, rng, dense_step=joint_step_rad
+        sweep,
+        chain,
+        start,
+        end,
+        theta,
+        rng,
+        dense_step=joint_step_rad,
+        stats=stats,
     )
     if path is None:
         return None
@@ -1369,7 +1464,21 @@ def _plan_axis_transition(
         "used_rrt": False,
         "retreat": False,
         "collision_queries": 0,
+        "rrt_stats": [],
     }
+    rrt_stats: List[Dict[str, Any]] = []
+
+    def _rrt_leg(
+        start_q: Sequence[float], end_q: Sequence[float], theta: Sequence[float]
+    ) -> Optional[tuple[List[List[float]], bool]]:
+        leg_stats: Dict[str, Any] = {}
+        leg = _plan_arm_leg(
+            sweep, chain, start_q, end_q, theta, rng, joint_step_rad, stats=leg_stats
+        )
+        if leg_stats:
+            rrt_stats.append(leg_stats)
+        return leg
+
     if sweep.same_orientation(theta_from, theta_to):
         # Same table angle: no retreat needed, but the arm transition itself
         # must still be a checked segment (the merge used to leave a hole).
@@ -1377,9 +1486,18 @@ def _plan_axis_transition(
         via: List[List[float]] = []
         used_rrt = False
         if not direct:
+            same_stats: Dict[str, Any] = {}
             path = _joint_rrt_connect(
-                sweep, chain, previous, upcoming, theta_from, rng, dense_step=joint_step_rad
+                sweep,
+                chain,
+                previous,
+                upcoming,
+                theta_from,
+                rng,
+                dense_step=joint_step_rad,
+                stats=same_stats,
             )
+            rrt_stats.append(same_stats)
             if path is None:
                 result["segments"] = [
                     {
@@ -1393,6 +1511,7 @@ def _plan_axis_transition(
                     f"slices at {theta_from}"
                 )
                 result["collision_queries"] = int(sweep.queries) - queries_start
+                result["rrt_stats"] = rrt_stats
                 return result
             via = [[float(v) for v in point] for point in path[1:-1]]
             used_rrt = True
@@ -1410,24 +1529,20 @@ def _plan_axis_transition(
         ]
         result["used_rrt"] = used_rrt
         result["collision_queries"] = int(sweep.queries) - queries_start
+        result["rrt_stats"] = rrt_stats
         return result
 
     candidates = _park_pose_candidates(chain, previous, upcoming, rng, extra_parks)
-    leg_starts = 0
     for _cost, park in candidates:
         free, clearance, _worst = sweep.check_sweep(
             park, theta_from, theta_to, step_deg=5.0, swept=False
         )
         if not free:
             continue
-        leg_previous = _plan_arm_leg(
-            sweep, chain, previous, park, theta_from, rng, joint_step_rad
-        )
+        leg_previous = _rrt_leg(previous, park, theta_from)
         if leg_previous is None:
             continue
-        leg_next = _plan_arm_leg(
-            sweep, chain, park, upcoming, theta_to, rng, joint_step_rad
-        )
+        leg_next = _rrt_leg(park, upcoming, theta_to)
         if leg_next is None:
             continue
         free_fine, clearance_fine, _worst = sweep.check_sweep(
@@ -1469,9 +1584,9 @@ def _plan_axis_transition(
                     "used_rrt": False,
                     "retreat": True,
                     "collision_queries": int(sweep.queries) - queries_start,
+                    "rrt_stats": rrt_stats,
                 }
             )
-            del leg_starts
             return result
         via_previous = [] if same_previous else via_previous
         via_next = [] if same_next else via_next
@@ -1528,9 +1643,9 @@ def _plan_axis_transition(
                 "used_rrt": bool(rrt_previous or rrt_next),
                 "retreat": True,
                 "collision_queries": int(sweep.queries) - queries_start,
+                "rrt_stats": rrt_stats,
             }
         )
-        del leg_starts
         return result
 
     result["segments"] = [
@@ -1549,6 +1664,7 @@ def _plan_axis_transition(
         f"{[round(math.degrees(float(v)), 1) for v in theta_to]}"
     )
     result["collision_queries"] = int(sweep.queries) - queries_start
+    result["rrt_stats"] = rrt_stats
     return result
 
 
@@ -1722,6 +1838,7 @@ def _plan_turntable_detour(
     start = [float(value) for value in q_start]
     goal = [float(value) for value in q_goal]
     rng = np.random.default_rng(0xD37A)
+    rrt_stats: List[Dict[str, Any]] = []
     for candidate in angles:
         step = max(0.05, float(joint_step_rad))
         free_start, clearance_start, _worst = sweep.check_sweep(
@@ -1734,6 +1851,7 @@ def _plan_turntable_detour(
         )
         if not free_goal:
             continue
+        leg_stats: Dict[str, Any] = {}
         path = _joint_rrt_connect(
             sweep,
             chain,
@@ -1744,7 +1862,10 @@ def _plan_turntable_detour(
             step_rad=0.45,
             dense_step=step,
             max_iterations=1200,
+            stats=leg_stats,
         )
+        if leg_stats:
+            rrt_stats.append(leg_stats)
         if path is None or len(path) < 2:
             continue
         fine_start, fine_clearance_start, _worst = sweep.check_sweep(
@@ -1775,6 +1896,7 @@ def _plan_turntable_detour(
                 fine_clearance_start,
                 fine_clearance_goal,
             ),
+            "rrt_stats": rrt_stats,
         }
     return None
 
@@ -1950,6 +2072,11 @@ def _repair_slice_trajectory(
                 "theta": angle,
                 "waypoints_inserted": inserted_count,
                 "clearance_mm": float(detour["clearance_mm"]),
+                "rrt_stats": [
+                    dict(item)
+                    for item in (detour.get("rrt_stats") or [])
+                    if isinstance(item, Mapping)
+                ],
             }
         )
     try:
@@ -2677,6 +2804,13 @@ def plan_object_axes(ctx: Mapping[str, Any]) -> Dict[str, Any]:
         "collision_queries": 0,
         "detours": len(detour_stats["repaired"]),
         "detour_unresolved": int(detour_stats["unresolved"]),
+        "rrt_adaptive": {
+            "runs": 0,
+            "samples": 0,
+            "rejected_samples": 0,
+            "max_batch": 1,
+            "mean_invalid_sample_rate": 0.0,
+        },
     }
     active_positions = [
         position
@@ -2738,6 +2872,32 @@ def plan_object_axes(ctx: Mapping[str, Any]) -> Dict[str, Any]:
         if sweep is not None:
             transition_stats["collision_queries"] = int(sweep.queries)
         deadline.check("object_axis_transition_complete")
+
+    rrt_items = [
+        item
+        for bridge in bridges
+        for item in (bridge.get("rrt_stats") or [])
+        if isinstance(item, Mapping)
+    ]
+    rrt_items.extend(
+        item
+        for entry in detour_stats["repaired"]
+        for item in (entry.get("rrt_stats") or [])
+        if isinstance(item, Mapping)
+    )
+    if rrt_items:
+        samples = sum(int(item.get("samples", 0)) for item in rrt_items)
+        rejected = sum(int(item.get("rejected_samples", 0)) for item in rrt_items)
+        rates = [float(item.get("invalid_sample_rate", 0.0)) for item in rrt_items]
+        transition_stats["rrt_adaptive"] = {
+            "runs": len(rrt_items),
+            "samples": samples,
+            "rejected_samples": rejected,
+            "max_batch": max(int(item.get("max_batch", 1)) for item in rrt_items),
+            "mean_invalid_sample_rate": (
+                float(sum(rates)) / float(len(rates)) if rates else 0.0
+            ),
+        }
 
     coverage = merge_coverage(segments, scenario.targets)
     trajectory = merge_trajectories(segments, coverage, bridges=bridges)

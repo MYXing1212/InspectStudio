@@ -22,6 +22,8 @@ def test_builtin_checks_all_pass_and_are_structured() -> None:
         "plan_video_render",
         "cli_contract",
         "studio_contract",
+        "kinematic_consistency",
+        "planning_methods_contract",
     ]
     for check in checks:
         assert check["passed"] is True, check

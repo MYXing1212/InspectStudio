@@ -350,6 +350,13 @@ def test_end_to_end_carried_plan_has_verified_transitions(carried_plan) -> None:
     assert stats["safe_seams"] == 2
     assert stats["detour_unresolved"] == 0
     assert stats["collision_queries"] > 0
+    assert set(stats["rrt_adaptive"]) == {
+        "runs",
+        "samples",
+        "rejected_samples",
+        "max_batch",
+        "mean_invalid_sample_rate",
+    }
 
     non_measurement = [w for w in waypoints if not w.is_measurement]
     assert non_measurement, "bridge waypoints must be inserted at the slice seams"

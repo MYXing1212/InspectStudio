@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 from sim import external_axes
+from sim import figure_style
 from sim.camera_sim import VIEW_MODES
 from sim.trajectory_model import TrajectoryBook
 
@@ -125,6 +126,9 @@ PLANNING_METHODS: Tuple[str, ...] = (
     "nbv",
     "feature_density",
     "gs_nbv",
+    "gain_frontier",
+    "feature_fmq",
+    "degeneracy_nbv",
 )
 #: The scene tree is a permanently visible right-hand panel, not a ribbon tab.
 RIBBON_TABS: Tuple[str, ...] = ("规划", "仿真", "视图", "取图", "URDF", "运动学", "诊断")
@@ -200,6 +204,12 @@ class StudioState:
     layers: Dict[str, bool] = field(
         default_factory=lambda: {name: True for name in _LAYER_NAMES}
     )
+    #: 3D canvas appearance preset (``figure_style.SCENE_THEME_NAMES``): the
+    #: dark Studio ramp, a light grey canvas or a pure white paper canvas.
+    scene_bg: str = figure_style.DEFAULT_SCENE_THEME
+    #: Language of exported publication figures.  Paper-style figures default
+    #: to English labels; turning it off switches every figure to Chinese.
+    figure_english: bool = True
     #: Independent switches for the arm rows that share the ``arm`` layer.
     #: The master layer still gates both (a legacy ``layer:arm:off`` action
     #: hides the whole arm); the tree's row checkboxes flip one part at a time.
@@ -302,6 +312,8 @@ class StudioState:
             "part_triangles": self.part_triangles,
             "active_tab": self.active_tab,
             "layers": dict(self.layers),
+            "scene_bg": self.scene_bg,
+            "figure_english": self.figure_english,
             "arm_parts": dict(self.arm_parts),
             "views": dict(self.views),
             "view_modes": dict(self.view_modes),
@@ -516,7 +528,8 @@ def _capture_trajectory_point(
 def apply_action(state: StudioState, action: Mapping[str, Any]) -> str:
     """Applies one ribbon action and returns a stable description of it.
 
-    Supported actions (``kind`` key): ``tab``, ``layer``, ``view``,
+    Supported actions (``kind`` key): ``tab``, ``layer``, ``scene_bg``,
+    ``figure_english``, ``view``,
     ``station``, ``station_index``, ``playback_speed``, ``replay_highlight``,
     ``replay_played_color``, ``replay_current_color``, ``replay_opacity``,
     ``fidelity``, ``sensor``,
@@ -547,6 +560,17 @@ def apply_action(state: StudioState, action: Mapping[str, Any]) -> str:
         enabled = bool(action.get("value", not state.layers[name]))
         state.layers[name] = enabled
         description = f"layer:{name}:{'on' if enabled else 'off'}"
+    elif kind == "scene_bg":
+        name = str(action.get("value", "")).strip().lower()
+        if name not in figure_style.SCENE_THEMES:
+            return "ignored:scene_bg"
+        state.scene_bg = name
+        description = f"scene_bg:{name}"
+    elif kind == "figure_english":
+        state.figure_english = bool(
+            action.get("value", not state.figure_english)
+        )
+        description = f"figure_english:{'on' if state.figure_english else 'off'}"
     elif kind == "view":
         name = str(action.get("name", ""))
         if name not in state.views:
