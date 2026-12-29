@@ -1316,6 +1316,7 @@ def panel_split(
     *,
     joint_open: bool = True,
     chrome_h: int = 0,
+    extra_rows: int = 0,
 ) -> Tuple[int, int]:
     """Splits the right panel's body height into ``(pendant, tab_scroll)``.
 
@@ -1336,7 +1337,9 @@ def panel_split(
     space = max(0, int(body_h) - int(chrome_h))
     if space <= MIN_TASK_SCROLL_H:
         return 0, space
-    pendant = joint_dock_height(dof, joint_open, available_h=space)
+    pendant = joint_dock_height(
+        dof, joint_open, available_h=space, extra_rows=extra_rows
+    )
     task = space - pendant
     if task < MIN_TASK_SCROLL_H:
         pendant = max(0, space - MIN_TASK_SCROLL_H)
@@ -1345,7 +1348,10 @@ def panel_split(
 
 
 def joint_dock_height(
-    dof: int, open_it: bool = True, available_h: Optional[int] = None
+    dof: int,
+    open_it: bool = True,
+    available_h: Optional[int] = None,
+    extra_rows: int = 0,
 ) -> int:
     """Height the always-visible teach pendant claims in the right panel.
 
@@ -1358,7 +1364,9 @@ def joint_dock_height(
     """
     if not open_it:
         return 0
-    rows = max(1, int(dof))
+    # ``extra_rows`` carries non-arm axis controls that share the card (the
+    # workpiece turntable slider when the cell has one).
+    rows = max(1, int(dof)) + max(0, int(extra_rows))
     needed = JOINT_DOCK_HEADER_H + rows * JOINT_DOCK_ROW_H + JOINT_DOCK_PAD_H
     if available_h is None:
         return needed

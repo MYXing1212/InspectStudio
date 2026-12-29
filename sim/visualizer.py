@@ -557,6 +557,13 @@ def _build_layers(
             continue
         start = _pose_position(waypoints[start_index])
         end = _pose_position(waypoints[end_index])
+        if start is None or end is None:
+            continue
+        # A pure turntable-rotation segment holds the arm still: both end
+        # points coincide, so it has no polyline to draw (and a zero-extent
+        # line would just vanish into Filament's empty-AABB guard).
+        if sum((a - b) ** 2 for a, b in zip(start, end)) <= 1e-12:
+            continue
         if segment.get("collision_free", True):
             free_segments.append([start, end])
         else:
@@ -640,10 +647,19 @@ def _frame_problem(image: Any) -> str:
     return ""
 
 
-def _pose_position(waypoint: Mapping[str, Any]) -> List[float]:
-    """Extracts the translation of a serialised waypoint pose."""
+def _pose_position(waypoint: Mapping[str, Any]) -> Optional[List[float]]:
+    """Extracts the translation of a serialised waypoint pose.
+
+    Returns ``None`` when the waypoint carries no pose yet: legacy axis-only
+    plans (no URDF chain, no measurement stations with a tool pose) serialise
+    ``sensor_pose: null``.  Inventing ``[0, 0, 0]`` for those turned the
+    trajectory polyline into zero-extent segments at the origin, which the
+    Filament scene rejects ("AABB can't be empty").
+    """
     pose = waypoint.get("sensor_pose") or {}
-    position = pose.get("position_mm") or [0.0, 0.0, 0.0]
+    position = pose.get("position_mm")
+    if not position or len(position) < 3:
+        return None
     return [float(value) for value in position]
 
 

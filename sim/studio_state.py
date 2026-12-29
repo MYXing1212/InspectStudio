@@ -151,7 +151,7 @@ _LAYER_NAMES: Tuple[str, ...] = (
 )
 
 #: Turntable slider range, in degrees (a full revolution each way).
-TURNTABLE_LIMIT_DEG = 180.0
+TURNTABLE_LIMIT_DEG = 360.0
 
 #: Gizmo handles: move the tool frame, or spin it about its own axes.
 GIZMO_MODES: Tuple[str, ...] = ("translate", "rotate")

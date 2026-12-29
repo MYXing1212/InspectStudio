@@ -150,7 +150,7 @@ def test_turntable_actions_clamp_and_toggle():
     assert state.turntable_angle_deg == pytest.approx(90.0)
     # Clamped to +-180.
     studio_state.apply_action(state, {"kind": "turntable", "value": 540.0})
-    assert state.turntable_angle_deg == pytest.approx(180.0)
+    assert state.turntable_angle_deg == pytest.approx(360.0)
     assert studio_state.apply_action(state, {"kind": "turntable_toggle"}) == "turntable:off"
     assert state.turntable_enabled is False
     assert "turntable_enabled" in state.to_dict()

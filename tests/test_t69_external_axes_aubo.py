@@ -358,7 +358,7 @@ def test_normalise_clamps_motion_and_cuts_bad_parent_links():
     )
     by_id = {item["id"]: item for item in objects}
     assert set(by_id) == {"a", "b", "c", "d", "a_2"}
-    assert by_id["a"]["motion"] == 180.0, "turntable travel is clamped to ±180°"
+    assert by_id["a"]["motion"] == 360.0, "turntable travel is clamped to ±360°"
     assert by_id["a"]["parent"] == "", "missing parent becomes a world root"
     assert by_id["b"]["motion"] == -250.0, "linear travel clamps to the default ±250 mm"
     assert by_id["b"]["travel_min"] == -250.0 and by_id["b"]["travel_max"] == 250.0
@@ -552,9 +552,9 @@ def test_state_actions_add_move_parent_attach_and_remove():
     assert state.external_objects[1]["parent"] == "rot_1"
 
     assert studio_state.apply_action(
-        state, {"kind": "external_motion", "id": "rot_1", "value": 270.0}
+        state, {"kind": "external_motion", "id": "rot_1", "value": 450.0}
     ).startswith("external_motion:rot_1:")
-    assert state.external_objects[0]["motion"] == 180.0
+    assert state.external_objects[0]["motion"] == 360.0
     assert studio_state.apply_action(
         state, {"kind": "external_motion", "id": "lin_1", "value": -400.0}
     ) == "external_motion:lin_1:-250.00"
@@ -650,7 +650,7 @@ def test_import_external_models_registers_all_three_kinds():
     kinds = {item["id"]: item["kind"] for item in ws.state.external_objects}
     assert kinds == {"rot_1": "turntable", "lin_1": "linear", "fix_1": "fixture"}
     table_entry = ws.state.external_objects[0]
-    assert table_entry["travel_min"] == -180.0 and table_entry["travel_max"] == 180.0
+    assert table_entry["travel_min"] == -360.0 and table_entry["travel_max"] == 360.0
     assert table_entry["top_z_mm"] == pytest.approx(36.0)
     assert ws._external_selected == "fix_1"
     assert ws._scene_dirty is True and ws._scene_signature_cache is None

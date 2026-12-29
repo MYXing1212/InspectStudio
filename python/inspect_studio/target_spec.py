@@ -708,6 +708,7 @@ def auto_target_spec_from_mesh(
     min_up: float = AUTO_TARGET_MIN_UP,
     position_tol_mm: float = _DEFAULT_POSITION_TOL_MM,
     fallback_to_side: bool = False,
+    all_faces: bool = False,
 ) -> Dict[str, Any]:
     """Default detection-target spec for a mesh that came without one.
 
@@ -715,11 +716,15 @@ def auto_target_spec_from_mesh(
     spec, but a configured mesh is not plannable without targets (see
     ``scenario.build_targets``).  This builds the documented default instead
     of guessing silently: one ``point_cloud_region`` target sampled from the
-    triangles that face upward (outward normal z >= ``min_up``).
+    triangles that face upward (outward normal z >= ``min_up``).  With
+    ``all_faces=True`` every outward-facing facet is sampled instead, which is
+    the right target set when the workcell carries a workpiece axis (a
+    turntable can present the back, sides and edges to the scanner too).
 
     * Orientation: a closed mesh uses its outward normals (winding flipped when
       the signed volume is negative); an open mesh has no inside, so each facet
-      is oriented toward +Z and the test becomes ``|n_z| >= min_up``.
+      is oriented toward +Z (single-face mode) or away from the mesh centroid
+      (all-faces mode) and the test becomes ``|n_z| >= min_up``.
     * Sampling is deterministic and area-weighted: ``max_points`` stratified
       positions along the cumulative selected area, each mapped to a point
       strictly inside its triangle, with that facet's normal.
@@ -756,13 +761,27 @@ def auto_target_spec_from_mesh(
             normals = -normals
         facing = normals[:, 2] >= float(min_up)
     else:
-        flip = normals[:, 2] < 0.0
-        normals[flip] = -normals[flip]
+        if all_faces:
+            # An open sheet has no inside; orient each facet away from the
+            # mesh centroid so both sides of a non-closed part are sampled.
+            centroids = (a + b + c) / 3.0
+            centre = points.mean(axis=0)
+            flip = np.einsum("ij,ij->i", normals, centroids - centre) < 0.0
+            normals[flip] = -normals[flip]
+        else:
+            flip = normals[:, 2] < 0.0
+            normals[flip] = -normals[flip]
         facing = normals[:, 2] >= float(min_up)
-    selected = np.flatnonzero(valid & facing)
-    target_id = "studio_part_upward_faces"
-    sensor_hint = [0.0, 0.0, 1.0]
-    facing_note = "outward normal z >="
+    if all_faces:
+        selected = np.flatnonzero(valid)
+        target_id = "studio_part_all_faces"
+        sensor_hint = [0.0, 0.0, 1.0]
+        facing_note = "any outward-facing surface (all faces)"
+    else:
+        selected = np.flatnonzero(valid & facing)
+        target_id = "studio_part_upward_faces"
+        sensor_hint = [0.0, 0.0, 1.0]
+        facing_note = "outward normal z >="
     areas_all = 0.5 * norm
     total_area = float(areas_all[valid].sum())
     upward_share = (
@@ -773,7 +792,7 @@ def auto_target_spec_from_mesh(
     # An upright panel has only slivers of upward-facing edge geometry; if the
     # operator asked for side fallback and upward faces are not the dominant
     # surface, aim at the robot-facing side instead.
-    use_side = bool(fallback_to_side) and (
+    use_side = bool(fallback_to_side) and not all_faces and (
         not len(selected) or upward_share < 0.35
     )
     if use_side:
@@ -864,8 +883,9 @@ def auto_target_spec_from_mesh(
         "_note": (
             "Studio default targets (auto-generated, not an inspection plan "
             "authored by a person): area-weighted samples on the faces of "
-            f"{source or 'the imported part'} whose {facing_note} "
-            f"{min_up:g} ({'closed' if closed else 'open'} mesh). Replace with "
+            f"{source or 'the imported part'} whose {facing_note}"
+            + ("" if all_faces else f" {min_up:g}")
+            + f" ({'closed' if closed else 'open'} mesh). Replace with "
             "--target-spec to inspect other faces."
         ),
         "targets": [

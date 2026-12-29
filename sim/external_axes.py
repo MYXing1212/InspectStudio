@@ -61,7 +61,7 @@ __all__ = [
 
 KINDS: Tuple[str, ...] = ("turntable", "linear", "fixture")
 AXIS_KINDS: Tuple[str, ...] = ("turntable", "linear")
-TURNTABLE_LIMIT_DEG = 180.0
+TURNTABLE_LIMIT_DEG = 360.0
 LINEAR_DEFAULT_TRAVEL_MM = (-250.0, 250.0)
 #: Public alias used by tests and the GUI.
 DEFAULT_TRAVEL_MM = LINEAR_DEFAULT_TRAVEL_MM

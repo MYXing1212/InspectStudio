@@ -1878,8 +1878,18 @@ class _StudioWorkspace(
         self._fixture_props_cache = (key, props)
         return props
 
-    def _fixture_occluders(self) -> List[Tuple[Any, Any]]:
-        """World-space fixture meshes for scan-coverage occlusion."""
+    def _fixture_occluders(self, rotated: bool = True) -> List[Tuple[Any, Any]]:
+        """World-space fixture meshes for scan-coverage occlusion.
+
+        The checking fixture is mounted on the workpiece turntable, so at a
+        non-zero turntable angle its occluding geometry rotates with the part
+        (``rotated=False`` returns the pristine fixture for the planner, which
+        applies the slice rotation itself around the same pivot).
+        """
+        transform = (
+            self._turntable_transform() if rotated else np.eye(4, dtype=float)
+        )
+        identity = bool(np.allclose(transform, np.eye(4), atol=1e-12))
         occluders: List[Tuple[Any, Any]] = []
         for _name, geometry, _colour in self._fixture_props():
             try:
@@ -1888,12 +1898,14 @@ class _StudioWorkspace(
             except Exception:  # pragma: no cover - geometry without buffers
                 continue
             if len(vertices) and len(triangles):
+                if not identity:
+                    vertices = vertices @ transform[:3, :3].T + transform[:3, 3]
                 occluders.append((vertices, triangles))
         return occluders
 
     def _fixture_planner_obstacles(self) -> List[Dict[str, Any]]:
         """One merged world-space mesh for the planner's obstacle override."""
-        parts = self._fixture_occluders()
+        parts = self._fixture_occluders(rotated=False)
         if not parts:
             return []
         vertices: List[np.ndarray] = []
@@ -4274,6 +4286,39 @@ class _StudioWorkspace(
                 "value": math.radians(float(value_deg)),
             }
         )
+
+    def _on_turntable_edit(self, value_deg: Any) -> None:
+        """Teach-pendant turntable slider / numeric-box edit."""
+        self._joint_control_until = time.monotonic() + _JOINT_CONTROL_HOLD_S
+        self._apply({"kind": "turntable", "value": float(value_deg)})
+
+    def _turntable_available(self) -> bool:
+        """Whether the cell exposes the workpiece turntable controls.
+
+        The floating pendant shows its turntable row whenever the workspace
+        carries the built-in turntable: either the state has it enabled (the
+        default Studio scene) or the payload declares an object axis / station
+        axis values.  A plain configured robot without an external axis keeps
+        the historical one-row-per-joint card.
+        """
+        state = getattr(self, "state", None)
+        if state is None:
+            return False
+        if bool(getattr(state, "turntable_enabled", False)):
+            return True
+        payload = getattr(self, "payload", None)
+        if isinstance(payload, Mapping):
+            turntable = payload.get("turntable")
+            if isinstance(turntable, Mapping):
+                return bool(turntable.get("enabled", True))
+            values = payload.get("station_external_axis_values")
+            if isinstance(values, Sequence) and not isinstance(values, (str, bytes)):
+                if any(list(item) for item in values if isinstance(item, Sequence)):
+                    return True
+        return False
+
+    def _joint_dock_extra_rows(self) -> int:
+        return 1 if self._turntable_available() else 0
 
     # ------------------------------------------------------------------
     # Pose-score HUD
@@ -7202,8 +7247,58 @@ class _StudioWorkspace(
                 dpg.add_text(
                     "0.0°", tag=f"kin_angle_{index}", show=False
                 )
+        if self._turntable_available():
+            self._add_turntable_slider_row(parent=parent, slider_w=slider_w)
         self._joint_slider_rows = self._joint_dof()
         self._joint_slider_rows_built = self._joint_dof()
+
+    def _add_turntable_slider_row(
+        self, parent: Optional[str] = None, slider_w: int = 240
+    ) -> None:
+        """Adds the workpiece turntable angle row to the floating pendant."""
+        dpg = self.dpg
+        limit = float(studio_state.TURNTABLE_LIMIT_DEG)
+        angle = float(getattr(self.state, "turntable_angle_deg", 0.0) or 0.0)
+        kwargs: Dict[str, Any] = {
+            "horizontal": True,
+            "tag": "kin_joint_row_turntable",
+        }
+        if parent is not None:
+            kwargs["parent"] = parent
+        with dpg.group(**kwargs):
+            if hasattr(dpg, "add_button"):
+                label = dpg.add_button(label="转台", width=36)
+                self._apply_item_theme(label, "studio_theme_label")
+            else:  # pragma: no cover - minimal test double
+                label = dpg.add_text("转台")
+            self._caption_font(label)
+            dpg.add_slider_float(
+                tag="kin_turntable_dock",
+                min_value=-limit,
+                max_value=limit,
+                default_value=angle,
+                width=slider_w,
+                format="",
+                callback=lambda _s, value, _u: self._on_turntable_edit(value),
+                user_data=0,
+            )
+            if hasattr(dpg, "add_input_float"):
+                box = dpg.add_input_float(
+                    tag="kin_turntable_dock_value",
+                    min_value=-limit,
+                    max_value=limit,
+                    default_value=angle,
+                    width=78,
+                    format="%.1f°",
+                    step=0.5,
+                    callback=lambda _s, value, _u: self._on_turntable_edit(value),
+                    user_data=0,
+                )
+            else:  # pragma: no cover - minimal test double
+                box = dpg.add_text(
+                    f"{angle:.1f}°", tag="kin_turntable_dock_value"
+                )
+            self._mono_font(box)
 
     def _rebuild_joint_sliders(self) -> None:
         """Rebuilds the teach sliders after a URDF changes the robot's DOF.
@@ -7219,6 +7314,8 @@ class _StudioWorkspace(
             tag = f"kin_joint_row_{index}"
             if delete is not None and (exists is None or exists(tag)):
                 delete(tag)
+        if delete is not None and (exists is None or exists("kin_joint_row_turntable")):
+            delete("kin_joint_row_turntable")
         if hasattr(dpg, "add_slider_float"):
             self._add_joint_slider_rows(parent="kin_sliders_container")
             # A URDF can change the axis count, and the band's height is a
@@ -7310,7 +7407,9 @@ class _StudioWorkspace(
         usable picture instead of either card sliding off the viewport.
         """
         width = self._joint_dock_width(geo)
-        natural = studio_ui.joint_dock_height(self._joint_dof(), True)
+        natural = studio_ui.joint_dock_height(
+            self._joint_dof(), True, extra_rows=self._joint_dock_extra_rows()
+        )
         margin = _JOINT_DOCK_FLOAT_MARGIN
         dx = max(margin, image_w - width - margin)
         bottom_clear = _JOINT_DOCK_BOTTOM_CLEAR
@@ -7520,7 +7619,9 @@ class _StudioWorkspace(
         if not bool(getattr(self, "_joint_dock_open", True)):
             return 0
         geo = geometry if geometry is not None else self._geometry()
-        natural = studio_ui.joint_dock_height(self._joint_dof(), True)
+        natural = studio_ui.joint_dock_height(
+            self._joint_dof(), True, extra_rows=self._joint_dock_extra_rows()
+        )
         image_h = int(getattr(geo, "image_h", 400))
         return min(natural, max(140, image_h + 60 - 2 * _JOINT_DOCK_FLOAT_MARGIN))
 
@@ -8116,6 +8217,75 @@ class _StudioWorkspace(
         self._pending_coverage_upload = image
         self._coverage_panel_dirty = False
 
+    def _coverage_waypoint_axis(self, index: int) -> Optional[Tuple[float, ...]]:
+        """External axis values recorded on trajectory waypoint ``index``."""
+        trajectory: Mapping[str, Any] = {}
+        try:
+            trajectory = self._displayed_trajectory() or {}
+        except Exception:  # pragma: no cover - bare test workspace
+            trajectory = getattr(self, "payload", None) or {}
+        waypoints = trajectory.get("waypoints") if isinstance(trajectory, Mapping) else None
+        if (
+            isinstance(waypoints, Sequence)
+            and not isinstance(waypoints, (str, bytes))
+            and 0 <= int(index) < len(waypoints)
+            and isinstance(waypoints[int(index)], Mapping)
+        ):
+            raw = waypoints[int(index)].get("external_axis_values")
+            if isinstance(raw, Sequence) and not isinstance(raw, (str, bytes)) and raw:
+                try:
+                    return tuple(float(value) for value in raw)
+                except (TypeError, ValueError):
+                    pass
+        stations = (getattr(self, "payload", None) or {}).get("station_external_axis_values")
+        if (
+            isinstance(stations, Sequence)
+            and not isinstance(stations, (str, bytes))
+            and 0 <= int(index) < len(stations)
+        ):
+            raw = stations[int(index)]
+            if isinstance(raw, Sequence) and not isinstance(raw, (str, bytes)) and raw:
+                try:
+                    return tuple(float(value) for value in raw)
+                except (TypeError, ValueError):
+                    pass
+        return None
+
+    def _apply_coverage_geometry_for_axis(self, axis: Sequence[float]) -> None:
+        """Points the coverage overlay at the part rotated to this axis value.
+
+        Replay steps through waypoints recorded at different turntable angles;
+        each one must be graded against the rotated workpiece *and* the
+        rotated fixture occluders, not the angle currently shown in the
+        viewport.  The live ``_scan`` overlay is untouched (it owns the manual
+        pose); only the background coverage overlay and its axis key change.
+        """
+        overlay = getattr(self, "_coverage_scan", None)
+        state = getattr(self, "state", None)
+        if overlay is None or state is None:
+            return
+        saved_enabled = bool(getattr(state, "turntable_enabled", False))
+        saved_angle = float(getattr(state, "turntable_angle_deg", 0.0))
+        try:
+            state.turntable_enabled = True
+            state.turntable_angle_deg = (
+                math.degrees(float(axis[0])) if len(axis) else 0.0
+            )
+            vertices, triangles = self._scan_surface()
+            occluders = self._scan_occluders()
+        except Exception:  # pragma: no cover - degenerate workspace geometry
+            return
+        finally:
+            state.turntable_enabled = saved_enabled
+            state.turntable_angle_deg = saved_angle
+        try:
+            overlay.set_geometry(vertices, triangles)
+            overlay.set_occluders(occluders)
+        except Exception:  # pragma: no cover - kernel build dependent
+            return
+        self._coverage_scan_axis = tuple(round(float(value), 6) for value in axis)
+        self._coverage_last_ui = None
+
     def _pump_coverage_panel(self) -> None:
         """Evaluates one waypoint per tick and refreshes the coverage card."""
         model = getattr(self, "_coverage_panel", None)
@@ -8151,6 +8321,11 @@ class _StudioWorkspace(
                 overlay = getattr(self, "_coverage_scan", None)
                 if overlay is not None and bool(getattr(overlay, "available", True)):
                     index = pending[0]
+                    axis = self._coverage_waypoint_axis(index)
+                    if axis is not None:
+                        key = tuple(round(float(value), 6) for value in axis)
+                        if key != getattr(self, "_coverage_scan_axis", None):
+                            self._apply_coverage_geometry_for_axis(axis)
                     try:
                         result = overlay.update(
                             model.waypoints[index], depth_occlusion=True
@@ -10027,11 +10202,38 @@ class _StudioWorkspace(
         )
 
     def _turntable_pivot(self) -> Tuple[float, float]:
-        """``(x, y)`` the workpiece turntable rotates about (on the floor)."""
+        """``(x, y)`` the workpiece turntable rotates about (on the floor).
+
+        The turntable carries the part *and* the checking fixture, so the
+        pivot is the minimum-enclosing-circle centre of that combined
+        footprint: the swept radius is then minimal, which keeps the rotating
+        assembly clear of the fixed cell bodies through a full turn.
+        """
+        point_sets: List[np.ndarray] = []
         vertices, _triangles = self._raw_surface()
         points = np.asarray(vertices, dtype=float).reshape(-1, 3)
         if len(points):
-            return float(np.mean(points[:, 0])), float(np.mean(points[:, 1]))
+            point_sets.append(points[:, :2])
+        fixture_reader = getattr(self, "_fixture_occluders", None)
+        if callable(fixture_reader):
+            try:
+                for fixture_vertices, _fixture_triangles in fixture_reader(rotated=False):
+                    fixture_points = np.asarray(fixture_vertices, dtype=float).reshape(-1, 3)
+                    if len(fixture_points):
+                        point_sets.append(fixture_points[:, :2])
+            except Exception:  # pragma: no cover - geometry optional
+                pass
+        if point_sets:
+            merged = np.vstack(point_sets)
+            try:
+                from inspect_studio.object_axis_plan import minimum_enclosing_circle_center
+
+                center = minimum_enclosing_circle_center(merged)
+            except Exception:  # pragma: no cover - fallback to centroid
+                center = None
+            if center is not None:
+                return float(center[0]), float(center[1])
+            return float(np.mean(merged[:, 0])), float(np.mean(merged[:, 1]))
         return float(_CENTER[0]), float(_CENTER[1])
 
     def _turntable_transform(self) -> np.ndarray:
@@ -12192,9 +12394,11 @@ class _StudioWorkspace(
         # skid, upright columns, locating pins and toggle clamps around the
         # panel edge.  Props are obstacle_fixture_* so the obstacles layer and
         # preview occluder list treat them as real bodies.
+        fixture_names: List[str] = []
         if getattr(self, "_fixture_active", False):
             for name, geometry, _colour in self._fixture_props():
                 self._add_material(name, geometry, matte=True)
+                fixture_names.append(name)
         # Scanner rides on the last URDF link frame, so it follows the joints.
         # The measurement volume is drawn on the *sensor* frame (flange
         # composed with flange_to_sensor) with the sensor's real rectangular
@@ -12313,6 +12517,7 @@ class _StudioWorkspace(
         self._external_bindings = external_bindings
         self._tracker_prop_names = tracker_names
         self._workpiece_prop_names = workpiece_names
+        self._fixture_prop_names = fixture_names
         try:
             self._pose_ref_frames = [np.asarray(f, dtype=float).copy() for f in frames] or None
             self._pose_ref_inverse = (
@@ -12367,15 +12572,18 @@ class _StudioWorkspace(
         for target, names in (
             ("tracker", getattr(self, "_tracker_prop_names", None) or ()),
             ("workpiece", getattr(self, "_workpiece_prop_names", None) or ()),
+            ("fixture", getattr(self, "_fixture_prop_names", None) or ()),
         ):
             # The workpiece uses its full world transform (built-in turntable
             # plus any external axis it is attached to), matching the scan
-            # surface and the collision/preview geometry.
-            matrix = (
-                self._workpiece_transform()
-                if target == "workpiece"
-                else self._object_transform(target)
-            )
+            # surface and the collision/preview geometry.  The built-in
+            # checking fixture rides the same turntable.
+            if target == "workpiece":
+                matrix = self._workpiece_transform()
+            elif target == "fixture":
+                matrix = self._turntable_transform()
+            else:
+                matrix = self._object_transform(target)
             if np.allclose(matrix, np.eye(4), atol=1e-12) and not names:
                 continue
             for name in names:
@@ -12501,28 +12709,18 @@ class _StudioWorkspace(
         except Exception:
             return None
 
-    def _sync_scan_geometry(self) -> None:
-        """Rebuilds the probe set after an import / replan / layer reset."""
-        overlay = getattr(self, "_scan", None)
-        if overlay is None:
-            return
-        vertices, triangles = self._scan_surface()
-        overlay.set_geometry(vertices, triangles)
-        points = np.asarray(vertices, dtype=float).reshape(-1, 3)
-        if len(points):
-            low, high = points.min(axis=0), points.max(axis=0)
-            self._log_event(
-                "INFO",
-                f"扫描高亮几何：{len(points)} 顶点 / {len(triangles)} 三角面 · "
-                f"包围盒 [{low[0]:.0f},{low[1]:.0f},{low[2]:.0f}] → "
-                f"[{high[0]:.0f},{high[1]:.0f},{high[2]:.0f}] · "
-                f"采样 {getattr(overlay.probes, 'size', 0)} 点",
-                source="scan",
-            )
+    def _scan_occluders(self) -> List[Tuple[Any, Any]]:
+        """World-space occluder meshes for the current turntable state.
+
+        Dataset obstacles (minus the flat fixture layer that the procedural
+        fixture replaces), imported external solids and the procedural door
+        checking fixture -- the latter rotates with the turntable because it
+        is mounted on the same table.
+        """
         obstacles = (self.payload.get("scene_dataset") or {}).get("obstacles") or []
         # ``_size_of`` instead of truthiness: external obstacle meshes are numpy
         # arrays and ``array or ()`` raises "truth value is ambiguous".
-        occluders = [
+        occluders: List[Tuple[Any, Any]] = [
             (
                 obstacle.get("vertices") if _size_of(obstacle.get("vertices")) else [],
                 obstacle.get("triangles") if _size_of(obstacle.get("triangles")) else [],
@@ -12545,6 +12743,35 @@ class _StudioWorkspace(
         for fixture_vertices, fixture_triangles in self._fixture_occluders():
             if _size_of(fixture_triangles):
                 occluders.append((fixture_vertices, fixture_triangles))
+        return occluders
+
+    def _current_scan_axis_key(self) -> Tuple[float, ...]:
+        state = getattr(self, "state", None)
+        if state is None or not bool(getattr(state, "turntable_enabled", False)):
+            return ()
+        return (
+            round(math.radians(float(getattr(state, "turntable_angle_deg", 0.0))), 6),
+        )
+
+    def _sync_scan_geometry(self) -> None:
+        """Rebuilds the probe set after an import / replan / layer reset."""
+        overlay = getattr(self, "_scan", None)
+        if overlay is None:
+            return
+        vertices, triangles = self._scan_surface()
+        overlay.set_geometry(vertices, triangles)
+        points = np.asarray(vertices, dtype=float).reshape(-1, 3)
+        if len(points):
+            low, high = points.min(axis=0), points.max(axis=0)
+            self._log_event(
+                "INFO",
+                f"扫描高亮几何：{len(points)} 顶点 / {len(triangles)} 三角面 · "
+                f"包围盒 [{low[0]:.0f},{low[1]:.0f},{low[2]:.0f}] → "
+                f"[{high[0]:.0f},{high[1]:.0f},{high[2]:.0f}] · "
+                f"采样 {getattr(overlay.probes, 'size', 0)} 点",
+                source="scan",
+            )
+        occluders = self._scan_occluders()
         overlay.set_occluders(occluders)
         self._scan_mesh = None
         self._scan_mesh_key = (0, 0)
@@ -12553,6 +12780,7 @@ class _StudioWorkspace(
         self._replay_highlight_dirty = True
         self._replay_highlight_key = None
         self._sync_coverage_geometry(vertices, triangles, occluders)
+        self._coverage_scan_axis = self._current_scan_axis_key()
 
     def _scan_active(self) -> bool:
         overlay = getattr(self, "_scan", None)
@@ -15378,6 +15606,9 @@ class _StudioWorkspace(
                 self._mark_interacting()
                 self._pose_drag_until = self._interact_until
         if kind in ("turntable", "turntable_toggle"):
+            # The part (and fixture) move by transform: request a repaint so
+            # the slider is not just a state edit with a stale viewport.
+            self._scene_dirty = True
             self._sync_kinematics(sync_sliders=False)
         if isinstance(kind, str) and kind.startswith("external_"):
             # External axes / fixtures / loads change the scene graph, the
@@ -15756,11 +15987,41 @@ class _StudioWorkspace(
         playback cursor's own station jumps pass ``False`` to avoid a seek
         loop.
         """
+        index = int(self.state.station_index)
+        # Workpiece-side axis value of this station (turntable angle).  It is
+        # replayed before the arm check: a workspace without URDF kinematics
+        # still rotates the part and fixture when the operator steps through
+        # the waypoints.
+        turntable_applied = False
+        axis_values = self.payload.get("station_external_axis_values") or []
+        if 0 <= index < len(axis_values):
+            raw = axis_values[index]
+            if (
+                isinstance(raw, Sequence)
+                and not isinstance(raw, (str, bytes))
+                and len(raw)
+            ):
+                try:
+                    angle_deg = math.degrees(float(raw[0]))
+                except (TypeError, ValueError):
+                    angle_deg = None
+                if angle_deg is not None:
+                    self.state.turntable_enabled = True
+                    self.state.turntable_angle_deg = angle_deg
+                    self._turntable_geometry_stale = True
+                    self._scene_dirty = True
+                    queue = getattr(self, "_queue_previews", None)
+                    if callable(queue):
+                        queue()
+                    turntable_applied = True
         kin = getattr(self, "_robot_kin", None)
         if kin is None:
+            if turntable_applied:
+                self._sync_kinematics(sync_sliders=True)
+                if align_cursor:
+                    self._sync_timeline_to_station(index)
             return
         stations = self.payload.get("station_joint_angles") or []
-        index = self.state.station_index
         if not (0 <= index < len(stations)):
             return
         joints = [float(value) for value in stations[index]]
@@ -18238,6 +18499,18 @@ class _StudioWorkspace(
                 "kin_turntable",
                 float(getattr(self.state, "turntable_angle_deg", 0.0)),
             )
+        turntable_deg = float(getattr(self.state, "turntable_angle_deg", 0.0))
+        if present("kin_turntable_dock_value"):
+            dpg.set_value("kin_turntable_dock_value", turntable_deg)
+        if sync_sliders and present("kin_turntable_dock"):
+            limit = float(studio_state.TURNTABLE_LIMIT_DEG)
+            if configure is not None:
+                configure(
+                    "kin_turntable_dock",
+                    min_value=-limit,
+                    max_value=limit,
+                )
+            dpg.set_value("kin_turntable_dock", turntable_deg)
         if kin is not None and len(q) == kin.dof:
             pose = kin.tcp_pose(q)
             if present("kin_tcp_pos"):

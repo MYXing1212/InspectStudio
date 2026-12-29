@@ -77,7 +77,12 @@ from .report import (
     dumps,
     write_artifacts,
 )
-from .object_axis_plan import has_object_axes, plan_object_axes
+from .object_axis_plan import (
+    _is_carried_obstacle,
+    has_object_axes,
+    minimum_enclosing_circle_center,
+    plan_object_axes,
+)
 from .policies import collect_transitions, make_policy
 from .scenario import (
     Scenario,
@@ -2181,9 +2186,13 @@ def _native_measurability_axis(
     for key, group in groups.items():
         theta = list(key)
         if theta and list(getattr(scenario.scene, "axes", ()) or ()):
-            transform = core.workpiece_object_transform(scenario.scene.axes, theta)
-            targets_k = core.transform_detection_targets(scenario.targets, transform)
-            scene_k = core.transform_scene_workpiece(scenario.scene, transform)
+            from .object_axis_plan import scene_and_targets_for_axis
+
+            # The same rigid transform as planning: workpiece, targets and the
+            # carried fixture obstacles rotate together.
+            _transform, scene_k, targets_k = scene_and_targets_for_axis(
+                scenario, theta
+            )
             rows_k = _transformed_target_rows(scenario, targets_k)
         else:
             scene_k = scenario.scene
@@ -2648,6 +2657,20 @@ def _station_joint_angles(trajectory: Any) -> List[List[float]]:
     ]
 
 
+def _station_external_axis_values(trajectory: Any) -> List[List[float]]:
+    """External axis values (turntable angle, ...) per measurement station.
+
+    Aligned one-to-one with :func:`_station_joint_angles` so the Studio can
+    step through the trajectory and restore the turntable orientation of each
+    recorded waypoint during replay.
+    """
+    return [
+        [float(value) for value in (getattr(waypoint, "external_axis_values", None) or [])]
+        for waypoint in trajectory.waypoints
+        if getattr(waypoint, "is_measurement", True)
+    ]
+
+
 def _flange_to_sensor_payload(config: LoadedConfig) -> Dict[str, Any]:
     """The flange→sensor rigid transform the kernel's FK applies to the tool.
 
@@ -2899,6 +2922,22 @@ def _studio_payload(
         "collision_mode": str(config.collision_mode()),
         "fidelity_level": str(fidelity_level),
     }
+    station_external_axis_values = _station_external_axis_values(trajectory)
+    turntable_payload: Optional[Dict[str, Any]] = None
+    for meta in getattr(scenario, "object_axis_meta", None) or []:
+        if str(getattr(meta, "kind", "")) == "rotational":
+            turntable_payload = {
+                "enabled": True,
+                "axis_id": str(getattr(meta, "id", "") or "door_turntable"),
+                "angle_deg": 0.0,
+            }
+            break
+    if turntable_payload is None and any(station_external_axis_values):
+        turntable_payload = {
+            "enabled": True,
+            "axis_id": "door_turntable",
+            "angle_deg": 0.0,
+        }
     return {
         "coverage_payload": coverage_payload,
         "trajectory_payload": trajectory_payload,
@@ -2910,6 +2949,8 @@ def _studio_payload(
         "link_frames": scenario.link_frames(first),
         "station_link_frames": _station_link_frames(scenario, trajectory),
         "station_joint_angles": _station_joint_angles(trajectory),
+        "station_external_axis_values": station_external_axis_values,
+        "turntable": turntable_payload,
         "fidelity_level": fidelity_level,
         "sensor": sensor,
         "parameters": parameters,
@@ -3038,6 +3079,8 @@ def _route_studio_part(
     part_plan: Mapping[str, Any],
     level: str,
     coverage_threshold: float,
+    *,
+    carried_points: Optional[Sequence[Any]] = None,
 ) -> Tuple[List[str], Optional[str], Dict[str, Any]]:
     """Turns the Studio's imported part into planner inputs.
 
@@ -3122,12 +3165,17 @@ def _route_studio_part(
     auto = not spec_path
     sample_count = None
     if auto:
+        # A workpiece turntable presents the whole part to the scanner, so
+        # the default target set samples all outward-facing facets (front,
+        # back, edges) instead of only the upward/robot-facing face.
         document = auto_target_spec_from_mesh(
             vertices,
             triangles,
             coverage_threshold=coverage_threshold,
             source=path.name,
             fallback_to_side=True,
+            all_faces=True,
+            max_points=96,
         )
         sample_count = len(document["targets"][0]["points_mm"])
         spec_file = out_dir / f"{path.stem}_auto_targets.json"
@@ -3135,6 +3183,23 @@ def _route_studio_part(
             json.dumps(document, ensure_ascii=False, indent=2), encoding="utf-8"
         )
         spec_path = str(spec_file)
+    final_vertices = np.asarray(vertices, dtype=float).reshape(-1, 3)
+    # The turntable carries the part *and* its fixture, so its pivot is the
+    # minimum-enclosing-circle centre of that combined footprint: the spin
+    # radius is then as small as possible, keeping the carried assembly clear
+    # of the fixed cell bodies (robot base column) through a full turn.
+    point_sets: List[np.ndarray] = []
+    if len(final_vertices):
+        point_sets.append(final_vertices[:, :2])
+    for item in carried_points or ():
+        extra = np.asarray(item, dtype=float)
+        if extra.ndim == 2 and extra.shape[1] >= 2 and len(extra):
+            point_sets.append(extra[:, :2])
+    center = minimum_enclosing_circle_center(np.vstack(point_sets)) if point_sets else None
+    if center is not None:
+        pivot = [float(center[0]), float(center[1])]
+    else:  # pragma: no cover - empty mesh rejected by loader
+        pivot = [0.0, 0.0]
     provenance = {
         "source_path": str(path),
         "mesh_path": str(mesh_path),
@@ -3143,6 +3208,7 @@ def _route_studio_part(
         "target_spec": str(spec_path),
         "auto_targets": bool(auto),
         "auto_sample_count": sample_count,
+        "turntable_pivot": pivot,
     }
     return overrides, str(spec_path), provenance
 
@@ -3184,11 +3250,48 @@ def _studio_replan(
         base_overrides = [
             item for item in base_overrides if not item.startswith(_STUDIO_PART_KEYS)
         ]
+        carried_points = [
+            item.get("vertices")
+            for item in (params.get("external_obstacles") or ())
+            if isinstance(item, Mapping) and _is_carried_obstacle(item)
+            and item.get("vertices") is not None
+        ]
         part_overrides, spec_path, part_provenance = _route_studio_part(
-            studio_args, part_plan, level, float(studio_args.target_coverage)
+            studio_args,
+            part_plan,
+            level,
+            float(studio_args.target_coverage),
+            carried_points=carried_points,
         )
         base_overrides += part_overrides
         studio_args.target_spec = spec_path
+        # Default Studio workcell: a workpiece turntable carrying both the
+        # part and the checking fixture, free to rotate 360 deg.  The pivot is
+        # the part's own footprint centre (never hard-coded), and an explicit
+        # robot.external_axes override from the launch/command line always wins.
+        configured_axes = any(
+            str(item).startswith("robot.external_axes")
+            for item in (getattr(args, "overrides", None) or [])
+        )
+        pivot = (part_provenance or {}).get("turntable_pivot")
+        if not configured_axes and isinstance(pivot, (list, tuple)) and len(pivot) == 2:
+            axis_spec = [
+                {
+                    "id": "door_turntable",
+                    "kind": "rotational",
+                    "limit_min": -math.pi,
+                    "limit_max": math.pi,
+                    "enabled": True,
+                    "carried_object": True,
+                    "mount_pose": {
+                        "position_mm": [float(pivot[0]), float(pivot[1]), 0.0],
+                        "orientation_wxyz": [1.0, 0.0, 0.0, 0.0],
+                    },
+                    "grid_step": math.pi / 4.0,
+                    "grid_max": 16,
+                }
+            ]
+            base_overrides.append("robot.external_axes=" + json.dumps(axis_spec))
     external_overrides = _route_studio_external(studio_args, params)
     if external_overrides:
         base_overrides = [
@@ -3318,8 +3421,17 @@ def _run_studio_workbench(args: argparse.Namespace, config: LoadedConfig) -> int
     level = config.fidelity_level
     sensor = getattr(args, "sensor", None) or "area_structured_light"
     tier = build_fidelity_profile(config, level)[1]
+    default_target_coverage = float(getattr(args, "target_coverage", 1.0))
+    if not getattr(args, "plan_on_start", False):
+        # The default interactive workcell carries the door on a turntable
+        # with the checking fixture clamped around its edges.  A few target
+        # samples sit inside clamp geometry and are physically unmeasurable,
+        # so a strict 100% gate would reject an otherwise complete plan; 95%
+        # is the documented default target for that scene (the operator can
+        # still raise it to 1.0 in the ribbon).
+        default_target_coverage = min(default_target_coverage, 0.95)
     parameters = {
-        "target_coverage": float(getattr(args, "target_coverage", 1.0)),
+        "target_coverage": default_target_coverage,
         "safety_margin_mm": float(config.safety_margin_mm()),
         "tracker_n_min": int(tier.get("tracker_n_min") or 4),
         "tracker_min_matched": int(config.tracker_min_matched(level)),
@@ -3341,6 +3453,12 @@ def _run_studio_workbench(args: argparse.Namespace, config: LoadedConfig) -> int
         "link_frames": [[row[:] for row in identity] for _ in range(dof + 1)],
         "station_link_frames": [],
         "station_joint_angles": [],
+        "station_external_axis_values": [],
+        "turntable": (
+            {"enabled": True, "axis_id": "door_turntable", "angle_deg": 0.0}
+            if not getattr(args, "plan_on_start", False)
+            else None
+        ),
         "fidelity_level": level,
         "sensor": sensor,
         "parameters": parameters,

@@ -1499,6 +1499,8 @@ def augment_scenario_with_target_candidates(
     *,
     capability: Any = None,
     max_candidates: int = _MAX_EXTRA_CANDIDATES,
+    include_smooth_route: bool = True,
+    surface_probes: bool = True,
 ) -> Dict[str, Any]:
     """Appends reachable, target-facing candidates to a URDF-backed scenario.
 
@@ -1580,7 +1582,7 @@ def augment_scenario_with_target_candidates(
     )
     surface_probe_points = np.zeros((0, 3), dtype=float)
     surface_probe_normals = np.zeros((0, 3), dtype=float)
-    if native is not None:
+    if native is not None and surface_probes:
         try:
             from .surface_probes import build_surface_probes
 
@@ -1931,7 +1933,7 @@ def augment_scenario_with_target_candidates(
     # proves full coverable coverage; otherwise the scattered pool is kept.
     smooth_record: Dict[str, Any] = {"used": False}
     chain_appended = 0
-    if native is not None and len(selected_joints):
+    if native is not None and len(selected_joints) and include_smooth_route:
         try:
             from .smooth_route import (
                 DEFAULT_MAX_STATIONS,

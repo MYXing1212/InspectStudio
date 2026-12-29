@@ -18,6 +18,7 @@ Two rules that are easy to get wrong and are pinned by tests:
 
 from __future__ import annotations
 
+import math
 import time
 from typing import Any, Dict, Mapping, Optional, Sequence, Tuple
 
@@ -456,6 +457,7 @@ class StudioViewMixin:
                 if sync is not None:
                     sync(sync_sliders=True)
             self._sync_station_from_frame(frame, cursor)
+            self._sync_turntable_from_frame(frame)
             self._scene_dirty = True
             self._score_final_dirty = True
             queue = getattr(self, "_queue_previews", None)
@@ -489,6 +491,33 @@ class StudioViewMixin:
         finally:
             self._applying_cursor_station = False
 
+    def _sync_turntable_from_frame(self, frame: Mapping[str, Any]) -> None:
+        """Rotates the carried part/fixture to the timeline frame's axis value.
+
+        A frame is a time sample; while the arm transits between stations the
+        turntable sweeps from one slice angle to the next.  Replaying the
+        frame's ``external_axis_values`` keeps the 3D viewport showing that
+        sweep instead of snapping only at measurement stations.
+        """
+        raw = frame.get("external_axis_values")
+        if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes)) or len(raw) == 0:
+            return
+        try:
+            angle_deg = math.degrees(float(raw[0]))
+        except (TypeError, ValueError):
+            return
+        state = getattr(self, "state", None)
+        if state is None:
+            return
+        if (
+            abs(float(getattr(state, "turntable_angle_deg", 0.0)) - angle_deg) < 1e-6
+            and bool(getattr(state, "turntable_enabled", False))
+        ):
+            return
+        state.turntable_enabled = True
+        state.turntable_angle_deg = angle_deg
+        self._turntable_geometry_stale = True
+
     def _sync_station_from_frame(
         self, frame: Mapping[str, Any], cursor: Mapping[str, Any]
     ) -> None:
@@ -506,9 +535,28 @@ class StudioViewMixin:
         if raw is None:
             raw = cursor.get("waypoint_index")
         try:
-            index = int(raw)
+            waypoint_index = int(raw)
         except (TypeError, ValueError):
             return
+        index = waypoint_index
+        # Timeline frames index *all* trajectory waypoints (retreat/rotate/
+        # approach bridges and detour points included), while the station
+        # arrays hold measurement stations only.  Map through the measurement
+        # mask so the label and station shortcuts do not drift out of range.
+        payload = getattr(self, "payload", None) or {}
+        waypoints = (payload.get("trajectory_payload") or {}).get("waypoints") or []
+        if (
+            isinstance(waypoints, Sequence)
+            and not isinstance(waypoints, (str, bytes))
+            and 0 <= waypoint_index < len(waypoints)
+        ):
+            ordinal = -1
+            for position, waypoint in enumerate(waypoints):
+                if bool(waypoint.get("is_measurement", True)):
+                    ordinal += 1
+                if position == waypoint_index:
+                    break
+            index = max(0, ordinal)
         if not 0 <= index < station_count:
             return
         if index == getattr(self.state, "station_index", -1):

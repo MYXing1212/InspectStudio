@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import json
 import math
-from typing import Any, Dict, List, Mapping, Sequence
+from typing import Any, Dict, List, Mapping, Optional, Sequence
 
 import numpy as np
 
@@ -238,13 +238,35 @@ def _slice_is_empty(item: Any) -> bool:
     return not any(bool(flag) for flag in payload.get("per_point_covered", []))
 
 
-def merge_trajectories(segments: Sequence[Any], coverage: Any) -> Any:
-    """Concatenate waypoints/remap segments; recompute travel and coverage curve."""
+def merge_trajectories(
+    segments: Sequence[Any],
+    coverage: Any,
+    *,
+    bridges: Optional[Sequence[Mapping[str, Any]]] = None,
+) -> Any:
+    """Concatenate waypoints/remap segments; recompute travel and coverage curve.
+
+    ``bridges`` optionally supplies one transition per seam between consecutive
+    active (non-empty) slices: the arm's retreat/approach waypoints and the
+    pure turntable-rotation segment.  Each bridge descriptor carries
+    ``waypoints`` (measurement=False) and ``segments`` with ``len(segments) ==
+    len(waypoints) + 1`` connecting the previous slice's last waypoint, the
+    bridge waypoints and the next slice's first waypoint.  Without bridges the
+    historical concatenation behaviour is preserved.
+    """
     if not segments:
         raise ConfigError("no trajectory segments to merge", field="robot.external_axes")
     merged = core.Trajectory()
     empty_flags = [_slice_is_empty(item) for item in segments]
     active = [item for item, empty in zip(segments, empty_flags) if not empty]
+    active_positions = [
+        position for position, empty in enumerate(empty_flags) if not empty
+    ]
+    bridge_by_position: Dict[int, Mapping[str, Any]] = {}
+    if bridges:
+        for index, position in enumerate(active_positions[1:]):
+            if index < len(bridges) and isinstance(bridges[index], Mapping):
+                bridge_by_position[position] = bridges[index]
     # def_readwrite exposes std::vector as a Python list copy: mutate local
     # lists and assign once, otherwise every append is silently discarded.
     waypoints: List[Any] = []
@@ -252,14 +274,126 @@ def merge_trajectories(segments: Sequence[Any], coverage: Any) -> Any:
     offset = 0
     total_travel = 0.0
     gains: List[float] = []
+    bridge_warnings: List[str] = []
+    bridge_queries = 0
+    bridges_ok = True
     for position, item in enumerate(segments):
         trajectory = _trajectory(item)
         theta = list(item.get("theta", ())) if isinstance(item, Mapping) else []
-        # ``def_readwrite`` builds a fresh list (and fresh Waypoint wrappers) on
-        # every attribute access, so ``waypoint is trajectory.waypoints[0]``
-        # was always False and the cross-segment hop distance silently never
-        # entered total_travel_mm. Compare the index instead.
-        for waypoint_index, waypoint in enumerate(trajectory.waypoints):
+        slice_waypoints = list(trajectory.waypoints)
+        if position in bridge_by_position:
+            bridge = bridge_by_position[position]
+            bridge_queries += int(bridge.get("collision_queries", 0) or 0)
+            base = len(waypoints)
+            bridge_wps = [
+                spec
+                for spec in (bridge.get("waypoints") or [])
+                if isinstance(spec, Mapping)
+            ]
+            for spec in bridge_wps:
+                copy = core.Waypoint()
+                copy.q = [float(value) for value in (spec.get("q") or [])]
+                sensor_pose = spec.get("sensor_pose")
+                if sensor_pose is not None:
+                    copy.sensor_pose = sensor_pose
+                copy.source_pose_index = -1
+                copy.is_measurement = False
+                copy.cumulative_coverage = 0.0
+                copy.coverage_gain = 0.0
+                copy.travel_from_prev_mm = 0.0
+                copy.external_axis_values = [
+                    float(value) for value in (spec.get("theta") or [])
+                ]
+                if waypoints:
+                    previous_position = np.asarray(
+                        waypoints[-1].sensor_pose.position, dtype=float
+                    )
+                    current_position = np.asarray(
+                        copy.sensor_pose.position, dtype=float
+                    )
+                    distance = float(
+                        np.linalg.norm(current_position - previous_position)
+                    )
+                    copy.travel_from_prev_mm = distance
+                    total_travel += distance
+                waypoints.append(copy)
+            descriptors = list(bridge.get("segments") or [])
+            chain_q: List[List[float]] = []
+            chain_poses: List[np.ndarray] = []
+            if base > 0:
+                chain_q.append(
+                    [float(value) for value in waypoints[base - 1].q]
+                )
+                chain_poses.append(
+                    np.asarray(waypoints[base - 1].sensor_pose.position, dtype=float)
+                )
+            for spec in bridge_wps:
+                chain_q.append(
+                    [float(value) for value in (spec.get("q") or [])]
+                )
+                pose = spec.get("sensor_pose")
+                chain_poses.append(
+                    np.asarray(
+                        pose.position if pose is not None else [0.0, 0.0, 0.0],
+                        dtype=float,
+                    )
+                )
+            if slice_waypoints:
+                chain_q.append([float(value) for value in slice_waypoints[0].q])
+                chain_poses.append(
+                    np.asarray(
+                        slice_waypoints[0].sensor_pose.position, dtype=float
+                    )
+                )
+            for bridge_index in range(len(bridge_wps) + 1):
+                if bridge_index < len(descriptors) and isinstance(
+                    descriptors[bridge_index], Mapping
+                ):
+                    descriptor = descriptors[bridge_index]
+                    collision_free = bool(descriptor.get("collision_free", False))
+                    requires_rrt = bool(descriptor.get("requires_rrt_fallback", False))
+                    diagnostics = [
+                        str(value)
+                        for value in (descriptor.get("diagnostics") or [])
+                    ]
+                else:
+                    collision_free = False
+                    requires_rrt = False
+                    diagnostics = ["axis_transition_missing_segment"]
+                if not collision_free:
+                    bridges_ok = False
+                copy_segment = core.TrajectorySegment()
+                copy_segment.start_waypoint = base - 1 + bridge_index
+                copy_segment.end_waypoint = base + bridge_index
+                copy_segment.cartesian_length_mm = 0.0
+                copy_segment.max_joint_span_rad = 0.0
+                if (
+                    bridge_index + 1 < len(chain_q)
+                    and len(chain_q[bridge_index]) == len(chain_q[bridge_index + 1])
+                ):
+                    left = np.asarray(chain_q[bridge_index], dtype=float)
+                    right = np.asarray(chain_q[bridge_index + 1], dtype=float)
+                    if len(left):
+                        copy_segment.max_joint_span_rad = float(
+                            np.max(np.abs(right - left))
+                        )
+                if bridge_index + 1 < len(chain_poses):
+                    copy_segment.cartesian_length_mm = float(
+                        np.linalg.norm(
+                            chain_poses[bridge_index + 1]
+                            - chain_poses[bridge_index]
+                        )
+                    )
+                copy_segment.collision_free = collision_free
+                copy_segment.requires_rrt_fallback = requires_rrt
+                copy_segment.diagnostics = diagnostics
+                segment_list.append(copy_segment)
+            for warning in bridge.get("warnings") or []:
+                text = str(warning)
+                if text and text not in bridge_warnings:
+                    bridge_warnings.append(text)
+        offset = len(waypoints)
+        for waypoint_index, waypoint in enumerate(slice_waypoints):
             copy = core.Waypoint()
             copy.q = list(waypoint.q)
             copy.sensor_pose = waypoint.sensor_pose
@@ -268,7 +402,11 @@ def merge_trajectories(segments: Sequence[Any], coverage: Any) -> Any:
             copy.cumulative_coverage = waypoint.cumulative_coverage
             copy.coverage_gain = waypoint.coverage_gain
             copy.travel_from_prev_mm = waypoint.travel_from_prev_mm
-            copy.external_axis_values = list(theta)
+            # Detour waypoints (table re-oriented around a blocked in-slice
+            # arm move) carry their own intermediate angle; untouched slice
+            # waypoints were stamped with the slice angle by the planner.
+            own_theta = list(waypoint.external_axis_values)
+            copy.external_axis_values = own_theta if own_theta else list(theta)
             if position and waypoints and waypoint_index == 0:
                 previous = waypoints[-1].sensor_pose.position
                 current = waypoint.sensor_pose.position
@@ -291,7 +429,7 @@ def merge_trajectories(segments: Sequence[Any], coverage: Any) -> Any:
             copy.diagnostics = list(segment.diagnostics)
             segment_list.append(copy)
         total_travel += float(trajectory.total_travel_mm)
-        offset += len(trajectory.waypoints)
+        offset = len(waypoints)
 
     if isinstance(segments[0], Mapping) and segments[0].get("targets"):
         weights, _, _ = _flatten_weights(segments[0]["targets"])
@@ -319,7 +457,11 @@ def merge_trajectories(segments: Sequence[Any], coverage: Any) -> Any:
     merged.coverage = coverage
     merged.total_travel_mm = total_travel
     merged.global_coverage = float(coverage.global_coverage)
-    merged.valid = bool(active) and all(_trajectory(item).valid for item in active)
+    merged.valid = (
+        bool(active)
+        and all(_trajectory(item).valid for item in active)
+        and bridges_ok
+    )
     warnings: List[str] = []
     # An empty orientation contributes its warnings only when every orientation
     # is empty (then the plan really is a coverage shortfall); otherwise its
@@ -339,13 +481,17 @@ def merge_trajectories(segments: Sequence[Any], coverage: Any) -> Any:
             "axis_slice_skipped: orientations with no measurable target: "
             + json.dumps(skipped, separators=(",", ":"))
         )
+    for warning in bridge_warnings:
+        if warning not in warnings:
+            warnings.append(warning)
     merged.warnings = warnings
     merged.rng_seed = first.rng_seed
     merged.planner_name = first.planner_name
     merged.ordering_method = first.ordering_method
     merged.ik_solve_count = sum(_trajectory(item).ik_solve_count for item in segments)
-    merged.collision_query_count = sum(
-        _trajectory(item).collision_query_count for item in segments
+    merged.collision_query_count = (
+        sum(_trajectory(item).collision_query_count for item in segments)
+        + bridge_queries
     )
     merged.measurement_station_count = sum(
         1 for waypoint in waypoints if waypoint.is_measurement
@@ -373,6 +519,16 @@ def merge_trajectories(segments: Sequence[Any], coverage: Any) -> Any:
         for value in getattr(trajectory, "collision_unmodeled_entities", []):
             if value not in unmodeled_entities:
                 unmodeled_entities.append(str(value))
+    if bridge_by_position:
+        # Seam segments are certified here (sampled rotation sweep + joint
+        # space legs), not by the per-slice kernel planner.
+        if "axis_transition_sweep" not in collision_sources:
+            collision_sources.append("axis_transition_sweep")
+        if "arm_vs_rotating_workpiece_and_fixture" not in collision_scope:
+            collision_scope.append("arm_vs_rotating_workpiece_and_fixture")
+        if proof_status == "complete":
+            # Sampled sweep/leg checks are approximate/partial by construction.
+            proof_status = "partial"
     merged.collision_proof_status = proof_status
     merged.collision_sources = collision_sources
     merged.collision_scope = collision_scope
