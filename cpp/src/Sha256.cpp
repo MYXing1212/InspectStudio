@@ -6,6 +6,7 @@
 #include "inspect/Sha256.h"
 
 #include <algorithm>
+#include <cstddef>
 #include <cstring>
 
 namespace inspect_studio {
@@ -46,7 +47,7 @@ Sha256::Sha256() {
 
 void Sha256::Compress(const std::uint8_t block[64]) {
   std::uint32_t w[64];
-  for (int i = 0; i < 16; ++i) {
+  for (std::size_t i = 0; i < 16; ++i) {
     w[i] = (static_cast<std::uint32_t>(block[4 * i]) << 24) |
            (static_cast<std::uint32_t>(block[4 * i + 1]) << 16) |
            (static_cast<std::uint32_t>(block[4 * i + 2]) << 8) |
@@ -123,7 +124,7 @@ Sha256Digest Sha256::Final() {
   bufferLength_ = 0;
 
   Sha256Digest digest{};
-  for (int i = 0; i < 8; ++i) {
+  for (std::size_t i = 0; i < 8; ++i) {
     digest[4 * i] = static_cast<std::uint8_t>(state_[i] >> 24);
     digest[4 * i + 1] = static_cast<std::uint8_t>(state_[i] >> 16);
     digest[4 * i + 2] = static_cast<std::uint8_t>(state_[i] >> 8);

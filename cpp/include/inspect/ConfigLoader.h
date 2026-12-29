@@ -95,7 +95,8 @@ class ConfigLoader {
 
   static void CollectPlaceholders(const nlohmann::json& node,
                                   const std::string& path,
-                                  StringVec& out);
+                                  StringVec& out,
+                                  int depth = 0);
 };
 
 }  // namespace inspect_studio

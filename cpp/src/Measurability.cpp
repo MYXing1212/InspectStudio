@@ -86,7 +86,7 @@ double IncidenceRad(const Vec3& unitNormal, const Vec3& toSensorUnit) noexcept {
   return std::acos(std::max(-1.0, std::min(1.0, cosine)));
 }
 
-enum class RayResult { kClear, kBlocked, kUnknown };
+enum class RayResult : std::uint8_t { kClear, kBlocked, kUnknown };
 
 /// True when any triangle of `mesh` blocks the segment [from, to].
 /// A hit at the far endpoint is the sample's own triangle, not an occluder.
@@ -442,8 +442,7 @@ MeasurabilityVerdict EvaluateMeasurability(
     const Vec3& positionWorldMm, const Vec3& normalWorld,
     const Isometry3d& scannerToBase, const ScannerCapability& capability,
     const EffectiveFov& fov, const Scene* scene,
-    const MeasurabilityPolicy& policy, std::int8_t ikReachable,
-    std::int8_t axisReachable, std::int8_t collisionFree,
+    const MeasurabilityPolicy& policy, const ReachabilityFlags& reachability,
     const std::string& poseId, const RayCaster* occluder) {
   MeasurabilityVerdict verdict;
   verdict.poseId = poseId;
@@ -452,9 +451,7 @@ MeasurabilityVerdict EvaluateMeasurability(
   // --- 1. input validity ---------------------------------------------------
   if (!positionWorldMm.allFinite() || !normalWorld.allFinite() ||
       !(normalWorld.norm() > 1e-12) || !IsRigidTransform(scannerToBase) ||
-      (ikReachable != 1 && ikReachable != 0 && ikReachable != -1) ||
-      (axisReachable != 1 && axisReachable != 0 && axisReachable != -1) ||
-      (collisionFree != 1 && collisionFree != 0 && collisionFree != -1)) {
+      !reachability.IsValid()) {
     verdict.AddReason(MeasurabilityReason::kInputInvalid);
     verdict.primaryReason = PrimaryReasonName(verdict.reasonMask);
     return verdict;
@@ -685,6 +682,9 @@ MeasurabilityVerdict EvaluateMeasurability(
   }
 
   // --- 8. pose reachability ------------------------------------------------
+  const std::int8_t ikReachable = reachability.ikReachable;
+  const std::int8_t axisReachable = reachability.axisReachable;
+  const std::int8_t collisionFree = reachability.collisionFree;
   if (ikReachable == 0) verdict.AddReason(MeasurabilityReason::kIkUnreachable);
   if (axisReachable == 0) verdict.AddReason(MeasurabilityReason::kAxisUnreachable);
   if (ikReachable < 0 || axisReachable < 0) {
@@ -916,11 +916,14 @@ MeasurabilityBatchResult EvaluateMeasurabilityBatch(
     std::vector<MeasurabilityVerdict> poseVerdicts;
     poseVerdicts.reserve(poses.Size());
     for (std::size_t p = 0; p < poses.Size(); ++p) {
+      ReachabilityFlags reachability;
+      reachability.ikReachable = poses.ikReachable[p];
+      reachability.axisReachable = poses.axisReachable[p];
+      reachability.collisionFree = poses.collisionFree[p];
       MeasurabilityVerdict verdict = EvaluateMeasurability(
           samples.positionsWorldMm[s], samples.normalsWorld[s],
           poses.scannerToBase[p], capability, fov, &scene, policy,
-          poses.ikReachable[p], poses.axisReachable[p], poses.collisionFree[p],
-          poses.ids[p], occluder);
+          reachability, poses.ids[p], occluder);
       unionMask |= verdict.reasonMask;
       if (verdict.Measurable() && verdict.qualityScore > 0.0) {
         result.qualityMatrix[s * poses.Size() + p] = verdict.qualityScore;
@@ -965,8 +968,8 @@ double FastPairScore(const Vec3& positionWorldMm, const Vec3& normalWorld,
                      const ScannerCapability& capability,
                      const EffectiveFov& fov, const Scene* scene,
                      const MeasurabilityPolicy& policy,
-                     const RayCaster* occluder, std::int8_t ikReachable,
-                     std::int8_t axisReachable, std::int8_t collisionFree) {
+                     const RayCaster* occluder,
+                     const ReachabilityFlags& reachability) {
   const Vec3 p = baseToScanner * positionWorldMm;
   const Vec3 n = (baseToScanner.linear() * normalWorld).normalized();
 
@@ -1085,8 +1088,14 @@ double FastPairScore(const Vec3& positionWorldMm, const Vec3& normalWorld,
   }
 
   // --- 8./9. pose reachability and collision ------------------------------
-  if (ikReachable == 0 || axisReachable == 0 || collisionFree == 0) return 0.0;
-  if (ikReachable < 0 || axisReachable < 0 || collisionFree < 0) return 0.0;
+  if (reachability.ikReachable == 0 || reachability.axisReachable == 0 ||
+      reachability.collisionFree == 0) {
+    return 0.0;
+  }
+  if (reachability.ikReachable < 0 || reachability.axisReachable < 0 ||
+      reachability.collisionFree < 0) {
+    return 0.0;
+  }
 
   // --- 10. quality ---------------------------------------------------------
   const double bestWd = capability.bestWorkingDistanceMm;
@@ -1166,14 +1175,15 @@ std::vector<double> EvaluateMeasurabilityQualityMatrix(
   for (std::size_t p = 0; p < poseCount; ++p) {
     const Isometry3d& scannerToBase = poses.scannerToBase[p];
     const Isometry3d& inverse = baseToScanner[p];
-    const std::int8_t ik = poses.ikReachable[p];
-    const std::int8_t axis = poses.axisReachable[p];
-    const std::int8_t collision = poses.collisionFree[p];
+    ReachabilityFlags reachability;
+    reachability.ikReachable = poses.ikReachable[p];
+    reachability.axisReachable = poses.axisReachable[p];
+    reachability.collisionFree = poses.collisionFree[p];
     for (std::size_t s = 0; s < sampleCount; ++s) {
       matrix[s * poseCount + p] =
           FastPairScore(samples.positionsWorldMm[s], samples.normalsWorld[s],
                         scannerToBase, inverse, capability, fov, &scene,
-                        policy, occluder, ik, axis, collision);
+                        policy, occluder, reachability);
     }
   }
   return matrix;

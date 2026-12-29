@@ -407,6 +407,11 @@ SimulationTimeline BuildSimulationTimeline(const Trajectory& trajectory,
       std::size_t unmeasurable = 0;
       double worstIncidence = 0.0;
       std::string worstSample;
+      ReachabilityFlags reachability;
+      reachability.ikReachable = static_cast<std::int8_t>(
+          context.hasRobot ? (frame.reachabilityState == 1 ? 0 : 1) : -1);
+      reachability.axisReachable = axisFlag;
+      reachability.collisionFree = collisionFlag;
       for (std::size_t sample = 0; sample < context.scannerSamples.Size(); ++sample) {
         Vec3 samplePosition = context.scannerSamples.positionsWorldMm[sample];
         Vec3 sampleNormal = context.scannerSamples.normalsWorld[sample];
@@ -422,9 +427,7 @@ SimulationTimeline BuildSimulationTimeline(const Trajectory& trajectory,
             // Isometry3d so occlusion rays share the samples' frame.  A Pose
             // is only the serialisable form of that transform.
             frame.sensorPose.ToIsometry(), context.scanner, frameFov,
-            scenePointer, context.scannerPolicy,
-            context.hasRobot ? (frame.reachabilityState == 1 ? 0 : 1) : -1,
-            axisFlag, collisionFlag,
+            scenePointer, context.scannerPolicy, reachability,
             context.scannerSamples.ids[sample]);
         if (verdict.classification == MeasurabilityClass::kBestMeasurable) {
           ++best;

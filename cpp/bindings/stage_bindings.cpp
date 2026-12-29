@@ -17,34 +17,55 @@ namespace {
 
 std::string Dump(const nlohmann::json& json) { return json.dump(); }
 
+/// Named numeric limits of a `StageGeometry`. The pybind11 lambdas below are
+/// the only positional adapters; keeping the C++ helpers on parameter structs
+/// stops seven same-typed doubles from being passed in the wrong order
+/// (audit §3.2).
+struct StageGeometryLimits {
+  double minWorkingDistanceMm = 0.0;
+  double maxWorkingDistanceMm = 0.0;
+  double bestWorkingDistanceMm = 0.0;
+  double incidenceBestDeg = 0.0;
+  double incidenceMaxDeg = 0.0;
+  double dofHalfMm = 0.0;
+  double referenceFootprintMm = 0.0;
+};
+
 /// Builds the Python-facing geometry from the same inputs the C++ caller uses.
-StageGeometry MakeGeometry(const EffectiveFov& fov, const MeasurabilityPolicy& policy,
-                           double minWd, double maxWd, double bestWd,
-                           double incidenceBestDeg, double incidenceMaxDeg,
-                           double dofHalfMm, double referenceFootprintMm) {
+StageGeometry MakeGeometry(const EffectiveFov& fov,
+                           const MeasurabilityPolicy& policy,
+                           const StageGeometryLimits& limits) {
   StageGeometry geometry;
   geometry.fov = fov;
   geometry.policy = policy;
-  geometry.minWorkingDistanceMm = minWd;
-  geometry.maxWorkingDistanceMm = maxWd;
-  geometry.bestWorkingDistanceMm = bestWd;
-  geometry.incidenceBestDeg = incidenceBestDeg;
-  geometry.incidenceMaxDeg = incidenceMaxDeg;
-  geometry.dofHalfMm = dofHalfMm;
-  geometry.referenceFootprintMm = referenceFootprintMm;
+  geometry.minWorkingDistanceMm = limits.minWorkingDistanceMm;
+  geometry.maxWorkingDistanceMm = limits.maxWorkingDistanceMm;
+  geometry.bestWorkingDistanceMm = limits.bestWorkingDistanceMm;
+  geometry.incidenceBestDeg = limits.incidenceBestDeg;
+  geometry.incidenceMaxDeg = limits.incidenceMaxDeg;
+  geometry.dofHalfMm = limits.dofHalfMm;
+  geometry.referenceFootprintMm = limits.referenceFootprintMm;
   return geometry;
 }
 
-StagePlan MakePlan(std::size_t targetChunkSamples, std::size_t targetChunkPoses,
-                   double timeBudgetMs, std::size_t memoryBudgetBytes,
-                   std::size_t bytesPerSample, bool allowCpuFallback) {
+/// Named budget inputs of a `StagePlan`; see StageGeometryLimits.
+struct StagePlanLimits {
+  std::size_t targetChunkSamples = 65536;
+  std::size_t targetChunkPoses = 8192;
+  double timeBudgetMs = 0.0;
+  std::size_t memoryBudgetBytes = 0;
+  std::size_t bytesPerSample = 512;
+  bool allowCpuFallback = false;
+};
+
+StagePlan MakePlan(const StagePlanLimits& limits) {
   StagePlan plan;
-  plan.targetChunkSamples = targetChunkSamples;
-  plan.targetChunkPoses = targetChunkPoses;
-  plan.timeBudgetMs = timeBudgetMs;
-  plan.memoryBudgetBytes = memoryBudgetBytes;
-  plan.bytesPerSample = bytesPerSample;
-  plan.allowCpuFallback = allowCpuFallback;
+  plan.targetChunkSamples = limits.targetChunkSamples;
+  plan.targetChunkPoses = limits.targetChunkPoses;
+  plan.timeBudgetMs = limits.timeBudgetMs;
+  plan.memoryBudgetBytes = limits.memoryBudgetBytes;
+  plan.bytesPerSample = limits.bytesPerSample;
+  plan.allowCpuFallback = limits.allowCpuFallback;
   return plan;
 }
 
@@ -70,8 +91,24 @@ void BindStageKernels(py::module_& m) {
   m.def("stage_cuda_available", &StageCudaAvailable,
         "True only when StageKind-specific semantic CUDA kernels are compiled in and usable; primitive CUDA kernels do not qualify.");
 
+  // The pybind11 lambdas below are the only positional adapters for the
+  // frozen Python constructor signatures (`py::arg` names are the keyword
+  // contract); the C++ helpers they call take named parameter structs.
   py::class_<StagePlan>(m, "StagePlan")
-      .def(py::init(&MakePlan), py::arg("target_chunk_samples") = 65536,
+      .def(py::init([](std::size_t targetChunkSamples,  // NOLINT(bugprone-easily-swappable-parameters)
+                       std::size_t targetChunkPoses, double timeBudgetMs,
+                       std::size_t memoryBudgetBytes,
+                       std::size_t bytesPerSample, bool allowCpuFallback) {
+             StagePlanLimits limits;
+             limits.targetChunkSamples = targetChunkSamples;
+             limits.targetChunkPoses = targetChunkPoses;
+             limits.timeBudgetMs = timeBudgetMs;
+             limits.memoryBudgetBytes = memoryBudgetBytes;
+             limits.bytesPerSample = bytesPerSample;
+             limits.allowCpuFallback = allowCpuFallback;
+             return MakePlan(limits);
+           }),
+           py::arg("target_chunk_samples") = 65536,
            py::arg("target_chunk_poses") = 8192, py::arg("time_budget_ms") = 0.0,
            py::arg("memory_budget_bytes") = 0, py::arg("bytes_per_sample") = 512,
            py::arg("allow_cpu_fallback") = false)
@@ -97,8 +134,25 @@ void BindStageKernels(py::module_& m) {
       .def("to_json", [](const StageDispatch& dispatch) { return Dump(dispatch.ToJson()); });
 
   py::class_<StageGeometry>(m, "StageGeometry")
-      .def(py::init(&MakeGeometry), py::arg("fov"), py::arg("policy"),
-           py::arg("min_working_distance_mm"), py::arg("max_working_distance_mm"),
+      .def(py::init([](const EffectiveFov& fov,
+                       const MeasurabilityPolicy& policy,
+                       double minWorkingDistanceMm, double maxWorkingDistanceMm,  // NOLINT(bugprone-easily-swappable-parameters)
+                       double bestWorkingDistanceMm, double incidenceBestDeg,
+                       double incidenceMaxDeg, double dofHalfMm,
+                       double referenceFootprintMm) {
+             StageGeometryLimits limits;
+             limits.minWorkingDistanceMm = minWorkingDistanceMm;
+             limits.maxWorkingDistanceMm = maxWorkingDistanceMm;
+             limits.bestWorkingDistanceMm = bestWorkingDistanceMm;
+             limits.incidenceBestDeg = incidenceBestDeg;
+             limits.incidenceMaxDeg = incidenceMaxDeg;
+             limits.dofHalfMm = dofHalfMm;
+             limits.referenceFootprintMm = referenceFootprintMm;
+             return MakeGeometry(fov, policy, limits);
+           }),
+           py::arg("fov"), py::arg("policy"),
+           py::arg("min_working_distance_mm"),
+           py::arg("max_working_distance_mm"),
            py::arg("best_working_distance_mm"),
            py::arg("incidence_best_deg") = 0.0, py::arg("incidence_max_deg") = 0.0,
            py::arg("dof_half_mm") = 0.0, py::arg("reference_footprint_mm") = 0.0)

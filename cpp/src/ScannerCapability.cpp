@@ -11,6 +11,7 @@
 #include "inspect/Sha256.h"
 
 #include <algorithm>
+#include <exception>
 #include <utility>
 
 namespace inspect_studio {
@@ -93,18 +94,26 @@ bool IsNonSemanticKey(const std::string& key) {
          key == "source_notes";
 }
 
-void StripNonSemantic(nlohmann::json& node) {
+void StripNonSemantic(nlohmann::json& node, int depth = 0) {
+  // `extensions` comes from a template document the user may edit or import.
+  // Bound the walk so an absurdly nested object fails closed instead of
+  // exhausting the stack.
+  if (depth > kMaxJsonDepth) {
+    throw Invalid("extensions",
+                  "extensions JSON nesting exceeds the maximum depth",
+                  {{"max_depth", kMaxJsonDepth}});
+  }
   if (node.is_object()) {
     for (auto it = node.begin(); it != node.end();) {
       if (IsNonSemanticKey(it.key())) {
         it = node.erase(it);
       } else {
-        StripNonSemantic(it.value());
+        StripNonSemantic(it.value(), depth + 1);
         ++it;
       }
     }
   } else if (node.is_array()) {
-    for (nlohmann::json& item : node) StripNonSemantic(item);
+    for (nlohmann::json& item : node) StripNonSemantic(item, depth + 1);
   }
 }
 
@@ -197,8 +206,11 @@ CalibrationStatus CalibrationStatusFromString(const std::string& text) {
 // Parse
 // ---------------------------------------------------------------------------
 
-ScannerCapability ParseScannerCapability(const nlohmann::json& templateJson,
-                                         const std::string& source) {
+namespace {
+
+/// Parses the template without the caller-supplied source label; the public
+/// entry point below adds that label to every error it raises.
+ScannerCapability ParseScannerCapabilityFields(const nlohmann::json& templateJson) {
   if (!templateJson.is_object()) {
     throw Invalid("template", "scanner template must be a JSON object");
   }
@@ -376,6 +388,24 @@ ScannerCapability ParseScannerCapability(const nlohmann::json& templateJson,
   return capability;
 }
 
+}  // namespace
+
+ScannerCapability ParseScannerCapability(const nlohmann::json& templateJson,
+                                         const std::string& source) {
+  try {
+    return ParseScannerCapabilityFields(templateJson);
+  } catch (const InspectError& error) {
+    if (source.empty()) throw;
+    // Carry the template origin into the error context so callers can tell a
+    // bad preset apart from sensors.json without parsing the message text.
+    nlohmann::json details = error.details();
+    if (details.is_object() && !details.contains("source")) {
+      details["source"] = source;
+    }
+    throw InspectError(error.code(), error.what(), std::move(details));
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Validate
 // ---------------------------------------------------------------------------
@@ -434,6 +464,14 @@ bool IsProductionReady(const ScannerCapability& capability) noexcept {
   try {
     ValidateScannerCapability(capability, CapabilityValidation::kRequired);
   } catch (const InspectError&) {
+    return false;
+  } catch (const std::exception&) {
+    // `noexcept` is part of the Python binding contract: an exception escaping
+    // here would std::terminate() the whole interpreter. Any unexpected STL or
+    // JSON failure is reported as "not production ready" (fail-closed), never
+    // as a process abort.
+    return false;
+  } catch (...) {
     return false;
   }
   return true;

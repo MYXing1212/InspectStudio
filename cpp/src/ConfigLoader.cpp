@@ -543,7 +543,16 @@ void ConfigLoader::ValidateStructure(const LoadedConfigs& configs) {
 
 void ConfigLoader::CollectPlaceholders(const nlohmann::json& node,
                                        const std::string& path,
-                                       StringVec& out) {
+                                       StringVec& out, int depth) {
+  // Configuration files are external documents. A deeply nested value must
+  // fail closed with a structured error rather than exhaust the call stack.
+  if (depth > kMaxJsonDepth) {
+    throw InspectError(
+        ErrorCode::kConfigInvalid,
+        "configuration JSON nesting exceeds the maximum depth of " +
+            std::to_string(kMaxJsonDepth),
+        nlohmann::json{{"path", path}, {"max_depth", kMaxJsonDepth}});
+  }
   if (node.is_null()) {
     out.push_back(path);
     return;
@@ -557,13 +566,27 @@ void ConfigLoader::CollectPlaceholders(const nlohmann::json& node,
       const std::string& key = it.key();
       if (!key.empty() && key[0] == '_') continue;  // documentation fields
       if (IsOptionalPlaceholder(key)) continue;
-      CollectPlaceholders(it.value(), path.empty() ? key : path + "." + key, out);
+      std::string childPath;
+      if (path.empty()) {
+        childPath = key;
+      } else {
+        childPath.reserve(path.size() + 1 + key.size());
+        childPath = path;
+        childPath += '.';
+        childPath += key;
+      }
+      CollectPlaceholders(it.value(), childPath, out, depth + 1);
     }
     return;
   }
   if (node.is_array()) {
     for (std::size_t i = 0; i < node.size(); ++i) {
-      CollectPlaceholders(node[i], path + "." + std::to_string(i), out);
+      std::string childPath;
+      childPath.reserve(path.size() + 1 + 20);
+      childPath = path;
+      childPath += '.';
+      childPath += std::to_string(i);
+      CollectPlaceholders(node[i], childPath, out, depth + 1);
     }
   }
 }

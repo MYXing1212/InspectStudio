@@ -150,6 +150,22 @@ struct PoseBatch {
   void Validate() const;
 };
 
+/// Kinematic/collision evidence for one (sample, pose) evaluation. The same
+/// 0/1/-1 tri-state semantics as `PoseBatch`; grouping them in a named struct
+/// keeps call sites from silently swapping two adjacent integers (audit §3.2).
+struct ReachabilityFlags {
+  std::int8_t ikReachable = -1;      // 1 proven, 0 impossible, -1 not evaluated
+  std::int8_t axisReachable = -1;    // 1 proven, 0 impossible, -1 not evaluated
+  std::int8_t collisionFree = -1;    // 1 proven, 0 impossible, -1 not evaluated
+
+  bool IsValid() const noexcept {
+    const auto known = [](std::int8_t value) {
+      return value == 1 || value == 0 || value == -1;
+    };
+    return known(ikReachable) && known(axisReachable) && known(collisionFree);
+  }
+};
+
 // ---------------------------------------------------------------------------
 // Quality policy (§6.3): every threshold the chain uses, with its source.
 // ---------------------------------------------------------------------------
@@ -240,8 +256,7 @@ MeasurabilityVerdict EvaluateMeasurability(
     const Vec3& positionWorldMm, const Vec3& normalWorld,
     const Isometry3d& scannerToBase, const ScannerCapability& capability,
     const EffectiveFov& fov, const Scene* scene,
-    const MeasurabilityPolicy& policy, std::int8_t ikReachable,
-    std::int8_t axisReachable, std::int8_t collisionFree,
+    const MeasurabilityPolicy& policy, const ReachabilityFlags& reachability,
     const std::string& poseId = std::string(),
     const RayCaster* occluder = nullptr);
 

@@ -59,7 +59,7 @@ Vec3 OrientationError(const Isometry3d& target, const Isometry3d& current) {
   // hemisphere chosen for the shortest rotation, so the former
   // "if (angle > pi) { angle -= 2pi; axis = -axis; }" branch was unreachable
   // and only suggested a wrap-around that never happened.
-  const Vec3 axis = angleAxis.axis();
+  const Vec3& axis = angleAxis.axis();
   if (!axis.allFinite()) return Vec3::Zero();
   return axis * angleAxis.angle();
 }

@@ -132,7 +132,7 @@ FimMetrics ComputeFim(const std::vector<Vec3>& directions,
 
   Eigen::SelfAdjointEigenSolver<Mat3> solver(fim);
   if (solver.info() != Eigen::Success) return metrics;
-  const Eigen::Vector3d values = solver.eigenvalues();
+  const Eigen::Vector3d& values = solver.eigenvalues();
   const double maxValue = std::max({values[0], values[1], values[2]});
   if (!(maxValue > 0.0)) return metrics;
   const double epsilon = 1e-6 * maxValue;

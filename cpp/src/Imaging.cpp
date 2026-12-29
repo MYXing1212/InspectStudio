@@ -31,7 +31,7 @@ MeasurementPrediction SensorModel::predictMeasurement(
   std::cerr << "[imaging] imaging_not_implemented: SensorModel subclass did "
                "not override predictMeasurement(); returning fail-closed "
                "prediction"
-            << std::endl;
+            << '\n';
   return result;
 }
 
@@ -47,7 +47,7 @@ CaptureResult SensorModel::simulateCapture(const Pose&, const Scene&,
   result.summary["failure_counts"] = {{"imaging_not_implemented", 0}};
   std::cerr << "[imaging] imaging_not_implemented: SensorModel subclass did "
                "not override simulateCapture(); returning fail-closed capture"
-            << std::endl;
+            << '\n';
   return result;
 }
 

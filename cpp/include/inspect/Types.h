@@ -40,6 +40,12 @@ namespace inspect_studio {
 /// Default deterministic seed mandated by architecture §9.7.
 inline constexpr std::uint64_t kDefaultSeed = 42ULL;
 
+/// Maximum nesting depth accepted while walking an external JSON document
+/// (configuration files, scanner templates, binding conversions). Walkers
+/// fail closed with CONFIG_INVALID beyond this depth instead of recursing
+/// further, so a hostile or broken document cannot exhaust the stack.
+inline constexpr int kMaxJsonDepth = 64;
+
 /// Sentinel used to mark unrealised / not-yet-calibrated values. Matches the
 /// "TODO_CONFIRM" placeholder convention in configs/*.json.
 inline const std::string kTodoConfirm = "TODO_CONFIRM";

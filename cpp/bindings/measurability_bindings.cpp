@@ -232,17 +232,24 @@ void BindMeasurability(py::module_& m) {
         [](const Eigen::Vector3d& positionWorldMm,
            const Eigen::Vector3d& normalWorld, const Pose& scannerToBase,
            const ScannerCapability& capability, const EffectiveFov& fov,
-           py::object scene, const MeasurabilityPolicy& policy,
-           int ikReachable, int axisReachable, int collisionFree,
+           const py::object& scene, const MeasurabilityPolicy& policy,
+           // The three named integer arguments are the frozen Python API
+           // (`py::arg` names below); they become the named ReachabilityFlags
+           // struct on the very next line.
+           int ikReachable, int axisReachable, int collisionFree,  // NOLINT(bugprone-easily-swappable-parameters)
            const std::string& poseId) {
           const Scene* scenePointer = nullptr;
           if (!scene.is_none()) scenePointer = scene.cast<const Scene*>();
+          // Python keeps three named integers for API compatibility; the
+          // kernel takes the named struct so the flags cannot be swapped
+          // internally.
+          ReachabilityFlags reachability;
+          reachability.ikReachable = static_cast<std::int8_t>(ikReachable);
+          reachability.axisReachable = static_cast<std::int8_t>(axisReachable);
+          reachability.collisionFree = static_cast<std::int8_t>(collisionFree);
           return EvaluateMeasurability(
               positionWorldMm, normalWorld, scannerToBase.ToIsometry(),
-              capability, fov, scenePointer, policy,
-              static_cast<std::int8_t>(ikReachable),
-              static_cast<std::int8_t>(axisReachable),
-              static_cast<std::int8_t>(collisionFree), poseId);
+              capability, fov, scenePointer, policy, reachability, poseId);
         },
         py::arg("position_world_mm"), py::arg("normal_world"),
         py::arg("scanner_to_base"), py::arg("capability"), py::arg("fov"),

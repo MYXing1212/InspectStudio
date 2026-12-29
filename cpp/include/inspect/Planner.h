@@ -95,6 +95,15 @@ struct PlannerSettings {
   double rrtConnectTolRad = 0.05;  // dual-tree connection threshold, inf-norm
   int shortcutIterations = 200;    // shortcut smoothing attempts, 0 = disabled
 
+  // --- Audit M2/M3: deterministic high-DOF reach estimate -------------------
+  // `ArmReachMm` enumerates the exact joint-box corners for dof <= 8; above
+  // that it samples this many pose draws from `armReachSeed`. The sampling is
+  // a deterministic sizing heuristic for the ordering cost weight (same seed
+  // -> same plan), never a security or safety decision. Defaults preserve the
+  // historical 256-sample / 0x5EED sequence exactly.
+  int armReachSampleCount = 256;
+  std::uint32_t armReachSeed = 0x5EEDu;
+
   // --- T04-2c: external axis discretisation (design 03 §6.2, frozen) -------
   // A rotary step and a linear step are two separate fields on purpose: folding
   // "mm" and "rad" into one scalar would make a single edit change the

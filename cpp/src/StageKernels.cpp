@@ -464,7 +464,7 @@ StageRun RunStage(StageKind kind, const StageGeometry& geometry,
   const std::size_t chunk = ChunkFor(plan, samples.Size());
   if (chunk == 0) {
     dispatch.backendName = StageBackendToString(resolved);
-    const StageRun failed = Failure(
+    StageRun failed = Failure(
         kind, ErrorCode::kGpuOutOfMemory,
         "the memory budget cannot hold a single sample", dispatch);
     if (!plan.allowCpuFallback) return failed;

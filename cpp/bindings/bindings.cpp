@@ -201,7 +201,13 @@ nlohmann::json ResolveConfigWarnings(const std::string& cellText,
 /// Recursively copy a JSON value into Python objects. Scalars keep their type;
 /// arrays/objects are represented as list/dict so provenance rows can carry
 /// enum strings and pixel-period arrays without coercion.
-py::object JsonToPy(const nlohmann::json& value) {
+py::object JsonToPy(const nlohmann::json& value, int depth = 0) {
+  if (depth > kMaxJsonDepth) {
+    throw InspectError(
+        ErrorCode::kConfigInvalid,
+        "JSON nesting exceeds the maximum depth while converting to Python",
+        nlohmann::json{{"max_depth", kMaxJsonDepth}});
+  }
   if (value.is_null()) return py::none();
   if (value.is_boolean()) return py::bool_(value.get<bool>());
   if (value.is_string()) return py::str(value.get<std::string>());
@@ -212,12 +218,12 @@ py::object JsonToPy(const nlohmann::json& value) {
   if (value.is_number_float()) return py::float_(value.get<double>());
   if (value.is_array()) {
     py::list out;
-    for (const nlohmann::json& item : value) out.append(JsonToPy(item));
+    for (const nlohmann::json& item : value) out.append(JsonToPy(item, depth + 1));
     return out;
   }
   py::dict out;
   for (auto entry = value.begin(); entry != value.end(); ++entry) {
-    out[py::str(entry.key())] = JsonToPy(entry.value());
+    out[py::str(entry.key())] = JsonToPy(entry.value(), depth + 1);
   }
   return out;
 }
@@ -400,6 +406,11 @@ std::vector<Eigen::Matrix4d> LinkFramesToMatrices(
 // pybind11 3.x exception translators are plain function pointers, so the
 // Python exception class is held here instead of captured by a lambda.
 PyObject* g_inspect_error_class = nullptr;
+// pybind11 3.x exception translators are plain function pointers whose
+// signature is `void(std::exception_ptr)` (detail/internals.h), so the
+// by-value parameter is required by the binding ABI; passing a const reference
+// would fail to compile. Copying the handle is a single refcount increment.
+// NOLINTNEXTLINE(performance-unnecessary-value-param)
 void TranslateInspectError(std::exception_ptr pointer) {
   if (!pointer) return;
   try {
@@ -1725,6 +1736,10 @@ PYBIND11_MODULE(inspect_core, m) {
                      &PlannerSettings::rrtConnectTolRad)
       .def_readwrite("shortcut_iterations",
                      &PlannerSettings::shortcutIterations)
+      // Audit M2/M3: deterministic high-DOF reach estimate (dof > 8 only).
+      .def_readwrite("arm_reach_sample_count",
+                     &PlannerSettings::armReachSampleCount)
+      .def_readwrite("arm_reach_seed", &PlannerSettings::armReachSeed)
       // T04-2c external axis discretisation settings (design 03 §6.2).
       .def_readwrite("enable_external_axis_search",
                      &PlannerSettings::enableExternalAxisSearch)

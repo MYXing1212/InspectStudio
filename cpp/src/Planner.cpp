@@ -44,8 +44,10 @@ constexpr double kReachJointWeight = 0.4;
 /// Used only to scale the joint-space ordering weight to the mechanism in
 /// hand.  For up to 8 joints the exact joint-box corners are enumerated
 /// (2^8 = 256 FK calls); higher-DOF chains use a fixed-seed deterministic
-/// sample so planning stays reproducible and the cost bounded.
-double ArmReachMm(const KinematicChain& chain) {
+/// sample so planning stays reproducible and the cost bounded. This estimate
+/// only sizes the joint-travel cost weight; it is not a safety bound and the
+/// fixed seed is not a secret (audit M2/M3).
+double ArmReachMm(const KinematicChain& chain, const PlannerSettings& settings) {
   const std::vector<ChainJoint>& joints = chain.joints();
   const std::size_t dof = joints.size();
   if (dof == 0) return 0.0;
@@ -70,9 +72,11 @@ double ArmReachMm(const KinematicChain& chain) {
       reach = std::max(reach, radius(q));
     }
   } else {
-    std::mt19937 engine(0x5EEDu);
+    // Deterministic sampling only: no security or safety decision uses these
+    // draws, and the caller can change seed/count through PlannerSettings.
+    std::mt19937 engine(settings.armReachSeed);
     VecXd q(static_cast<Eigen::Index>(dof));
-    for (int sample = 0; sample < 256; ++sample) {
+    for (int sample = 0; sample < settings.armReachSampleCount; ++sample) {
       for (std::size_t i = 0; i < dof; ++i) {
         std::uniform_real_distribution<double> box(joints[i].qMin,
                                                    joints[i].qMax);
@@ -915,6 +919,13 @@ void Planner::setSettings(const PlannerSettings& settings) {
         nlohmann::json{{"field", "planner.rrt_max_iterations"},
                        {"value", settings.rrtMaxIterations}});
   }
+  if (settings.armReachSampleCount <= 0) {
+    throw InspectError(
+        ErrorCode::kConfigInvalid,
+        "PlannerSettings::armReachSampleCount must be positive",
+        nlohmann::json{{"field", "planner.arm_reach_sample_count"},
+                       {"value", settings.armReachSampleCount}});
+  }
   if (!std::isfinite(settings.rrtStepRad) || settings.rrtStepRad <= 0.0) {
     throw InspectError(
         ErrorCode::kConfigInvalid,
@@ -1116,7 +1127,7 @@ Pose Planner::StationIkTarget(const Pose& sensorPose,
 
 Pose Planner::SensorPoseFor(const VecXd& q,
                             const DoubleVec& axisValues) const {
-  const Pose fk = chain_.forwardKinematics(q);
+  Pose fk = chain_.forwardKinematics(q);
   if (axisValues.empty()) return fk;
   // Contract §2 constraint 3 (T04-2c): the axis motion is layered on top of the
   // 6-axis FK result; the axis values never enter `q`.
@@ -2728,7 +2739,9 @@ Trajectory Planner::plan(const std::vector<DetectionTarget>& targets,
       const double twoPi = 2.0 * 3.14159265358979323846;
       // Robot-size-derived scale: a longer arm tolerates more joint travel per
       // millimetre of tool path, and the ratio stays dimensionless.
-      const double jointWeightMmPerRad = kReachJointWeight * ArmReachMm(chain_);
+      const double jointWeightMmPerRad =
+          kReachJointWeight *
+          ArmReachMm(chain_, settings_);
       for (std::size_t i = 0; i < count; ++i) {
         for (std::size_t j = i + 1; j < count; ++j) {
           double jointSquared = 0.0;

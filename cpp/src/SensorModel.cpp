@@ -109,7 +109,6 @@ Isometry3d EffectiveProjector(const ImagingParams& ip, double baselineMm,
   double baseline = transform.translation().norm();
   if (!(baseline > 0.0)) baseline = baselineMm;
   if (transform.translation().norm() <= 0.0 && baseline > 0.0) {
-    const double length = std::hypot(baseline, nominalMm);
     const double theta = -std::atan2(baseline, nominalMm);
     transform = Isometry3d(Eigen::AngleAxisd(theta, Vec3::UnitY()));
     transform.translation() = Vec3(baseline, 0.0, 0.0);
@@ -945,9 +944,9 @@ CaptureResult CaptureFromRays(const SensorModel& sensor, const Pose& pose,
   std::sort(sigmas.begin(), sigmas.end());
   auto percentile = [&sigmas](double fraction) {
     if (sigmas.empty()) return 0.0;
+    const double lastIndex = static_cast<double>(sigmas.size() - 1);
     const std::size_t index = std::min<std::size_t>(
-        sigmas.size() - 1,
-        static_cast<std::size_t>(fraction * (sigmas.size() - 1)));
+        sigmas.size() - 1, static_cast<std::size_t>(fraction * lastIndex));
     return sigmas[index];
   };
   result.summary["sigma_normal_mm"] = {{"p50", percentile(0.5)},
