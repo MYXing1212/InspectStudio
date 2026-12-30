@@ -17,9 +17,12 @@ import contextlib
 import json
 import math
 import os
+import shutil
+import subprocess
 import sys
 import time
 import traceback
+import webbrowser
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
@@ -102,6 +105,7 @@ from sim.studio_constants import (  # noqa: E402,F401
     _tree_primary_label,
 )
 from sim.studio_layout_mixin import StudioLayoutMixin  # noqa: E402
+from sim.studio_feature_mixin import StudioFeatureMixin  # noqa: E402
 from sim.studio_replan_mixin import StudioReplanMixin  # noqa: E402
 from sim.studio_tree_mixin import StudioTreeMixin  # noqa: E402
 from sim.studio_preview_mixin import StudioPreviewMixin  # noqa: E402
@@ -805,6 +809,34 @@ def studio_available() -> Tuple[bool, Optional[str]]:
     return True, None
 
 
+def open_directory(path: str) -> bool:
+    """Opens ``path`` in the platform file manager; True when launched.
+
+    Windows uses the shell association (``os.startfile``), macOS ``open`` and
+    Linux ``xdg-open``; a browser URI is the last resort when no desktop
+    opener is installed.  Failures return False so the caller can turn them
+    into a status hint instead of an exception.
+    """
+    target = str(path or "").strip()
+    if not target:
+        return False
+    try:
+        if sys.platform.startswith("win"):
+            os.startfile(target)  # type: ignore[attr-defined]
+            return True
+        opener = "open" if sys.platform == "darwin" else shutil.which("xdg-open")
+        if opener:
+            subprocess.Popen(
+                [opener, target],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            return True
+        return bool(webbrowser.open(Path(target).resolve().as_uri()))
+    except Exception:
+        return False
+
+
 #: Scratch buffers for :func:`_texture_data`, keyed by ``(height, width)``.
 #: Each entry is ``(uint8 RGBA staging, float32 RGBA texture)``.
 _TEXTURE_SCRATCH: Dict[Tuple[int, int], Tuple[np.ndarray, np.ndarray]] = {}
@@ -1220,8 +1252,8 @@ class _SectionCard:
 
 
 class _StudioWorkspace(
-    StudioLayoutMixin, StudioReplanMixin, StudioTreeMixin, StudioPreviewMixin,
-    StudioInfoFieldMixin, studio_view.StudioViewMixin,
+    StudioLayoutMixin, StudioFeatureMixin, StudioReplanMixin, StudioTreeMixin,
+    StudioPreviewMixin, StudioInfoFieldMixin, studio_view.StudioViewMixin,
 ):
     #: Pages are plain groups (not tab items) once ``_init_paged_tabs`` ran.
     _paged_tabs = False
@@ -1330,6 +1362,7 @@ class _StudioWorkspace(
         #: Last exported bundle and rendered video, surfaced in the status hint.
         self._last_plan_export: Optional[str] = None
         self._last_plan_video: Optional[str] = None
+        self._last_figure_dir: Optional[str] = None
         self._imported_plan_digest: str = ""
         # OS file drops are recorded by the Win32 WndProc and drained in pump(),
         # never handled inline: the B-rep triangulation / GPU upload belongs to
@@ -2406,6 +2439,27 @@ class _StudioWorkspace(
                 palette["text"],
             ),
             (
+                # Feature browser rows: quiet at rest, band highlight when the
+                # row is the active detail target (matches the selected tree row).
+                "studio_theme_feature_row",
+                dpg.mvAll,
+                (palette["bg_panel"], palette["bg_hover"], palette["bg_active"]),
+                palette["text"],
+            ),
+            (
+                "studio_theme_feature_active",
+                getattr(dpg, "mvSelectable", dpg.mvAll),
+                ((40, 58, 78), (48, 70, 94), (56, 82, 110)),
+                palette["accent"],
+            ),
+            (
+                # Compact checkbox column in front of every feature row.
+                "studio_theme_feature_check",
+                getattr(dpg, "mvCheckbox", dpg.mvAll),
+                (palette["bg_input"], palette["bg_hover"], palette["bg_active"]),
+                palette["text_dim"],
+            ),
+            (
                 _DISABLED_THEME,
                 dpg.mvButton,
                 (palette["bg_panel"], palette["bg_panel"], palette["bg_panel"]),
@@ -2470,7 +2524,7 @@ class _StudioWorkspace(
                                     studio_layout.WINDOW_PAD_X,
                                     studio_layout.WINDOW_PAD_Y,
                                 )
-                        elif tag == "studio_theme_tree_eye":
+                        elif tag in ("studio_theme_tree_eye", "studio_theme_feature_check"):
                             for role, colour in (
                                 ("mvThemeCol_FrameBg", base),
                                 ("mvThemeCol_FrameBgHovered", hover),
@@ -2488,6 +2542,23 @@ class _StudioWorkspace(
                                 enum = getattr(dpg, role, None)
                                 if enum is not None:
                                     dpg.add_theme_color(enum, base)
+                        elif tag in ("studio_theme_feature_row", "studio_theme_feature_active"):
+                            for role in ("mvThemeCol_Header", "mvThemeCol_HeaderHovered", "mvThemeCol_HeaderActive"):
+                                enum = getattr(dpg, role, None)
+                                if enum is not None:
+                                    dpg.add_theme_color(
+                                        enum,
+                                        hover
+                                        if role == "mvThemeCol_HeaderHovered"
+                                        else base,
+                                    )
+                            if tag == "studio_theme_feature_active":
+                                border = getattr(dpg, "mvThemeCol_Border", None)
+                                if border is not None:
+                                    dpg.add_theme_color(border, palette["accent"])
+                            pad = getattr(dpg, "mvStyleVar_FramePadding", None)
+                            if pad is not None:
+                                dpg.add_theme_style(pad, 4, 2)
                         elif tag == "studio_theme_tree_elbow":
                             pad = getattr(dpg, "mvStyleVar_FramePadding", None)
                             if pad is not None:
@@ -3320,6 +3391,8 @@ class _StudioWorkspace(
             self._on_export_error_report()
         elif token.startswith("figure:"):
             self._on_export_figures(token.split(":", 1)[1])
+        elif token == "figure_dir":
+            self._on_open_figure_dir()
         elif token == "import_urdf":
             self._on_import_urdf()
         elif token == "load_demo_urdf":
@@ -4771,6 +4844,18 @@ class _StudioWorkspace(
         self._press_in_import_dialog = False
         #: Last local viewpoint plan (see sim.planning_methods) for the HUD.
         self.view_plan: Dict[str, Any] = {}
+        #: CAD feature list parsed on part import (see sim.cad_features).
+        self._cad_features: List[Dict[str, Any]] = []
+        self._selected_feature_ids: set = set()
+        self._feature_parse_error: str = ""
+        #: Feature browser view state (filter/search/sort/active row/verdicts).
+        self._feature_active_id: str = ""
+        self._feature_plan_reports: Dict[str, Dict[str, Any]] = {}
+        self._feature_filter_kind: str = "all"
+        self._feature_search_text: str = ""
+        self._feature_sort_mode: str = "area_desc"
+        self._feature_guide_names: List[str] = []
+        self._feature_overlay_enabled: bool = True
         # ---- InfoField3D task-weighted view planning (studio_infofield_mixin)
         self._infofield_result: Any = None
         self._infofield_open: bool = False
@@ -6022,8 +6107,111 @@ class _StudioWorkspace(
                     wrap=self._wrap(),
                 )
 
-            # -- ③ / ④ execution & output ----------------------------------
-            with self._section("③ 执行与输出", "sect_plan", open_it=True):
+            # -- ③ CAD feature browser & selection -------------------------
+            with self._section("③ 特征列表（CAD 解析）", "sect_features", open_it=True):
+                with dpg.group(horizontal=True, tag="feature_buttons_row"):
+                    select_all = dpg.add_button(
+                        label="全选",
+                        tag="btn_features_all",
+                        callback=self._on_features_all,
+                    )
+                    self._stretch(select_all, "third")
+                    select_none = dpg.add_button(
+                        label="清空",
+                        tag="btn_features_none",
+                        callback=self._on_features_none,
+                    )
+                    self._stretch(select_none, "third")
+                    invert = dpg.add_button(
+                        label="反选",
+                        tag="btn_features_invert",
+                        callback=self._on_features_invert,
+                    )
+                    self._stretch(invert, "third")
+                self._form_row(
+                    "类型筛选",
+                    lambda width: dpg.add_combo(
+                        items=["全部 (0)"],
+                        default_value="全部 (0)",
+                        width=width,
+                        tag="combo_feature_filter",
+                        callback=self._on_feature_filter_changed,
+                    ),
+                )
+                self._form_row(
+                    "特征搜索",
+                    lambda width: dpg.add_input_text(
+                        hint="编号 / 类型 / Ø / 面积",
+                        width=width,
+                        tag="input_feature_search",
+                        callback=self._on_feature_search_changed,
+                    ),
+                )
+                overlay_check = dpg.add_checkbox(
+                    label="3D 高亮选中 / 当前特征轮廓",
+                    tag="chk_feature_overlay",
+                    default_value=True,
+                    callback=self._on_feature_overlay_toggled,
+                )
+                self._caption_font(overlay_check)
+                summary = dpg.add_text(
+                    "特征：等待工件导入",
+                    tag="features_summary",
+                    wrap=self._wrap(),
+                )
+                self._apply_item_theme(summary, "studio_theme_status_dim")
+                with dpg.child_window(
+                    tag="features_list",
+                    height=184,
+                    border=False,
+                ):
+                    pass
+                detail = dpg.add_text(
+                    "点击列表行查看特征详情；勾选复选框选择参与规划的特征。",
+                    tag="feature_detail",
+                    wrap=self._wrap(),
+                )
+                self._apply_item_theme(detail, "studio_theme_status_dim")
+                with dpg.group(horizontal=True, tag="feature_actions_row"):
+                    only = dpg.add_button(
+                        label="仅选当前",
+                        tag="btn_feature_only",
+                        callback=self._on_feature_only_clicked,
+                    )
+                    self._stretch(only, "half")
+                    focus = dpg.add_button(
+                        label="⊕ 聚焦",
+                        tag="btn_feature_focus",
+                        callback=self._on_feature_focus_clicked,
+                    )
+                    self._stretch(focus, "half")
+                with dpg.group(horizontal=True, tag="feature_actions_row_2"):
+                    sort_btn = dpg.add_button(
+                        label="⇅ 面积↓",
+                        tag="btn_feature_sort",
+                        callback=self._on_feature_sort_clicked,
+                    )
+                    self._stretch(sort_btn, "half")
+                    reparse = dpg.add_button(
+                        label="重新解析",
+                        tag="btn_extract_features",
+                        callback=self._on_extract_features,
+                    )
+                    self._stretch(reparse, "half")
+                self._hint_line(
+                    "✓ 可测 / ✗ 不可测来自上次 FMQ 规划；勾选特征自动切换为「特征测量质量（FMQ）」"
+                    "并仅按所选特征生成视点，不勾选时按网格自动提取。选中行与已选特征在 3D 中以高亮轮廓显示"
+                    "（青色 = 已选，琥珀色 = 当前）。"
+                )
+                refresh_features = getattr(self, "_populate_feature_list", None)
+                if callable(refresh_features):
+                    refresh_features()
+                sync_features = getattr(self, "_sync_feature_summary", None)
+                if callable(sync_features):
+                    sync_features()
+
+            # -- ④ / ⑤ execution & output -----------------------------------
+            with self._section("④ 执行与输出", "sect_plan", open_it=True):
                 dpg.add_text("规划状态：—", tag="param_state", wrap=self._wrap())
                 dpg.add_text(
                     "轨迹回放：共 0 个轨迹点",
@@ -9344,6 +9532,44 @@ class _StudioWorkspace(
         self._refresh_labels()
         return [str(path) for path in paths]
 
+    def _on_open_figure_dir(self) -> bool:
+        """Opens the last figure export directory, else ``results/figures``.
+
+        The Ribbon button sits next to the export buttons: after an export it
+        reveals that run's timestamped folder, and before any export it opens
+        the shared ``results/figures`` root (creating it when missing) so the
+        user can browse earlier bundles.  A missing/removed last folder falls
+        back to the root instead of failing.
+        """
+        root = Path(_ROOT) / "results" / "figures"
+        last = str(getattr(self, "_last_figure_dir", "") or "")
+        target = Path(last) if last else root
+        if not target.is_dir():
+            target = root
+        if not target.is_dir():
+            try:
+                target.mkdir(parents=True, exist_ok=True)
+            except OSError as exc:
+                self._status_hint = f"无法创建配图导出目录：{target}（{exc}）"
+                logger = getattr(self, "_log_event", None)
+                if callable(logger):
+                    logger("ERROR", self._status_hint, source="figures")
+                self._refresh_labels()
+                return False
+        if open_directory(str(target)):
+            self._status_hint = f"已打开配图导出目录：{target}"
+            logger = getattr(self, "_log_event", None)
+            if callable(logger):
+                logger("INFO", self._status_hint, source="figures")
+            self._refresh_labels()
+            return True
+        self._status_hint = f"无法打开配图导出目录：{target}"
+        logger = getattr(self, "_log_event", None)
+        if callable(logger):
+            logger("WARN", self._status_hint, source="figures")
+        self._refresh_labels()
+        return False
+
     def _build_console_window(self) -> None:
         """Floating console that mirrors the runtime log and stderr.
 
@@ -12549,6 +12775,14 @@ class _StudioWorkspace(
             )
             if scan_mesh is None:
                 workpiece_names.append("__imported_part__")
+        # Selected / active CAD feature contours ride the workpiece transform,
+        # so a turntable or pose change keeps the outline on the feature.
+        add_feature_overlay = getattr(self, "_add_feature_overlay", None)
+        if callable(add_feature_overlay):
+            try:
+                workpiece_names.extend(add_feature_overlay())
+            except Exception:  # pragma: no cover - overlay is cosmetic
+                pass
         # Tracker bodies at the configured camera poses; the live pose delta is
         # applied as a transform, so a pan/tilt drag never re-tessellates them.
         cameras = self._tracker_cameras()
@@ -15318,6 +15552,11 @@ class _StudioWorkspace(
         for tag, table, value in (
             ("combo_fidelity", _FIDELITY_LABELS, self.state.fidelity),
             ("combo_sensor", _SENSOR_LABELS, self.state.sensor),
+            (
+                "combo_planning_method",
+                planning_methods.METHOD_LABELS,
+                getattr(self.state, "planning_method", ""),
+            ),
         ):
             if self._has_item(tag):
                 dpg.set_value(tag, _display_label(table, value))
@@ -15487,6 +15726,12 @@ class _StudioWorkspace(
                 dpg.set_value("plan_bar_state", pending_note)
         if self._has_item("view_plan_summary") and not has_part:
             dpg.set_value("view_plan_summary", "视点规划：等待工件导入")
+        sync_features = getattr(self, "_sync_feature_summary", None)
+        if callable(sync_features):
+            try:
+                sync_features()
+            except Exception:  # pragma: no cover - bare test workspace
+                pass
         dpg.set_value("scene_station_text", f"站点 {station}")
         geo = getattr(self, "_geo", None)
         if geo is not None:
@@ -18594,6 +18839,16 @@ class _StudioWorkspace(
         self._scene_dirty = True
         self._queue_previews()
         self._sync_tree_checks()
+        # Parse the CAD feature list after the mesh is in place; failures
+        # never block part import (the planner falls back to auto features).
+        loader = getattr(self, "_load_cad_features", None)
+        if callable(loader):
+            try:
+                loader(str(path), applied_translation)
+            except Exception:  # pragma: no cover - UI diagnostics only
+                self._cad_features = []
+                self._selected_feature_ids = set()
+                self._feature_parse_error = ""
         self._refresh_labels()
 
     def _on_import_urdf(self) -> None:

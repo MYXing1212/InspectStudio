@@ -64,6 +64,7 @@ dev = ["pytest>=8"]
 # not import the module, so this skeleton remains installable in T01.
 [project.scripts]
 inspect-studio = "inspect_studio.cli:main"
+inspect-studio-mcp = "inspect_studio.mcp_server:main"
 
 [tool.scikit-build]
 # See the [build-system] note: 4.x is supported (verified with 4.4.5).

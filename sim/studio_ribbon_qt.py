@@ -317,6 +317,7 @@ _GLYPHS: Dict[str, str] = {
     "import_part": "\uE8E5",
     "import_plan": "\uE7B5",
     "export": "\uE898",
+    "folder": "\uE838",
     "video": "\uE714",
     "play": "\uE768",
     "pause": "\uE769",

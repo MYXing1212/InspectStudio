@@ -63,6 +63,18 @@
 - `audit_views()` 输出可见 / 被挡 / 朝向点数、平均入射角、GSD 与景深判定，解释「为什么这个站位测不到」。
 - Studio 规划面板可切换方法并「生成视点规划」，摘要显示视点数量、覆盖率、行程与淘汰原因（仅预览，不改变内核已提交的轨迹）。
 
+#### CAD 特征解析与特征浏览器（特征级 FMQ）
+
+- **解析**（`sim/cad_features.py`）：导入 CAD 后自动解析全部可测特征，输出统一的特征字典（`id` / `kind` / `kind_label` / `center` / `normal` / `area` / `perimeter` / `size_mm` / `points` / `point_count` / `closed` / `source` / `diameter_mm`，圆孔含直径）。STEP / IGES 走 OCP B-rep 平面面 + 内环轮廓（圆 / 直线 / 样条采样、外环减去内环面积），STL / PLY / OBJ 走网格法向连通分量 + 边界环提取，两侧统一做环形均匀重采样、按面积去重（同轴贯穿特征保留大者）并分类为 `hole / slot / rect / aperture / contour`（最小外接矩形、圆度与转角数判定）。`extract_features(path, translation=…, max_points=…, max_features=…, min_area_mm2=…)` 确定性输出（编号按面积降序 `F001…`），`feature_regions(features, transform=…, max_points=…)` 把所选特征转为 `FeatureRegion`（4×4 / 3×4 刚体位姿随工件摆放变换），`feature_kind_counts` 给出分类计数。实测：门板 STEP 28（19 圆孔 / 3 腰形槽 / 2 矩形槽 / 4 开口）、门板 STL 23、`gantry_plate` STEP/STL 均 23、`flange_housing` STEP/STL/OBJ 均 11（全圆孔）、`t8_housing_bracket` STEP/STL 均 9；解析耗时门板 STL 0.45 s / STEP 0.64 s。
+- **规划接入**（`sim/studio_replan_mixin.py`）：方法为 `feature_fmq` 且已勾选特征时，将所选特征经当前工件位姿转为 `PlanningScene.features`，只按所选特征生成视点；规划后把 `stats["feature_reports"]` 回写为每特征判定（可测 ✓ / 不可测 ✗、完整度、均匀性），摘要追加「· 已选特征 N」与不可测列表；未勾选任何特征时回退到原有自动提取并提示「· 未选特征：自动提取」；其它规划方法忽略已选特征。
+- **工业级特征浏览器**（`sim/studio_feature_mixin.py` + 规划页「③ 特征列表（CAD 解析）」）：
+  - 顶部工具条：`全选 / 清空 / 反选（仅可见项）`；类型筛选下拉（`全部 (N)`、`圆孔 (15)`… 实时计数）；编号 / 类型 / 直径 / 面积搜索；`3D 高亮选中 / 当前特征轮廓` 开关。
+  - 列表：每行「复选框 + 可选中行」，行标签为 `编号 符号 类型 尺寸 · 面积` + 上次规划判据 `✓/✗`，悬停提示完整中心 / 法向 / 点数 / 面积 / 完整度 / 均匀性；当前行使用 accent 文本与选中态底色高亮（同步 Selectable 选中值，保证 Header 填充可见）。
+  - 详情卡：当前特征的中心、法向、尺寸、面积、轮廓点数与上次规划判定（完整度 / 均匀性或「尚未规划」）；无当前特征时给出操作提示。
+  - 动作：`仅选当前`（只保留当前特征并自动切换 `feature_fmq`）、`⊕ 聚焦`（按当前工件位姿换算世界坐标并按特征尺寸取景）、`⇅ 排序`（面积↓ / 编号↑ / 类型）、`重新解析`。
+  - 3D 叠加：已选特征轮廓为青色、当前特征为琥珀色线段（法向抬升 0.25 mm 防 z-fight），随工件 / 转台位姿一起变换；工件图层隐藏时自动隐藏。状态摘要显示总数、分类计数、已选数、筛后显示数与可测 `f/p`。
+  - 兼容：勾选特征时自动把规划方法切到 `feature_fmq` 并在状态栏提示；解析异常只记录错误文本不阻塞 CAD 导入；所有 DPG 调用对无界面 / 测试替身工作区安全降级。
+
 #### InfoField3D：任务加权可微信息场视点（集成）
 
 来自 `arXiv:2611.29230`（Lyu & Luo, *InfoField3D: Differentiable Information Field for Embodied Task-Oriented View Planning*，MIT 算法实现）的 **任务导向观察位置推荐** 已集成到 Studio（独立于上面的扫描覆盖方法，不改变既有规划链路）：
@@ -92,7 +104,7 @@
   | `observability` | `observability.png` | 退化感知 NBV：(a) 选中视点与路径 (b) 对数刻度位姿信息矩阵特征值谱与退化模式 (c) 秩/条件数/覆盖率/修复事件/停止原因摘要 |
   | `schematic` | `framework.png` / `clustering.png` / `candidate_viewpoints.png` / `measurability.png` | 方法原理示意图（Fig.4–7 同款）：算法框架、特征点四步聚类、局部坐标系与锥环候选视点、深度一致性可测判定（遮挡射线与辅助轮廓） |
 - **命令行**：`python -m sim.paper_figures --figure all|scene|feature|compare|observability|schematic --part <mesh> --out results/figures --theme white|light|dark --grid --language en|zh [--width N --height N]`；成功输出单份 JSON（`status/kind/files/out_dir`），缺工件或未知类别返回码 2，渲染失败返回 1。
-- **Studio 导出**：Ribbon「配图」页的「场景配图 / 特征配图 / 方法对比 / 可观性图 / 原理示意 / 全部导出」按当前工件（含转台姿态）、传感器锥、画布主题与「英文标注」开关导出到 `results/figures/<时间戳>-<类别>/`，状态栏与 Console 日志给出路径/文件数；未导入工件时提示先导入网格。
+- **Studio 导出**：Ribbon「配图」页的「场景配图 / 特征配图 / 方法对比 / 可观性图 / 原理示意 / 全部导出」按当前工件（含转台姿态）、传感器锥、画布主题与「英文标注」开关导出到 `results/figures/<时间戳>-<类别>/`，状态栏与 Console 日志给出路径/文件数；未导入工件时提示先导入网格。紧邻的「打开导出目录」按钮一键在系统文件管理器中打开上次导出目录（尚未导出或目录已删除时打开 `results/figures`，不存在则自动创建）。
 - **许可**：所有配图由本项目用 Pillow 自绘（几何与数据来自现有规划/特征/可观性模块），未复制论文中的任何图像或表格；详见 `docs/许可证审查记录.md` §十四。
 
 ### 1.6 3DGS 辐射场
@@ -113,6 +125,7 @@ Ribbon 工作台（`--studio`）：顶部 7 页 Ribbon（文件 / 工作流 / �
 - **可扫描区域高亮**：直接调用内核 `SensorModel.is_measurable`，当前位姿可测表面实时染琥珀色，百分比按三角面积加权。
 - **零件表面法线与实时帧性能**：工件、外部轴体与扫描覆盖网格统一使用折痕感知法线（`sim.visualizer.crease_surface`，硬边阈值 35°，按「顶点 + 法线簇」拆分并面积加权），避免焊接 / 细化网格在孔口与翻边处把相邻面法线混入整片平面、产生随视角滑移的条纹；转台 / 位姿移动时原地刷新拆分顶点与法线，覆盖色按拆分映射投影到渲染顶点。实时链路另含判帧抽样（空白帧均值与未照亮比例）、位姿与对象变换 / 传感器帧缓存、Gizmo 字体缓存与第二遍原地合成（详见 `docs/工业零件测量路径规划测试报告.md` 迭代二十七）。
 - **InfoField3D 信息场视点**：独立浮动窗「InfoField3D · 任务信息场视点规划」展示任务权重 → 信息场 J(x) → 可行域 → 解析梯度/SLSQP 视点优化四阶段，并可把权重点云、优化路径、起点/最优点与相机视锥叠加回主画布（见 §1.5 末）。
+- **特征浏览器**：右侧「规划」页「③ 特征列表（CAD 解析）」支持按类型筛选（含计数）、编号/类型/直径/面积搜索、三种排序、全选/清空/反选、逐行「复选框 + 可选中行」与当前行详情卡（中心 / 法向 / 尺寸 / 面积 / 点数 / 上次规划判定），并提供「仅选当前」「⊕ 聚焦」「重新解析」；勾选特征自动切到 `feature_fmq` 并按所选特征规划，所选（青色）/ 当前（琥珀色）轮廓在 3D 视口高亮并随工件位姿移动（见 §1.5）。
 - **位姿得分卡片**：0–100 总分与四个分项（碰撞、Tracker 标志点、Scanner 有效覆盖、姿态连贯性），阈值与权重见 `configs/score.json`。
 - **仿真与回放**：逐站点播放 / 暂停 / 单帧 / 跳站 / 倍速 / 循环，回放只用于观察，不会把规划标成「仿真通过」。
 - **取图工作台（F6）**：来源 → 定位 → 预览 → 捕获四步向导，导出 PNG 只对冻结结果有效。
@@ -121,12 +134,23 @@ Ribbon 工作台（`--studio`）：顶部 7 页 Ribbon（文件 / 工作流 / �
 
 ### 1.8 命令行与产物
 
-- 五个子命令：`run`（配置 → 场景 → 剪枝 → 覆盖 → 规划 → 碰撞 → 导出）、`validate`、`schema`、`calibrate`（手眼标定）、`quality`（有效测量覆盖率）。
-- `schema` 输出 Agent 工具契约（仅 schema，供 function calling 接入，不改变算法行为）。
+- 子命令：`run`（配置 → 场景 → 剪枝 → 覆盖 → 规划 → 碰撞 → 导出）、`validate`、`replay`、`schema`、`mcp`（MCP stdio 服务端）、`calibrate`（手眼标定）、`quality`（有效测量覆盖率）、`scanner-template`（Scanner 模板库）。
+- `schema` 输出 Agent 工具契约（仅 schema，供 function calling 接入，不改变算法行为）：默认 `--format agent` 为 D12 冻结 schema（`implementation: "contract_only_decision_D12"`）；`--format openai|anthropic|mcp` 输出对应协议适配形状（含 `contract_version` / `runtime_version`）。
 - **手眼标定**：eye-in-hand 解 `AX=XB`（轴对齐闭式解 + SE(3) Gauss-Newton 精修），eye-to-hand 解 Procrustes；仅依赖 NumPy。
 - **stdout 只输出一份 JSON**（成功为报告、失败为结构化错误），人读日志走 stderr，可直接 `| jq`。
 - **确定性**：除 `timing.json`（标注 `deterministic=false`）外，同一配置两次运行逐字节相同。
 - **CUDA 可选构建**：自研元素级 kernel（sm_89）可在具备 CUDA 工具链的环境中构建；CPU 质量门是必需路径。
+
+### 1.9 Agent / MCP 接入（接口文档）
+
+对外接口的权威说明见 **[`docs/接口文档.md`](docs/接口文档.md)**（CLI / Python API / Agent function calling / MCP 全量契约，含字段表、错误码、示例会话；同时作为 MCP 资源 `inspectstudio://docs/interface` 提供）。
+
+- **冻结边界不变**：`python/inspect_studio/agent.py`（D12）保持「仅 schema、`execute()` 恒抛」，4 个工具、`AGENT_CONTRACT_VERSION=1.0.0`、仅 stdlib 的 AST 约束均未改动。
+- **适配层**（`python/inspect_studio/agent_runtime.py`）：`mcp_tool_descriptors()` / `anthropic_tool_definitions()` / `openai_tool_definitions()` / `capability_manifest()` 从冻结 schema 派生协议形状；`AgentRuntime.call_tool()` 把 4 个工具映射到真实工作——`set_detection_targets` 写 target-spec v1.0（经真实 `target_spec` 校验）、`set_coverage_threshold` 映射 `--target-coverage` 与 per-target 容差、`run_plan` 以子进程执行 `python -m inspect_studio.cli run ... --out <work_dir>/runs/run-NNNN --headless`、`export_report` 复制最近一次运行的产物（`json`/`markdown`，`csv` 保留未实现；可选 `scene.png`）。
+- **MCP 服务端**（`python/inspect_studio/mcp_server.py`）：零第三方 SDK 的 stdio JSON-RPC 2.0——`initialize`/`ping`/`tools/list`/`tools/call`/`resources/list`/`resources/read`/`logging/setLevel`，协议版本 `2025-06-18` / `2025-03-26` / `2024-11-05`；资源 `inspectstudio://contract/agent-tools`、`inspectstudio://contract/mcp-tools`、`inspectstudio://status`、`inspectstudio://docs/interface`；工具业务错误以 `isError: true` + 结构化错误信封返回，未知工具/非法参数走 JSON-RPC `-32602`。
+- **启动方式**：`inspect-studio-mcp [--work-dir DIR]`、`python -m inspect_studio.mcp_server [--work-dir DIR]`、`python -m inspect_studio mcp [--work-dir DIR]`；stdin EOF 退出码 0。
+- **明确拒绝而非静默错配**：`cad_face` 带 `feature_ids`（需 CAD 几何）、`parametric_feature` 目标（缺 `shape/origin_mm/axis`）、`export_report.formats=["csv"]` 均返回/记入 `CONFIG_INVALID` 类拒绝信息。
+- 约束：不引入新依赖、不访问网络、不 import `inspect_core` 于适配层；运行期通过子进程隔离 CLI 的 stdout 保护（Open3D 横幅）。
 
 ---
 
@@ -280,6 +304,8 @@ python -m inspect_studio run --config configs/studio/cell.json \
 | `--verify-cuda` | 校验 CUDA 后端一致性 |
 | `calibrate --samples PATH [--convention ...] [--exclude ...] [--out PATH]` | 手眼标定 |
 | `quality --samples PATH [--no-fit] [--out PATH]` | 拟合 dropout 模型并报告有效覆盖率 |
+| `schema [--format agent\|openai\|anthropic\|mcp]` | 输出 Agent 工具契约或协议适配形状（不执行工具） |
+| `mcp --work-dir DIR` | 启动 MCP stdio 服务端（等价于 `inspect-studio-mcp` / `python -m inspect_studio.mcp_server`） |
 
 **论文配图导出**：`python -m sim.paper_figures --figure all --part <mesh> --out results/figures --theme white --language zh`（类别与参数见 §1.5「论文同款配图与画布外观」）。
 

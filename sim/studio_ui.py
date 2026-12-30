@@ -204,6 +204,7 @@ TAB_KEYS: Dict[str, str] = {
 SECTION_TABS: Dict[str, str] = {
     "sect_objects": "规划",
     "sect_params": "规划",
+    "sect_features": "规划",
     "sect_plan": "规划",
     "sect_sim_playback": "仿真",
     "sect_sim_score": "仿真",
@@ -811,6 +812,14 @@ RIBBON_PAGES: Tuple[RibbonPage, ...] = (
                         "figure:all",
                         "一次导出全部配图到 results/figures/<时间戳>/",
                         icon="export",
+                    ),
+                    RibbonItem(
+                        "button",
+                        "btn_ribbon_figure_open_dir",
+                        "打开导出目录",
+                        "figure_dir",
+                        "在文件管理器中打开上次配图导出目录（尚未导出时打开 results/figures）",
+                        icon="folder",
                     ),
                     RibbonItem(
                         "check",

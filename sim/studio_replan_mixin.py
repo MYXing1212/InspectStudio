@@ -174,9 +174,11 @@ class StudioReplanMixin:
         cone, five planning methods, and a visible metric for each (view count,
         coverage, path length, rejection reasons).  It is deliberately local --
         the kernel still owns the trajectory -- so comparing methods never
-        touches the committed plan.
+        touches the committed plan.  When ``feature_fmq`` is selected, the
+        manually ticked CAD features (in the current workpiece pose) are handed
+        to the planner as explicit :class:`FeatureRegion` contours.
         """
-        from sim import planning_methods
+        from sim import cad_features, planning_methods
 
         workpiece = self._preview_workpiece()
         surface = planning_methods.SurfaceModel.from_mapping(workpiece)
@@ -184,11 +186,31 @@ class StudioReplanMixin:
             self._set_view_plan_summary("视点规划：当前场景没有工件网格")
             return
         cone = self._planning_cone()
-        scene = planning_methods.PlanningScene(surface, cone)
         bounds = surface.vertices.max(axis=0) - surface.vertices.min(axis=0)
         diagonal = float(np.linalg.norm(bounds)) if len(bounds) else 0.0
         spacing = float(np.clip(diagonal * 0.06, 8.0, 60.0))
         method = str(getattr(self.state, "planning_method", "normal_raster"))
+        selected_features = (
+            self._selected_feature_mappings() if method == "feature_fmq" else []
+        )
+        feature_regions: Any = ()
+        if selected_features:
+            try:
+                transform = None
+                getter = getattr(self, "_workpiece_transform", None)
+                if callable(getter):
+                    transform = getter()
+                feature_regions = tuple(
+                    cad_features.feature_regions(selected_features, transform=transform)
+                )
+            except Exception as exc:  # pragma: no cover - defensive, shown to user
+                self._set_view_plan_summary(
+                    f"视点规划失败：特征转换错误 {type(exc).__name__}: {exc}"
+                )
+                return
+        scene = planning_methods.PlanningScene(
+            surface, cone, features=feature_regions
+        )
         options = {
             "spacing_mm": spacing,
             "min_spacing_mm": max(3.0, spacing * 0.35),
@@ -200,7 +222,50 @@ class StudioReplanMixin:
             self._set_view_plan_summary(f"视点规划失败：{type(exc).__name__}: {exc}")
             return
         self.view_plan = result.to_payload()
-        self._set_view_plan_summary(self._view_plan_text(result))
+        text = self._view_plan_text(result)
+        if selected_features:
+            text += f" · 已选特征 {len(selected_features)}"
+            stats = result.stats if isinstance(getattr(result, "stats", None), Mapping) else {}
+            reports = stats.get("feature_reports")
+            if isinstance(reports, (list, tuple)):
+                failing = [
+                    str(report.get("id", ""))
+                    for report in reports
+                    if isinstance(report, Mapping) and not report.get("feasible")
+                ]
+                if failing:
+                    shown = "/".join(failing[:4])
+                    more = "…" if len(failing) > 4 else ""
+                    text += f" · 不可测 {shown}{more}"
+        elif method == "feature_fmq":
+            text += " · 未选特征：自动提取"
+        self._set_view_plan_summary(text)
+        reports_map: Dict[str, Dict[str, Any]] = {}
+        if method == "feature_fmq" and selected_features:
+            stats = (
+                result.stats
+                if isinstance(getattr(result, "stats", None), Mapping)
+                else {}
+            )
+            reports = stats.get("feature_reports")
+            if isinstance(reports, (list, tuple)):
+                for report in reports:
+                    if isinstance(report, Mapping) and report.get("id"):
+                        reports_map[str(report["id"])] = dict(report)
+        self._feature_plan_reports = reports_map
+        if selected_features and not str(getattr(self, "_feature_active_id", "") or ""):
+            self._feature_active_id = str(selected_features[0].get("id", ""))
+        for hook_name in (
+            "_populate_feature_list",
+            "_sync_feature_detail",
+            "_sync_feature_summary",
+        ):
+            hook = getattr(self, hook_name, None)
+            if callable(hook):
+                try:
+                    hook()
+                except Exception:  # pragma: no cover - bare test workspace
+                    pass
 
     def _planning_cone(self):
         """Sensor cone for the planner, taken from the live scanner geometry."""

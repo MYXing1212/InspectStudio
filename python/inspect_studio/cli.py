@@ -636,12 +636,34 @@ def build_parser() -> argparse.ArgumentParser:
         "(replaces the translation stored in the bundle; diagnostic aid)",
     )
 
-    subparsers.add_parser(
+    schema = subparsers.add_parser(
         "schema",
-        help="print the reserved function-calling tool contract",
+        help="print the Agent / MCP tool contract",
         description="Prints the JSON schema of the Agent tools reserved by "
-        "decision D12; the command only reports the contract, it does not "
-        "execute any tool.",
+        "decision D12 (or the MCP / OpenAI / Anthropic adapter shapes); the "
+        "command only reports the contract, it does not execute any tool.",
+    )
+    schema.add_argument(
+        "--format",
+        choices=["agent", "openai", "anthropic", "mcp"],
+        default="agent",
+        help="contract shape to print (default: agent, the frozen D12 schema)",
+    )
+
+    mcp = subparsers.add_parser(
+        "mcp",
+        help="serve the Agent / MCP tool contract over stdio",
+        description="Starts the Model Context Protocol stdio server "
+        "(newline-delimited JSON-RPC 2.0). The same server can be launched "
+        "with `python -m inspect_studio.mcp_server`.",
+    )
+    mcp.add_argument(
+        "--work-dir",
+        dest="work_dir",
+        default=None,
+        metavar="DIR",
+        help="directory for generated target specs and run artefacts "
+        "(default: a private temporary directory)",
     )
 
     calibrate = subparsers.add_parser(
@@ -1491,13 +1513,43 @@ def _command_validate(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
-def _command_schema(_args: argparse.Namespace) -> int:
-    """``schema``: print the Agent tool contract."""
-    payload = json.loads(agent_contract.dumps_schemas())
-    payload["status"] = "ok"
-    payload["implementation"] = "contract_only_decision_D12"
-    _emit(payload)
+def _command_schema(args: argparse.Namespace) -> int:
+    """``schema``: print the Agent tool contract in the requested shape."""
+    fmt = str(getattr(args, "format", "agent") or "agent")
+    if fmt == "agent":
+        payload = json.loads(agent_contract.dumps_schemas())
+        payload["status"] = "ok"
+        payload["implementation"] = "contract_only_decision_D12"
+        _emit(payload)
+        return EXIT_OK
+    from . import agent_runtime, mcp_server
+
+    base = {
+        "status": "ok",
+        "format": fmt,
+        "contract_version": agent_contract.AGENT_CONTRACT_VERSION,
+        "runtime_version": agent_runtime.RUNTIME_VERSION,
+    }
+    if fmt == "openai":
+        base["tools"] = agent_contract.openai_tool_definitions()
+    elif fmt == "anthropic":
+        base["tools"] = agent_runtime.anthropic_tool_definitions()
+    else:  # mcp
+        base["protocol_versions"] = list(agent_runtime.MCP_PROTOCOL_VERSIONS)
+        base["default_protocol_version"] = agent_runtime.DEFAULT_MCP_PROTOCOL_VERSION
+        base["tools"] = agent_runtime.mcp_tool_descriptors()
+    _emit(base)
     return EXIT_OK
+
+
+def _command_mcp(args: argparse.Namespace) -> int:
+    """``mcp``: run the MCP stdio server until the client closes stdin."""
+    from . import agent_runtime, mcp_server
+
+    runtime = agent_runtime.AgentRuntime(work_dir=getattr(args, "work_dir", None))
+    mcp_server.serve_stdio(runtime=runtime)
+    return EXIT_OK
+
 
 
 def _scanner_contract(args: argparse.Namespace, scenario: Scenario) -> Dict[str, Any]:
@@ -4355,6 +4407,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return _command_validate(args)
         if args.command == "schema":
             return _command_schema(args)
+        if args.command == "mcp":
+            return _command_mcp(args)
         if args.command == "calibrate":
             return _command_calibrate(args)
         if args.command == "quality":

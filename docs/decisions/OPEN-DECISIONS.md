@@ -3148,3 +3148,13 @@ UI 与相机修复」）以自己的分支为准重写了 `studio_gui.py`（4600
   1. InfoField3D：4 个 ``sim/infofield*.py`` + ``third_party/InfoField3D-LICENSE.txt`` + ``tests/test_t72_infofield3d.py``；
   2. 此前同样未跟踪的回归测试：``tests/test_t73_urdf_vendor_warning_filter.py``、``tests/test_t74_ribbon_fallback.py``（对应 941bf2c 中已提交的 URDF 警告静默与启动回退修复），以及更早的 ``tests/test_t66_arm_part_visibility.py``、``tests/test_t68_command_routing.py``、``tests/test_t70_preview_popout.py``。
 - 远端代码上回归：t72_infofield3d + t73_urdf + t74_ribbon + t70_ribbon + quality_gates = **45 passed / 2 skipped**；旧 t66/t68/t70_preview = **23 passed**。补交后 ``git status`` 干净，远端 origin/master 与 local HEAD 一致，并用干净 clone 验证 ``import sim.studio_gui`` 成功（不再缺 InfoField 模块）。
+
+## 接口文档 v1.0 与 MCP / Agent 调用适配（2026-12-30）
+
+- **需求**：更新接口文档，并为后续接入 MCP 与 Agent（LLM function calling）调用做好适配。
+- **决策**：不改 D12 冻结的 `agent.py`（4 工具 schema 与 AST 导入约束），以两个纯标准库新模块补上「描述层 + 执行层 + 协议层」：`python/inspect_studio/agent_runtime.py` 从 `TOOL_SCHEMAS` 派生 MCP/Anthropic/OpenAI 形状与 `capability_manifest()`，`AgentRuntime` 把 4 个工具映射到 target-spec v1.0 与子进程 CLI `run --headless --out <work_dir>/runs/run-NNNN`，并统一用 `{status, code, message, details}` 错误信封；`python/inspect_studio/mcp_server.py` 提供零 SDK 的 MCP stdio（换行分隔 JSON-RPC 2.0，`2025-06-18`/`2025-03-26`/`2024-11-05`），方法 `initialize` / `notifications/initialized` / `ping` / `tools/list` / `tools/call` / `resources/list` / `resources/read` / `logging/setLevel`，资源 `inspectstudio://contract/agent-tools`、`inspectstudio://contract/mcp-tools`、`inspectstudio://status`、`inspectstudio://docs/interface`。
+- **CLI 扩展**：`schema --format {agent,openai,anthropic,mcp}`（`agent` 默认输出保持不变），新增 `mcp [--work-dir DIR]` 子命令；`pyproject.toml` 新增控制台脚本 `inspect-studio-mcp`。
+- **明确拒绝而非静默错配**：`cad_face` 带 `feature_ids`（需 CAD 几何）、`parametric_feature`（缺 `shape/origin_mm/axis`）进 `rejected`；`export_report.formats=["csv"]` 返回 `CONFIG_INVALID`（预留格式）。
+- **协议约定**：`tools/call` 的参数/业务错误以 `isError:true` + 结构化错误信封返回（LLM 可读并纠正），未知工具/缺 `name`/非对象 `arguments` 走 JSON-RPC `-32602`（未知工具带 `data:{name, known}`），未知资源 `-32002`，批量请求不支持返回 `-32600`；服务端不写 stdout 日志、不访问网络。
+- **文档**：新建 `docs/接口文档.md`（v1.0，同时作为 MCP 文档资源内容），同步 `README.md` §1.8/§1.9、`docs/测试方法与自动化自检.md`（易错点 + t89 段）与本报告迭代二十九。
+- **验证**：`tests/test_t89_mcp_agent_adapter.py` 23 例通过；`t89+t05_agent_contract+t05_cli+quality_gates` 89 passed；全量 `pytest tests --ignore=tests/test_t68_native_file_dialog.py` → 2756 passed / 3 skipped（219.33 s）；`self_audit --tier quick` passed；真实 `schema --format` 四格式、`mcp` 资源读取（含接口文档 39392 字符）、`tools/call` 错误返回、`mcp_server --version` 与 EOF 退出码 0 均已冒烟。

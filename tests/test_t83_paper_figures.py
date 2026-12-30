@@ -412,6 +412,7 @@ def test_ribbon_has_a_figure_page_with_theme_and_export_controls():
         "btn_ribbon_figure_observability": "figure:observability",
         "btn_ribbon_figure_schematic": "figure:schematic",
         "btn_ribbon_figure_all": "figure:all",
+        "btn_ribbon_figure_open_dir": "figure_dir",
         "chk_ribbon_figure_en": "figure_english",
     }
     for tag, command in expected_commands.items():
@@ -420,13 +421,15 @@ def test_ribbon_has_a_figure_page_with_theme_and_export_controls():
     assert items["chk_ribbon_scene_bg_white"].kind == "check"
     assert items["chk_ribbon_scene_grid"].kind == "check"
     assert items["btn_ribbon_figure_all"].kind == "button"
+    assert items["btn_ribbon_figure_open_dir"].kind == "button"
     known_icons = set(studio_ribbon_qt._GLYPHS) | set(studio_ribbon_qt._VECTOR_ICONS)
     for item in items.values():
         assert item.icon in known_icons, f"{item.tag}: unknown icon {item.icon}"
         assert not any(ch in item.label for ch in "▶⏸»‖●✎⚙…")
     commands = studio_ui.ribbon_commands()
     for token in ("figure:scene", "figure:feature", "figure:compare",
-                  "figure:observability", "figure:schematic", "figure:all"):
+                  "figure:observability", "figure:schematic", "figure:all",
+                  "figure_dir"):
         assert token in commands
     assert len(commands) == len(set(commands))
 
@@ -437,6 +440,7 @@ def test_ribbon_check_and_command_routing_for_figures():
     ws._apply = lambda action: calls.append(action)
     ws._refresh_labels = lambda: calls.append("refresh")
     ws._on_export_figures = lambda kind: calls.append(("export", kind))
+    ws._on_open_figure_dir = lambda: calls.append("open_dir")
 
     ws._apply_ribbon_check("scene_bg:white", True)
     ws._apply_ribbon_check("scene_bg:white", False)  # radio stays active
@@ -459,6 +463,8 @@ def test_ribbon_check_and_command_routing_for_figures():
     ):
         ws._run_ribbon_command(token)
         assert calls[-1] == ("export", kind)
+    ws._run_ribbon_command("figure_dir")
+    assert calls[-1] == "open_dir"
 
 
 def test_apply_scene_bg_marks_scene_dirty_and_sync_mirrors_checks():
@@ -583,3 +589,98 @@ def test_export_figures_action_writes_scene_without_polluting_repo(tmp_path, mon
     assert ws._on_export_figures("scene") == []
     assert "请先导入工件网格" in ws._status_hint
     assert logs and logs[-1][0] == "WARN"
+
+
+def test_open_figure_dir_button_reveals_last_export_or_root(tmp_path, monkeypatch):
+    monkeypatch.setattr(studio_gui, "_ROOT", str(tmp_path))
+    opened = []
+    monkeypatch.setattr(
+        studio_gui, "open_directory", lambda path: opened.append(path) or True
+    )
+    logs, labels = [], []
+    ws = object.__new__(studio_gui._StudioWorkspace)
+    ws._status_hint = ""
+    ws._log_event = lambda level, message, source="": logs.append((level, message, source))
+    ws._refresh_labels = lambda: labels.append(True)
+
+    root = tmp_path / "results" / "figures"
+    assert ws._on_open_figure_dir() is True
+    assert opened == [str(root)] and root.is_dir()
+    assert "已打开配图导出目录" in ws._status_hint
+    assert logs[-1][0] == "INFO" and logs[-1][2] == "figures" and labels
+
+    # After an export the button reveals that run's timestamped folder ...
+    last = tmp_path / "results" / "figures" / "20261230-080000-scene"
+    last.mkdir(parents=True)
+    ws._last_figure_dir = str(last)
+    assert ws._on_open_figure_dir() is True
+    assert opened[-1] == str(last)
+
+    # ... unless it was removed, then the root is opened instead.
+    last.rmdir()
+    assert ws._on_open_figure_dir() is True
+    assert opened[-1] == str(root)
+
+    # Launcher failure becomes a WARN hint, never an exception.
+    monkeypatch.setattr(studio_gui, "open_directory", lambda path: False)
+    logs.clear()
+    assert ws._on_open_figure_dir() is False
+    assert "无法打开配图导出目录" in ws._status_hint
+    assert logs[-1][0] == "WARN"
+
+    # An unwritable root is reported as an error without raising.
+    blocked = tmp_path / "blocked"
+    blocked.mkdir()
+    (blocked / "results").write_text("not a directory", encoding="utf-8")
+    monkeypatch.setattr(studio_gui, "_ROOT", str(blocked))
+    logs.clear()
+    assert ws._on_open_figure_dir() is False
+    assert "无法创建配图导出目录" in ws._status_hint
+    assert logs[-1][0] == "ERROR"
+
+
+def test_open_directory_launches_the_platform_file_manager(monkeypatch, tmp_path):
+    launched = []
+    monkeypatch.setattr(
+        studio_gui.os,
+        "startfile",
+        lambda target: launched.append(("win", target)),
+        raising=False,
+    )
+    monkeypatch.setattr(studio_gui, "sys", SimpleNamespace(platform="win32"))
+    assert studio_gui.open_directory(str(tmp_path)) is True
+    assert launched[-1] == ("win", str(tmp_path))
+
+    calls = []
+    monkeypatch.setattr(
+        studio_gui.subprocess,
+        "Popen",
+        lambda argv, **kwargs: calls.append((list(argv), kwargs)),
+    )
+    monkeypatch.setattr(studio_gui, "sys", SimpleNamespace(platform="darwin"))
+    assert studio_gui.open_directory(str(tmp_path)) is True
+    assert calls[-1][0] == ["open", str(tmp_path)]
+
+    monkeypatch.setattr(studio_gui.shutil, "which", lambda name: "/usr/bin/xdg-open")
+    monkeypatch.setattr(studio_gui, "sys", SimpleNamespace(platform="linux"))
+    assert studio_gui.open_directory(str(tmp_path)) is True
+    assert calls[-1][0] == ["/usr/bin/xdg-open", str(tmp_path)]
+
+    # No desktop opener -> browser URI fallback.
+    monkeypatch.setattr(studio_gui.shutil, "which", lambda name: None)
+    seen = []
+    monkeypatch.setattr(
+        studio_gui.webbrowser, "open", lambda uri: seen.append(uri) or True
+    )
+    assert studio_gui.open_directory(str(tmp_path)) is True
+    assert seen == [tmp_path.resolve().as_uri()]
+
+    # Empty paths and launcher exceptions degrade to False.
+    assert studio_gui.open_directory("") is False
+
+    def boom(_target):
+        raise OSError("shell unavailable")
+
+    monkeypatch.setattr(studio_gui, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setattr(studio_gui.os, "startfile", boom, raising=False)
+    assert studio_gui.open_directory(str(tmp_path)) is False

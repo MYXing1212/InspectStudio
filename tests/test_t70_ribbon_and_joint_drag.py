@@ -315,6 +315,7 @@ def test_every_ribbon_command_token_is_dispatched_from_pump():
         "plan_video": "_on_generate_plan_video",
         "play_video": "_on_play_plan_video",
         "error_report": "_on_export_error_report",
+        "figure_dir": "_on_open_figure_dir",
         "import_urdf": "_on_import_urdf",
         "load_demo_urdf": "_on_load_demo_urdf",
         "import_turntable": "_on_import_turntable",
