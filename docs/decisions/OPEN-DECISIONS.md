@@ -3168,3 +3168,12 @@ UI 与相机修复」）以自己的分支为准重写了 `studio_gui.py`（4600
 - **语义核查**：无 URDF 5 件 `trajectory.valid=False` 为 `coverage < target_coverage(0.85)` 触发 `coverage_shortfall` 的设计行为（flange/bearing 0.875 → True），非缺陷。
 - **回退记录**：迭代 6 存活块批量精确检查（无碰 0.561 vs 0.520 ms、碰撞 1.217 vs 0.875 ms）与 smooth 行级评分缓存（augment 无收益）经实测后完整回退，不进入版本库。
 - **验证**：新增 `tests/test_t90_plan_efficiency_iterations.py` 7 例；定向 162 passed；全量 `pytest tests --ignore=tests/test_t68_native_file_dialog.py` → 2763 passed / 3 skipped（167.91 s）；`self_audit --tier quick` passed；7 件无 URDF 真实 CLI 冒烟覆盖/站点与基线一致；structural_bracket 与 URDF flange 确定性产物与新库基线逐字节 SAME；完整 CLI structural 热态 1028–1177 ms（原 1893.8 ms 迭代 8 后水平，初版 2541.7 ms）。
+
+## MIF-ARM（切口 B/C）纯仿真结论、冻结参数与投稿待决事项（2027-01-01）
+
+- **分支与定位**：本地分支 `research/infofield3d-measurement-nbv`；研究代码独立于 C++ 冻结规划契约（不改 `cpp/` 冻结 JSON 字段、不改 Studio 默认规划链）。
+- **冻结参数**：`PlanParams` / `MeasFieldParams` / `MetrologyConfig` 默认值冻结（快照 `paper/infofield_mif_arm/data/frozen_params.json`）；主基准反馈源冻结为 `model`，反照率未知失配下建议改用 `obs`/`hybrid` 的结论作为分场景使用建议写入论文而未偷换主参数。
+- **诚实统计边界**：对 Greedy NBV 的 eff/feat 优势经 Wilcoxon–Holm 后不显著（`p_holm` 0.1359/0.1357），行程降低 28.0% 仅边缘显著（`p_holm=0.0613`），路径粗糙度降低 81.8% 高度显著；6 工件均值聚合 n=6 检验均无 Holm 0.05 显著（伪重复敏感性已在 6.1 披露）；`posthoc_fill` 覆盖/RMSE 显著优于 MIF 但行程 2.57 倍、粗糙度 12.6 倍；i7 薄板件基线 0 站导致其 RMSE 无定义如实保留。
+- **模型边界（非缺陷，待专项决策）**：`arm_feasible` 可行集不含非相邻连杆自碰撞与全实体扫掠 CCD；传感器视轴滚转在 IK 中放开（双目基线方向随滚转变化）；`P_surv` 与噪声参数为仿真假设未做实物标定。论文已列为局限性 L1–L4 并明确纯仿真定位。
+- **待用户确认**：选刊与非 OA 模式、是否补实物结构光验证、分场景反馈源建议写法、posthoc_fill 诚实呈现、作者/单位/基金/CRediT/代码公开 DOI 与 AI 声明占位替换、是否 `git push`。详见 `paper/infofield_mif_arm/DECISIONS_FOR_USER.md`。
+

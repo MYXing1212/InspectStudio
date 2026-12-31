@@ -1,0 +1,21 @@
+﻿round,eff_mif,feat_mif,note
+2,0.46085,0.46085,Post-fix baseline: enforce table-plane collision/clearance (sensor and shoulder-to-tool links >=15 mm above z=60) + solid table support in metrology + IK preset parity + area-weighted surface probes f
+3,0.34165,0.3038,Fix feature_mask to strict top-25% kNN normal-dispersion subset; dual-channel candidate pool (field SLSQP + uncovered cone-ring multi-angle proposals) with pos/axis NMS and channel quota
+4,0.46085,0.4492,"Candidate pool R3 lesson: keep legacy broad center-aimed ring + field proposals, add uncovered-centroid oblique ring proposals (cand_mode=cluster_ring, top 8 ring picks by MIF); also test lower w_info"
+5,0.46085,0.4492,"Outer objective scale calibration on legacy pool: gain_eff per view is ~0.05-0.15 whereas min-max info_norm spans [0,1], so w_info=0.30 and lambda_move=0.35 dominate actual new coverage; sweep w_info "
+6,,,"Inner-objective mismatch fix: manifold path maximisation (evaluate outer score at checkpoints along analytic log-J ascent path, keep best incl. q0 -> monotone outer acceptance, fixed pre-refinement in"
+7,0.42625,0.414,Adopt path inner + w_cov=3 default; inner_iters 25->16 and checkpoints 6->5 for speed; tune outer lambda_move and lambda_smooth for coverage/travel/smoothness Pareto dominance
+8,0.47635,0.4816,Metrology fusion -> GUM inverse-variance weighting (shared across all methods); planner precision-weighted effective gain prec_weight sweep on top of lambda_move=0.20 path planner
+9,0.47655,0.4784,"Module ablation matrix at candidate default (lambda_move=0.20, prec_weight=0.45, path inner, w_cov=3): closed_loop, GS prior, manifold inner, path vs j_only inner, measurement vs task_only field"
+10,0.47655,0.4784,"Cut B post-hoc feasibility filtering vs manifold-bound planning on identical MIF field: batch post-filter (plan 10 Cartesian, drop IK/collision failures) and fill post-filter (walk down 40 Cartesian v"
+11,0.47655,0.4784,"Cold-cache timing isolation (clear shared IK/feasibility caches per run); closed-loop feedback source ablation: model-probability vs observed-reconstruction belief vs hybrid, and noise-perturbed point"
+12,0.48035,0.4826,"Pure efficiency optimisation (manual cross products in FK/Jacobian, batched PCA eigendecomposition for GS prior, remove array repeat in field gradient); cold-cache fairness: identical default metrics "
+13,0.45945,0.4574,"Cut C albedo model-mismatch benchmark (true rho spatially varying 0.20-0.98 with dark patch, unknown to planner predictive prior rho=0.85): closed-loop feedback source (model vs observed vs hybrid) vs"
+14,0.48035,0.4826,"Gaussian prior and feedback hyperparameter sweep on nominal suite: gs_bandwidth_mm in {25,45,65}, gs_gamma in {0.5,1.0,2.0}, cov_gamma in {1.0,1.4}"
+15,,,"MIF smooth-response steepness and field-vs-sensor incidence threshold mismatch: k_inc {8,30} (default 18), k_dof {0.02,0.12} (default 0.05), planner field max_incidence_deg {38,52} vs physical 45 deg"
+16,0.52358,0.50427,"Cross-part generalisation with frozen params on expanded 6-part suite (add fanuc link_1 and link_3) vs all 7 cold-timed baselines, 2 independent metrology draw seeds (plan once, multi-seed evaluation)"
+17,0.37622,0.3517,"Cross-arm generalisation on AUBO i5 (placement x=430, table z=40; frozen planner params), 2 draw seeds vs all 7 baselines"
+18,0.40787,0.3831,"Cross-arm generalisation on AUBO i7 (placement x=460, table z=40; frozen planner params), 2 draw seeds vs all 7 baselines"
+19,0.39427,0.3896,Cell-layout reach-envelope correction for AUBO i5 discovered in R17: workpiece bottom-centre moved from x=430 (far-side 490mm standoff beyond ~1000mm arm+tool reach -> travel collapsed to 2.7 rad on f
+20,0.52423,0.50488,"FINAL MAIN BENCHMARK (frozen params): 6 parts x 5 metrology draw seeds (30 paired runs per method) for proposed MIF-ARM vs all 7 cold-timed literature/baseline planners; plan once per part, 5 independ"
+21,0.52423,0.50488,"FINAL FROZEN ABLATION BENCHMARK: 6 parts x 5 draw seeds, identical seeds to Round 20 for paired Wilcoxon tests; also verifies cross-process determinism of mif_default against Round 20"

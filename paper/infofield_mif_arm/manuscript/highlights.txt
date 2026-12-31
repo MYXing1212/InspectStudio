@@ -1,0 +1,5 @@
+Measurement-aware field embeds structured-light quality into view information
+Analytic field gradients drive inner ascent on the six-axis joint manifold
+Outer score jointly balances coverage, precision and joint path regularity
+Observed feedback resists unknown albedo shifts better than model priors
+Path roughness falls 81.8% vs. NBV with zero clearance-limit violations
