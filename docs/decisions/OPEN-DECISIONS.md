@@ -3158,3 +3158,13 @@ UI 与相机修复」）以自己的分支为准重写了 `studio_gui.py`（4600
 - **协议约定**：`tools/call` 的参数/业务错误以 `isError:true` + 结构化错误信封返回（LLM 可读并纠正），未知工具/缺 `name`/非对象 `arguments` 走 JSON-RPC `-32602`（未知工具带 `data:{name, known}`），未知资源 `-32002`，批量请求不支持返回 `-32600`；服务端不写 stdout 日志、不访问网络。
 - **文档**：新建 `docs/接口文档.md`（v1.0，同时作为 MCP 文档资源内容），同步 `README.md` §1.8/§1.9、`docs/测试方法与自动化自检.md`（易错点 + t89 段）与本报告迭代二十九。
 - **验证**：`tests/test_t89_mcp_agent_adapter.py` 23 例通过；`t89+t05_agent_contract+t05_cli+quality_gates` 89 passed；全量 `pytest tests --ignore=tests/test_t68_native_file_dialog.py` → 2756 passed / 3 skipped（219.33 s）；`self_audit --tier quick` passed；真实 `schema --format` 四格式、`mcp` 资源读取（含接口文档 39392 字符）、`tools/call` 错误返回、`mcp_server --version` 与 EOF 退出码 0 均已冒烟。
+
+## 多零件 10 轮规划执行效率优化与问题整改（2026-12-31）
+
+- **需求**：换不同样件迭代 10 次优化测量路径规划执行效率，并整改发现的问题；保持规划结果几何字段、C++ 冻结契约与默认配置不变，确定性要求为同一输入确定性产物逐字节一致（仅 `timing.json` 允许墙钟差异）。
+- **10 轮主线**：① `VisualSelfCollisionModel.clear` 布尔判定 + 壳体采样点预过滤（augment 13.1 → 5.8 s）；② `clear` 分块包围球树 + 深度剪枝（→ 4.9 s）；③ C++ 质量矩阵按样本行并行（native evaluate_many 1.28 → 0.59 s）；④ 几何包围球/视锥整行预筛 + `forward_kinematics_batch`（→ 3.3 s）；⑤ 追踪探针/像素射线基底预建、无畸变复用、遮挡分块调优；⑥ 场景 BVH 单条目内容缓存 + `link_frames` 预计算 + smooth_route 增量/向量化（→ 约 2.7–3.1 s）；⑦ `stereo_detections` 标量检测 + 光线模型复用（无 URDF 7 件 tracker_match 215–280 ms，9 次检测 65 → 23 ms）；⑧ CLI 报告复用已建时间轴、bundle/auto-export 复用一次序列化、`plan_bundle.jsonable` 快路径与干净摘要辅助；⑨ C++ `BuildSceneOccluder` 复用场景 BVH 供 `BuildSimulationTimeline` 使用（`simulation.simulate` 458 → 87–97 ms）；⑩ C++ `PosedRayCaster.any_hit_before` 跨刚体跳过已遮挡目标（同夹具 1200 次查询 786.6 → 645.0 ms）。
+- **确定性问题整改**：URDF smooth_route 的 `smooth_record["elapsed_s"]` 墙钟进入 `scene_dataset` → `plan_bundle.json` digest 与内容寻址导出目录每次不同；在场景数据集边界改为 `_public_smooth_record` 丢弃 `elapsed_s`，`smooth_route.summary()` 仍保留供诊断；修复后两次运行除 `timing.json` 外全部确定性产物与导出侧车逐字节一致（URDF flange 自动导出统一 `plan_acb514e52f095706`）。
+- **兼容性缺陷整改**：迭代 8 的 `jsonable` 快路径 `type(value) is Path` 对 Windows 下 `WindowsPath` 子类失效（落到 `TypeError`）；改为 `isinstance(value, Path)` 快路径之后判断，并新增 t90 嵌套序列化对照测试。
+- **语义核查**：无 URDF 5 件 `trajectory.valid=False` 为 `coverage < target_coverage(0.85)` 触发 `coverage_shortfall` 的设计行为（flange/bearing 0.875 → True），非缺陷。
+- **回退记录**：迭代 6 存活块批量精确检查（无碰 0.561 vs 0.520 ms、碰撞 1.217 vs 0.875 ms）与 smooth 行级评分缓存（augment 无收益）经实测后完整回退，不进入版本库。
+- **验证**：新增 `tests/test_t90_plan_efficiency_iterations.py` 7 例；定向 162 passed；全量 `pytest tests --ignore=tests/test_t68_native_file_dialog.py` → 2763 passed / 3 skipped（167.91 s）；`self_audit --tier quick` passed；7 件无 URDF 真实 CLI 冒烟覆盖/站点与基线一致；structural_bracket 与 URDF flange 确定性产物与新库基线逐字节 SAME；完整 CLI structural 热态 1028–1177 ms（原 1893.8 ms 迭代 8 后水平，初版 2541.7 ms）。

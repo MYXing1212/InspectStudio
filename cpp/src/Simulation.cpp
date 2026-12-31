@@ -7,6 +7,7 @@
 #include "inspect/Simulation.h"
 
 #include "inspect/Sha256.h"
+#include "inspect/RayCaster.h"
 #include "inspect/Trajectory.h"
 #include "inspect/WorkpieceAxisTransform.h"
 
@@ -278,6 +279,13 @@ SimulationTimeline BuildSimulationTimeline(const Trajectory& trajectory,
       context.scene.axes.begin(), context.scene.axes.end(),
       [](const ExternalAxisSpec& axis) { return CarriesWorkpiece(axis); });
   double previousCoverage = 0.0;
+  // One occlusion BVH for the whole timeline: without it every sample of
+  // every frame scanned the full triangle soup brute force, which dominated
+  // timeline construction (~240 frames x 48 samples x 2 rays).  The BVH is
+  // the content-cached scene caster used by the batch evaluators; a frame
+  // that rotates the workpiece through external axes builds its own.
+  std::shared_ptr<const RayCaster> baseSceneOccluder;
+  bool baseSceneOccluderBuilt = false;
   for (std::size_t index = 0; index < count; ++index) {
     const double timeS = timeline.sampleTimesS[index];
     SimulationFrame frame;
@@ -402,6 +410,22 @@ SimulationTimeline BuildSimulationTimeline(const Trajectory& trajectory,
         frameScene = TransformSceneWorkpiece(context.scene, workpieceTransform);
         scenePointer = &frameScene;
       }
+      std::shared_ptr<const RayCaster> frameOccluder;
+      const RayCaster* occluder = nullptr;
+      if (context.hasScene && context.scannerPolicy.maxTriangleTests > 0) {
+        if (haveWorkpieceTransform) {
+          frameOccluder =
+              BuildSceneOccluder(frameScene, context.scannerPolicy);
+        } else {
+          if (!baseSceneOccluderBuilt) {
+            baseSceneOccluder =
+                BuildSceneOccluder(context.scene, context.scannerPolicy);
+            baseSceneOccluderBuilt = true;
+          }
+          frameOccluder = baseSceneOccluder;
+        }
+        occluder = frameOccluder.get();
+      }
       std::size_t best = 0;
       std::size_t degraded = 0;
       std::size_t unmeasurable = 0;
@@ -428,7 +452,7 @@ SimulationTimeline BuildSimulationTimeline(const Trajectory& trajectory,
             // is only the serialisable form of that transform.
             frame.sensorPose.ToIsometry(), context.scanner, frameFov,
             scenePointer, context.scannerPolicy, reachability,
-            context.scannerSamples.ids[sample]);
+            context.scannerSamples.ids[sample], occluder);
         if (verdict.classification == MeasurabilityClass::kBestMeasurable) {
           ++best;
           scannerCovered[sample] = 1U;

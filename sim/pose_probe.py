@@ -332,6 +332,12 @@ def _collision_mode(core: Any, level: str) -> Any:
 #: planning margin so a benign joint housing overlap never flips the score.
 _VISUAL_SAMPLE_SPACING_MM = 10.0
 _VISUAL_CLASH_TOLERANCE_MM = 10.0
+#: Sample points per bounding-ball chunk in the :meth:`visual clear` broad
+#: phase.  Chunks are spatially compact halves of a primitive's lattice; a
+#: chunk whose centre is too far inside/outside the target primitive for any of
+#: its points to cross the tolerance is skipped (or reported as a hit) without
+#: touching the individual samples.
+_VISUAL_CHUNK_POINTS = 192
 
 
 def _rpy_matrix(rpy: Sequence[float]) -> np.ndarray:
@@ -426,6 +432,44 @@ class VisualSelfCollisionModel:
         #: joint-connected iff it is in here.
         self._pair_info: Dict[Tuple[int, int], Tuple[np.ndarray, float]] = {}
         self._build_pair_info()
+        #: ``(source, target) -> per-primitive sample lattices`` pre-filtered
+        #: to points outside the joint housing ball.  For a joint-connected
+        #: link pair the housing rule only depends on the source link frame,
+        #: so the mask is pose-invariant; storing it here keeps the boolean
+        #: :meth:`clear` path free of the per-pose world-space copy.
+        self._clear_samples: Dict[Tuple[int, int], List[np.ndarray]] = {}
+        self._build_clear_samples()
+        #: Flattened primitive tables for the one-shot vectorised broad phase
+        #: of :meth:`clear`: primitive centres stay in their link frames and
+        #: are moved to world space with the live frames in one gather.
+        flat_prims: List[Tuple[Any, ...]] = []
+        flat_link: List[int] = []
+        flat_centres: List[np.ndarray] = []
+        flat_bounds: List[float] = []
+        self._link_offsets: List[int] = []
+        for index, prims in enumerate(self.prims):
+            self._link_offsets.append(len(flat_prims))
+            for prim_index, prim in enumerate(prims):
+                flat_prims.append(prim)
+                flat_link.append(index)
+                flat_centres.append(self.centres[index][prim_index])
+                flat_bounds.append(float(self.bounds[index][prim_index]))
+        self._flat_prims = flat_prims
+        self._prim_link = flat_link
+        prim_count = len(flat_prims)
+        if prim_count:
+            self._prim_centres_local = np.asarray(flat_centres, dtype=float)
+            bounds_arr = np.asarray(flat_bounds, dtype=float)
+            self._prim_bounds_sum = bounds_arr[:, None] + bounds_arr[None, :] + 0.5
+            link_arr = np.asarray(flat_link, dtype=int)
+            self._prim_pair_mask = np.triu(
+                np.ones((prim_count, prim_count), dtype=bool), 1
+            ) & (link_arr[:, None] != link_arr[None, :])
+        else:
+            self._prim_centres_local = np.zeros((0, 3))
+            self._prim_bounds_sum = np.zeros((0, 0))
+            self._prim_pair_mask = np.zeros((0, 0), dtype=bool)
+        self._build_clear_index()
         self.sample_count = sum(len(row) for link in self.samples for row in link)
         self.available = self.sample_count > 0
         #: Idle cache: the score tick keeps running while the arm is still, so
@@ -512,10 +556,9 @@ class VisualSelfCollisionModel:
         return points @ rot.T + pos
 
     @staticmethod
-    def _depth(prim: Tuple[Any, ...], points_world_in_local: np.ndarray) -> np.ndarray:
-        """Signed depth (>0 inside) of world points expressed in the link frame."""
-        kind, rot, pos = prim[0], prim[1], prim[2]
-        local = (points_world_in_local - pos) @ rot
+    def _depth_local(prim: Tuple[Any, ...], local: np.ndarray) -> np.ndarray:
+        """Signed depth (>0 inside) of points already in the primitive frame."""
+        kind = prim[0]
         if kind == "sphere":
             return prim[3] - np.linalg.norm(local, axis=1)
         if kind == "cylinder":
@@ -527,6 +570,13 @@ class VisualSelfCollisionModel:
             np.minimum(prim[3] / 2.0 - np.abs(local[:, 0]), prim[4] / 2.0 - np.abs(local[:, 1])),
             prim[5] / 2.0 - np.abs(local[:, 2]),
         )
+
+    @staticmethod
+    def _depth(prim: Tuple[Any, ...], points_world_in_local: np.ndarray) -> np.ndarray:
+        """Signed depth (>0 inside) of world points expressed in the link frame."""
+        kind, rot, pos = prim[0], prim[1], prim[2]
+        local = (points_world_in_local - pos) @ rot
+        return VisualSelfCollisionModel._depth_local(prim, local)
 
     def _zero_frames(self, robot: Any) -> List[np.ndarray]:
         frames: Dict[str, np.ndarray] = {name: np.eye(4) for name in self.link_names}
@@ -636,6 +686,328 @@ class VisualSelfCollisionModel:
                 existing = self._pair_info.get((i, j))
                 if existing is None or radius > existing[1]:
                     self._pair_info[(i, j)] = (pivot_local, radius)
+
+    def _build_clear_samples(self) -> None:
+        for (i, j), (pivot_local_i, housing) in self._pair_info.items():
+            if housing <= 0.0:
+                continue
+            frame_i = self.zero_frames[i]
+            frame_j = self.zero_frames[j]
+            world_pivot = frame_i[:3, :3] @ pivot_local_i + frame_i[:3, 3]
+            pivot_local_j = (world_pivot - frame_j[:3, 3]) @ frame_j[:3, :3]
+            for source, target, pivot_local in (
+                (i, j, pivot_local_i),
+                (j, i, pivot_local_j),
+            ):
+                kept: List[np.ndarray] = []
+                for points in self.samples[source]:
+                    if len(points):
+                        mask = np.linalg.norm(points - pivot_local, axis=1) > housing
+                        kept.append(points[mask])
+                    else:
+                        kept.append(points)
+                self._clear_samples[(source, target)] = kept
+
+    @staticmethod
+    def _chunk_points(points: np.ndarray) -> List[Tuple[np.ndarray, np.ndarray, float]]:
+        """Split a sample cloud into compact chunks with tight bounding balls.
+
+        Recursive median split along the widest axis: O(n log n) once per
+        model load, and every chunk's bounding ball is minimal enough for the
+        Lipschitz prune of :meth:`clear` to drop it when far from the target.
+        """
+        if not len(points):
+            return []
+        chunks: List[Tuple[np.ndarray, np.ndarray, float]] = []
+        stack = [np.arange(len(points))]
+        while stack:
+            indices = stack.pop()
+            subset = points[indices]
+            if len(indices) <= _VISUAL_CHUNK_POINTS:
+                centre = subset.mean(axis=0)
+                radius = float(np.linalg.norm(subset - centre, axis=1).max())
+                chunks.append((subset, centre, radius))
+                continue
+            extent = subset.max(axis=0) - subset.min(axis=0)
+            axis = int(np.argmax(extent))
+            order = np.argsort(subset[:, axis], kind="stable")
+            middle = len(indices) // 2
+            stack.append(indices[order[middle:]])
+            stack.append(indices[order[:middle]])
+        return chunks
+
+    def _build_clear_index(self) -> None:
+        """Precompute the chunk/task tables the boolean :meth:`clear` walks.
+
+        Chunks are per (source primitive, point-set variant): the raw lattice
+        for unrestricted pairs and the joint-housing filtered lattice for
+        pivot-sharing link pairs.  Tasks are the static (chunk -> target
+        primitive) pairs grouped contiguously per ordered primitive pair, so
+        at run time only the chunks of the primitive pairs that survived the
+        broad phase are evaluated on the pose.
+        """
+        self._clear_chunk_points: List[np.ndarray] = []
+        chunk_link: List[int] = []
+        chunk_centre: List[np.ndarray] = []
+        chunk_radius: List[float] = []
+        chunk_prim: List[int] = []
+        chunk_cache: Dict[Tuple[int, int], List[int]] = {}
+
+        def chunks_for(
+            prim_index: int, link_index: int, points: np.ndarray, variant: int
+        ) -> List[int]:
+            key = (prim_index, variant)
+            hit = chunk_cache.get(key)
+            if hit is not None:
+                return hit
+            ids: List[int] = []
+            for subset, centre, radius in self._chunk_points(points):
+                ids.append(len(self._clear_chunk_points))
+                self._clear_chunk_points.append(subset)
+                chunk_link.append(link_index)
+                chunk_centre.append(centre)
+                chunk_radius.append(radius)
+                chunk_prim.append(prim_index)
+            chunk_cache[key] = ids
+            return ids
+
+        task_chunk: List[int] = []
+        task_target: List[int] = []
+        self._task_ids: Dict[Tuple[int, int], np.ndarray] = {}
+        offsets = self._link_offsets
+        for i, prims_i in enumerate(self.prims):
+            if not prims_i:
+                continue
+            for j, prims_j in enumerate(self.prims):
+                if i == j or not prims_j:
+                    continue
+                key = (i, j) if i < j else (j, i)
+                info = self._pair_info.get(key)
+                if info is not None and info[1] > 0.0:
+                    source_sets = self._clear_samples.get((i, j))
+                    variant = j
+                else:
+                    source_sets = self.samples[i]
+                    variant = -1
+                if source_sets is None:
+                    continue
+                for a in range(len(prims_i)):
+                    ids = chunks_for(offsets[i] + a, i, source_sets[a], variant)
+                    if not ids:
+                        continue
+                    for b in range(len(prims_j)):
+                        target = offsets[j] + b
+                        start = len(task_chunk)
+                        task_chunk.extend(ids)
+                        task_target.extend([target] * len(ids))
+                        self._task_ids[(offsets[i] + a, target)] = np.arange(
+                            start, len(task_chunk)
+                        )
+        self._task_chunk = np.asarray(task_chunk, dtype=int)
+        self._task_target = np.asarray(task_target, dtype=int)
+        self._chunk_link = np.asarray(chunk_link, dtype=int)
+        self._chunk_prim = np.asarray(chunk_prim, dtype=int)
+        self._chunk_centre = (
+            np.asarray(chunk_centre, dtype=float)
+            if chunk_centre
+            else np.zeros((0, 3))
+        )
+        self._chunk_radius = np.asarray(chunk_radius, dtype=float)
+        count = len(self._flat_prims)
+        kinds = np.zeros(count, dtype=int)
+        dims = np.zeros((count, 3), dtype=float)
+        rots = np.zeros((count, 3, 3), dtype=float)
+        for gid, prim in enumerate(self._flat_prims):
+            rots[gid] = prim[1]
+            if prim[0] == "sphere":
+                kinds[gid] = 0
+                dims[gid, 0] = prim[3]
+            elif prim[0] == "cylinder":
+                kinds[gid] = 1
+                dims[gid, 0] = prim[3]
+                dims[gid, 1] = prim[4]
+            else:
+                kinds[gid] = 2
+                dims[gid, 0] = prim[3]
+                dims[gid, 1] = prim[4]
+                dims[gid, 2] = prim[5]
+        self._prim_kind = kinds
+        self._prim_dims = dims
+        self._prim_rots = rots
+
+    @staticmethod
+    def _flat_depth(
+        kinds: np.ndarray, dims: np.ndarray, local: np.ndarray
+    ) -> np.ndarray:
+        """Signed depth for a batch of primitives (same formulas as _depth_local)."""
+        depth = np.empty(len(local), dtype=float)
+        sphere = kinds == 0
+        if sphere.any():
+            points = local[sphere]
+            depth[sphere] = dims[sphere, 0] - np.linalg.norm(points, axis=1)
+        cylinder = kinds == 1
+        if cylinder.any():
+            points = local[cylinder]
+            values = dims[cylinder]
+            depth[cylinder] = np.minimum(
+                values[:, 0] - np.hypot(points[:, 0], points[:, 1]),
+                values[:, 1] / 2.0 - np.abs(points[:, 2]),
+            )
+        box = kinds == 2
+        if box.any():
+            points = local[box]
+            values = dims[box]
+            depth[box] = np.minimum(
+                np.minimum(
+                    values[:, 0] / 2.0 - np.abs(points[:, 0]),
+                    values[:, 1] / 2.0 - np.abs(points[:, 1]),
+                ),
+                values[:, 2] / 2.0 - np.abs(points[:, 2]),
+            )
+        return depth
+
+    def clear(
+        self,
+        link_frames: Sequence[Any],
+        *,
+        tolerance_mm: Optional[float] = None,
+    ) -> Optional[bool]:
+        """Boolean form of ``measure(...) == []`` for the planner collision gate.
+
+        Same sampled-lattice predicate and joint-housing rule as
+        :meth:`measure`, but nothing is materialised in world coordinates: the
+        tiny primitive centres are transformed for the broad phase, sample
+        lattices stay in their link frames, each candidate pair is fused into
+        one affine transform to the target primitive frame, and the first
+        penetration deeper than ``tolerance`` returns ``False``.  ``None``
+        means the frames cannot be scored (the caller falls back to capsules),
+        exactly like :meth:`measure` returning ``None``.  The verdict agrees
+        with ``not measure(...)``; only the cost differs (~8 ms -> ~1 ms).
+        """
+        if not self.available:
+            return None
+        if len(link_frames) != len(self.links):
+            return None
+        try:
+            frames_arr = np.asarray(
+                [np.asarray(frame, dtype=float).reshape(4, 4) for frame in link_frames],
+                dtype=float,
+            )
+        except Exception:
+            return None
+        if not np.isfinite(frames_arr).all():
+            return None
+        tolerance = self.tolerance_mm if tolerance_mm is None else float(tolerance_mm)
+        # Reuse an idle-cache verdict from ``measure`` for identical frames
+        # (same rounded key that measure stores) without polluting its cache.
+        cache_key = (tolerance, tuple(np.round(frames_arr, 3).ravel().tolist()))
+        if cache_key == self._cache_key and self._cache_rows is not None:
+            return not self._cache_rows
+        # Broad phase in one vectorised pass: every primitive centre moved to
+        # world space with its link frame, then the primitive-pair bound test
+        # (identical predicate to ``measure``) keeps only pairs that are close.
+        rotations = frames_arr[:, :3, :3]
+        translations = frames_arr[:, :3, 3]
+        world_centres = (
+            np.einsum(
+                "nij,nj->ni",
+                rotations[np.asarray(self._prim_link, dtype=int)],
+                self._prim_centres_local,
+            )
+            + translations[np.asarray(self._prim_link, dtype=int)]
+        )
+        distances = np.linalg.norm(
+            world_centres[:, None, :] - world_centres[None, :, :], axis=2
+        )
+        near = np.argwhere(
+            (distances <= self._prim_bounds_sum) & self._prim_pair_mask
+        )
+        if near.size == 0:
+            return True
+        # Narrow phase over chunk tasks: each chunk is a tight bounding ball
+        # around a subset of one primitive's lattice.  ``depth`` is 1-Lipschitz
+        # for all three primitive kinds, so a chunk with
+        # ``depth(centre) + radius <= tolerance`` cannot hold a penetrating
+        # point and one with ``depth(centre) - radius > tolerance`` guarantees
+        # a hit; only the remaining borderline chunks evaluate their samples
+        # with the exact per-point formula of ``measure``.
+        active: List[np.ndarray] = []
+        for ga, gb in near:
+            first = self._task_ids.get((int(ga), int(gb)))
+            if first is not None and len(first):
+                active.append(first)
+            second = self._task_ids.get((int(gb), int(ga)))
+            if second is not None and len(second):
+                active.append(second)
+        if not active:
+            return True
+        task_ids = np.concatenate(active) if len(active) > 1 else active[0]
+        chunk_ids = self._task_chunk[task_ids]
+        targets = self._task_target[task_ids]
+        chunk_links = self._chunk_link[chunk_ids]
+        chunk_centres = (
+            np.einsum(
+                "nij,nj->ni",
+                rotations[chunk_links],
+                self._chunk_centre[chunk_ids],
+            )
+            + translations[chunk_links]
+        )
+        prim_link_arr = np.asarray(self._prim_link, dtype=int)
+        world_rotations = np.einsum(
+            "nij,njk->nik",
+            rotations[prim_link_arr[targets]],
+            self._prim_rots[targets],
+        )
+        local = np.einsum(
+            "nj,njk->nk", chunk_centres - world_centres[targets], world_rotations
+        )
+        centre_depth = self._flat_depth(
+            self._prim_kind[targets], self._prim_dims[targets], local
+        )
+        radii = self._chunk_radius[chunk_ids]
+        eps = 1e-7
+        if np.any(centre_depth - radii > tolerance + eps):
+            return False
+        upper = centre_depth + radii
+        survivors = np.flatnonzero(upper > tolerance - eps)
+        if not survivors.size:
+            return True
+        # Most-likely-penetrating chunks first so a colliding pose stops at
+        # the first exact hit instead of sweeping every borderline chunk.
+        survivors = survivors[np.argsort(-upper[survivors], kind="stable")]
+        relative_cache: Dict[
+            Tuple[int, int], Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]
+        ] = {}
+        link_of = self._prim_link
+        flat_prims = self._flat_prims
+        for row in survivors:
+            row = int(row)
+            chunk_id = int(chunk_ids[row])
+            ga = int(self._chunk_prim[chunk_id])
+            gb = int(targets[row])
+            i = link_of[ga]
+            j = link_of[gb]
+            relative = relative_cache.get((i, j))
+            if relative is None:
+                rotation_i = rotations[i]
+                rotation_j = rotations[j]
+                relative = (
+                    rotation_i.T @ rotation_j,
+                    (translations[i] - translations[j]) @ rotation_j,
+                    rotation_j.T @ rotation_i,
+                    (translations[j] - translations[i]) @ rotation_i,
+                )
+                relative_cache[(i, j)] = relative
+            relative_ij, offset_ij = relative[0], relative[1]
+            prim_b = flat_prims[gb]
+            points = self._clear_chunk_points[chunk_id]
+            local_points = points @ (relative_ij @ prim_b[1]) + (
+                offset_ij - prim_b[2]
+            ) @ prim_b[1]
+            if float(self._depth_local(prim_b, local_points).max()) > tolerance:
+                return False
+        return True
 
     # -- per-pose measurement -------------------------------------------
     def measure(
@@ -1063,10 +1435,11 @@ class CollisionProbe:
         """
         if self._checker is None:
             return False
+        raw_frames = list(link_frames)
         try:
             frames = [
                 np.asarray(frame, dtype=float).reshape(4, 4).tolist()
-                for frame in link_frames
+                for frame in raw_frames
             ]
         except Exception:
             return False
@@ -1097,9 +1470,11 @@ class CollisionProbe:
         except Exception:
             return False
         if self._visual is not None:
-            rows = self._visual.measure(frames, tolerance_mm=_VISUAL_CLASH_TOLERANCE_MM)
-            if rows is not None:
-                return not rows
+            verdict = self._visual.clear(
+                raw_frames, tolerance_mm=_VISUAL_CLASH_TOLERANCE_MM
+            )
+            if verdict is not None:
+                return bool(verdict)
         try:
             self_clear = getattr(self._checker, "self_collision_clear", None)
             if callable(self_clear):
@@ -1609,6 +1984,22 @@ class PoseInputs:
     occluders: Sequence[Tuple[Any, Any]] = ()
 
 
+def _pixel_ray_cached(
+    model: Tuple[np.ndarray, np.ndarray, float, float, float, float],
+    u: float,
+    v: float,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Same ray as ``camera_sim._pixel_ray`` from a precomputed camera basis.
+
+    The per-marker triangulation used to rebuild the quaternion matrix and
+    intrinsics for every candidate; the basis is fixed for the whole gate.
+    """
+    origin, rotation, fx, fy, cx, cy = model
+    direction = rotation @ np.array([(u - cx) / fx, -(v - cy) / fy, -1.0])
+    norm = float(np.linalg.norm(direction))
+    return origin, direction / (norm if norm > 1e-12 else 1.0)
+
+
 class ScoreEngine:
     """Owns the probes, the configuration and the running history.
 
@@ -1724,24 +2115,37 @@ class ScoreEngine:
             origin = np.asarray(
                 camera.get("position_mm") or (0.0, 0.0, 0.0), dtype=float
             ).reshape(3)
-            u, v, depth = camera_sim.project_with_distortion(
-                positions,
-                camera,
-                fov,
-                width,
-                height,
-                float(camera.get("k1", 0.0)),
-                float(camera.get("k2", 0.0)),
-                float(camera.get("p1", 0.0)),
-                float(camera.get("p2", 0.0)),
-            )
-            _fx, fy, _cx, _cy = camera_sim.camera_intrinsics(fov, width, height)
-            # The visibility pass projects with the ideal pinhole (no lens
-            # coefficients) exactly like ``marker_visibility``.
-            vu, vv, vdepth = camera_sim.project_with_distortion(
-                positions, camera, fov, width, height
-            )
-            _vfx, vfy, _vcx, _vcy = camera_sim.camera_intrinsics(fov, width, height)
+            k1 = float(camera.get("k1", 0.0))
+            k2 = float(camera.get("k2", 0.0))
+            p1 = float(camera.get("p1", 0.0))
+            p2 = float(camera.get("p2", 0.0))
+            if k1 == 0.0 and k2 == 0.0 and p1 == 0.0 and p2 == 0.0:
+                # Ideal lens: the distortion pass reduces to x*1+0 / y*1+0
+                # and the visibility pass is the same pinhole projection, so
+                # one projection and one intrinsics call serve both gates.
+                u, v, depth = camera_sim.project_with_distortion(
+                    positions, camera, fov, width, height
+                )
+                _fx, fy, _cx, _cy = camera_sim.camera_intrinsics(
+                    fov, width, height
+                )
+                vu, vv, vdepth = u, v, depth
+                vfy = fy
+            else:
+                u, v, depth = camera_sim.project_with_distortion(
+                    positions, camera, fov, width, height, k1, k2, p1, p2
+                )
+                _fx, fy, _cx, _cy = camera_sim.camera_intrinsics(
+                    fov, width, height
+                )
+                # The visibility pass projects with the ideal pinhole (no lens
+                # coefficients) exactly like ``marker_visibility``.
+                vu, vv, vdepth = camera_sim.project_with_distortion(
+                    positions, camera, fov, width, height
+                )
+                _vfx, vfy, _vcx, _vcy = camera_sim.camera_intrinsics(
+                    fov, width, height
+                )
             inside = (
                 (vdepth > 1.0)
                 & (vu >= margin_px)
@@ -1797,6 +2201,27 @@ class ScoreEngine:
                 (origin, fov, u, v, shape_score, size_score, vis_ok & stereo_ok)
             )
         left, right = geometry
+        # Per-camera pixel-ray basis (origin, rotation, intrinsics) built once
+        # for the triangulation of every candidate marker.
+        ray_models = []
+        for camera, geom in zip(camera_list, geometry):
+            fx_c, fy_c, cx_c, cy_c = camera_sim.camera_intrinsics(
+                geom[1], width, height
+            )
+            ray_models.append(
+                (
+                    np.asarray(
+                        camera.get("position_mm", [0.0, 0.0, 0.0]), dtype=float
+                    ),
+                    camera_sim.sensor_views.quaternion_to_matrix(
+                        camera.get("quaternion_wxyz", [1.0, 0.0, 0.0, 0.0])
+                    ),
+                    fx_c,
+                    fy_c,
+                    cx_c,
+                    cy_c,
+                )
+            )
         # A marker can only match when both sides pass every non-occlusion
         # condition and even perfect visibility clears the quality gate.
         upper_left = 0.40 * left[4] + 0.35 * left[5] + 0.25
@@ -1822,7 +2247,7 @@ class ScoreEngine:
             # camera) so the numpy/BVH call overhead is amortised while the
             # early exit still stops after about ``required`` matches.
             need = required - matched
-            chunk_size = max(1, min(total - cursor, max(need, 4)))
+            chunk_size = max(1, min(total - cursor, max(need, 8)))
             chunk = order[cursor : cursor + chunk_size]
             cursor += chunk_size
             fractions: List[np.ndarray] = []
@@ -1870,12 +2295,8 @@ class ScoreEngine:
                 v0 = float(left_geom[3][index])
                 u1 = float(right_geom[2][index])
                 v1 = float(right_geom[3][index])
-                ray_left = camera_sim._pixel_ray(
-                    camera_list[0], u0, v0, left_geom[1], width, height
-                )
-                ray_right = camera_sim._pixel_ray(
-                    camera_list[1], u1, v1, right_geom[1], width, height
-                )
+                ray_left = _pixel_ray_cached(ray_models[0], u0, v0)
+                ray_right = _pixel_ray_cached(ray_models[1], u1, v1)
                 model_point = np.asarray(positions[index], dtype=float).reshape(3)
                 miss = max(
                     camera_sim._ray_point_distance(ray_left, model_point),

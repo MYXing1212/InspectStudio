@@ -237,6 +237,30 @@ def _pixel_ray(
     return origin, direction / (norm if norm > 1e-12 else 1.0)
 
 
+def _pixel_ray_model(
+    camera: Mapping[str, Any], fov: float, width: int, height: int
+) -> Tuple[np.ndarray, np.ndarray, float, float, float, float]:
+    """Per-camera constants of :func:`_pixel_ray` (origin, rotation, intrinsics)."""
+    fx, fy, cx, cy = camera_intrinsics(fov, width, height)
+    rotation = sensor_views.quaternion_to_matrix(
+        camera.get("quaternion_wxyz", [1.0, 0.0, 0.0, 0.0])
+    )
+    origin = np.asarray(camera.get("position_mm", [0.0, 0.0, 0.0]), dtype=float)
+    return origin, rotation, fx, fy, cx, cy
+
+
+def _pixel_ray_from_model(
+    model: Tuple[np.ndarray, np.ndarray, float, float, float, float],
+    u: float,
+    v: float,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Same arithmetic as :func:`_pixel_ray` with the camera constants prebuilt."""
+    origin, rotation, fx, fy, cx, cy = model
+    direction = rotation @ np.array([(u - cx) / fx, -(v - cy) / fy, -1.0])
+    norm = float(np.linalg.norm(direction))
+    return origin, direction / (norm if norm > 1e-12 else 1.0)
+
+
 def _triangulate(
     ray_a: Tuple[np.ndarray, np.ndarray], ray_b: Tuple[np.ndarray, np.ndarray]
 ) -> Tuple[Optional[np.ndarray], float]:
@@ -296,6 +320,11 @@ def _union_occluder(occluder: Any) -> Tuple[np.ndarray, np.ndarray]:
 #: plus a ring at this fraction of the disc radius, in the disc plane.
 _RAY_PROBE_RING = 8
 _RAY_PROBE_RADIUS_FRACTION = 0.7
+_PROBE_ANGLES = np.arange(_RAY_PROBE_RING) * (2.0 * math.pi / _RAY_PROBE_RING)
+#: Probe offsets in the disc plane: centre (0, 0) then the ring, precomputed
+#: once instead of rebuilt on every 4-marker ray batch.
+_RAY_PROBE_COS = np.concatenate(([0.0], _RAY_PROBE_RADIUS_FRACTION * np.cos(_PROBE_ANGLES)))
+_RAY_PROBE_SIN = np.concatenate(([0.0], _RAY_PROBE_RADIUS_FRACTION * np.sin(_PROBE_ANGLES)))
 #: A probe is hidden only when something is hit this far *in front of* it.
 #: The discs sit on their pod facets, so the surface right behind a probe is
 #: part of the marker's own mount, not an occluder.
@@ -326,24 +355,35 @@ def visible_fractions_from_first_hit(
     view_len = np.linalg.norm(view, axis=1)
     view = view / np.where(view_len > 1e-9, view_len, 1.0)[:, None]
     axis = view if normals is None else np.asarray(normals, dtype=np.float64).reshape(-1, 3)
-    helper = np.where(
-        (np.abs(axis[:, 2]) < 0.9)[:, None],
-        np.array([[0.0, 0.0, 1.0]]),
-        np.array([[1.0, 0.0, 0.0]]),
+    # Helpers are +Z unless the axis is nearly parallel to Z, then +X.  The
+    # two cross products are written out per component: np.cross spends its
+    # time in moveaxis/transpose bookkeeping, which dominated this function
+    # for the small 4-marker chunks the stereo gate casts at a time.
+    axis_x = axis[:, 0]
+    axis_y = axis[:, 1]
+    axis_z = axis[:, 2]
+    z_helper = np.where(np.abs(axis_z) < 0.9, 1.0, 0.0)
+    x_helper = 1.0 - z_helper
+    e1_x = -z_helper * axis_y
+    e1_y = z_helper * axis_x - x_helper * axis_z
+    e1_z = x_helper * axis_y
+    e1_norm = np.maximum(
+        np.sqrt(e1_x * e1_x + e1_y * e1_y + e1_z * e1_z), 1e-12
     )
-    e1 = np.cross(helper, axis)
-    e1 /= np.maximum(np.linalg.norm(e1, axis=1), 1e-12)[:, None]
-    e2 = np.cross(axis, e1)
-    angles = np.arange(_RAY_PROBE_RING) * (2.0 * math.pi / _RAY_PROBE_RING)
-    offsets = np.vstack([
-        [0.0, 0.0],
-        _RAY_PROBE_RADIUS_FRACTION * np.stack([np.cos(angles), np.sin(angles)], axis=1),
-    ])
-    probes = (
-        centres[:, None, :]
-        + radii[:, None, None]
-        * (offsets[None, :, 0:1] * e1[:, None, :] + offsets[None, :, 1:2] * e2[:, None, :])
-    ).reshape(-1, 3)
+    e1_x = e1_x / e1_norm
+    e1_y = e1_y / e1_norm
+    e1_z = e1_z / e1_norm
+    e2_x = axis_y * e1_z - axis_z * e1_y
+    e2_y = axis_z * e1_x - axis_x * e1_z
+    e2_z = axis_x * e1_y - axis_y * e1_x
+    step_x = _RAY_PROBE_COS[None, :] * e1_x[:, None] + _RAY_PROBE_SIN[None, :] * e2_x[:, None]
+    step_y = _RAY_PROBE_COS[None, :] * e1_y[:, None] + _RAY_PROBE_SIN[None, :] * e2_y[:, None]
+    step_z = _RAY_PROBE_COS[None, :] * e1_z[:, None] + _RAY_PROBE_SIN[None, :] * e2_z[:, None]
+    probes = np.empty((count, len(_RAY_PROBE_COS), 3), dtype=np.float64)
+    probes[:, :, 0] = centres[:, None, 0] + radii[:, None] * step_x
+    probes[:, :, 1] = centres[:, None, 1] + radii[:, None] * step_y
+    probes[:, :, 2] = centres[:, None, 2] + radii[:, None] * step_z
+    probes = probes.reshape(-1, 3)
     length = np.linalg.norm(probes - eye, axis=1)
     threshold = length - _RAY_PROBE_TOLERANCE_MM - 1e-4 * length
     # Occluded probes only need "is anything closer than the limit", not the
@@ -354,12 +394,12 @@ def visible_fractions_from_first_hit(
         try:
             blocked = np.asarray(blocked_query(eye, probes, threshold), dtype=bool)
             if blocked.shape == (len(probes),):
-                return (~blocked).reshape(count, len(offsets)).mean(axis=1)
+                return (~blocked).reshape(count, len(_RAY_PROBE_COS)).mean(axis=1)
         except Exception:
             pass
     hit = first_hit(eye, probes)
     seen = hit >= threshold
-    return seen.reshape(count, len(offsets)).mean(axis=1)
+    return seen.reshape(count, len(_RAY_PROBE_COS)).mean(axis=1)
 
 
 class RayOccluder:
@@ -608,6 +648,15 @@ def stereo_detections(
             out=np.zeros_like(normals),
             where=lengths[:, None] > 1e-9,
         )
+    # Per-marker rows as Python floats: the scalar gate below runs once per
+    # marker and side, where a single 3-vector numpy ufunc costs more than the
+    # arithmetic itself.  Converting the arrays once keeps every elementary
+    # operation (subtraction, division, dot order, clip) bit-identical.
+    position_rows = np.asarray(positions, dtype=float).reshape(-1, 3).tolist()
+    normal_rows = normals.tolist() if normals is not None else None
+    marker_diameters = (
+        [float(value) for value in diameters] if len(diameters) == len(ids) else None
+    )
     occ_vertices, occ_triangles = _union_occluder(occluder)
     has_occluder = len(occ_vertices) > 0 and len(occ_triangles) > 0
     min_cosine = math.cos(math.radians(float(model.max_incidence_deg)))
@@ -682,17 +731,32 @@ def stereo_detections(
             float(camera.get("p1", 0.0)), float(camera.get("p2", 0.0)),
         )
         _fx, fy, _cx, _cy = camera_intrinsics(fov, width, height)
+        u_list = u.tolist() if hasattr(u, "tolist") else list(u)
+        v_list = v.tolist() if hasattr(v, "tolist") else list(v)
+        depth_list = depth.tolist() if hasattr(depth, "tolist") else list(depth)
+        ox, oy, oz = origin.tolist()
+        fractions_list = None
+        if side_fractions is not None:
+            fractions_list = (
+                side_fractions.tolist()
+                if hasattr(side_fractions, "tolist")
+                else list(side_fractions)
+            )
         for index, marker_id in enumerate(ids):
             if marker_id not in visible:
                 rejected["hidden"] += 1
                 continue
-            if depth[index] <= 1.0 or depth[index] > model.max_range_mm:
-                rejected["hidden" if depth[index] <= 1.0 else "small"] += 1
+            depth_mm = depth_list[index]
+            if depth_mm <= 1.0 or depth_mm > model.max_range_mm:
+                rejected["hidden" if depth_mm <= 1.0 else "small"] += 1
                 continue
-            x, y = float(u[index]), float(v[index])
+            x, y = u_list[index], v_list[index]
             if not (margin_px <= x < width - margin_px and margin_px <= y < height - margin_px):
                 rejected["fov"] += 1
                 continue
+            marker_diameter = (
+                marker_diameters[index] if marker_diameters is not None else diameter
+            )
             if model.measurement_noise_px > 0.0:
                 # Deterministic per (marker, camera): the blob centroid of a
                 # real detector never sits exactly on the projection, yet the
@@ -702,34 +766,36 @@ def stereo_detections(
                 y += float(rng.normal(0.0, model.measurement_noise_px))
             if side_depth is not None:
                 frame_h, frame_w = side_depth.shape[:2]
-                sx = int(np.clip(round(x * frame_w / float(width)), 0, frame_w - 1))
-                sy = int(np.clip(round(y * frame_h / float(height)), 0, frame_h - 1))
+                sx = int(min(frame_w - 1, max(0, round(x * frame_w / float(width)))))
+                sy = int(min(frame_h - 1, max(0, round(y * frame_h / float(height)))))
                 # Nearest surface within one pixel: a ball is a *sphere*, so
                 # its silhouette sits about one radius in front of its centre.
                 window = side_depth[
                     max(0, sy - 1):min(frame_h, sy + 2),
                     max(0, sx - 1):min(frame_w, sx + 2),
                 ]
-                nearer = window[(window > 1.0) & (window < float(depth[index]))]
-                if nearer.size and float(np.min(nearer)) < float(depth[index]) - max(
-                    6.0, 0.75 * (float(diameters[index]) if len(diameters) == len(ids) else diameter)
+                nearer = window[(window > 1.0) & (window < depth_mm)]
+                if nearer.size and float(np.min(nearer)) < depth_mm - max(
+                    6.0, 0.75 * marker_diameter
                 ):
                     rejected["occluded"] += 1
                     continue
-            point = np.asarray(positions[index], dtype=float).reshape(3)
-            marker_diameter = (
-                float(diameters[index]) if len(diameters) == len(ids) else diameter
-            )
+            px, py, pz = position_rows[index]
             # --- apparent shape -------------------------------------------------
             ratio = 1.0
             angle_deg = 0.0
             incidence_deg = 0.0
             if normals is not None:
-                to_camera = origin - point
-                distance = float(np.linalg.norm(to_camera))
+                tx = ox - px
+                ty = oy - py
+                tz = oz - pz
+                distance = math.sqrt(tx * tx + ty * ty + tz * tz)
                 if distance > 1e-9:
-                    view = to_camera / distance
-                    cosine = float(normals[index] @ view)
+                    view_x = tx / distance
+                    view_y = ty / distance
+                    view_z = tz / distance
+                    nx, ny, nz = normal_rows[index]
+                    cosine = nx * view_x + ny * view_y + nz * view_z
                     incidence_deg = math.degrees(math.acos(max(-1.0, min(1.0, cosine))))
                     if cosine < min_cosine:
                         rejected["normal"] += 1
@@ -744,55 +810,62 @@ def stereo_detections(
                     # Minor axis follows the projected normal; the major axis
                     # (what the ring is drawn along) is perpendicular to it.
                     angle_deg = math.degrees(
-                        math.atan2(-normal_cam[1], normal_cam[0]) + math.pi / 2.0
+                        math.atan2(-float(normal_cam[1]), float(normal_cam[0]))
+                        + math.pi / 2.0
                     )
             # --- blob size in the *real* detector --------------------------------
-            blob_px = detector_focal * marker_diameter / max(1.0, float(depth[index]))
+            blob_px = detector_focal * marker_diameter / max(1.0, depth_mm)
             if blob_px < model.min_blob_px:
                 rejected["small"] += 1
                 continue
             # --- partial occlusion ----------------------------------------------
             visible_fraction = 1.0
             if use_rays:
-                visible_fraction = float(side_fractions[index])
+                visible_fraction = fractions_list[index]
                 if visible_fraction < model.min_visible_fraction:
                     rejected["occluded"] += 1
                     continue
             elif has_occluder:
-                radius_px = max(1.5, 0.5 * fy * marker_diameter / max(1.0, float(depth[index])))
+                radius_px = max(1.5, 0.5 * fy * marker_diameter / max(1.0, depth_mm))
                 if occlusion_depth is not None:
                     occ_h, occ_w = occlusion_depth.shape[:2]
                     scale_x = occ_w / float(width)
                     scale_y = occ_h / float(height)
                     unblocked = 0
                     for dx, dy in probe_offsets:
-                        sx = int(np.clip((x + dx * radius_px) * scale_x, 0, occ_w - 1))
-                        sy = int(np.clip((y + dy * radius_px) * scale_y, 0, occ_h - 1))
+                        sx = int(min(occ_w - 1, max(0, (x + dx * radius_px) * scale_x)))
+                        sy = int(min(occ_h - 1, max(0, (y + dy * radius_px) * scale_y)))
                         scene_depth = float(occlusion_depth[sy, sx])
                         # 0 = background; a nearer surface in front of the
                         # target means that probe of the blob is hidden.
-                        if scene_depth <= 1.0 or scene_depth >= float(depth[index]) - 3.0:
+                        if scene_depth <= 1.0 or scene_depth >= depth_mm - 3.0:
                             unblocked += 1
                     visible_fraction = unblocked / float(len(probe_offsets))
-                elif mesh_blocks_segment(origin, point, occ_vertices, occ_triangles):
+                elif mesh_blocks_segment(origin, (px, py, pz), occ_vertices, occ_triangles):
                     visible_fraction = 0.0
                 if visible_fraction < model.min_visible_fraction:
                     rejected["occluded"] += 1
                     continue
             # --- combined quality ------------------------------------------------
-            shape_score = float(np.clip(
-                (ratio - model.min_ellipse_ratio) / max(1e-6, 1.0 - model.min_ellipse_ratio),
-                0.0, 1.0,
-            ))
-            size_score = float(np.clip(
-                (blob_px - model.min_blob_px) / max(1e-6, 3.0 * model.min_blob_px),
-                0.0, 1.0,
-            ))
-            visibility_score = float(np.clip(
+            shape_value = (
+                (ratio - model.min_ellipse_ratio) / max(1e-6, 1.0 - model.min_ellipse_ratio)
+            )
+            shape_score = 0.0 if shape_value < 0.0 else (
+                1.0 if shape_value > 1.0 else shape_value
+            )
+            size_value = (
+                (blob_px - model.min_blob_px) / max(1e-6, 3.0 * model.min_blob_px)
+            )
+            size_score = 0.0 if size_value < 0.0 else (
+                1.0 if size_value > 1.0 else size_value
+            )
+            visibility_value = (
                 (visible_fraction - model.min_visible_fraction)
-                / max(1e-6, 1.0 - model.min_visible_fraction),
-                0.0, 1.0,
-            ))
+                / max(1e-6, 1.0 - model.min_visible_fraction)
+            )
+            visibility_score = 0.0 if visibility_value < 0.0 else (
+                1.0 if visibility_value > 1.0 else visibility_value
+            )
             quality = 0.40 * shape_score + 0.35 * size_score + 0.25 * visibility_score
             if quality < model.min_quality:
                 rejected["quality"] += 1
@@ -803,8 +876,8 @@ def stereo_detections(
                     "index": index,
                     "u": x,
                     "v": y,
-                    "diameter_px": max(4.0, fy * marker_diameter / max(1.0, depth[index])),
-                    "depth_mm": float(depth[index]),
+                    "diameter_px": max(4.0, fy * marker_diameter / max(1.0, depth_mm)),
+                    "depth_mm": depth_mm,
                     "blob_px": float(blob_px),
                     "ellipse_ratio": float(ratio),
                     "angle_deg": float(angle_deg),
@@ -818,6 +891,10 @@ def stereo_detections(
     right_by_id = {item["id"]: item for item in sides["right"]}
     camera_list = list(cameras)[:2]
     fovs = [float(camera.get("fov_deg") or 60.0) for camera in camera_list]
+    ray_models = [
+        _pixel_ray_model(camera, fov, width, height)
+        for camera, fov in zip(camera_list, fovs)
+    ]
     matched: List[str] = []
     # Stereo consistency: two individually plausible blobs are only one marker
     # when their rays intersect at the model point.  A pair whose rays miss it
@@ -828,8 +905,8 @@ def stereo_detections(
         other = right_by_id.get(item["id"])
         if other is None or len(camera_list) < 2:
             continue
-        ray_left = _pixel_ray(camera_list[0], item["u"], item["v"], fovs[0], width, height)
-        ray_right = _pixel_ray(camera_list[1], other["u"], other["v"], fovs[1], width, height)
+        ray_left = _pixel_ray_from_model(ray_models[0], item["u"], item["v"])
+        ray_right = _pixel_ray_from_model(ray_models[1], other["u"], other["v"])
         model_point = np.asarray(positions[item["index"]], dtype=float).reshape(3)
         # Reprojection residual is the primary test: it stays valid for a
         # degenerate baseline (both feeds identical) where triangulation has no

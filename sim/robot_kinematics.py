@@ -282,6 +282,34 @@ class RobotKinematics:
         if self.tip_link not in self._link_index:
             raise ValueError(f"unknown tip link {tip_link!r}")
 
+        # Per-joint constants for :meth:`link_frames`.  The Rodrigues skew
+        # matrices depend only on the (constant) joint axis, so they are built
+        # once instead of on every pose.  The rotation is still assembled with
+        # exactly the arithmetic of ``rotation_axis_angle`` (same ``k``
+        # normalisation, same ``eye + sin*skew + (1-cos)*(skew@skew)``), so the
+        # frames stay bit-identical to the uncached formula.
+        self._frame_steps: List[Tuple[JointState, np.ndarray, str, int, Any]] = []
+        for state, origin, parent_name in self._all_joints:
+            kind = 0
+            data: Any = None
+            if state.joint_type == "revolute" or state.joint_type == "continuous":
+                vector = np.asarray(state.axis, dtype=float).reshape(3)
+                norm = float(np.linalg.norm(vector))
+                if norm < 1e-12:
+                    kind = 2  # axis degenerate: identity rotation
+                else:
+                    k = vector / norm
+                    kx, ky, kz = k
+                    skew = np.array(
+                        [[0.0, -kz, ky], [kz, 0.0, -kx], [-ky, kx, 0.0]],
+                        dtype=float,
+                    )
+                    data = (skew, skew @ skew)
+            elif state.joint_type == "prismatic":
+                kind = 1
+                data = np.asarray(state.axis, dtype=float).reshape(3)
+            self._frame_steps.append((state, origin, parent_name, kind, data))
+
     # ------------------------------------------------------------------
     # Construction helpers
     # ------------------------------------------------------------------
@@ -370,14 +398,25 @@ class RobotKinematics:
             raise ValueError(f"expected {self.dof} joint values, got {values.size}")
         frames = [np.eye(4) for _ in self.link_names]
         by_name: Dict[str, np.ndarray] = dict(zip(self.link_names, frames))
-        for state, origin, parent_name in self._all_joints:
+        eye3 = np.eye(3)
+        for state, origin, parent_name, kind, data in self._frame_steps:
             frame = by_name[parent_name] @ origin
-            if state.joint_type == "revolute" or state.joint_type == "continuous":
-                frame = frame @ rotation_axis_angle(state.axis, float(values[state.index]))
-            elif state.joint_type == "prismatic":
+            if kind == 0:
+                skew, skew_square = data
+                angle = float(values[state.index])
+                rotation = np.eye(4)
+                rotation[:3, :3] = (
+                    eye3
+                    + math.sin(angle) * skew
+                    + (1.0 - math.cos(angle)) * skew_square
+                )
+                frame = frame @ rotation
+            elif kind == 1:
                 translation = np.eye(4)
-                translation[:3, 3] = np.asarray(state.axis) * float(values[state.index])
+                translation[:3, 3] = data * float(values[state.index])
                 frame = frame @ translation
+            elif kind == 2:
+                frame = frame @ np.eye(4)
             by_name[state.child] = frame
         return [by_name[name] for name in self.link_names]
 

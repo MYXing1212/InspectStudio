@@ -419,27 +419,73 @@ Eigen::VectorXi PosedRayCaster::AnyHitBeforeTargets(
   const int count = static_cast<int>(targets.rows());
   Eigen::VectorXi blocked = Eigen::VectorXi::Zero(count);
   if (bodies_.empty()) return blocked;
-  Eigen::Matrix<double, Eigen::Dynamic, 3> local(count, 3);
+  // A target blocked by an earlier body can never flip back: every body
+  // contributes an OR term, so already-blocked rays are skipped for the
+  // remaining bodies.  Per-ray arithmetic for the surviving rays is unchanged
+  // (same origin/target/threshold values, same traversal), so the result is
+  // bit-identical to querying every body for every target.
+  int remaining = count;
+  std::vector<int> active;
+  Eigen::Matrix<double, Eigen::Dynamic, 3> activeTargets;
+  Eigen::VectorXd activeThresholds;
+  Eigen::Matrix<double, Eigen::Dynamic, 3> activeLocal;
   for (const Body& body : bodies_) {
     if (body.caster == nullptr || body.caster->empty()) continue;
+    if (remaining <= 0) break;
+    active.clear();
+    active.reserve(static_cast<std::size_t>(remaining));
+    for (int i = 0; i < count; ++i) {
+      if (!blocked[i]) active.push_back(i);
+    }
+    const int activeCount = static_cast<int>(active.size());
+    const bool allActive = activeCount == count;
     if (!body.transformed) {
-      const Eigen::VectorXi hits =
-          body.caster->AnyHitBeforeTargets(origin, targets, thresholds);
-      for (int i = 0; i < count; ++i) {
-        if (hits[i]) blocked[i] = 1;
+      Eigen::VectorXi hits;
+      if (allActive) {
+        hits = body.caster->AnyHitBeforeTargets(origin, targets, thresholds);
+      } else {
+        activeTargets.resize(activeCount, 3);
+        activeThresholds.resize(activeCount);
+        for (int j = 0; j < activeCount; ++j) {
+          const int index = active[static_cast<std::size_t>(j)];
+          activeTargets.row(j) = targets.row(index);
+          activeThresholds[j] = thresholds[index];
+        }
+        hits = body.caster->AnyHitBeforeTargets(origin, activeTargets, activeThresholds);
+      }
+      for (int j = 0; j < activeCount; ++j) {
+        if (hits[j]) {
+          blocked[allActive ? j : active[static_cast<std::size_t>(j)]] = 1;
+          --remaining;
+        }
       }
       continue;
     }
-    Eigen::Vector3d localOrigin = origin;
-    for (int i = 0; i < count; ++i) {
-      local.row(i) =
-          body.rotationTranspose * (targets.row(i).transpose() - body.translation);
+    activeLocal.resize(activeCount, 3);
+    for (int j = 0; j < activeCount; ++j) {
+      const int index = active[static_cast<std::size_t>(j)];
+      activeLocal.row(j) =
+          body.rotationTranspose * (targets.row(index).transpose() - body.translation);
     }
-    localOrigin = body.rotationTranspose * (origin - body.translation);
-    const Eigen::VectorXi hits =
-        body.caster->AnyHitBeforeTargets(localOrigin, local, thresholds);
-    for (int i = 0; i < count; ++i) {
-      if (hits[i]) blocked[i] = 1;
+    if (!allActive) {
+      activeThresholds.resize(activeCount);
+      for (int j = 0; j < activeCount; ++j) {
+        activeThresholds[j] = thresholds[active[static_cast<std::size_t>(j)]];
+      }
+    }
+    const Eigen::Vector3d localOrigin =
+        body.rotationTranspose * (origin - body.translation);
+    Eigen::VectorXi hits;
+    if (allActive) {
+      hits = body.caster->AnyHitBeforeTargets(localOrigin, activeLocal, thresholds);
+    } else {
+      hits = body.caster->AnyHitBeforeTargets(localOrigin, activeLocal, activeThresholds);
+    }
+    for (int j = 0; j < activeCount; ++j) {
+      if (hits[j]) {
+        blocked[allActive ? j : active[static_cast<std::size_t>(j)]] = 1;
+        --remaining;
+      }
     }
   }
   return blocked;

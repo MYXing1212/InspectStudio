@@ -485,6 +485,19 @@ def _collect_targets(
     return np.concatenate(points, axis=0), np.concatenate(normals, axis=0)
 
 
+def _public_smooth_record(smooth: Any, goal_points: int) -> Dict[str, Any]:
+    """Deterministic smooth-route diagnostics stored in the scene dataset.
+
+    ``summary()`` keeps ``elapsed_s`` for direct callers, but scene-dataset
+    records flow into ``plan_bundle.json`` and the content-addressed export
+    directory, so a wall-clock field there makes byte-identical planning runs
+    produce different bundles.  Drop it at the boundary.
+    """
+    record = smooth.summary(goal_points)
+    record.pop("elapsed_s", None)
+    return record
+
+
 def _quality_batch(
     poses: Sequence[Any],
     points: np.ndarray,
@@ -509,6 +522,28 @@ def _quality_batch(
     if batch == 0 or count == 0:
         return np.zeros((batch, count), dtype=np.float32)
     matrices = np.asarray([pose.to_isometry() for pose in poses], dtype=float)
+    return _quality_batch_from_matrices(
+        matrices, points, normals, geometry, projector_checks
+    )
+
+
+def _quality_batch_from_matrices(
+    matrices: np.ndarray,
+    points: np.ndarray,
+    normals: np.ndarray,
+    geometry: Mapping[str, float],
+    projector_checks: bool,
+) -> np.ndarray:
+    """Geometric pre-filter from precomputed scanner-to-base 4x4 matrices.
+
+    Same numbers as :func:`_quality_batch` (every row is independent); the
+    batch-FK sampler path hands the matrices over directly so the 320k-pose
+    sweep does not build one ``Pose`` object and ``to_isometry`` copy per row.
+    """
+    batch = len(matrices)
+    count = len(points)
+    if batch == 0 or count == 0:
+        return np.zeros((batch, count), dtype=np.float32)
     # Every row is independent of the others: score cache-sized blocks so the
     # (block, points, 3) intermediates stay hot instead of streaming tens of
     # megabytes per temporary across an 8192-pose sweep.
@@ -532,21 +567,62 @@ def _quality_batch_block(
     geometry: Mapping[str, float],
     projector_checks: bool,
 ) -> np.ndarray:
-    rotation = matrices[:, :3, :3]
-    translation = matrices[:, :3, 3]
-    # local[b, p] = R_b^T (point_p - t_b); local_normal[b, p] = R_b^T normal_p.
-    # Batched matmul runs the 3x3 products in BLAS instead of a generic einsum
-    # loop and keeps the same summation order, so values are bit-identical.
-    local = np.matmul(points[None, :, :] - translation[:, None, :], rotation)
-    local_normal = np.matmul(normals[None, :, :], rotation)
-    depth = local[..., 2]
-
     working = float(geometry["working"])
     dof_min = float(geometry["dof_min"])
     dof_max = float(geometry["dof_max"])
     tan_w = math.tan(math.radians(float(geometry["fov_w"])) * 0.5)
     tan_h = math.tan(math.radians(float(geometry["fov_h"])) * 0.5)
     max_inc = float(geometry["max_incidence"])
+
+    # Fast row rejection against the bounding sphere of the target points: a
+    # row can only produce a positive score when that sphere intersects the
+    # camera frustum (depth window + lateral cone).  Each cone boundary is a
+    # 1-Lipschitz function, so ``f(centre) <= radius * ||grad f||`` is a
+    # necessary condition; the 1e-9 slack keeps the rejection conservative.
+    # Rows kept here run the unchanged exact per-point code below, which is
+    # where nearly all of the work went (a uniform joint sweep leaves ~0.3% of
+    # the rows in the frustum).
+    total_rows = matrices.shape[0]
+    if total_rows == 0 or points.shape[0] == 0:
+        return np.zeros((total_rows, points.shape[0]), dtype=np.float32)
+    sphere = 0.5 * (points.min(axis=0) + points.max(axis=0))
+    radius = float(np.linalg.norm(points - sphere, axis=1).max()) + 1e-6
+    rotation = matrices[:, :3, :3]
+    translation = matrices[:, :3, 3]
+    scanner_centre = np.einsum(
+        "bj,bjk->bk", sphere[None, :] - translation, rotation
+    )
+    centre_x = scanner_centre[:, 0]
+    centre_y = scanner_centre[:, 1]
+    centre_z = scanner_centre[:, 2]
+    keep = (
+        (centre_z + radius >= max(dof_min, 0.0) - 1e-9)
+        & (centre_z - radius <= dof_max + 1e-9)
+        & (
+            np.abs(centre_x) - centre_z * tan_w
+            <= radius * math.sqrt(1.0 + tan_w * tan_w) + 1e-9
+        )
+        & (
+            np.abs(centre_y) - centre_z * tan_h
+            <= radius * math.sqrt(1.0 + tan_h * tan_h) + 1e-9
+        )
+    )
+    if not bool(keep.any()):
+        return np.zeros((total_rows, points.shape[0]), dtype=np.float32)
+    if not bool(keep.all()):
+        subset = np.flatnonzero(keep)
+        reduced = _quality_batch_block(
+            matrices[subset], points, normals, geometry, projector_checks
+        )
+        quality = np.zeros((total_rows, points.shape[0]), dtype=np.float32)
+        quality[subset] = reduced
+        return quality
+    # local[b, p] = R_b^T (point_p - t_b); local_normal[b, p] = R_b^T normal_p.
+    # Batched matmul runs the 3x3 products in BLAS instead of a generic einsum
+    # loop and keeps the same summation order, so values are bit-identical.
+    local = np.matmul(points[None, :, :] - translation[:, None, :], rotation)
+    local_normal = np.matmul(normals[None, :, :], rotation)
+    depth = local[..., 2]
 
     with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
         ok = (depth > 0.0) & (depth >= dof_min) & (depth <= dof_max)
@@ -792,14 +868,23 @@ class _NativeKernelEvaluator:
         self.samples.weights = [1.0] * len(ids)
         self.samples.validate()
         self.policy = core.MeasurabilityPolicy()
+        # Batch ids are labels only (the quality matrix is indexed by row/column
+        # position); caching them avoids rebuilding and formatting the same
+        # naming list on every smooth-route expansion.
+        self._batch_id_cache: Dict[int, List[str]] = {}
 
     def _pose_batch(self, poses: Sequence[Any]) -> Any:
         batch = core.PoseBatch()
-        batch.ids = [f"candidate_{index}" for index in range(len(poses))]
+        count = len(poses)
+        ids = self._batch_id_cache.get(count)
+        if ids is None:
+            ids = [f"candidate_{index}" for index in range(count)]
+            self._batch_id_cache[count] = ids
+        batch.ids = ids
         batch.scanner_to_base = [pose.to_isometry() for pose in poses]
-        batch.ik_reachable = [1] * len(poses)
-        batch.axis_reachable = [1] * len(poses)
-        batch.collision_free = [1] * len(poses)
+        batch.ik_reachable = [1] * count
+        batch.axis_reachable = [1] * count
+        batch.collision_free = [1] * count
         batch.validate()
         return batch
 
@@ -1612,16 +1697,35 @@ def augment_scenario_with_target_candidates(
     samples = _canonical_joints(samples, limits)
 
     geometric = np.empty((len(samples), len(points)), dtype=np.float32)
+    # Native chains expose one batched FK returning (N, 16) row-major 4x4
+    # matrices; lightweight test doubles without it keep the pose-object path.
+    batch_fk = getattr(chain, "forward_kinematics_batch", None)
     for start in range(0, len(samples), _BATCH):
         stop = min(len(samples), start + _BATCH)
-        poses = [chain.forward_kinematics(row) for row in samples[start:stop]]
+        matrices = None
+        if callable(batch_fk):
+            try:
+                candidate = np.asarray(
+                    batch_fk(np.asarray(samples[start:stop], dtype=float)),
+                    dtype=float,
+                )
+                if candidate.size == (stop - start) * 16:
+                    matrices = candidate.reshape(stop - start, 4, 4)
+            except Exception:
+                matrices = None
         # With the native chain active, leave projector filtering to it: the
         # geometric proxy's projector side (+baseline) disagrees with the
         # capability evaluator's (-baseline), so pre-filtering on it could
         # discard the very poses the authoritative verdict would accept.
-        geometric[start:stop] = _quality_batch(
-            poses, points, normals, geometry, projector_checks and native is None
-        )
+        if matrices is not None:
+            geometric[start:stop] = _quality_batch_from_matrices(
+                matrices, points, normals, geometry, projector_checks and native is None
+            )
+        else:
+            poses = [chain.forward_kinematics(row) for row in samples[start:stop]]
+            geometric[start:stop] = _quality_batch(
+                poses, points, normals, geometry, projector_checks and native is None
+            )
     feasible_rows = np.flatnonzero(geometric.sum(axis=1) > 0.0)
     stats["sample_count"] = int(len(samples))
     stats["feasible_samples"] = int(feasible_rows.size)
@@ -2177,7 +2281,7 @@ def augment_scenario_with_target_candidates(
                             np.asarray(smooth.covered, dtype=bool) & goal_mask
                         )
                     )
-                smooth_record = smooth.summary(goal_points)
+                smooth_record = _public_smooth_record(smooth, goal_points)
                 smooth_record["enabled"] = True
                 smooth_record["surface_goal_points"] = int(
                     0 if surface_fallback else aux_total

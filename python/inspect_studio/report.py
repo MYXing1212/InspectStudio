@@ -540,8 +540,18 @@ def _flag_interpolated_coverage(
     )
 
 
-def build_report(outcome: PlanningOutcome) -> Dict[str, Any]:
+def build_report(
+    outcome: PlanningOutcome,
+    *,
+    simulation: Optional[Mapping[str, Any]] = None,
+) -> Dict[str, Any]:
     """Builds the deterministic report dictionary for one run.
+
+    ``simulation`` lets the CLI hand over the timeline verdict it already
+    computed for the same outcome instead of sampling and validating the very
+    same timeline a second time.  The section is copied shallowly (with its own
+    warnings list) so later edits to the report never leak back into the
+    payload that was exported before the report was built.
 
     The ``trajectory`` and ``coverage`` sections are the *verbatim* payloads of
     ``Trajectory.to_json()`` and ``CoverageReport.to_json()``: field names are
@@ -651,7 +661,13 @@ def build_report(outcome: PlanningOutcome) -> Dict[str, Any]:
             outcome.scenario, outcome.config,
             scanner_capability_digest=getattr(outcome, "scanner_capability_digest", None),
         )
-    report["simulation"] = _simulation_section(outcome, fingerprint)
+    if simulation is None:
+        report["simulation"] = _simulation_section(outcome, fingerprint)
+    else:
+        section = dict(simulation)
+        if isinstance(section.get("warnings"), list):
+            section["warnings"] = list(section["warnings"])
+        report["simulation"] = section
     _flag_interpolated_coverage(report["simulation"], outcome.coverage)
     # Design §10.4: plan version, input fingerprint, capability status and the
     # export gate. Appended after the frozen sections so no existing consumer

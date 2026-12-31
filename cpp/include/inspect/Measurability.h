@@ -31,6 +31,7 @@
 #include "inspect/Types.h"
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -259,6 +260,15 @@ MeasurabilityVerdict EvaluateMeasurability(
     const MeasurabilityPolicy& policy, const ReachabilityFlags& reachability,
     const std::string& poseId = std::string(),
     const RayCaster* occluder = nullptr);
+
+/// Returns the cached occlusion BVH for ``scene`` (built on first use, reused
+/// while the scene geometry bytes are unchanged), or null when the policy
+/// disables ray casting / the scene has no triangles.  Callers that evaluate
+/// many poses against one scene (the simulation timeline) pass the returned
+/// pointer as ``occluder`` to :func:`EvaluateMeasurability` instead of letting
+/// every sample scan the triangle soup brute force.
+std::shared_ptr<const RayCaster> BuildSceneOccluder(
+    const Scene& scene, const MeasurabilityPolicy& policy);
 
 /// Per sample: evaluates every pose and keeps the best measurable one
 /// (highest effective score; ties resolve to the lowest pose index so the

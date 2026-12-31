@@ -598,6 +598,15 @@ def plan_smooth_route(
                 bend = bend + np.degrees(np.linalg.norm(after - before, axis=1))
             return bend
 
+        # Adjacent-station jump of the route, maintained incrementally: only
+        # the two edges touching a moved station change, so the route
+        # bottleneck query stays O(1) per station instead of recomputing every
+        # pair.  Values come from the same ``_joint_jump_deg`` calls the
+        # recomputed maximum used, so scoring decisions are unchanged.
+        pair_jumps = [
+            _joint_jump_deg(stations[k], stations[k - 1])
+            for k in range(1, count)
+        ]
         for _sweep in range(int(cfg.refine_sweeps)):
             if clock() >= deadline:
                 break
@@ -692,60 +701,68 @@ def plan_smooth_route(
                         .any(axis=2)
                         .all(axis=1)
                     )
-                current_worst = max(
-                    (
-                        _joint_jump_deg(stations[k], stations[k - 1])
-                        for k in range(1, count)
-                    ),
-                    default=0.0,
-                )
+                current_worst = max(pair_jumps) if pair_jumps else 0.0
                 base_worst, base_total = _jumps(q, index)
                 base_bend = _local_bend(q, index)
                 base_score = base_worst + 0.6 * base_bend + 0.2 * base_total
+                scored: List[Tuple[float, float, float, int]] = []
                 if len(proposals_arr) > 1:
                     cand_rows = proposals_arr[1:]
                     cand_worst, cand_total = _jumps_rows(cand_rows, index)
                     cand_bend = _bend_rows(cand_rows, index)
-                else:
-                    empty = np.zeros(0, dtype=float)
-                    cand_worst, cand_total, cand_bend = empty, empty, empty
-                scored: List[Tuple[float, float, float, int]] = []
-                for candidate_index in range(1, len(proposals_arr)):
-                    if not bool(keeps[candidate_index]):
-                        continue
-                    if not bool(candidate_masks[candidate_index].any()):
-                        continue
-                    worst = float(cand_worst[candidate_index - 1])
-                    total = float(cand_total[candidate_index - 1])
-                    bend = float(cand_bend[candidate_index - 1])
+                    # Vectorized acceptance test: the same comparisons in the
+                    # same order as the per-candidate python loop, so the
+                    # accepted set, scores and tie-break order are identical.
+                    eligible = np.asarray(keeps[1:], dtype=bool) & (
+                        candidate_masks[1:].any(axis=1)
+                    )
                     if hard_phase:
-                        accepts = worst < base_worst - 1e-9 or (
-                            abs(worst - base_worst) <= 1e-9
-                            and (
-                                bend < base_bend - 1e-9
-                                or (
-                                    abs(bend - base_bend) <= 1e-9
-                                    and total < base_total - 1e-9
+                        accepts = (cand_worst < base_worst - 1e-9) | (
+                            (np.abs(cand_worst - base_worst) <= 1e-9)
+                            & (
+                                (cand_bend < base_bend - 1e-9)
+                                | (
+                                    (np.abs(cand_bend - base_bend) <= 1e-9)
+                                    & (cand_total < base_total - 1e-9)
                                 )
                             )
                         )
-                        score = worst + 0.5 * bend + 0.15 * total
+                        cand_score = cand_worst + 0.5 * cand_bend + 0.15 * cand_total
                     else:
                         # Never raise the route's global bottleneck; a locally
                         # larger step still under that bottleneck is accepted
                         # when it flattens joint-space curvature.
-                        accepts = worst <= current_worst + 1e-9 and (
-                            worst + 0.6 * bend + 0.2 * total < base_score - 1e-6
+                        cand_score = cand_worst + 0.6 * cand_bend + 0.2 * cand_total
+                        accepts = (cand_worst <= current_worst + 1e-9) & (
+                            cand_score < base_score - 1e-6
                         )
-                        score = worst + 0.6 * bend + 0.2 * total
-                    if accepts:
-                        scored.append((score, worst, total, candidate_index))
+                    picked = np.flatnonzero(accepts & eligible)
+                    scored = [
+                        (
+                            float(cand_score[int(i)]),
+                            float(cand_worst[int(i)]),
+                            float(cand_total[int(i)]),
+                            int(i) + 1,
+                        )
+                        for i in picked
+                    ]
+                else:
+                    empty = np.zeros(0, dtype=float)
+                    cand_worst, cand_total, cand_bend = empty, empty, empty
                 scored.sort(key=lambda item: (round(item[0], 9), round(item[1], 9)))
                 for _score, _worst, _total, candidate_index in scored[:8]:
                     if _leaf(proposals_arr[candidate_index], poses[candidate_index]):
                         stations[index] = proposals_arr[candidate_index].copy()
                         masks[index] = candidate_masks[candidate_index].copy()
                         result.refined_moves += 1
+                        if index > 0:
+                            pair_jumps[index - 1] = _joint_jump_deg(
+                                stations[index], stations[index - 1]
+                            )
+                        if index + 1 < count:
+                            pair_jumps[index] = _joint_jump_deg(
+                                stations[index + 1], stations[index]
+                            )
                         break
             if result.refined_moves == moves_before_sweep:
                 break  # converged: a full sweep accepted no move

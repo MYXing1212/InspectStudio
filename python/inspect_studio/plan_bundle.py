@@ -25,6 +25,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+from collections.abc import Mapping as _MappingABC
 from pathlib import Path
 from typing import Any, Dict, Iterable, Mapping, Optional, Tuple
 
@@ -60,9 +61,30 @@ class PlanBundleError(ValueError):
 
 def jsonable(value: Any) -> Any:
     """Converts numpy containers/scalars and tuples into JSON-native values."""
-    if value is None or isinstance(value, (str, int, float, bool)):
+    value_type = type(value)
+    if (
+        value is None
+        or value_type is str
+        or value_type is int
+        or value_type is float
+        or value_type is bool
+    ):
         return value
-    if isinstance(value, Mapping):
+    if value_type is list or value_type is tuple:
+        return [jsonable(item) for item in value]
+    if value_type is dict:
+        return {
+            (key if type(key) is str else str(key)): jsonable(item)
+            for key, item in value.items()
+        }
+    if isinstance(value, Path):
+        return value.as_posix()
+    # Subclasses (numpy scalars, custom mappings) go through the ABC checks.
+    # ``collections.abc`` avoids the typing alias ``__instancecheck__`` wrapper,
+    # which dominated this function when converting the large plan payloads.
+    if isinstance(value, (str, int, float, bool)):
+        return value
+    if isinstance(value, _MappingABC):
         return {str(key): jsonable(item) for key, item in value.items()}
     if isinstance(value, (list, tuple)):
         return [jsonable(item) for item in value]
@@ -76,16 +98,14 @@ def jsonable(value: Any) -> Any:
             return jsonable(item())
         except Exception:  # pragma: no cover - exotic scalar
             pass
-    if isinstance(value, Path):
-        return value.as_posix()
     raise TypeError(f"value of type {type(value).__name__} is not JSON serialisable")
 
 
-def dumps(payload: Any) -> str:
-    """Canonical deterministic JSON text (sorted keys, LF terminated)."""
+def _dumps_clean(value: Any) -> str:
+    """Canonical pretty JSON for an already :func:`jsonable` document."""
     return (
         json.dumps(
-            jsonable(payload),
+            value,
             indent=2,
             sort_keys=True,
             ensure_ascii=False,
@@ -95,27 +115,37 @@ def dumps(payload: Any) -> str:
     )
 
 
-def _digest(document: Mapping[str, Any]) -> str:
-    body = {key: value for key, value in document.items() if key != "digest"}
-    text = json.dumps(
-        jsonable(body),
+def dumps(payload: Any) -> str:
+    """Canonical deterministic JSON text (sorted keys, LF terminated)."""
+    return _dumps_clean(jsonable(payload))
+
+
+def _compact_json(value: Any) -> str:
+    return json.dumps(
+        value,
         sort_keys=True,
         separators=(",", ":"),
         ensure_ascii=False,
         allow_nan=False,
     )
-    return "sha256:" + hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _digest_clean(document: Mapping[str, Any]) -> str:
+    body = {key: value for key, value in document.items() if key != "digest"}
+    return "sha256:" + hashlib.sha256(_compact_json(body).encode("utf-8")).hexdigest()
+
+
+def _digest(document: Mapping[str, Any]) -> str:
+    body = {key: value for key, value in document.items() if key != "digest"}
+    return _digest_clean(jsonable(body))
+
+
+def _payload_digest_clean(payload: Mapping[str, Any]) -> str:
+    return "sha256:" + hashlib.sha256(_compact_json(payload).encode("utf-8")).hexdigest()
 
 
 def _payload_digest(payload: Mapping[str, Any]) -> str:
-    text = json.dumps(
-        jsonable(payload),
-        sort_keys=True,
-        separators=(",", ":"),
-        ensure_ascii=False,
-        allow_nan=False,
-    )
-    return "sha256:" + hashlib.sha256(text.encode("utf-8")).hexdigest()
+    return _payload_digest_clean(jsonable(payload))
 
 
 def build_plan_bundle(
@@ -130,6 +160,10 @@ def build_plan_bundle(
     report_version = ""
     if isinstance(report, Mapping):
         report_version = str(report.get("plan_version") or "")
+    # Everything fed to the digest/serialisers below comes from ``clean_payload``
+    # or goes through ``jsonable`` once, so the clean helpers skip the repeated
+    # tree walk that used to dominate bundle exports.
+    clean_report = jsonable(dict(report)) if report is not None else None
     bundle: Dict[str, Any] = {
         "schema_version": BUNDLE_SCHEMA_VERSION,
         "kind": BUNDLE_KIND,
@@ -140,15 +174,15 @@ def build_plan_bundle(
             or report_version
             or ""
         ),
-        "trajectory_digest": _payload_digest(trajectory),
+        "trajectory_digest": _payload_digest_clean(trajectory),
         "timeline_digest": str(timeline.get("timeline_digest") or ""),
         "station_count": len(stations),
         "coverage": coverage.get("global_coverage"),
         "payload": clean_payload,
     }
-    if report is not None:
-        bundle["report"] = jsonable(dict(report))
-    bundle["digest"] = _digest(bundle)
+    if clean_report is not None:
+        bundle["report"] = clean_report
+    bundle["digest"] = _digest_clean(bundle)
     return bundle
 
 
@@ -169,7 +203,7 @@ def export_plan_bundle(
         bundle_path = directory / BUNDLE_FILENAME
     directory.mkdir(parents=True, exist_ok=True)
     bundle = build_plan_bundle(payload, report)
-    bundle_path.write_bytes(dumps(bundle).encode("utf-8"))
+    bundle_path.write_bytes(_dumps_clean(bundle).encode("utf-8"))
     for name, content in (extra_files or {}).items():
         safe = Path(str(name)).name
         if safe and safe not in {"", ".", ".."}:
@@ -195,6 +229,7 @@ def auto_export_plan(
     *,
     report: Optional[Mapping[str, Any]] = None,
     root: Optional[str | Path] = None,
+    bundle: Optional[Mapping[str, Any]] = None,
 ) -> Path:
     """Exports one plan into a content-addressed directory under ``root``.
 
@@ -202,18 +237,23 @@ def auto_export_plan(
     the same plan overwrite identical bytes while a changed plan never aliases
     the previous result.  Sidecars (trajectory, coverage, summary) are written
     next to the bundle for quick inspection without opening the Studio.
+
+    ``bundle`` may carry an already built bundle from :func:`build_plan_bundle`
+    for the same ``payload``/``report``; the CLI passes it so one run does not
+    serialise and digest the same document twice.
     """
-    bundle = build_plan_bundle(payload, report)
+    if bundle is None:
+        bundle = build_plan_bundle(payload, report)
     digest = str(bundle["digest"]).split(":", 1)[-1]
     base = Path(root) if root is not None else default_export_root()
     directory = base / f"plan_{digest[:16]}"
     directory.mkdir(parents=True, exist_ok=True)
-    (directory / BUNDLE_FILENAME).write_bytes(dumps(bundle).encode("utf-8"))
+    (directory / BUNDLE_FILENAME).write_bytes(_dumps_clean(bundle).encode("utf-8"))
     trajectory = bundle["payload"].get("trajectory_payload") or {}
     coverage = bundle["payload"].get("coverage_payload") or {}
     timeline = bundle["payload"].get("simulation_timeline") or {}
-    (directory / "trajectory.json").write_bytes(dumps(trajectory).encode("utf-8"))
-    (directory / "coverage.json").write_bytes(dumps(coverage).encode("utf-8"))
+    (directory / "trajectory.json").write_bytes(_dumps_clean(trajectory).encode("utf-8"))
+    (directory / "coverage.json").write_bytes(_dumps_clean(coverage).encode("utf-8"))
     stations = bundle.get("station_count", 0)
     coverage_value = bundle.get("coverage")
     lines = [
@@ -280,7 +320,8 @@ def load_plan_bundle(path: str | Path) -> Dict[str, Any]:
             "PLAN_BUNDLE_INVALID", "plan bundle has no digest", field="digest"
         )
     try:
-        actual = _digest(document)
+        # ``document`` was parsed from JSON, so every node is already JSON-native.
+        actual = _digest_clean(document)
     except (TypeError, ValueError) as exc:
         raise PlanBundleError(
             "PLAN_BUNDLE_INVALID",
@@ -450,13 +491,13 @@ def reproduce_plan_bundle(bundle: Mapping[str, Any]) -> Tuple[Dict[str, Any], Di
     if isinstance(report, Mapping):
         report_trajectory = report.get("trajectory")
         if isinstance(report_trajectory, Mapping):
-            if _payload_digest(report_trajectory) != _payload_digest(trajectory):
+            if _payload_digest_clean(report_trajectory) != _payload_digest_clean(trajectory):
                 raise PlanBundleError(
                     "PLAN_BUNDLE_INVALID",
                     "embedded report trajectory does not match payload trajectory",
                     field="report.trajectory",
                 )
-    trajectory_digest = _payload_digest(trajectory)
+    trajectory_digest = _payload_digest_clean(trajectory)
     if bundle.get("trajectory_digest") and trajectory_digest != bundle["trajectory_digest"]:
         raise PlanBundleError(
             "PLAN_BUNDLE_INVALID",

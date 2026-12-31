@@ -1421,6 +1421,34 @@ PYBIND11_MODULE(inspect_core, m) {
       .def_static("from_simulation_config",
                   &KinematicChain::FromSimulationConfig)
       .def("forward_kinematics", &KinematicChain::forwardKinematics)
+      // Batch TCP transforms as an (N, 16) matrix of row-major 4x4 blocks:
+      // the sampler's 320k-pose sweeps otherwise pay one Python/KinematicChain
+      // binding round-trip plus a Pose -> Isometry conversion per row.
+      .def(
+          "forward_kinematics_batch",
+          [](const KinematicChain& chain,
+             const Eigen::Ref<const Eigen::MatrixXd>& joints) {
+            if (joints.cols() !=
+                static_cast<Eigen::Index>(chain.dof())) {
+              throw std::invalid_argument(
+                  "joints columns must equal chain DOF");
+            }
+            const Eigen::Index rows = joints.rows();
+            Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic> out(rows,
+                                                                      16);
+            for (Eigen::Index row = 0; row < rows; ++row) {
+              const VecXd q = joints.row(row).transpose();
+              const Eigen::Matrix4d matrix =
+                  PoseMatrix4(chain.forwardKinematics(q));
+              for (int r = 0; r < 4; ++r) {
+                for (int c = 0; c < 4; ++c) {
+                  out(row, r * 4 + c) = matrix(r, c);
+                }
+              }
+            }
+            return out;
+          },
+          py::arg("joints"))
       .def("inverse_kinematics", &KinematicChain::inverseKinematics)
       .def("within_limits", &KinematicChain::withinLimits)
       .def("add_external_axis", &KinematicChain::addExternalAxis)

@@ -15,8 +15,13 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstring>
 #include <limits>
+#include <memory>
+#include <mutex>
+#include <thread>
 #include <utility>
+#include <vector>
 
 namespace inspect_studio {
 
@@ -833,13 +838,72 @@ nlohmann::json MeasurabilityBatchResult::reasonCounts() const {
 
 namespace {
 
-// One occlusion BVH for the whole batch: every (pose, sample) query of the
-// call shares the same scene, so its build cost is amortised over the
-// entire pose batch instead of paying brute-force triangle scans per ray.
-const RayCaster* BuildSceneRayCaster(const Scene& scene,
-                                     const MeasurabilityPolicy& policy,
-                                     RayCaster* accel) {
+/// Single-entry, content-addressed cache of the scene occlusion BVH.
+///
+/// Planning calls the batch evaluators hundreds of times against the same
+/// immutable scene; rebuilding the triangle BVH on every call cost ~0.6 ms
+/// even for a one-pose batch with a 2.5k-triangle workpiece.  The cache keeps
+/// a byte-exact copy of the indexed geometry it was built from and compares
+/// the live scene against it before reusing the BVH, so any in-place edit of
+/// the scene meshes (the Scene fields are writable from Python) still forces
+/// a rebuild and the result is identical to one built from scratch.
+struct SceneBvhCache {
+  std::mutex mutex;
+  bool valid = false;
+  std::vector<Eigen::Vector3d> vertices;
+  std::vector<std::array<int, 3>> triangles;
+  std::shared_ptr<const RayCaster> caster;
+};
+
+SceneBvhCache& SceneBvhCacheInstance() {
+  static SceneBvhCache cache;
+  return cache;
+}
+
+/// True when every mesh the builder indexes has the cached counts and bytes.
+bool MatchesSceneCache(const Scene& scene, const SceneBvhCache& cache) {
+  if (!cache.valid || cache.caster == nullptr) return false;
+  std::size_t vBase = 0;
+  std::size_t tBase = 0;
+  const auto matches = [&](const Mesh& mesh) -> bool {
+    if (mesh.triangles.empty()) return true;
+    const std::size_t vc = mesh.vertices.size();
+    const std::size_t tc = mesh.triangles.size();
+    if (vBase + vc > cache.vertices.size() ||
+        tBase + tc > cache.triangles.size()) {
+      return false;
+    }
+    if (vc != 0 &&
+        std::memcmp(mesh.vertices.data(), cache.vertices.data() + vBase,
+                    vc * sizeof(Eigen::Vector3d)) != 0) {
+      return false;
+    }
+    if (std::memcmp(mesh.triangles.data(), cache.triangles.data() + tBase,
+                    tc * sizeof(std::array<int, 3>)) != 0) {
+      return false;
+    }
+    vBase += vc;
+    tBase += tc;
+    return true;
+  };
+  if (!matches(scene.workpiece)) return false;
+  for (const Mesh& mesh : scene.obstacles) {
+    if (!matches(mesh)) return false;
+  }
+  return vBase == cache.vertices.size() && tBase == cache.triangles.size();
+}
+
+// One occlusion BVH per scene geometry: every (pose, sample) query of a call
+// shares the same scene, and repeated calls share the cached build instead of
+// paying it again (see ``SceneBvhCache``).
+std::shared_ptr<const RayCaster> BuildSceneRayCaster(
+    const Scene& scene, const MeasurabilityPolicy& policy) {
   if (!(policy.maxTriangleTests > 0)) return nullptr;
+  SceneBvhCache& cache = SceneBvhCacheInstance();
+  std::lock_guard<std::mutex> lock(cache.mutex);
+  if (MatchesSceneCache(scene, cache)) return cache.caster;
+  cache.valid = false;
+  cache.caster.reset();
   std::size_t vertexTotal = 0;
   std::size_t triangleTotal = 0;
   if (!scene.workpiece.triangles.empty()) {
@@ -856,6 +920,8 @@ const RayCaster* BuildSceneRayCaster(const Scene& scene,
       static_cast<Eigen::Index>(vertexTotal), 3);
   Eigen::Matrix<int, Eigen::Dynamic, 3> triangles(
       static_cast<Eigen::Index>(triangleTotal), 3);
+  cache.vertices.resize(vertexTotal);
+  cache.triangles.resize(triangleTotal);
   std::size_t vBase = 0;
   std::size_t tBase = 0;
   const auto append = [&](const Mesh& mesh) {
@@ -863,6 +929,7 @@ const RayCaster* BuildSceneRayCaster(const Scene& scene,
     for (std::size_t i = 0; i < mesh.vertices.size(); ++i) {
       vertices.row(static_cast<Eigen::Index>(vBase + i)) =
           mesh.vertices[i].transpose();
+      cache.vertices[vBase + i] = mesh.vertices[i];
     }
     for (std::size_t i = 0; i < mesh.triangles.size(); ++i) {
       const std::array<int, 3>& tri = mesh.triangles[i];
@@ -870,17 +937,31 @@ const RayCaster* BuildSceneRayCaster(const Scene& scene,
           static_cast<int>(vBase) + tri[0],
           static_cast<int>(vBase) + tri[1],
           static_cast<int>(vBase) + tri[2];
+      cache.triangles[tBase + i] = tri;
     }
     vBase += mesh.vertices.size();
     tBase += mesh.triangles.size();
   };
   if (!scene.workpiece.triangles.empty()) append(scene.workpiece);
   for (const Mesh& mesh : scene.obstacles) append(mesh);
-  accel->Build(vertices, triangles);
-  return accel->triangle_count() > 0 ? accel : nullptr;
+  auto built = std::make_shared<RayCaster>();
+  built->Build(vertices, triangles);
+  if (built->triangle_count() <= 0) {
+    cache.vertices.clear();
+    cache.triangles.clear();
+    return nullptr;
+  }
+  cache.caster = built;
+  cache.valid = true;
+  return cache.caster;
 }
 
 }  // namespace
+
+std::shared_ptr<const RayCaster> BuildSceneOccluder(
+    const Scene& scene, const MeasurabilityPolicy& policy) {
+  return BuildSceneRayCaster(scene, policy);
+}
 
 MeasurabilityBatchResult EvaluateMeasurabilityBatch(
     const SampleBatch& samples, const PoseBatch& poses,
@@ -896,8 +977,9 @@ MeasurabilityBatchResult EvaluateMeasurabilityBatch(
   ValidatePolicy(policy);
   const EffectiveFov fov = MakeEffectiveFov(capability);
 
-  RayCaster accel;
-  const RayCaster* occluder = BuildSceneRayCaster(scene, policy, &accel);
+  const std::shared_ptr<const RayCaster> accel =
+      BuildSceneRayCaster(scene, policy);
+  const RayCaster* occluder = accel.get();
 
   MeasurabilityBatchResult result;
   result.verdicts.reserve(samples.Size());
@@ -1165,27 +1247,59 @@ std::vector<double> EvaluateMeasurabilityQualityMatrix(
   if (!ScannerCapabilityMissingFields(capability).empty()) return matrix;
 
   const EffectiveFov fov = MakeEffectiveFov(capability);
-  RayCaster accel;
-  const RayCaster* occluder = BuildSceneRayCaster(scene, policy, &accel);
+  const std::shared_ptr<const RayCaster> accel =
+      BuildSceneRayCaster(scene, policy);
+  const RayCaster* occluder = accel.get();
 
   std::vector<Isometry3d> baseToScanner(poseCount);
   for (std::size_t p = 0; p < poseCount; ++p) {
     baseToScanner[p] = poses.scannerToBase[p].inverse();
   }
-  for (std::size_t p = 0; p < poseCount; ++p) {
-    const Isometry3d& scannerToBase = poses.scannerToBase[p];
-    const Isometry3d& inverse = baseToScanner[p];
-    ReachabilityFlags reachability;
-    reachability.ikReachable = poses.ikReachable[p];
-    reachability.axisReachable = poses.axisReachable[p];
-    reachability.collisionFree = poses.collisionFree[p];
-    for (std::size_t s = 0; s < sampleCount; ++s) {
-      matrix[s * poseCount + p] =
-          FastPairScore(samples.positionsWorldMm[s], samples.normalsWorld[s],
-                        scannerToBase, inverse, capability, fov, &scene,
-                        policy, occluder, reachability);
+  // Every (sample, pose) entry is an independent pure computation over
+  // read-only inputs (the BVH query is const), so splitting the sample rows
+  // across threads leaves each matrix entry bit-identical to the serial
+  // reference while using the idle cores of a candidate sweep.  Threads own
+  // whole sample rows, so their writes never share a cache line.
+  const auto evaluateRows = [&](std::size_t begin, std::size_t end) {
+    for (std::size_t s = begin; s < end; ++s) {
+      const Vec3& positionWorldMm = samples.positionsWorldMm[s];
+      const Vec3& normalWorld = samples.normalsWorld[s];
+      double* row = matrix.data() + s * poseCount;
+      for (std::size_t p = 0; p < poseCount; ++p) {
+        ReachabilityFlags reachability;
+        reachability.ikReachable = poses.ikReachable[p];
+        reachability.axisReachable = poses.axisReachable[p];
+        reachability.collisionFree = poses.collisionFree[p];
+        row[p] = FastPairScore(positionWorldMm, normalWorld,
+                               poses.scannerToBase[p], baseToScanner[p],
+                               capability, fov, &scene, policy, occluder,
+                               reachability);
+      }
     }
+  };
+  const unsigned hardware = std::thread::hardware_concurrency();
+  const std::size_t pairCount = sampleCount * poseCount;
+  // Scale the worker count with the work: the smooth-route expansion batches
+  // are only ~10k pairs, too small for a fixed 8-way split to pay for the
+  // thread spawns, while a 50k-pair sweep wants all of them.
+  const std::size_t byWork = std::max<std::size_t>(1, pairCount / 1536);
+  const std::size_t threadCount = std::max<std::size_t>(
+      1, std::min<std::size_t>(std::min<unsigned>(hardware, 12u), byWork));
+  if (threadCount <= 1 || pairCount < 3072) {
+    evaluateRows(0, sampleCount);
+    return matrix;
   }
+  std::vector<std::thread> workers;
+  workers.reserve(threadCount - 1);
+  const std::size_t chunk = (sampleCount + threadCount - 1) / threadCount;
+  for (std::size_t t = 1; t < threadCount; ++t) {
+    const std::size_t begin = t * chunk;
+    if (begin >= sampleCount) break;
+    workers.emplace_back(evaluateRows, begin,
+                         std::min(sampleCount, begin + chunk));
+  }
+  evaluateRows(0, std::min(sampleCount, chunk));
+  for (std::thread& worker : workers) worker.join();
   return matrix;
 }
 

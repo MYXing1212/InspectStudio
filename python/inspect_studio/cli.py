@@ -2765,12 +2765,14 @@ def _flange_to_sensor_payload(config: LoadedConfig) -> Dict[str, Any]:
 def _auto_export_quietly(
     payload: Mapping[str, Any],
     report: Optional[Mapping[str, Any]] = None,
+    *,
+    bundle: Optional[Mapping[str, Any]] = None,
 ) -> Optional[Path]:
     """Writes the auto-export bundle; never lets an IO problem fail planning."""
     try:
         from .plan_bundle import auto_export_plan
 
-        path = auto_export_plan(payload, report=report)
+        path = auto_export_plan(payload, report=report, bundle=bundle)
         _log(f"plan bundle exported: {path}")
         return path
     except Exception as exc:  # pragma: no cover - disk/permission dependent
@@ -3835,7 +3837,12 @@ def _command_run(args: argparse.Namespace) -> int:
     outcome.visualization = visualization
     outcome.simulation_verdict = str(simulation_preview.get("status", "not_run"))
 
-    report = build_report(outcome)
+    # The timeline above was built from this very outcome; reuse its verdict
+    # instead of sampling and validating an identical timeline a second time.
+    report = build_report(
+        outcome,
+        simulation=None if "error" in simulation_preview else simulation_preview,
+    )
     if video_record is not None:
         # Recorded before the auto-export/bundle/artefact writes so report.json,
         # plan_bundle.json and stdout all carry the same video status.
@@ -3850,8 +3857,17 @@ def _command_run(args: argparse.Namespace) -> int:
         extra_files["transitions.json"] = dumps(policy_transitions).encode("utf-8")
 
     # Every planning execution auto-exports a portable, digest-sealed bundle.
+    # Build it once and share it between the content-addressed export and the
+    # ``plan_bundle.json`` sidecar instead of digesting the same document twice.
+    bundle_for_sidecar: Optional[Dict[str, Any]] = None
     if not exported_before_gui:
-        _auto_export_quietly(export_payload, report=report)
+        try:
+            from .plan_bundle import build_plan_bundle
+
+            bundle_for_sidecar = build_plan_bundle(export_payload, report)
+        except Exception:  # pragma: no cover - serialisation guard
+            bundle_for_sidecar = None
+        _auto_export_quietly(export_payload, report=report, bundle=bundle_for_sidecar)
     target_tolerance = _coverage_threshold(scenario)
     if abs(float(args.target_coverage) - target_tolerance) > 1e-9:
         _log(
@@ -3864,8 +3880,10 @@ def _command_run(args: argparse.Namespace) -> int:
         try:
             from .plan_bundle import build_plan_bundle, dumps as bundle_dumps
 
+            if bundle_for_sidecar is None:
+                bundle_for_sidecar = build_plan_bundle(export_payload, report)
             extra_files["plan_bundle.json"] = bundle_dumps(
-                build_plan_bundle(export_payload, report)
+                bundle_for_sidecar
             ).encode("utf-8")
         except Exception as exc:  # pragma: no cover - serialisation guard
             _log(f"plan bundle sidecar skipped: {type(exc).__name__}: {exc}")
