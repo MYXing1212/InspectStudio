@@ -141,3 +141,17 @@
 - 内容扫描（PDF 全文）：`R\d\d`=0、`HOLDOUT/DEV/Cut B/C/V2_REF/Round N`=0；`Exact rectangular`=0；GUM 仅保留 7 处合法用法（加权原则、非完整 GUM 预算、参考文献）；`closed-loop` 仅 1 处（文献描述）。
 - 目检：p1（新标题、摘要、无 Highlights）、p8（Fig. 2 平滑门图注/图面）、p25（Fig. 6 新标签）、p26（Fig. 7）。
 - 测试：目标 4 个测试文件 60 passed；全量 pytest 见提交记录。
+
+---
+
+## 9. 2027-01-01 第四轮（独立评审问题清单逐条落地）复核
+
+> 详见 `ROUND4_REVIEW_RESPONSE.md`。本轮按用户要求跳过实物实验，其余评审意见（定位/贡献重写、开发—留出反转分析、基线来源与调参披露、高斯先验矛盾披露、安全门数据入表、J_task 与光学内涵、元数据与 SI 卫生、主次推断分层、摘要与图表注次要项）全部落地；不改冻结参数、锁定代码与 `data/` 结果，不重绘任何图件。
+
+- 构建产物：`paper.tex` **855 行**（128,407 B）、`manuscript.md` ≈**18,045 词**（127,011 B）；主稿 DOCX 4,562,125 B（9 图、17 `\begin{table}`、18 编号公式、35 引用）；SI 22 表、MD 44,820 B、DOCX 42,914 B。
+- 导出：主稿 PDF **37 页**（A4，2,580,200 B，5.5 s）；SI PDF **13 页**（926,644 B，4.3 s）。
+- 自动 QA：非 ASCII `[]`；未解析 `{{…}}` 0；`nan/NaN` 0；`Table Table / Fig. Fig. / Figure Fig. / Eq. Eq.` 全 0；bib 35；公式占位页 0；越界文本块 0（主稿/SI 均 0）；单页最少字符 985（主稿，p23 全页图）/ 2372（SI）；SI 表 22。
+- 格式门禁：摘要 **221 词**（≤250）；Highlights 5 条 **80/70/64/75/75 字符**（≤85），仅独立文件；正文无 Highlights/Target journal。
+- 新增/扩展版面：p21 Table 8（多壳 6 行 + 单壳 7 行，14 行整表同页）；p22 6.2 高斯先验矛盾段与 6.3 `Development-to-held-out reversal` 段；p24 Table 9–11；p29 Fig. 7 + Table 14；p32 Table 16 与 6.9 三条新局限；SI p12 Table S22（9 个基线配置来源与设置）。
+- 内容扫描：`to be completed` 0、`R36/R37` 0、`HOLDOUT` 0、`Cut B` 0、`{{` 0、`??` 0、`(R` 0；`closed-loop` 仅 1 处（文献描述）。
+- 测试：目标 4 个测试文件 60 passed；全量 pytest 见提交记录。

@@ -1,6 +1,6 @@
 # 目标期刊选择与投稿策略（MIF-ARM 第二轮 R22–R41 稿件）
 
-> 论文题目：*Measurement-aware information fields on the robot kinematic manifold: viewpoint planning for structured-light 3D measurement*
+> 论文题目：*Coverage–travel trade-offs of measurement-aware viewpoint planning for robot-mounted structured-light inspection: a controlled simulation study*（第四轮标题；2027-01-01 更新，旧题 *Measurement-aware information fields on the robot kinematic manifold: viewpoint planning for structured-light 3D measurement*）
 > 当前投稿包为双端同源版本（LaTeX `elsarticle` + Markdown → Pandoc Word OMML + Word COM PDF）。
 > 本轮期刊指标于 2026-12-31 通过 Elsevier Journal Insights 官方页与公开检索复核（正式投稿前建议在 Editorial Manager 投稿系统内再确认一次 APC 与声明模板）。
 

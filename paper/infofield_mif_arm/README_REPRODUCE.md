@@ -84,7 +84,7 @@ PYTHONPATH=".;scripts" ./.venv/Scripts/python.exe scripts/analyze_infofield_v2_r
 PYTHONPATH=".;scripts" ./.venv/Scripts/python.exe scripts/prepare_v2_figure_assets.py
 PYTHONPATH=".;scripts" ./.venv/Scripts/python.exe scripts/infofield_v2_figures.py
 
-# 双端稿件（LaTeX + MD + BibTeX + Highlights + Cover Letter + SI S1–S21 + 两份 DOCX），加 --pdf 则同时导出 PDF
+# 双端稿件（LaTeX + MD + BibTeX + Highlights + Cover Letter + SI S1–S22 + 两份 DOCX），加 --pdf 则同时导出 PDF
 PYTHONPATH=".;scripts" ./.venv/Scripts/python.exe scripts/infofield_paper_build_manuscript_v2.py --pdf
 ```
 

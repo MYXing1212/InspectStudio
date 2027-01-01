@@ -773,15 +773,15 @@ def render_latex(blocks: list[dict], meta: dict) -> str:
     # Declarations
     lines += [
         r"\section*{CRediT authorship contribution statement}",
-        r"To be completed by the authors upon finalisation of author order (Conceptualization, Methodology, Software, Investigation, Validation, Formal analysis, Writing -- original draft, Writing -- review \& editing, Supervision, Funding acquisition).",
+        r"Author contributions will be declared with the CRediT taxonomy in the final version (Conceptualization, Methodology, Software, Investigation, Validation, Formal analysis, Writing -- original draft, Writing -- review \& editing, Supervision, Funding acquisition).",
         r"\section*{Declaration of competing interest}",
         r"The authors declare that they have no known competing financial interests or personal relationships that could have appeared to influence the work reported in this paper.",
         r"\section*{Data and code availability}",
-        r"All simulation scripts, the SHA-256-locked frozen parameter configuration, the per-study simulation logs, numerical result files, statistical analyses and figure-generation scripts are organised in the project repository (public repository URL and archival DOI to be inserted by the authors prior to submission). The analysis workflow reproduces every reported number deterministically from the frozen configuration and the recorded random seeds.",
+        r"All simulation scripts, the SHA-256-locked frozen parameter configuration, the per-study simulation logs, numerical result files, statistical analyses and figure-generation scripts are organised in the project repository. These materials will be deposited in a public repository with an archival DOI upon acceptance, and the frozen configuration and analysis scripts are available to reviewers on request. The analysis workflow reproduces every reported number deterministically from the frozen configuration and the recorded random seeds.",
         r"\section*{Declaration of generative AI and AI-assisted technologies in the writing process}",
         r"During the preparation of this work the authors used AI-assisted software development and language tools to assist with code drafting, data processing scripts and language editing. After using these tools, the authors reviewed and edited the content as needed and take full responsibility for the content of the publication.",
         r"\section*{Acknowledgements and funding}",
-        r"[Funding sources and grant numbers to be completed by the authors.]",
+        r"Funding sources and grant numbers will be listed in the final version of the manuscript.",
         r"\bibliographystyle{elsarticle-num}",
         r"\bibliography{refs}",
         r"\end{document}",
@@ -944,15 +944,15 @@ def render_markdown(blocks: list[dict], meta: dict, title_override: str = "") ->
 
     # Declarations (mirroring LaTeX backmatter)
     md.append("## CRediT authorship contribution statement\n")
-    md.append("To be completed by the authors upon finalisation of author order (Conceptualization, Methodology, Software, Investigation, Validation, Formal analysis, Writing – original draft, Writing – review & editing, Supervision, Funding acquisition).\n")
+    md.append("Author contributions will be declared with the CRediT taxonomy in the final version (Conceptualization, Methodology, Software, Investigation, Validation, Formal analysis, Writing – original draft, Writing – review & editing, Supervision, Funding acquisition).\n")
     md.append("## Declaration of competing interest\n")
     md.append("The authors declare that they have no known competing financial interests or personal relationships that could have appeared to influence the work reported in this paper.\n")
     md.append("## Data and code availability\n")
-    md.append("All simulation scripts, the SHA-256-locked frozen parameter configuration, the per-study simulation logs, numerical result files, statistical analyses and figure-generation scripts are organised in the project repository (public repository URL and archival DOI to be inserted by the authors prior to submission). The analysis workflow reproduces every reported number deterministically from the frozen configuration and the recorded random seeds.\n")
+    md.append("All simulation scripts, the SHA-256-locked frozen parameter configuration, the per-study simulation logs, numerical result files, statistical analyses and figure-generation scripts are organised in the project repository. These materials will be deposited in a public repository with an archival DOI upon acceptance, and the frozen configuration and analysis scripts are available to reviewers on request. The analysis workflow reproduces every reported number deterministically from the frozen configuration and the recorded random seeds.\n")
     md.append("## Declaration of generative AI and AI-assisted technologies in the writing process\n")
     md.append("During the preparation of this work the authors used AI-assisted software development and language tools to assist with code drafting, data processing scripts and language editing. After using these tools, the authors reviewed and edited the content as needed and take full responsibility for the content of the publication.\n")
     md.append("## Acknowledgements and funding\n")
-    md.append("[Funding sources and grant numbers to be completed by the authors.]\n")
+    md.append("Funding sources and grant numbers will be listed in the final version of the manuscript.\n")
 
     # References (numbered by first appearance)
     if ctx["cite_order"]:

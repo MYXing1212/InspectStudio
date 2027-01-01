@@ -233,8 +233,8 @@ def main() -> None:
 
     supp_blocks = build_supplementary_v2(c)
     supp_meta = {
-        "title": "Supplementary Information for: Measurement-aware information fields on the robot kinematic manifold",
-        "abstract": "Frozen parameters, integrity hashes, extended held-out benchmark tables, common-mask RMSE tests, threshold sensitivity, cross-arm transfer, ablation and budget tables for MIF-ARM (R22-R41).",
+        "title": "Supplementary Information for: Coverage–travel trade-offs of measurement-aware viewpoint planning for robot-mounted structured-light inspection",
+        "abstract": "Frozen parameters, integrity hashes, baseline provenance, extended held-out benchmark tables, common-mask RMSE tests, threshold sensitivity, cross-arm transfer, ablation and budget tables for MIF-ARM.",
         "keywords": ["Structured-light 3D measurement", "Supplementary material"],
         "highlights": ["Supplementary parameter and extended benchmark tables"],
         "skip_front": True,

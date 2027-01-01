@@ -484,8 +484,8 @@ def _eq_travel_coverage(c: V2Ctx, method: str, target: float) -> float:
 
 def build_manuscript_v2(c: V2Ctx) -> Dict[str, Any]:
     fp = c.fp
-    title = ("Measurement-aware information fields on the robot kinematic manifold: "
-             "viewpoint planning for structured-light 3D measurement")
+    title = ("Coverage–travel trade-offs of measurement-aware viewpoint planning for robot-mounted "
+             "structured-light inspection: a controlled simulation study")
 
     # Pull key holdout numbers (guard against missing round for dry runs, though formal build requires R22-R41).
     has_all = all(c.has_round(r) for r in range(22, 42))
@@ -527,38 +527,40 @@ def build_manuscript_v2(c: V2Ctx) -> Dict[str, Any]:
 
     # Highlights (each <= 85 chars, verified by assertion in builder).
     highlights = [
-        "Smooth rectangular-FOV measurement field on the 6-DoF flange manifold",
-        "Multi-standoff pool, D-optimal diversity and trust-region manifold refinement",
-        "Posterior reflectance feedback is optional; held-out ablation benefit is weak",
-        "Hash-locked simulation study on 12 workpieces, three arms and nine baselines",
-        "Coverage-travel trade-offs, common-mask RMSE and model-based fused uncertainty",
+        "Simulation study of measurement-aware view planning for robot-mounted inspection",
+        "Held-out coverage 0.3640 trails the budget-filled Yang score at 0.3961",
+        "Joint travel falls about 40%: 9.93 versus 16.55 rad at ten views",
+        "Only the Gaussian confidence prior has a resolved held-out ablation benefit",
+        "Hash-locked study: 12 workpieces, three arms, three regimes, nine baselines",
     ]
     for h in highlights:
         assert len(h) <= 85, (h, len(h))
         assert len(h) > 30, (h, len(h))
 
     abstract = (
-        "Automated structured-light 3D metrology requires viewpoints that balance reliable surface coverage, point-cloud "
-        "accuracy and motion cost under kinematic, collision and photometric constraints. We present MIF-ARM, a "
-        "measurement-aware information-field planner coupling a smooth tangent-rectangle field of view on the 6-DoF flange "
-        "manifold with multi-standoff candidate scoring, D-optimal viewing-direction diversity, trust-region refinement "
-        "and optional posterior reflectance feedback. Evaluation uses a controlled surrogate structured-light simulation, "
-        "not calibrated to a commercial scanner, with 12 workpieces (six development, six held out), three photometric "
-        "regimes, three AUBO arms and nine execution-verified baselines, including an independent implementation of "
-        "Yang's degeneracy-aware planner. Parameters were hash-locked before held-out runs. On held-out parts under "
-        f"photometric stress at ten views, MIF-ARM attains effective coverage {m_st_eff:.4f}, below the full-budget Yang "
-        f"score ({tb_st_eff:.4f}) and above native Yang early stopping ({yg_eff:.4f}). It reduces joint travel by about "
-        f"{travel_saving_pct:.0f}% ({m_st_trav:.2f} vs. {yfill_trav:.2f} rad) and gives model-based inverse-variance "
-        f"fused uncertainty {m_st_gum:.4f} mm versus {tb_st_gum:.4f} mm for the full-budget Yang score, although the "
-        f"paired interval includes zero. At matched travel ({m_trav8:.2f} and {m_trav10:.2f} rad), coverage ordering "
-        f"depends on budget: Greedy NBV is slightly higher at {m_trav8:.2f} rad, whereas MIF-ARM exceeds the interpolated "
-        f"Yang score at {m_trav10:.2f} rad. Common-mask RMSE is mixed, and held-out ablations show consistent benefit only "
-        "for the Gaussian confidence prior. We report these coverage-travel-uncertainty trade-offs and the simulation's "
-        "validity limits explicitly."
+        "Robot-mounted structured-light inspection requires viewpoints that balance surface coverage, accuracy and motion "
+        "cost under kinematic, collision and photometric limits, yet it is unclear how much measurement-aware viewpoint "
+        "scoring adds over a strong coverage-oriented view score. This paper reports a controlled surrogate-simulation study "
+        "with 12 industrial workpieces (six development, six held out), three AUBO arms, three photometric regimes and nine "
+        "execution-verified baseline configurations: two reimplementations of published planners and seven in-house "
+        "variants, including the full-budget Yang score obtained by disabling its early-stopping triggers. Parameters were "
+        "SHA-256 locked before held-out runs. On held-out parts under photometric stress at ten views, the proposed MIF-ARM "
+        f"planner attains effective coverage {m_st_eff:.4f}, below the full-budget Yang score ({tb_st_eff:.4f}) and above "
+        f"native Yang early stopping ({yg_eff:.4f}), and is the best method on one of six held-out parts. It reduces joint "
+        f"travel by about {travel_saving_pct:.0f}% ({m_st_trav:.2f} vs. {yfill_trav:.2f} rad) and gives model-based "
+        f"inverse-variance fused uncertainty {m_st_gum:.4f} mm versus {tb_st_gum:.4f} mm, although the paired interval "
+        "includes zero. Common-mask RMSE is mixed. Of eleven held-out ablations, only the Gaussian confidence prior has a "
+        "resolved coverage contribution; posterior reflectance feedback, D-optimal diversity and manifold refinement are "
+        "not resolved. Coverage ordering at matched travel depends on budget. The demonstrated benefit of measurement-aware "
+        "planning in this setting is therefore travel efficiency rather than higher coverage, and a surrogate study cannot "
+        "establish physical metrology performance."
     )
 
     meta = {
         "title": title,
+        "authors_plain": "Author names withheld in this review draft (to be inserted at submission)",
+        "aff_plain": "Affiliations withheld in this review draft",
+        "corr_plain": "Corresponding e-mail withheld in this review draft",
         "abstract": abstract,
         "keywords": [
             "Structured-light 3D measurement", "Viewpoint planning", "Information field",
@@ -704,32 +706,44 @@ def build_manuscript_v2(c: V2Ctx) -> Dict[str, Any]:
         "{{cite:yang2026degeneracy}} (zero code copied from the authors' repository), and impose a strict development/holdout "
         "partition with cryptographic parameter locking."
     ))
-    B.append(H(2, "Contributions"))
+    B.append(H(2, "Contributions and main findings"))
+    B.append(P(
+        "Because the held-out results do not support uniform superiority of measurement-aware scoring (Section 6.4), the "
+        "contributions below are stated as a study design, an open method specification and a set of findings rather than as "
+        "a claimed new best planner."
+    ))
     B.append(ITEMS([
-        "**Smooth-gate measurement information field on the 6-DoF flange manifold.** We formulate a differentiable "
-        "structured-light quality field combining a smooth tangent-rectangle FOV gate, with logistic edge steepness "
-        "$k_{\\mathrm{fov,ang}}=90$ rad$^{-1}$ (analytic gradients with respect to both optical axis and sensor orientation), "
-        "flange-referenced image basis vectors, incidence and DOF gates and spatial reflectance belief, embedded on the robot "
-        "manifold via forward kinematics, full 6-DoF inverse kinematics and roll-offset exploration under URDF joint limits, "
-        "singularity, collision and self-collision checks (Section 2).",
-        "**Manifold-coupled multi-standoff planning with D-optimal baseline diversity.** We combine a collision-verified "
-        "multi-standoff candidate pool (380/440/500 mm) with an outer sequential score containing precision-weighted residual or "
-        "posterior coverage gain and a D-optimal log-determinant viewing-direction moment gain, followed by a trust-region inner "
-        "manifold refinement whose checkpoints are re-ranked on the outer objective to guarantee monotonic improvement "
-        "(Section 3).",
-        "**Optional posterior reflectance feedback.** We introduce a grid posterior over spatial reflectance updated by a "
-        "Bernoulli logistic dropout likelihood, together with a measured-once residual mask and posterior-integrated expected "
-        "survival for candidate scoring. The module remains optional: held-out ablations do not resolve a coverage benefit for "
-        "this posterior term, whereas the Gaussian confidence prior is supported (Sections 4.1 and 6.6).",
-        "**Metrology-oriented metrics and bias-controlled protocol.** We pair ceiling-normalised effective coverage and feature "
-        "coverage with a model-based inverse-variance fused standard uncertainty $u_c$, following GUM weighting principles "
-        "{{cite:jcgm2008gum}} but excluding Type B terms, and with pairwise common-mask RMSE, avoiding survivor-bias artefacts "
-        "of comparing surviving-only RMSE across methods with different coverage (Section 4.2).",
-        "**Leakage-free empirical evidence across parts and arms.** Using 12 industrial workpieces (6 development, 6 strictly "
-        "held-out), 3 AUBO arms (i10/i7/i5) with reach-verified part placement, 3 photometric regimes and 9 execution-verified "
-        "baselines under a common self-collision and 11-point segment-safety gate, we lock frozen parameters via SHA-256 prior "
-        "to held-out evaluation and report part-cluster bootstrap CIs, Wilcoxon--Holm tests, effect sizes, 11-module held-out "
-        "ablations, ±20% sensitivity, budget scaling, matched-travel interpolation and cross-process determinism (Sections 5 and 6).",
+        "**Controlled, provenance-explicit comparison protocol.** We evaluate 12 industrial workpieces (6 development, 6 strictly "
+        "held out), 3 AUBO arms with reach-verified placement, 3 photometric regimes and 9 execution-verified baseline "
+        "configurations that are explicitly classified by provenance: 2 reimplementations of published planners (Feature FMQ "
+        "{{cite:zhang2026feature}}; the equation-level Yang degeneracy NBV {{cite:yang2026degeneracy}}) and 7 in-house or "
+        "ablated variants, among them the full-budget Yang score obtained by disabling Yang's early-stopping triggers. All "
+        "methods share one self-collision and 11-point segment-safety gate, parameters are SHA-256 locked before held-out "
+        "runs, and we report part-cluster bootstrap intervals, Wilcoxon--Holm tests, effect sizes and per-part breakdowns "
+        "(Sections 5 and 6).",
+        "**Open specification of a measurement-aware information field on the 6-DoF flange manifold.** We specify a "
+        "differentiable structured-light quality field with a smooth tangent-rectangle FOV gate (logistic edge steepness "
+        "$k_{\\mathrm{fov,ang}}=90$ rad$^{-1}$, analytic gradients), flange-referenced image basis, incidence and DOF gates, a "
+        "multi-standoff collision-verified candidate pool (380/440/500 mm), D-optimal viewing-direction diversity, trust-region "
+        "refinement re-ranked on the outer objective, and an optional Bernoulli grid posterior over surface reflectance "
+        "(Sections 2--4). The specification is released so that others can reuse or refute it; we do not claim that all of "
+        "its modules improve held-out coverage.",
+        "**What measurement-aware scoring does and does not buy.** On held-out parts under photometric stress at ten views, "
+        f"MIF-ARM reaches effective coverage {m_st_eff:.4f}, below the full-budget Yang score ({tb_st_eff:.4f}) and above "
+        f"native Yang early stopping ({yg_eff:.4f}), while using about {travel_saving_pct:.0f}% less joint travel "
+        f"({m_st_trav:.2f} vs. {yfill_trav:.2f} rad). Fused uncertainty is lower by a point estimate only (pair-cluster "
+        "interval includes zero) and common-mask RMSE is mixed. The clearest held-out separation is therefore travel "
+        "efficiency, not coverage, and the ordering at matched travel depends on budget (Sections 6.4, 6.5 and 6.7).",
+        "**Module-level attribution on held-out workpieces.** Of 11 single-module removals, only the Gaussian confidence prior "
+        "has a resolved coverage contribution (change $+0.0227$, 95% CI $[+0.0075, +0.0379]$, six-part Wilcoxon $p = 0.0312$); "
+        "posterior reflectance feedback, D-optimal diversity, manifold refinement, FOV shape, flange roll and pool design are "
+        "not resolved at $n = 6$ held-out parts (Section 6.6). Development-stage selection of the frozen configuration did not "
+        "transfer: the configuration beat the strongest baseline on development parts but trailed it on held-out parts "
+        "(Section 6.3).",
+        "**Metrology-oriented evaluation toolkit.** Ceiling-normalised effective and feature coverage, model-based "
+        "inverse-variance fused standard uncertainty $u_c$ (GUM weighting without Type B terms), pairwise common-mask RMSE "
+        "to remove survivor bias, matched-travel interpolation and cross-process determinism checks are defined so that "
+        "planners can be compared on coverage, accuracy and motion cost with explicit uncertainty (Section 4.2).",
     ]))
 
     # ---------------- 2. Physical model and information field ----------------
@@ -805,6 +819,19 @@ def build_manuscript_v2(c: V2Ctx) -> Dict[str, Any]:
         "degradation of fringe modulation on dark surfaces. All surrogate coefficients are fixed physical assumptions "
         "(Table S3), not fitted to a particular commercial sensor."
     ))
+    B.append(P(
+        "**Optical interpretation and limits of the surrogate.** The factors in Eq. (1) mirror the three optical mechanisms that "
+        "govern fringe-projection signal quality: surface reflectance sets the fringe modulation depth; incidence reduces the "
+        "effective projected period and the collected modulation; and standoff changes both illumination (inverse-square) and "
+        "defocus. In fringe analysis the phase error grows roughly inversely with modulation, so the same variables that lower "
+        "$I$ also raise the standard deviation of the reconstructed point {{cite:gorthi2010fringe,zhang2018highspeed,salvi2004pattern}}. "
+        "Equations (2) and (4) encode this coupling as smooth parametric surrogates rather than a full optical forward model: "
+        "projector distortion, gamma, phase-shifting algorithm, speckle, inter-reflection and camera noise statistics are not "
+        "simulated, and the planning gates $s_{\\mathrm{inc}}$, $s_{\\mathrm{dof}}$ and $s_{\\mathrm{fov}}$ (Section 2.2) are the "
+        "planning-stage counterparts of the same modulation envelope. We therefore use the model to rank viewpoints and to "
+        "generate controlled dropout and noise heterogeneity; no conclusion in this paper depends on the absolute magnitude of "
+        "the surrogate constants, and the resulting simulation-to-real limits are stated in Section 6.9."
+    ))
 
     B.append(H(2, "Smooth tangent-rectangle information field in the flange basis"))
     B.append(P(
@@ -824,8 +851,14 @@ def build_manuscript_v2(c: V2Ctx) -> Dict[str, Any]:
         "gates",
     ))
     B.append(P(
-        "where $\\eta = n(x)^\\top d / r$ is the cosine of incidence ($d = s - x$ points from target to sensor, $J_{\\mathrm{task}}$ "
-        "is the upstream task-conditioned polynomial information field response {{cite:lyu2026infofield3d}}), "
+        "where $\\eta = n(x)^\\top d / r$ is the cosine of incidence ($d = s - x$ points from target to sensor). "
+        "$J_{\\mathrm{task}}$ is the upstream task field of InfoField3D {{cite:lyu2026infofield3d}}: a sum over local surface "
+        "units $u$ of a Beer--Lambert transmittance $T_u(x)$ along the ray from the sensor to unit $u$ multiplied by a "
+        "spherical-harmonic directional response evaluated at the unit-to-sensor direction. In $J_{\\mathrm{MIF}}$ each "
+        "unit's contribution is further multiplied by the local measurement-quality product $\\rho_u\\,s_{\\mathrm{inc}}\\,"
+        "s_{\\mathrm{dof}}\\,s_{\\mathrm{fov}}$ evaluated at that unit, so the two ablations of Section 6.6 correspond to "
+        "(i) setting all quality factors to one (task-only field, recovering the original task field) and (ii) replacing the "
+        "rectangular gate and flange basis by their legacy counterparts. "
         "$k_{\\mathrm{inc}} = 18.0$ and $k_{\\mathrm{dof}} = 0.05$ mm$^{-1}$. The legacy "
         "inscribed-circle FOV gate $s_{\\mathrm{fov}}^{\\mathrm{circ}} = \\sigma(k_{\\mathrm{fov}}(a^\\top (-d/r) - \\cos(10.97^\\circ)))$ "
         "with $k_{\\mathrm{fov}} = 150$ restricts valid directions to the inscribed cone of half-angle 10.97°, discarding roughly "
@@ -1172,37 +1205,41 @@ def build_manuscript_v2(c: V2Ctx) -> Dict[str, Any]:
         "approximately 0.16--0.32 for mid-shell far/oblique views and amplifies dark-spot noise and bias by 3--4×."
     ))
 
-    B.append(H(2, "Fair execution-verified baselines"))
+    B.append(H(2, "Execution-verified baselines and provenance"))
     B.append(P(
-        "We compare MIF-ARM against nine baselines under a shared execution gate with self-collision and 11-point segment "
-        "safety enabled for all methods. Every baseline candidate pose is a verified joint vector "
+        "We compare MIF-ARM against nine baseline configurations under a shared execution gate with self-collision and "
+        "11-point segment safety enabled for all methods. Every baseline candidate pose is a verified joint vector "
         "$q$ bound to its camera position and optical axis through forward kinematics (eliminating position/IK mismatch). "
         "For budget-filling baselines, candidate poses are selected and ordered by a deterministic segment-order repair "
         "procedure that minimises broken (unsafe interpolation) edges and swaps out unreachable or colliding poses; for "
         "methods that encode their own stopping rule, native early stopping is preserved and reported honestly together with "
-        "mean executed view count and prefix-budget AUC."
+        "mean executed view count and prefix-budget AUC. To make the strength of the comparison auditable, each baseline is "
+        "tagged in the list below as a published-planner reimplementation, a mesh-derived surrogate, or an in-house variant "
+        "defined in this study; only two of the nine are reimplementations of published planners."
     ))
     B.append(ITEMS([
-        "**Normal raster**: uniform raster of surface-normal-oriented viewpoints on an 18 mm surface grid, ordered by coverage and proximity to the previous view.",
-        "**Visibility-cone cover**: per-probe visibility cone (incidence, field of view, depth of field and occlusion) with greedy set cover (14 mm grid spacing, target fraction 0.98).",
-        "**Greedy NBV**: each step selects the view maximising newly covered surface area weighted by measurement quality (GSD and incidence) minus travel cost (14 mm grid, travel weight 0.02).",
-        "**3DGS-splat NBV**: next-best-view scoring by rendering a 3D Gaussian-splat field built from the mesh (alpha and splat depth encode visibility) instead of ray tests (96 × 64 render, top-24 candidate shortlist) {{cite:kerbl2023gaussian,li2024frequency}}.",
-        "**Feature FMQ**: feature-contour clustering, viewpoint generation on a cone about each cluster normal, nominal and depth-offset measurability screening, and greedy feature-coverage and quality maximisation with native stopping on high-curvature feature completion {{cite:zhang2026feature}}.",
-        "**Degeneracy NBV**: point-to-plane registration-Hessian observability conditioning over candidate subsets (at most 120 candidates), an independent implementation of degeneracy-aware view scoring {{cite:yang2026degeneracy}}.",
-        "**Gain frontier**: coverage-gain frontier selection inspired by exploration planning {{cite:dosi2026intelx}}: new-probe coverage of every candidate is estimated from the visibility matrix, the most constrained uncovered branch is cleared first (weakest-first), and the next view is aimed at the branch centroid while scoring gain against travel.",
-        "**Yang degeneracy NBV**: an independent Python implementation of Eqs. (20)–(34) of Yang, Gai & Da {{cite:yang2026degeneracy}} — point-to-point Hessian $H$, new-information matrix $\\Delta H$, observability and overlap ratios, minimum-eigenvalue degeneracy triggers ($\\gamma_{\\mathrm{obs}} = 0.002$, $\\gamma_{\\mathrm{ov}} = 0.45$, $\\gamma_n = 0.02$, $\\kappa = 2.0$) and view-score weights $(\\eta_{\\mathrm{new}}, \\eta_{\\mathrm{obs}}, \\eta_{\\mathrm{cost}}) = (0.35, 0.45, 0.20)$ — with its native early-stopping rule active. Only the viewpoint-selection and stopping module is compared; their pGW region-screening and 3-clique registration front-end are not re-implemented.",
-        "**Yang score (full budget)**: the identical Yang information-observation view score with all degeneracy and overlap early-stopping triggers disabled so that it fills the budget $K$ under the same ordering-repair gate. This baseline isolates stopping-rule mismatch from scoring-function quality and is typically the strongest baseline in mean coverage.",
+        "**Normal raster (in-house)**: uniform raster of surface-normal-oriented viewpoints on an 18 mm surface grid, ordered by coverage and proximity to the previous view.",
+        "**Visibility-cone cover (in-house greedy set-cover)**: per-probe visibility cone (incidence, field of view, depth of field and occlusion) with greedy set cover (14 mm grid spacing, target fraction 0.98).",
+        "**Greedy NBV (in-house)**: each step selects the view maximising newly covered surface area weighted by measurement quality (GSD and incidence) minus travel cost (14 mm grid, travel weight 0.02).",
+        "**3DGS-splat NBV (mesh-derived surrogate; not a trained 3DGS reconstruction)**: next-best-view scoring by rendering a 3D Gaussian-splat field built directly from the CAD mesh (alpha and splat depth encode visibility) rather than from posed images or neural training, as a stand-in for splat-based NBV families {{cite:kerbl2023gaussian,li2024frequency}} (96 × 64 render, top-24 candidate shortlist).",
+        "**Feature FMQ (published-planner reimplementation)**: feature-contour clustering, viewpoint generation on a cone about each cluster normal, nominal and depth-offset measurability screening, and greedy feature-coverage and quality maximisation with native stopping on high-curvature feature completion, after Zhang et al. {{cite:zhang2026feature}}.",
+        "**Degeneracy NBV (in-house Hessian heuristic)**: point-to-plane registration-Hessian observability conditioning over candidate subsets (at most 120 candidates), inspired by the conditioning analysis of Yang et al. {{cite:yang2026degeneracy}}.",
+        "**Gain frontier (in-house, exploration-inspired)**: new-probe coverage of every candidate is estimated from the visibility matrix, the most constrained uncovered branch is cleared first (weakest-first), and the next view is aimed at the branch centroid while scoring gain against travel.",
+        "**Yang degeneracy NBV (published-planner reimplementation)**: an independent Python implementation of Eqs. (20)–(34) of Yang, Gai & Da {{cite:yang2026degeneracy}} at fixed parameters — point-to-point Hessian $H$, new-information matrix $\\Delta H$, observability and overlap ratios, minimum-eigenvalue degeneracy triggers ($\\gamma_{\\mathrm{obs}} = 0.002$, $\\gamma_{\\mathrm{ov}} = 0.45$, $\\gamma_n = 0.02$, $\\kappa = 2.0$) and view-score weights $(\\eta_{\\mathrm{new}}, \\eta_{\\mathrm{obs}}, \\eta_{\\mathrm{cost}}) = (0.35, 0.45, 0.20)$ — with its native early-stopping rule active. Only the viewpoint-selection and stopping module is compared; their pGW region-screening and 3-clique registration front-end are not re-implemented.",
+        "**Yang score (full budget; in-house variant)**: the identical Yang information-observation view score with all degeneracy and overlap early-stopping triggers disabled so that it fills the budget $K$ under the same ordering-repair gate. This configuration isolates stopping-rule mismatch from scoring-function quality; it is not a configuration published by Yang et al., and it is typically the strongest baseline in mean coverage.",
     ]))
     B.append(P(
         "Baseline configurations and tuning protocol. Every baseline is executed under the same feasibility gate and the same "
         "11-point segment-safety check described above, with deterministic segment-order repair for budget-filling methods; "
         "candidate sets follow the resolution stated for each method. Hyperparameters (grid spacings, cone angles, coverage "
         "target, travel weight and stopping thresholds) were taken from the original publications where available or from "
-        "standard default values before held-out evaluation, and were never tuned on the six held-out workpieces. The suite "
-        "includes a greedy set-cover baseline (visibility-cone cover, a submodular-coverage proxy), a frontier-based "
-        "exploration-inspired baseline (gain frontier), a neural-rendering baseline (3DGS-splat NBV) and an independent "
-        "reimplementation of Yang's score with and without its early-stopping rule, but no POMDP or learned inspection policy; "
-        "the implementations and their equation-to-code mapping are included in the reproducibility package."
+        "standard default values before held-out evaluation, and were never tuned on the six held-out workpieces. This "
+        "asymmetry is deliberate but material: MIF-ARM received development-stage tuning (Section 6.3) whereas baselines did "
+        "not, so differences against weaker in-house variants should not be read as evidence of methodological superiority. "
+        "The suite includes a greedy set-cover baseline, a frontier-based exploration-inspired baseline, a mesh-derived "
+        "splat surrogate and an independent reimplementation of Yang's score with and without its early-stopping rule, but "
+        "no POMDP or learned inspection policy and no travel-matched baseline re-tuning; the implementations and their "
+        "equation-to-code mapping are included in the reproducibility package (Table S22)."
     ))
     B.append(P(
         "Mechanism and sensitivity studies (Sections 6.1–6.5) use a common reference preset, whereas all held-out experiments "
@@ -1240,6 +1277,18 @@ def build_manuscript_v2(c: V2Ctx) -> Dict[str, Any]:
         "together with win/loss counts; per-workpiece means are reported explicitly so that geometry-dependent heterogeneity "
         "remains visible. For metrological "
         "uncertainty $u_c$, RMSE and joint travel, smaller values are better; coverage and efficiency ratios are higher-is-better."
+    ))
+    B.append(P(
+        "**Primary and secondary analyses.** One comparison is designated primary: the held-out photometric-stress difference "
+        "in effective coverage between the frozen MIF-ARM configuration and the strongest coverage competitor (the full-budget "
+        "Yang score), tested with the part-cluster bootstrap interval and the Holm-adjusted seed-level Wilcoxon test. All other "
+        "baseline contrasts, regimes, metrics (feature coverage, fused uncertainty, RMSE, travel), ablations, cross-arm and "
+        "budget analyses are secondary and exploratory; their $p$-values are descriptive. Because the independent unit is the "
+        "workpiece ($n = 6$), we call a claimed *advantage* resolved only when the 95% part-cluster interval excludes zero on "
+        "the favourable side and the six-part Wilcoxon test gives $p \\le 0.05$; effects that meet only the interval criterion "
+        "are reported as unresolved. For the primary comparison the interval excludes zero on the side of the competitor, while "
+        "the conservative six-part test does not reach 0.05; we report that as a deficit consistent in sign but limited in "
+        "resolution. The same rule is applied uniformly in Section 6 so that borderline intervals are not treated as findings."
     ))
 
     # ---------------- 6. Results ----------------
@@ -1348,10 +1397,10 @@ def build_manuscript_v2(c: V2Ctx) -> Dict[str, Any]:
                    sum(r.get("station_collision_violations", 0) + r.get("station_self_violations", 0) + r.get("station_table_violations", 0) for r in c.rows(30, method=m)))
                for m in ("safe_full_v2", "safe_no_seg_only", "safe_no_self_only", "safe_unconstrained", "base_nbv_seg_off", "base_visc_seg_off")}
     safety_para = P(
-        f"{{tab:safety_audit}} summarises a post-hoc safety audit on development parts. On the narrower single-shell pool of the "
-        f"physical-upgrade study, the variants without the full safety gate accumulated {min(r22_ungated)}--{max(r22_ungated)} "
-        f"failing interior points along interpolated transitions, which dropped to {r22_full_unsafe} once the full safety-gated "
-        f"reference configuration with self-collision and segment checks was applied. On the multi-shell "
+        f"{{tab:safety_audit}} summarises a post-hoc safety audit on development parts. In the single-shell block, the "
+        f"cumulative configurations without the full safety gate accumulated {min(r22_ungated)}--{max(r22_ungated)} "
+        f"failing interior points along interpolated transitions, which dropped to {r22_full_unsafe} as soon as self-collision "
+        f"and segment checks were enabled. On the multi-shell "
         f"pool, the four MIF gate variants recorded interpolation failures of "
         f"{r30_tot['safe_full_v2'][0]}, {r30_tot['safe_no_seg_only'][0]}, {r30_tot['safe_no_self_only'][0]} and "
         f"{r30_tot['safe_unconstrained'][0]} respectively, whereas the two baseline NBV runs with their segment gate disabled recorded "
@@ -1450,22 +1499,50 @@ def build_manuscript_v2(c: V2Ctx) -> Dict[str, Any]:
             f"saturation of registration-oriented stopping cannot be cured by small local tweaks of $\\gamma_{{\\mathrm{{obs}}}}$ alone."
         ))
 
-    # R30 safety audit
+    # Safety audit: multi-shell pool (R30) and single-shell cumulative upgrade chain (R22)
     r30_rows = []
+    _multi_lbl = {
+        "safe_full_v2": "full gate (self-collision + segment)",
+        "safe_no_seg_only": "segment gate disabled",
+        "safe_no_self_only": "self-collision gate disabled",
+        "safe_unconstrained": "both gates disabled",
+        "base_nbv_seg_off": "Greedy NBV, segment gate disabled",
+        "base_visc_seg_off": "visibility-cone cover, segment gate disabled",
+    }
     for m in ["safe_full_v2", "safe_no_seg_only", "safe_no_self_only", "safe_unconstrained", "base_nbv_seg_off", "base_visc_seg_off"]:
         rr = c.rows(30, method=m, reg="spatial")
-        nrows = max(len(rr), 1)
         st_col = sum(r.get("station_collision_violations", 0) + r.get("station_self_violations", 0) for r in rr)
         int_fail = sum(r.get("interp_safety_failures", 0) for r in rr)
         int_tot = sum(r.get("interp_safety_checks", 0) for r in rr)
         r30_rows.append([
-            f"`{m}`",
+            "Multi-shell: " + _multi_lbl[m],
             f"{c.mean_sd(30, m, 'effective_coverage', 'spatial')[0]:.4f}",
             f"{c.mean_sd(30, m, 'joint_travel_rad', 'spatial')[0]:.2f}",
             f"{st_col}",
             f"{int_fail} / {int_tot} ({100.0 * int_fail / max(int_tot, 1):.2f}%)",
         ])
-    B.append(TAB("safety_audit", f"Self-collision and interpolated-segment safety audit on development parts under spatial albedo. Violation counts are summed over {len(c.rows(30, method='safe_full_v2'))} trajectories per method; post-hoc audit independently re-evaluates 11 interior points per segment (t = k/12, k = 1..11) with self-collision forced ON for every method. On the narrower single-shell pool of the physical-upgrade study (not tabulated), variants without the full gate accumulated 85--155 failing interior points versus 0 with the full gate.",
+    _single_steps = [
+        ("phys_legacy", "Single-shell cumulative: legacy configuration"),
+        ("phys_fov_rect", "single-shell: + rectangular FOV gate"),
+        ("phys_plus_flange_basis", "single-shell: + flange-referenced image basis"),
+        ("phys_plus_rcam", "single-shell: + FK camera basis"),
+        ("phys_plus_roll", "single-shell: + roll-offset search"),
+        ("phys_plus_safety", "single-shell: + self-collision and segment gates"),
+        ("phys_full_v2ref", "single-shell: full reference preset"),
+    ]
+    for m, lbl in _single_steps:
+        rr = c.rows(22, method=m, reg="spatial")
+        st_col = sum(r.get("station_collision_violations", 0) + r.get("station_self_violations", 0) for r in rr)
+        int_fail = sum(r.get("interp_safety_failures", 0) for r in rr)
+        int_tot = sum(r.get("interp_safety_checks", 0) for r in rr)
+        r30_rows.append([
+            lbl,
+            f"{c.mean_sd(22, m, 'effective_coverage', 'spatial')[0]:.4f}",
+            f"{c.mean_sd(22, m, 'joint_travel_rad', 'spatial')[0]:.2f}",
+            f"{st_col}",
+            f"{int_fail} / {int_tot} ({100.0 * int_fail / max(int_tot, 1):.2f}%)",
+        ])
+    B.append(TAB("safety_audit", "Self-collision and interpolated-segment safety audit on development parts under spatial albedo, for the multi-shell pool used in the main study and for the narrower single-shell cumulative upgrade sequence. Violation counts are summed over 18 trajectories per method in the multi-shell block and 30 trajectories per configuration in the single-shell block; the post-hoc audit independently re-evaluates 11 interior points per segment (t = k/12, k = 1..11) with self-collision forced ON for every configuration.",
                  ["Planner / gate variant", "Eff. cov.", "Travel (rad)", "Station collisions/self", "Interp. unsafe checks / total"],
                  r30_rows, align="lcccc"))
     B.append(safety_para)
@@ -1487,6 +1564,19 @@ def build_manuscript_v2(c: V2Ctx) -> Dict[str, Any]:
         f"enabled versus {r33_off:.4f} with it disabled; full tables appear in Table S15 of the Supplementary Information. "
         f"Because these sweeps did not evaluate the final $w_{{\\mathrm{{cov}}}}=4.0$ and $\\lambda_{{\\mathrm{{move}}}}=0.02$ "
         f"combination, they are used as mechanism evidence rather than as the provenance of the frozen values."
+    ))
+    B.append(P(
+        f"Two features of these development sweeps deserve emphasis because they anticipate unresolved results on held-out "
+        f"parts. First, the Gaussian-prior ablation at the reference preset changes stress coverage only from {r33_off:.4f} "
+        f"(prior disabled) to {r33_base:.4f} (prior enabled), a difference of {r33_base - r33_off:+.4f}. In the held-out "
+        f"ablation (Section 6.6), removing the same prior changes coverage by {c.mean_sd(39, 'abl_full', 'effective_coverage', 'stress')[0] - c.mean_sd(39, 'abl_no_gs_prior', 'effective_coverage', 'stress')[0]:.4f} "
+        f"in favour of the full model (95% CI $[+0.0075, +0.0379]$, six-part Wilcoxon $p = 0.0312$), the only resolved effect "
+        f"among eleven held-out ablations. The two estimates come from different configurations (reference preset versus "
+        f"frozen parameter set), part sets and draws, and differ by roughly an order of magnitude; we report both, treat the "
+        f"held-out estimate as the one relevant to the claims, and flag the discrepancy as unresolved pending independent "
+        f"replication (Section 6.9). Second, the outer-weight and inner-loop sweeps are non-monotonic across neighbouring "
+        f"settings (for example, $w_{{\\mathrm{{div}}}}$ between 0.4 and 1.2 in {{tab:div_study}}), which is why we do not "
+        f"interpret small stress-coverage differences between mechanism variants as reliable rankings."
     ))
 
     # R35 sensitivity summary
@@ -1536,6 +1626,26 @@ def build_manuscript_v2(c: V2Ctx) -> Dict[str, Any]:
         f"{c.mean_sd(36, 'mif_arm_frozen', 'effective_coverage', 'stress')[0]:.4f} (stress). All subsequent held-out experiments "
         "load this immutable file and verify the digest before running."
     ))
+    B.append(P(
+        "**Development-to-held-out reversal.** On the six development parts the selected configuration exceeded the "
+        "full-budget Yang score in all three regimes (+0.0028 nominal, +0.0034 spatial, +0.0079 stress), which was the stated "
+        "reason for selecting it. On the six held-out parts the ordering reverses: MIF-ARM reaches "
+        f"{c.mean_sd(37, 'mif_arm_frozen', 'effective_coverage', 'stress')[0]:.4f} versus "
+        f"{c.mean_sd(37, 'yang_obs_fill', 'effective_coverage', 'stress')[0]:.4f} under stress (difference "
+        f"{c.paired(37, 'mif_arm_frozen', 'yang_obs_fill', 'effective_coverage', 'stress', hb=True)['mean_diff_a_minus_b']:+.4f}) "
+        f"and {c.mean_sd(37, 'mif_arm_frozen', 'effective_coverage', 'spatial')[0]:.4f} versus "
+        f"{c.mean_sd(37, 'yang_obs_fill', 'effective_coverage', 'spatial')[0]:.4f} under spatial albedo. The coverage levels "
+        "themselves also drop: the strongest planners reach about 0.58--0.61 mean coverage on the development set but only "
+        "0.35--0.40 on the held-out set, and across all methods held-out coverage spans 0.18--0.40. MIF-ARM's per-part "
+        "held-out mean ranges from 0.16 (turntable_220) to 0.67 (fanuc_base) (Table 12). The held-out set contains several "
+        "large or thin parts (car_door 920×540×16 mm, battery_tray 640×490×97 mm, "
+        "linear_rail 600×150×53 mm, turntable_220 253×220×30 mm) whose surface-to-view ratio demands wide travel, whereas the "
+        "development set is dominated by compact bodies. A selection rule that maximises mean coverage on six easy development "
+        "parts therefore need not preserve ranking on six harder, flatter held-out parts. Hash-locking excludes information "
+        "leakage but does not exclude selection overfitting at this sample size; with only six development parts we could not "
+        "run a nested hold-out selection. We report the reversal as a substantive finding about development-based selection "
+        "and return to it in Section 6.9."
+    ))
 
     # 6.3 Main holdout benchmark
     B.append(H(2, "Primary held-out generalisation benchmark"))
@@ -1552,7 +1662,9 @@ def build_manuscript_v2(c: V2Ctx) -> Dict[str, Any]:
                  "surviving-probe RMSE, model-based fused standard uncertainty $u_c$ and open-path joint travel. Bar colours are "
                  "consistent across all figures (MIF-ARM teal; baselines from blue through grey to dark red and pink). Error "
                  "bars denote ±1 SD over the 30 paired `(part, seed)` runs. Mean values are listed in {{tab:holdout_main}}; "
-                 "corresponding stress and nominal regime tables appear in Tables S4–S6.", width=0.84))
+                 "corresponding stress and nominal regime tables appear in Tables S4–S6. Because between-part variation dominates "
+                 "the error bars, paired differences with part-cluster intervals are reported in {{tab:stats_sp}} and "
+                 "{{tab:stats_st}}.", width=0.84))
 
     # Main table on stress + spatial compact
     main_rows = []
@@ -1802,35 +1914,47 @@ def build_manuscript_v2(c: V2Ctx) -> Dict[str, Any]:
         "zero. Held-out ablations resolve a coverage contribution for the Gaussian confidence prior but not for the Bayesian "
         "reflectance belief or observed-only residual variants; the posterior module is therefore retained as optional and "
         "should not be regarded as a validated coverage driver.",
-        "**Baseline-suite coverage.** The nine baselines span set-cover, frontier-based, registration-conditioned, "
-        "neural-rendering and reimplemented Yang variants, but do not include a POMDP planning policy or a learned inspection "
-        "policy trained on development parts; baseline hyperparameters were fixed from their sources or standard defaults "
-        "rather than tuned per workpiece. The comparison therefore bounds what a practical inspection engineer can obtain "
-        "from published designs, not the best achievable by any learned planner.",
+        "**Development-based selection did not transfer.** The frozen configuration beat the strongest baseline on the six "
+        "development parts (+0.0028 nominal, +0.0034 spatial, +0.0079 stress coverage) but trailed it on the six held-out parts "
+        "(-0.0298 spatial, -0.0321 stress). Hash-locking excludes information leakage but not selection error at $n = 6$ "
+        "development parts, and no nested hold-out selection was possible; the parameter choice should therefore be read as an "
+        "illustration of small-sample selection risk rather than as a tuned optimum.",
+        "**Gaussian-prior evidence is inconsistent across stages.** At the reference preset on development parts the prior "
+        "changes stress coverage by only about 0.0006, whereas the held-out ablation attributes 0.0227 to it (the only resolved "
+        "module effect). Configurations and part sets differ, so the discrepancy is unresolved and needs independent replication "
+        "before the prior is described as a validated component.",
+        "**Baseline provenance limits the comparison.** Only two of the nine baseline configurations reimplement published "
+        "planners (Feature FMQ and the Yang degeneracy NBV); seven are in-house or ablated variants, the 3DGS-splat baseline is "
+        "a mesh-derived surrogate rather than an image-trained reconstruction, and the full-budget Yang score is an author-defined "
+        "variant. Baselines received no development-stage tuning comparable to MIF-ARM and were not travel-matched, and the "
+        "suite contains no POMDP or learned inspection policy. Comparisons against weaker in-house variants therefore bound what "
+        "simple heuristics achieve, not the best achievable by a strong or learned planner.",
     ]))
 
     # ---------------- 7. Conclusions ----------------
     B.append(H(1, "Conclusions"))
     trav_top = c.mean_sd(37, top_b, "joint_travel_rad", "stress")[0]
     B.append(P(
-        "This work presented MIF-ARM, a measurement-aware information-field planner on the 6-DoF robot kinematic manifold "
-        "with optional posterior reflectance feedback and model-based fused uncertainty evaluation for structured-light 3D "
-        "inspection. The study targeted the objective mismatch between registration-oriented degeneracy-aware view selection "
-        "and full-surface dimensional metrology. Under a common execution-verified safety gate and budget-filled strong "
-        f"baselines, Yang's native early-stopping rule terminated after {yg_views:.2f} views on average on held-out stress parts "
-        f"and covered {yg_eff:.4f} of the reference area, whereas budget-filling the view score raised mean stress coverage to "
+        "This study asked what measurement-aware viewpoint planning buys for robot-mounted structured-light inspection "
+        "within a controlled surrogate simulation of 12 industrial workpieces, three arms, three photometric regimes and nine "
+        "execution-verified baseline configurations. Under a common execution-verified safety gate, Yang's native "
+        f"degeneracy-aware early stopping terminated after {yg_views:.2f} views on average on held-out stress parts and covered "
+        f"{yg_eff:.4f} of the reference area, whereas budget-filling the same view score raised mean stress coverage to "
         f"{tb_st_eff:.4f} at {trav_top:.2f} rad travel. MIF-ARM reached {m_st_eff:.4f} at {m_st_trav:.2f} rad, about "
-        f"{travel_saving_pct:.0f}% less travel; at matched travel the coverage ordering depends on the budget, and MIF-ARM does "
-        "not dominate the full-budget Yang score in coverage."
+        f"{travel_saving_pct:.0f}% less travel, and was the best method on one of six held-out parts. It therefore does not "
+        "dominate the full-budget Yang score in coverage, and at matched travel the coverage ordering depends on the budget."
     ))
     B.append(P(
-        f"Methodologically, the smooth tangent-rectangle FOV field in the flange camera basis, the multi-standoff "
-        f"collision-verified candidate pool, the D-optimal viewing-direction log-determinant diversity term, trust-region "
-        f"manifold refinement and the optional Bernoulli reflectance posterior with measured-once residual coverage were "
-        f"intended to address the six weaknesses listed in Section 1.3. The held-out evidence supports the Gaussian confidence "
-        f"prior most clearly, does not resolve a coverage benefit for posterior reflectance feedback, and shows mixed "
-        f"common-mask accuracy and inconclusive fused-uncertainty differences. Across the 12-workpiece programme, parameters "
-        f"were frozen and SHA-256 locked on six development parts before six unseen parts were evaluated."
+        "The held-out evidence on the individual modules is equally restrictive. Of eleven single-module ablations, only the "
+        "Gaussian confidence prior has a resolved coverage contribution (+0.0227, 95% CI $[+0.0075, +0.0379]$, six-part "
+        "Wilcoxon $p = 0.0312$); posterior reflectance feedback, D-optimal viewing-direction diversity, trust-region manifold "
+        "refinement, the rectangular FOV gate, flange roll optimisation and the multi-standoff pool are not resolved. The "
+        "frozen configuration that had beaten the strongest baseline on development parts reversed its ordering on held-out "
+        "parts, which we read as a warning about parameter selection on six workpieces rather than as an incidental difference. "
+        "Common-mask RMSE is mixed and the part-cluster interval for the fused-uncertainty difference includes zero. We "
+        "therefore present the smooth tangent-rectangle field, the multi-standoff pool, the D-optimal diversity term, the "
+        "trust-region refinement and the Bernoulli reflectance posterior as an open method specification and this paper as a "
+        "controlled characterization of what such a planner does and does not buy, not as a claim of state-of-the-art coverage."
     ))
     B.append(P(
         f"On the strictly held-out suite under photometric stress, MIF-ARM achieved mean effective coverage {m_st_eff:.4f} "
@@ -1847,20 +1971,25 @@ def build_manuscript_v2(c: V2Ctx) -> Dict[str, Any]:
         "with calibrated Type B components, and physical-cell validation with a real structured-light scanner and measured "
         "surface reflectance maps."
     ))
+    B.append(P(
+        "For inspection practice the interim recommendation is concrete: when views are limited, a budget-filled Yang-style "
+        "coverage score is a strong baseline that measurement-aware scoring did not surpass at equal view count in this "
+        "simulation; measurement-aware planning should be expected to reduce motion cost rather than to raise coverage, and only "
+        "a physical-cell study with calibrated optics and a travel-matched baseline design can establish whether that "
+        "expectation transfers to a real cell."
+    ))
 
     cover_letter = f"""Dear Editor-in-Chief and Associate Editors of *Optics & Laser Technology*,
 
-We are pleased to submit our manuscript entitled "{title}" for consideration as a research article in *Optics & Laser Technology*.
+We are pleased to submit our manuscript entitled "{title}" for consideration as a research paper in *Optics & Laser Technology*.
 
-Three-dimensional structured-light scanning is central to non-contact optical inspection, yet viewpoint planning for robot-mounted scanners is still commonly evaluated either by geometric visibility alone or by stopping rules inherited from point-cloud registration. Building on structured-light metrology and view-planning literature, including your journal's feature-oriented viewpoint planning work (Zhang et al., *Opt. Laser Technol.* 203 (2026) 116282) and the differentiable information field paradigm of InfoField3D, this manuscript makes three advances for optical measurement:
+Three-dimensional structured-light inspection requires viewpoints that balance surface coverage, point-cloud accuracy and motion cost under kinematic, collision and photometric limits. Viewpoint planning for robot-mounted scanners is, however, commonly evaluated by geometric visibility alone or with stopping rules inherited from point-cloud registration, and it is rarely made clear how much measurement-aware scoring adds over a strong coverage-oriented view score. Building on structured-light metrology and view-planning literature, including your journal's feature-oriented viewpoint planning work (Zhang et al., *Opt. Laser Technol.* 203 (2026) 116282) and the differentiable information field paradigm of InfoField3D, this manuscript reports a controlled surrogate-simulation study that answers that question with a pre-specified protocol.
 
-1. We formulate a differentiable measurement-quality information field with a smooth tangent-rectangle FOV gate (logistic edge steepness 90 rad^-1) evaluated in the 6-DoF flange-referenced camera basis, coupled to URDF kinematics, capsule self-collision and 11-point interpolation segment safety.
-2. We develop a manifold-coupled planner combining a multi-standoff collision-verified pool, precision-weighted posterior coverage gain, D-optimal viewing-direction log-determinant diversity, trust-region inner refinement, and an optional Bernoulli grid posterior over surface reflectance. Held-out ablations support the Gaussian confidence prior but do not resolve a coverage benefit for the posterior reflectance module; we report this result rather than presenting the module as a validated driver.
-3. We provide a metrology-oriented evaluation protocol on 12 workpieces (6 development, 6 strictly held-out) against nine execution-verified baselines, including an independent equation-level re-implementation of Yang, Gai & Da's degeneracy-aware view planner (IEEE TVCG 2026). We compare both its native registration stopping rule and a full-budget version of its view score. Parameters were SHA-256 frozen before holdout evaluation, and we report ceiling-normalised coverage, pairwise common-mask RMSE, model-based inverse-variance fused uncertainty (following GUM weighting but excluding Type B terms), part-cluster bootstrap intervals, Wilcoxon–Holm tests, matched-travel interpolation, and cross-arm, ablation and budget results.
+The manuscript makes three contributions. (1) It specifies, with equations and analytic gradients, a differentiable measurement-quality information field with a smooth tangent-rectangle FOV gate in the 6-DoF flange camera basis, coupled to URDF kinematics, capsule self-collision and 11-point segment safety, and releases the specification for reuse or refutation. (2) It provides a provenance-explicit comparison on 12 industrial workpieces (6 development, 6 strictly held-out), 3 AUBO arms and 3 photometric regimes against 9 execution-verified baseline configurations — 2 reimplementations of published planners (Feature FMQ; the equation-level Yang degeneracy NBV of IEEE TVCG 2026) and 7 in-house or ablated variants, including a full-budget Yang score obtained by disabling its early-stopping triggers. Parameters were SHA-256 frozen before held-out evaluation, and coverage, pairwise common-mask RMSE, model-based fused uncertainty (GUM weighting without Type B terms), travel and part-cluster intervals are reported. (3) It reports what the method does and does not buy, including negative results.
 
-On strictly held-out workpieces under photometric stress at ten views, MIF-ARM achieves effective coverage {m_st_eff:.4f}, compared with {tb_st_eff:.4f} for the full-budget Yang view score and {yg_eff:.4f} for Yang's native early stopping. MIF-ARM uses {m_st_trav:.2f} rad of joint travel versus {yfill_trav:.2f} rad for the full-budget Yang score (about {travel_saving_pct:.0f}% less). Its model-based fused uncertainty is {m_st_gum:.4f} mm versus {tb_st_gum:.4f} mm for that baseline, but the paired part-cluster interval includes zero. At matched travel, coverage ordering depends on budget; common-mask RMSE is mixed; and the coverage–travel trade-off is the clearest held-out separation. We report these limitations explicitly rather than claiming uniform dominance.
+On strictly held-out workpieces under photometric stress at ten views, MIF-ARM achieves effective coverage {m_st_eff:.4f}, compared with {tb_st_eff:.4f} for the full-budget Yang view score and {yg_eff:.4f} for Yang's native early stopping, best on one of six held-out parts. It uses {m_st_trav:.2f} rad of joint travel versus {yfill_trav:.2f} rad (about {travel_saving_pct:.0f}% less), and its fused uncertainty is {m_st_gum:.4f} mm versus {tb_st_gum:.4f} mm with a paired interval that includes zero. Of eleven held-out ablations, only the Gaussian confidence prior has a resolved coverage contribution; common-mask RMSE is mixed; and the parameter set selected on the development parts did not transfer to the held-out parts. We state plainly that the demonstrated benefit of measurement-aware planning in this setting is travel efficiency rather than higher coverage.
 
-All results are obtained in a controlled surrogate structured-light simulation with hash-locked parameters and execution-verified baselines; the model is not calibrated to a commercial projector–camera system, and the manuscript states this scope explicitly. Physical-cell validation with a calibrated scanner is the essential next step. We confirm that this manuscript is original, has not been published previously and is not under consideration elsewhere. Simulation data, experiment logs and evaluation scripts are organised for open reproducibility upon acceptance. Author details, funding and the AI-assisted tools declaration will be finalised by the authors prior to formal submission.
+All results come from a controlled surrogate structured-light simulation with hash-locked parameters and execution-verified baselines; the dropout and noise model is not calibrated to a commercial projector–camera system, and the manuscript states this scope explicitly. We submit the study as a characterization and benchmarking contribution for inspection view planning; physical-cell validation with a calibrated scanner is the essential next step, and if the editors judge the absence of physical validation to place the work outside the journal's scope we would understand a transfer recommendation. We confirm that this manuscript is original, has not been published previously and is not under consideration elsewhere. Simulation data, experiment logs and evaluation scripts are organised for open release upon acceptance. Author details, funding and the AI-assisted tools declaration will be finalised before formal submission.
 
 Sincerely,
 The Authors
@@ -2027,6 +2156,9 @@ def _holdout_narrative(c: V2Ctx, top_b: str, tb_st_eff: float, m_st_eff: float,
         f"(MIF-ARM {c.mean_sd(37, 'mif_arm_frozen', 'effective_coverage', 'spatial')[0]:.4f} vs. {best_b_sp_eff:.4f}, difference "
         f"{sp_pair['mean_diff_a_minus_b']:+.4f}, CI {_ci_str(sp_pair)}) and nominal albedo (MIF-ARM "
         f"{c.mean_sd(37, 'mif_arm_frozen', 'effective_coverage', 'nominal')[0]:.4f} vs. best baseline {best_b_nm_eff:.4f}). "
+        "Per-part results reinforce the point: MIF-ARM achieves the highest mean effective coverage on only one of the six "
+        "held-out workpieces (fanuc_base) in both spatial and stress regimes, while the full-budget Yang score is best on the "
+        f"other five ({{tab:holdout_perpart}}). "
         f"Relative to conventional Greedy NBV ({nbv_st_eff:.4f} on stress), MIF-ARM's stress coverage difference is "
         f"{cov_n['mean_diff_a_minus_b']:+.4f} (CI {_ci_str(cov_n)}, part Wilcoxon p = {cov_n['p_part_wilcoxon']:.4f}).\n\n"
         f"Third, **precision and motion efficiency must be read jointly with coverage**. Mean model-based fused standard "
@@ -2230,14 +2362,9 @@ def _budget_narrative(c: V2Ctx) -> str:
         "By contrast, MIF-ARM and the budget-filled Yang score saturate the budget at every $K$ and convert additional views "
         "into monotone coverage gains, with the same ordering at $K=12$ as at $K=10$. Full precision, fused-uncertainty and "
         "travel curves across all three photometric regimes are provided in Table S19.\n\n"
-        "This table also exposes a motion-cost caveat: matching view count is not matching joint travel. At $K=10$ the "
-        f"full-budget Yang score uses {y_trav10:.2f} rad versus {m_trav10:.2f} rad for MIF-ARM "
-        f"({(y_trav10 / max(m_trav10, 1e-9) - 1.0) * 100:.0f}% more). Linear interpolation of the three-seed budget means "
-        f"indicates that at MIF-ARM's $K=8$ travel ({m_trav8:.2f} rad), MIF-ARM reaches {m_cov8:.4f}, Greedy NBV "
-        f"{_fmt_cov(nbv8)} and the interpolated Yang score {_fmt_cov(yang8)}; at MIF-ARM's $K=10$ travel "
-        f"({m_trav10:.2f} rad), MIF-ARM reaches {m_cov10:.4f} and the interpolated Yang score {_fmt_cov(yang10)}, whereas "
-        f"Greedy NBV's largest tested travel is {nbv_trav12:.2f} rad ({_fmt_cov(nbv10)} at {m_trav10:.2f} rad). Because each "
-        "budget point is based on three seeds and interpolation is piecewise linear, these matched-travel values are "
-        "approximate. They show that the full-budget Yang score's coverage lead at $K=10$ is partly purchased by additional "
-        "travel, while Greedy NBV is slightly better than MIF-ARM at about 8.5 rad; no planner dominates at matched travel."
+        "Matching view count is not matching joint travel. At $K=10$ the full-budget Yang score uses "
+        f"{y_trav10:.2f} rad versus {m_trav10:.2f} rad for MIF-ARM "
+        f"({(y_trav10 / max(m_trav10, 1e-9) - 1.0) * 100:.0f}% more). The approximate matched-travel comparison obtained by "
+        "piecewise-linear interpolation of the three-seed budget means, and its caveats, are reported once in Section 6.4 "
+        "and not repeated here; the underlying per-budget travel and coverage values are listed in Table S19."
     )

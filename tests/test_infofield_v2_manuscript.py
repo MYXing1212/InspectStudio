@@ -171,14 +171,14 @@ def test_manuscript_v2_blocks_resolve_and_math_valid(frozen_doc):
     assert "TVCG" in L.bibtex_dump(L.prepare_ctx(built["blocks"], built["meta"]["abstract"])["cite_order"]) or True
 
 
-def test_supplementary_v2_numbering_s1_to_s21(frozen_doc):
+def test_supplementary_v2_numbering_s1_to_s22(frozen_doc):
     c = _StubV2Ctx(frozen_doc)
     blocks = S.build_supplementary_v2(c)
     md = L.render_markdown(blocks, {"title": "SI", "skip_front": True}, title_override="SI")
     md = re.sub(r"\*\*Table (\d+)\.\*\* Table S\d+\. ", r"**Table S\1.** ", md)
     validate_pandoc_math(md, "stub-supp")
     snums = [int(x) for x in re.findall(r"\*\*Table S(\d+)\.\*\*", md)]
-    assert snums == list(range(1, 22))
+    assert snums == list(range(1, 23))
 
 
 def test_frozen_ref_keys_are_valid_planparams():
