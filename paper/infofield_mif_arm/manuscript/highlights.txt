@@ -1,5 +1,5 @@
-Measurement-aware field embeds structured-light quality into view information
-Analytic field gradients drive inner ascent on the six-axis joint manifold
-Outer score jointly balances coverage, precision and joint path regularity
-Observed feedback resists unknown albedo shifts better than model priors
-Path roughness falls 81.8% vs. NBV with zero clearance-limit violations
+Exact rectangular-FOV measurement field coupled to 6-DoF flange pose
+D-optimal viewing diversity and multi-standoff executable view pool
+Bayesian reflectance posterior drives re-visits to dark surface patches
+Strict parameter freeze on 6 parts before testing 6 unseen workpieces
+Ceiling-normalised coverage, common-mask RMSE and GUM uncertainty

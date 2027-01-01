@@ -203,6 +203,34 @@ BIB["lyu2026infofield3d"]["title"] = "InfoField3D: Differentiable Information Fi
 BIB["lyu2026infofield3d"]["year"] = "2026"
 BIB["lyu2026infofield3d"]["md"] = "H. Lyu, Y. Luo, InfoField3D: Differentiable information field for embodied task-oriented view planning, arXiv:2611.29230 (2026)."
 BIB["kerbl2023gaussian"]["author"] = "Kerbl, Bernhard and Kopanas, Georgios and Leimk{\\\"u}hler, Thomas and Drettakis, George"
+BIB["fedorov1972theory"] = {
+    "type": "book",
+    "author": "Fedorov, Valerii V.",
+    "title": "Theory of Optimal Experiments",
+    "publisher": "Academic Press",
+    "address": "New York",
+    "year": "1972",
+    "md": "V. V. Fedorov, Theory of Optimal Experiments, Academic Press, New York, 1972.",
+}
+BIB["atkinson2007optimum"] = {
+    "type": "book",
+    "author": "Atkinson, Anthony C. and Donev, Alexander N. and Tobias, Randall D.",
+    "title": "Optimum Experimental Designs, with SAS",
+    "publisher": "Oxford University Press",
+    "address": "Oxford",
+    "year": "2007",
+    "edition": "2nd",
+    "md": "A. C. Atkinson, A. N. Donev, R. D. Tobias, Optimum Experimental Designs, with SAS, 2nd ed., Oxford University Press, Oxford, 2007.",
+}
+BIB["bishop2006pattern"] = {
+    "type": "book",
+    "author": "Bishop, Christopher M.",
+    "title": "Pattern Recognition and Machine Learning",
+    "publisher": "Springer",
+    "address": "New York",
+    "year": "2006",
+    "md": "C. M. Bishop, Pattern Recognition and Machine Learning, Springer, New York, 2006.",
+}
 
 
 def bibtex_dump(keys) -> str:
@@ -228,8 +256,36 @@ TEX_ESC = {
 }
 
 
+TEX_PLAIN_UNICODE = {
+    "°": r"$^{\circ}$",
+    "±": r"$\pm$",
+    "Δ": r"$\Delta$",
+    "…": r"\ldots{}",
+    "∈": r"$\in$",
+    "−": "-",
+    "–": "--",
+    "—": "---",
+    "×": r"$\times$",
+}
+
+
+TEX_MATH_UNICODE = {
+    "Δ": r"\Delta ", "±": r"\pm ", "∈": r"\in ", "−": "-", "°": r"^{\circ}",
+    "×": r"\times ", "…": r"\ldots ", "–": "-", "—": "-",
+}
+
+
+def _tex_math_ascii(s: str) -> str:
+    for k, v in TEX_MATH_UNICODE.items():
+        s = s.replace(k, v)
+    return s
+
+
 def _tex_escape_plain(s: str) -> str:
-    return "".join(TEX_ESC.get(c, c) for c in s)
+    esc = "".join(TEX_ESC.get(c, c) for c in s)
+    for k, v in TEX_PLAIN_UNICODE.items():
+        esc = esc.replace(k, v)
+    return esc
 
 
 def _fmt_bold_italic(s: str, mode: str) -> str:
@@ -293,6 +349,8 @@ def convert_inline(text: str, mode: str, ctx: dict) -> str:
 
 
 def _tex_escape_code(s: str) -> str:
+    for a, b in (("−", "-"), ("–", "-"), ("—", "--"), ("…", "..."), ("±", "+/-"), ("°", " deg"), ("×", "x"), ("Δ", "d"), ("∈", "in")):
+        s = s.replace(a, b)
     return s.replace("\\", r"\textbackslash{}").replace("_", r"\_").replace("&", r"\&").replace("%", r"\%").replace("#", r"\#").replace("{", r"\{").replace("}", r"\}")
 
 
@@ -555,7 +613,7 @@ def render_latex(blocks: list[dict], meta: dict) -> str:
         r"\section*{Declaration of competing interest}",
         r"The authors declare that they have no known competing financial interests or personal relationships that could have appeared to influence the work reported in this paper.",
         r"\section*{Data and code availability}",
-        r"All simulation scripts, the frozen parameter configuration, the complete 20-round iteration logs (R00--R21), raw result JSON files, statistical analyses and figure-generation scripts are organised in the project repository on branch \texttt{research/infofield3d-measurement-nbv} (public repository URL and archival DOI to be inserted by the authors prior to submission).",
+        r"All simulation scripts, the SHA-256-locked frozen parameter configuration, the complete two-round iteration logs (R00--R21 and R22--R41, 40 formal rounds), raw result JSON files, statistical analyses and figure-generation scripts are organised in the project repository on branch \texttt{research/infofield3d-measurement-nbv} (public repository URL and archival DOI to be inserted by the authors prior to submission).",
         r"\section*{Declaration of generative AI and AI-assisted technologies in the writing process}",
         r"During the preparation of this work the authors used AI-assisted software development and language tools to assist with code drafting, data processing scripts and language editing. After using these tools, the authors reviewed and edited the content as needed and take full responsibility for the content of the publication. [Authors: confirm or adapt to actual usage before submission.]",
         r"\section*{Acknowledgements and funding}",
@@ -604,18 +662,15 @@ def convert_manuscript_inline(text: str, ctx: dict, mode: str) -> str:
     text = re.sub(r"\{\{tab:([^}]+)\}\}", lambda m: keep(r"Table~\ref{tab:" + m.group(1).strip() + "}" if mode == "tex" else f"Table {ctx['tab_num'].get(m.group(1).strip(), '?')}"), text)
     text = re.sub(r"\{\{eqnum:([^}]+)\}\}", lambda m: keep(r"\ref{eq:" + m.group(1).strip() + "}" if mode == "tex" else str(ctx["eq_num"].get(m.group(1).strip(), "?"))), text)
     text = re.sub(r"\{\{eq:([^}]+)\}\}", lambda m: keep(r"Eq.~\ref{eq:" + m.group(1).strip() + "}" if mode == "tex" else f"Eq. ({ctx['eq_num'].get(m.group(1).strip(), '?')})"), text)
-    text = re.sub(r"\$([^$]+)\$", lambda m: keep("$" + m.group(1) + "$"), text)
-    text = re.sub(r"`([^`]+)`", lambda m: keep((r"\texttt{" + m.group(1).replace("_", r"\_").replace("%", r"\%") + "}") if mode == "tex" else "`" + m.group(1) + "`"), text)
+    text = re.sub(r"\$([^$]+)\$", lambda m: keep("$" + (_tex_math_ascii(m.group(1)) if mode == "tex" else m.group(1)) + "$"), text)
+    text = re.sub(r"`([^`]+)`", lambda m: keep((r"\texttt{" + _tex_escape_code(m.group(1)) + "}") if mode == "tex" else "`" + m.group(1) + "`"), text)
 
     # 2. Escape/format remaining text.
     parts = re.split(r"(\x00\d+\x00)", text)
     for i, p in enumerate(parts):
         if p.startswith("\x00") and p.endswith("\x00"):
             continue
-        p = "".join(TEX_ESC.get(c, c) for c in p) if mode == "tex" else p
-        if mode == "tex":
-            p = (p.replace("×", r"$\times$").replace("−", r"$-$")
-                 .replace("–", "--").replace("—", "---"))
+        p = _tex_escape_plain(p) if mode == "tex" else p
         p = re.sub(r"\*\*(.+?)\*\*", (r"\\textbf{\1}" if mode == "tex" else r"**\1**"), p)
         if mode == "tex":
             p = re.sub(r"(?<!\w)\*([^*]+)\*(?!\w)", r"\\emph{\1}", p)
@@ -625,7 +680,7 @@ def convert_manuscript_inline(text: str, ctx: dict, mode: str) -> str:
 
 
 def convert_manuscript_inline_or_math_tex(desc: str) -> str:
-    return "".join(part if i % 2 == 1 else "".join(TEX_ESC.get(c, c) for c in part) for i, part in enumerate(re.split(r"(\$[^$]+\$)", desc)))
+    return "".join(f"${_tex_math_ascii(part[1:-1])}$" if i % 2 == 1 else _tex_escape_plain(part) for i, part in enumerate(re.split(r"(\$[^$]+\$)", desc)))
 
 
 # ---------------------------------------------------------------------------
@@ -734,19 +789,19 @@ def render_markdown(blocks: list[dict], meta: dict, title_override: str = "") ->
     md.append("## Declaration of competing interest\n")
     md.append("The authors declare that they have no known competing financial interests or personal relationships that could have appeared to influence the work reported in this paper.\n")
     md.append("## Data and code availability\n")
-    md.append("All simulation scripts, the frozen parameter configuration, the complete 20-round iteration logs (R00–R21), raw result JSON files, statistical analyses and figure-generation scripts are organised in the project repository on branch `research/infofield3d-measurement-nbv` (public repository URL and archival DOI to be inserted by the authors prior to submission).\n")
+    md.append("All simulation scripts, the SHA-256-locked frozen parameter configuration, the complete two-round iteration logs (R00–R21 and R22–R41, 40 formal rounds), raw result JSON files, statistical analyses and figure-generation scripts are organised in the project repository on branch `research/infofield3d-measurement-nbv` (public repository URL and archival DOI to be inserted by the authors prior to submission).\n")
     md.append("## Declaration of generative AI and AI-assisted technologies in the writing process\n")
     md.append("During the preparation of this work the authors used AI-assisted software development and language tools to assist with code drafting, data processing scripts and language editing. After using these tools, the authors reviewed and edited the content as needed and take full responsibility for the content of the publication. [Authors: confirm or adapt to actual usage before submission.]\n")
     md.append("## Acknowledgements and funding\n")
     md.append("[Funding sources and grant numbers to be completed by the authors.]\n")
 
     # References (numbered by first appearance)
-    md.append("\n# References\n")
-    for i, k in enumerate(ctx["cite_order"], start=1):
-        ref_md = BIB[k]["md"]
-        # Escape only underscores in URLs? Keep URLs clean; & in Optics & Laser Tech is fine in Markdown.
-        ref_md = re.sub(r"\*([^*]+)\*", r"*\1*", ref_md)
-        md.append(f"**[{i}]** {ref_md}\n")
+    if ctx["cite_order"]:
+        md.append("\n# References\n")
+        for i, k in enumerate(ctx["cite_order"], start=1):
+            ref_md = BIB[k]["md"]
+            ref_md = re.sub(r"\*([^*]+)\*", r"*\1*", ref_md)
+            md.append(f"**[{i}]** {ref_md}\n")
 
     return "\n".join(md)
 

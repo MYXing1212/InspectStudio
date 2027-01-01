@@ -51,6 +51,8 @@ class ArmModel:
         min_table_clearance_mm: float = 15.0,
         min_pos_sigma_mm: float = 50.0,
         table_z_mm: float = 0.0,
+        enable_self_collision: bool = False,
+        self_link_radius_mm: float = 32.0,
     ) -> None:
         from sim import robot_kinematics, urdf_visual
 
@@ -68,6 +70,8 @@ class ArmModel:
         self.min_table_clearance_mm = float(min_table_clearance_mm)
         self.min_pos_sigma_mm = float(min_pos_sigma_mm)
         self.table_z_mm = float(table_z_mm)
+        self.enable_self_collision = bool(enable_self_collision)
+        self.self_link_radius_mm = float(self_link_radius_mm)
         self._steps = self.kin._frame_steps
         self._n_links = len(self.kin.link_names)
         self._link_idx = {n: i for i, n in enumerate(self.kin.link_names)}
@@ -177,6 +181,73 @@ class ArmModel:
             ja[2, jidx] = wx * ay - wy * ax
         return pos, axis, jp, ja
 
+    def sensor_frame(self, q: Sequence[float]) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """Return ``(pos, axis, R_cam, J_xcam, J_ycam)`` with true flange orientation.
+
+        ``R_cam`` has columns ``[x_cam, y_cam, z_cam]`` where ``x_cam`` is flange
+        ``x`` axis, ``y_cam`` is flange ``y`` axis and ``z_cam = axis`` is flange
+        ``+Z`` (optical axis).  Unlike a world-up heuristic, this basis reflects
+        the actual joint roll of ``q``.  ``J_xcam = dx_cam/dq`` and ``J_ycam`` are
+        exact analytic Jacobians from world joint angular velocities.
+        """
+        P, R, joints = self._fast_fk_chain(q)
+        r = R[self._tip_idx]
+        pos = P[self._tip_idx] + r @ self.offset
+        x_cam = r[:, 0] / max(float(np.linalg.norm(r[:, 0])), 1e-12)
+        y_cam = r[:, 1] / max(float(np.linalg.norm(r[:, 1])), 1e-12)
+        axis = r[:, 2] / max(float(np.linalg.norm(r[:, 2])), 1e-12)
+        J_x = np.zeros((3, self.dof), dtype=float)
+        J_y = np.zeros((3, self.dof), dtype=float)
+        for jidx, _piv, w in joints:
+            J_x[:, jidx] = np.cross(w, x_cam)
+            J_y[:, jidx] = np.cross(w, y_cam)
+        return pos, axis, np.column_stack([x_cam, y_cam, axis]), J_x, J_y
+
+    def self_collision_margin_mm(self, q: Sequence[float]) -> float:
+        """Minimum signed clearance between non-adjacent link capsule segments.
+
+        Segments are consecutive link-joint segments from shoulder to wrist3 plus
+        the 120 mm flange->optical-centre tool body (capsule radius equal to
+        ``self_link_radius_mm``).  Pairs separated by at most one intervening link
+        (index gap <= 2) are adjacent neighbours and excluded, since they share a
+        physical joint housing.  Positive margin means no capsule overlap.
+        """
+        P, _R, _j = self._fast_fk_chain(q)
+        chain_names = self._chain_link_names()
+        chain_idx = [self._link_idx[n] for n in chain_names if n in self._link_idx]
+        pts = [P[i] for i in chain_idx]
+        tip_pt = P[self._tip_idx] + _R[self._tip_idx] @ self.offset
+        if np.linalg.norm(pts[-1] - tip_pt) > 1e-6:
+            pts.append(tip_pt)
+        n = len(pts) - 1
+        min_margin = float("inf")
+        for i in range(n):
+            for j in range(i + 3, n):
+                d = _seg_seg_distance(pts[i], pts[i + 1], pts[j], pts[j + 1])
+                margin = d - 2.0 * self.self_link_radius_mm
+                if margin < min_margin:
+                    min_margin = margin
+        return float(min_margin)
+
+    def segment_path_feasible(
+        self, q_a: Sequence[float], q_b: Sequence[float], n_steps: int = 8,
+        margin_rad: float = 0.0,
+    ) -> Tuple[bool, int]:
+        """Linear joint-space interpolation check between two configurations.
+
+        Returns ``(ok, min_clearance_status)``; checks all interior samples at
+        fractions ``k/(n_steps+1)`` for limits + workpiece/table/singularity
+        feasibility (and self-collision when enabled).
+        """
+        qa = np.asarray(q_a, dtype=float)
+        qb = np.asarray(q_b, dtype=float)
+        for k in range(1, int(n_steps) + 1):
+            t = k / float(int(n_steps) + 1)
+            q = qa + t * (qb - qa)
+            if not self.within_limits(q, margin_rad) or not self.feasible(q):
+                return False, k
+        return True, 0
+
     def pos_sigma_min(self, q: Sequence[float]) -> float:
         """Smallest singular value of the 3x6 sensor-origin Jacobian (mm/rad)."""
         _p, _a, jp, _ja = self.sensor_state(q)
@@ -238,7 +309,7 @@ class ArmModel:
 
     def feasibility_detail(self, q: Sequence[float], *, check_collision: bool = True) -> Dict[str, Any]:
         key = tuple(np.round(np.asarray(q, dtype=float), 4))
-        cache_key = (key, bool(check_collision), round(self.table_z_mm, 3))
+        cache_key = (key, bool(check_collision), round(self.table_z_mm, 3), bool(self.enable_self_collision))
         if cache_key in self._cache:
             return self._cache[cache_key]
         reasons: List[str] = []
@@ -252,12 +323,18 @@ class ArmModel:
             reasons.append("collision")
         if check_collision and tclr < self.min_table_clearance_mm:
             reasons.append("table")
+        self_margin = float("inf")
+        if check_collision and self.enable_self_collision:
+            self_margin = self.self_collision_margin_mm(q)
+            if self_margin < 0.0:
+                reasons.append("self_collision")
         info = {
             "feasible": not reasons,
             "reasons": reasons,
             "clearance_mm": float(clr),
             "table_clearance_mm": float(tclr),
             "pos_sigma_min": float(s_ratio),
+            "self_margin_mm": float(self_margin),
         }
         self._cache[cache_key] = info
         return info
@@ -288,6 +365,7 @@ class ArmModel:
             tuple(np.round(xt, 2)), tuple(np.round(at, 3)),
             tuple(np.round(np.asarray(seed, dtype=float), 3)) if seed is not None else None,
             int(n_seeds), bool(check_collision), int(seed_offset),
+            bool(self.enable_self_collision), float(rotation_weight_mm),
         )
         if key in self._ik_cache:
             q_c, ok_c, pe, ae = self._ik_cache[key]
@@ -356,3 +434,154 @@ class ArmModel:
         ))
         self._ik_cache[key] = (best_q.copy(), ok, best_pe, best_ae)
         return best_q, ok, best_pe, best_ae
+
+    def ik_pose(
+        self,
+        target_pos_mm: Sequence[float],
+        target_R_cam: np.ndarray,
+        seed: Optional[Sequence[float]] = None,
+        *,
+        n_seeds: int = 4,
+        max_iterations: int = 90,
+        pos_tol_mm: float = 2.0,
+        ang_tol_rad: float = 0.05,
+        check_collision: bool = True,
+        rotation_weight_mm: float = 80.0,
+    ) -> Tuple[np.ndarray, bool, float, float]:
+        """Full 6-DoF DLS IK for camera position and camera rotation ``R_cam``.
+
+        Uses the exact world angular-velocity Jacobian of the flange (columns
+        ``w_j`` of joints driving the tip link) and axis-angle orientation error.
+        Roll about the optical axis is therefore controllable.
+        """
+        xt = np.asarray(target_pos_mm, dtype=float).reshape(3)
+        Rt = np.asarray(target_R_cam, dtype=float).reshape(3, 3)
+        seeds: List[np.ndarray] = []
+        if seed is not None:
+            seeds.append(self.clamp(seed))
+        presets = [
+            np.array([0.0, -0.8, 1.6, 0.0, 1.0, 0.0]),
+            np.array([0.0, 0.6, 1.5, 0.0, -1.2, 0.0]),
+            np.array([-0.6, -1.0, 2.0, 0.5, 1.2, 0.0]),
+            np.array([0.8, -1.2, 1.8, -0.6, 0.9, 0.0]),
+            np.array([-1.2, 0.9, 1.4, 0.8, -0.8, 0.0]),
+        ]
+        seeds.extend(self.clamp(p) for p in presets)
+        rng = np.random.default_rng(20261111)
+        while len(seeds) < n_seeds + (1 if seed is not None else 0) + 2:
+            seeds.append(self.clamp(rng.uniform(self.lo, self.hi)))
+        budget = min(len(seeds), max(n_seeds, 5) + (1 if seed is not None else 0))
+
+        best_q = seeds[0]
+        best_score = float("inf")
+        best_pe, best_ae = float("inf"), float("inf")
+        for s in seeds[:budget]:
+            q = self.clamp(s)
+            for _ in range(max_iterations):
+                pos, _ax, jp, _ja = self.sensor_state(q)
+                _P, R_all, joints = self._fast_fk_chain(q)
+                r = R_all[self._tip_idx]
+                w_mat = np.zeros((3, self.dof), dtype=float)
+                for jidx, _piv, w in joints:
+                    w_mat[:, jidx] = w
+                R_err = Rt @ r.T
+                tr = float(np.clip((np.trace(R_err) - 1.0) * 0.5, -1.0, 1.0))
+                ae = math.acos(tr)
+                if ae < 1e-7:
+                    e_rot = np.zeros(3)
+                else:
+                    skew_v = np.array([R_err[2, 1] - R_err[1, 2], R_err[0, 2] - R_err[2, 0], R_err[1, 0] - R_err[0, 1]])
+                    e_rot = (ae / (2.0 * math.sin(ae))) * skew_v
+                ep = xt - pos
+                pe = float(np.linalg.norm(ep))
+                if pe < pos_tol_mm and ae < ang_tol_rad:
+                    if not check_collision or self.feasible(q):
+                        return q.copy(), True, pe, ae
+                    q = self.clamp(q + rng.normal(0.0, 0.12, self.dof))
+                    continue
+                J = np.vstack([jp, rotation_weight_mm * w_mat])
+                e = np.concatenate([ep, rotation_weight_mm * e_rot])
+                jj = J @ J.T
+                sv = np.linalg.svd(J, compute_uv=False)
+                lam2 = (0.03 * max(float(sv[0]), 1.0)) ** 2 * 0.05 + 1e-2
+                try:
+                    dq = J.T @ np.linalg.solve(jj + lam2 * np.eye(6), e)
+                except np.linalg.LinAlgError:
+                    break
+                nrm = float(np.linalg.norm(dq))
+                if nrm > 0.35:
+                    dq *= 0.35 / nrm
+                q = self.clamp(q + dq)
+            pos, _ax, _jp, _ja = self.sensor_state(q)
+            _P, R_all, _jj2 = self._fast_fk_chain(q)
+            r = R_all[self._tip_idx]
+            tr = float(np.clip((np.trace(Rt @ r.T) - 1.0) * 0.5, -1.0, 1.0))
+            pe, ae = float(np.linalg.norm(xt - pos)), math.acos(tr)
+            sc = pe + 100.0 * ae
+            if sc < best_score:
+                best_score, best_q, best_pe, best_ae = sc, q.copy(), pe, ae
+        ok = bool(best_pe < pos_tol_mm and best_ae < ang_tol_rad and (
+            not check_collision or self.feasible(best_q)
+        ))
+        return best_q, ok, best_pe, best_ae
+
+
+def camera_rotation_from_axis_roll(axis: Sequence[float], roll_rad: float = 0.0, up: Sequence[float] = (0.0, 0.0, 1.0)) -> np.ndarray:
+    """Camera rotation ``R_cam`` whose ``z_cam`` equals unit ``axis`` and whose
+    ``x_cam`` is world-up basis rotated by ``roll_rad`` around ``axis``."""
+    z = np.asarray(axis, dtype=float).reshape(3)
+    z = z / max(float(np.linalg.norm(z)), 1e-12)
+    u = np.asarray(up, dtype=float).reshape(3)
+    if abs(float(np.dot(u, z))) > 0.95:
+        u = np.array([0.0, 1.0, 0.0])
+    x0 = np.cross(u, z)
+    x0 = x0 / max(float(np.linalg.norm(x0)), 1e-12)
+    y0 = np.cross(z, x0)
+    c, s = math.cos(float(roll_rad)), math.sin(float(roll_rad))
+    x = c * x0 + s * y0
+    y = -s * x0 + c * y0
+    return np.column_stack([x, y, z])
+
+
+def _seg_seg_distance(p1: np.ndarray, q1: np.ndarray, p2: np.ndarray, q2: np.ndarray) -> float:
+    """Minimum distance between 3D line segments ``[p1,q1]`` and ``[p2,q2]``."""
+    u = q1 - p1
+    v = q2 - p2
+    w = p1 - p2
+    a = float(np.dot(u, u))
+    b = float(np.dot(u, v))
+    c = float(np.dot(v, v))
+    d = float(np.dot(u, w))
+    e = float(np.dot(v, w))
+    D = a * c - b * b
+    sN, sD, tN, tD = D, D, D, D
+    if D < 1e-9:
+        sN, sD = 0.0, 1.0
+        tN, tD = e, c
+    else:
+        sN = b * e - c * d
+        tN = a * e - b * d
+        if sN < 0.0:
+            sN, tN, tD = 0.0, e, c
+        elif sN > sD:
+            sN, tN, tD = sD, e + b, c
+    if tN < 0.0:
+        tN = 0.0
+        if -d < 0.0:
+            sN = 0.0
+        elif -d > a:
+            sN = sD
+        else:
+            sN = -d
+    elif tN > tD:
+        tN = tD
+        if (-d + b) < 0.0:
+            sN = 0.0
+        elif (-d + b) > a:
+            sN = sD
+        else:
+            sN = -d + b
+    sc = 0.0 if abs(sN) < 1e-12 else sN / sD
+    tc = 0.0 if abs(tN) < 1e-12 else tN / tD
+    diff = w + sc * u - tc * v
+    return float(np.linalg.norm(diff))

@@ -1,0 +1,134 @@
+{
+  "meta": {
+    "round": 41,
+    "dev_only": false,
+    "title": "R41 Deterministic replay, uncontended cold-timing and summary audit",
+    "goal": "Verify bit-level trajectory/metric reproducibility across fresh processes and measure single-process uncontended cold planning times.",
+    "uses_frozen": true,
+    "special": "replay_and_cold_timing"
+  },
+  "result": {
+    "replay_max_abs_q_diff": 0.0,
+    "replay_max_abs_metric_diff": 0.0,
+    "cold_timing_mode": "strictly sequential fresh child process per part, caches cleared before each method",
+    "cold_plan_time_mean_s": {
+      "mif_arm_frozen": 13.842,
+      "normal_raster": 15.133,
+      "visibility_cone": 19.12,
+      "nbv": 19.151,
+      "gs_nbv": 24.662,
+      "feature_fmq": 4.954,
+      "degeneracy_nbv": 2.912,
+      "gain_frontier": 19.127,
+      "yang_degeneracy_nbv": 25.028,
+      "yang_obs_fill": 29.17
+    },
+    "per_part": [
+      {
+        "part": "flange",
+        "q_dmax": 0.0,
+        "metric_diff": 0.0,
+        "cold_times": {
+          "mif_arm_frozen": 14.1508,
+          "normal_raster": 9.8227,
+          "visibility_cone": 16.888,
+          "nbv": 16.9733,
+          "gs_nbv": 22.4051,
+          "feature_fmq": 6.6664,
+          "degeneracy_nbv": 2.8751,
+          "gain_frontier": 16.9245,
+          "yang_degeneracy_nbv": 21.7695,
+          "yang_obs_fill": 25.6724
+        }
+      },
+      {
+        "part": "link_1",
+        "q_dmax": 0.0,
+        "metric_diff": 0.0,
+        "cold_times": {
+          "mif_arm_frozen": 13.9514,
+          "normal_raster": 20.3391,
+          "visibility_cone": 19.6009,
+          "nbv": 19.3673,
+          "gs_nbv": 25.181,
+          "feature_fmq": 5.7895,
+          "degeneracy_nbv": 3.1458,
+          "gain_frontier": 19.5129,
+          "yang_degeneracy_nbv": 23.6085,
+          "yang_obs_fill": 35.5163
+        }
+      },
+      {
+        "part": "fanuc_base",
+        "q_dmax": 0.0,
+        "metric_diff": 0.0,
+        "cold_times": {
+          "mif_arm_frozen": 13.57,
+          "normal_raster": 11.1664,
+          "visibility_cone": 18.0039,
+          "nbv": 18.1014,
+          "gs_nbv": 23.5621,
+          "feature_fmq": 5.1654,
+          "degeneracy_nbv": 3.0996,
+          "gain_frontier": 17.9613,
+          "yang_degeneracy_nbv": 22.0831,
+          "yang_obs_fill": 27.3932
+        }
+      },
+      {
+        "part": "turntable_220",
+        "q_dmax": 0.0,
+        "metric_diff": 0.0,
+        "cold_times": {
+          "mif_arm_frozen": 14.0129,
+          "normal_raster": 12.5267,
+          "visibility_cone": 21.6676,
+          "nbv": 21.7277,
+          "gs_nbv": 27.0723,
+          "feature_fmq": 1.6456,
+          "degeneracy_nbv": 2.9815,
+          "gain_frontier": 22.097,
+          "yang_degeneracy_nbv": 27.9282,
+          "yang_obs_fill": 29.3714
+        }
+      },
+      {
+        "part": "linear_rail",
+        "q_dmax": 0.0,
+        "metric_diff": 0.0,
+        "cold_times": {
+          "mif_arm_frozen": 13.0649,
+          "normal_raster": 18.6557,
+          "visibility_cone": 18.4197,
+          "nbv": 18.2937,
+          "gs_nbv": 23.5951,
+          "feature_fmq": 5.3416,
+          "degeneracy_nbv": 2.9606,
+          "gain_frontier": 18.1075,
+          "yang_degeneracy_nbv": 27.2326,
+          "yang_obs_fill": 27.4495
+        }
+      },
+      {
+        "part": "battery_tray",
+        "q_dmax": 0.0,
+        "metric_diff": 0.0,
+        "cold_times": {
+          "mif_arm_frozen": 14.2997,
+          "normal_raster": 18.289,
+          "visibility_cone": 20.1396,
+          "nbv": 20.4434,
+          "gs_nbv": 26.1558,
+          "feature_fmq": 5.1156,
+          "degeneracy_nbv": 2.4083,
+          "gain_frontier": 20.1565,
+          "yang_degeneracy_nbv": 27.5464,
+          "yang_obs_fill": 29.6154
+        }
+      }
+    ],
+    "n_ref_probes": 8000
+  },
+  "wall_time_s": 1215.75,
+  "timestamp": "2027-01-01T07:44:39.624128"
+}

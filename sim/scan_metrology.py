@@ -76,6 +76,12 @@ class MetrologyConfig:
     min_survival_prob: float = 0.0
     table_z_mm: Optional[float] = None   # solid support plane: rays below/at plane are blocked
     rho_mode: str = "uniform"            # "uniform" | "spatial" (unknown spatially varying albedo)
+    dropout_weights: Optional[Tuple[float, float, float, float]] = None  # override logistic weights
+    rho_base: float = 0.80               # spatial albedo baseline (spatial mode)
+    rho_amp: float = 0.18                # spatial sinusoidal amplitude
+    rho_dark_amp: float = 0.50           # spatial dark-patch depth
+    rho_clip_min: float = 0.20
+    rho_clip_max: float = 0.98
 
 
 class ScanMetrology:
@@ -149,7 +155,10 @@ class ScanMetrology:
         if self._dropout is None:
             from sim import measurement_quality
 
-            self._dropout = measurement_quality.default_model()
+            if self.cfg.dropout_weights is not None:
+                self._dropout = measurement_quality.DropoutModel(np.asarray(self.cfg.dropout_weights, dtype=float))
+            else:
+                self._dropout = measurement_quality.default_model()
         return self._dropout
 
     def _face_geometry(self):
@@ -210,10 +219,11 @@ class ScanMetrology:
             return np.full(len(points_mm), float(self.cfg.reflectance), dtype=float)
         u = (np.asarray(points_mm, dtype=float) - self.rho_center[None, :]) / self.rho_halfspan[None, :]
         nx, ny = u[:, 0], u[:, 1]
-        rho = 0.80 + 0.18 * np.sin(3.1 * nx) * np.cos(3.1 * ny) - 0.50 * np.exp(
+        cfg = self.cfg
+        rho = cfg.rho_base + cfg.rho_amp * np.sin(3.1 * nx) * np.cos(3.1 * ny) - cfg.rho_dark_amp * np.exp(
             -((nx - 0.15) ** 2 + (ny + 0.10) ** 2) / 0.18
         )
-        return np.clip(rho, 0.20, 0.98)
+        return np.clip(rho, cfg.rho_clip_min, cfg.rho_clip_max)
 
     def probe_observation(
         self,
@@ -223,6 +233,8 @@ class ScanMetrology:
         normals: np.ndarray,
         *,
         reflectance_override: Optional[float] = None,
+        R_cam: Optional[np.ndarray] = None,
+        rho_field_override: Optional[np.ndarray] = None,
     ) -> Dict[str, Any]:
         """Deterministic geometric measurability and survival probability.
 
@@ -235,11 +247,11 @@ class ScanMetrology:
         eye = np.asarray(eye, dtype=float).reshape(3)
         P = np.asarray(points, dtype=float)
         N = np.asarray(normals, dtype=float)
-        R_cam = self.camera_frame(axis)
+        R_use = self.camera_frame(axis) if R_cam is None else np.asarray(R_cam, dtype=float).reshape(3, 3)
         rel = P - eye[None, :]
         dist = np.linalg.norm(rel, axis=1)
         u = rel / np.maximum(dist, 1e-9)[:, None]
-        local = rel @ R_cam
+        local = rel @ R_use
         zc = np.maximum(local[:, 2], 1e-6)
         horiz = np.abs(np.degrees(np.arctan2(local[:, 0], zc)))
         vert = np.abs(np.degrees(np.arctan2(local[:, 1], zc)))
@@ -270,7 +282,10 @@ class ScanMetrology:
             target_t = dist[cand].astype(np.float32)
             geom[cand[t_hit >= (target_t - float(cfg.occlusion_tol_mm))]] = True
         p_surv = np.zeros(len(P), dtype=float)
-        rho_l = np.full(len(P), float(reflectance_override), dtype=float) if reflectance_override is not None else self.local_reflectance(P)
+        if rho_field_override is not None:
+            rho_l = np.asarray(rho_field_override, dtype=float).reshape(len(P))
+        else:
+            rho_l = np.full(len(P), float(reflectance_override), dtype=float) if reflectance_override is not None else self.local_reflectance(P)
         gidx = np.flatnonzero(geom)
         if len(gidx):
             intensity = np.clip(
@@ -299,6 +314,8 @@ class ScanMetrology:
         *,
         seed: int = 0,
         compute_metrics: bool = True,
+        rotations: Optional[Sequence[np.ndarray]] = None,
+        return_details: bool = False,
     ) -> Dict[str, Any]:
         """Simulate scans from ``len(positions_mm)`` views and compute metrics.
 
@@ -323,7 +340,8 @@ class ScanMetrology:
 
         for vi in range(len(positions)):
             eye = positions[vi]
-            obs = self.probe_observation(eye, axes_arr[vi], P, N)
+            Rv = None if rotations is None else np.asarray(rotations[vi], dtype=float)
+            obs = self.probe_observation(eye, axes_arr[vi], P, N, R_cam=Rv)
             geom = obs["geom"]
             rng = np.random.default_rng(
                 (int(seed) * 1000003 + (vi + 1) * 7919 + 17) & 0xFFFFFFFF
@@ -368,15 +386,22 @@ class ScanMetrology:
 
         fused_mask = obs_count > 0
         fused_pts = obs_wsum[fused_mask] / np.maximum(obs_w[fused_mask, None], 1e-12)
+        probe_err = np.full(n_ref, np.nan, dtype=float)
         if len(fused_pts):
             ans = self.scene.compute_closest_points(o3d.core.Tensor(fused_pts.astype(np.float32)))
             err_vec = fused_pts - ans["points"].numpy().astype(float)
             dists = np.linalg.norm(err_vec, axis=1)
+            probe_err[fused_mask] = dists
             rmse = float(np.sqrt(np.mean(dists ** 2)))
             mae = float(np.mean(dists))
             p95 = float(np.percentile(dists, 95.0))
         else:
             rmse, mae, p95, fused_pts = float("nan"), float("nan"), float("nan"), np.zeros((0, 3))
+
+        feat_fused = fused_mask & self.feature_mask
+        feature_rmse = float(np.sqrt(np.mean(probe_err[feat_fused] ** 2))) if np.any(feat_fused) else float("nan")
+        u_c = 1.0 / np.sqrt(np.maximum(obs_w[fused_mask], 1e-12))
+        gum_std_unc = float(np.sum(areas[fused_mask] * u_c) / max(np.sum(areas[fused_mask]), 1e-30)) if len(u_c) else float("nan")
 
         counts_cov = obs_count[obs_count > 0]
         cv = float(np.std(counts_cov) / max(np.mean(counts_cov), 1e-12)) if len(counts_cov) > 1 else 1.0
@@ -398,8 +423,88 @@ class ScanMetrology:
             "completeness_nn_mm": completeness,
             "density_uniformity": 1.0 - cv,
             "observed_probe_fraction": float(eff),
+            "feature_rmse_mm": feature_rmse,
+            "gum_std_unc_mm": gum_std_unc,
         })
+        if return_details:
+            result["probe_err_mm"] = probe_err
+            result["fused_mask"] = fused_mask
+            result["surviving_mask"] = surviving
         return result
+
+    def evaluate_prefix_curve(
+        self,
+        positions_mm: Sequence[Sequence[float]],
+        axes: Sequence[Sequence[float]],
+        *,
+        seed: int = 0,
+        rotations: Optional[Sequence[np.ndarray]] = None,
+    ) -> Dict[str, List[float]]:
+        """Exact prefix metrics for k = 1..len(positions) in a single O(K) pass.
+
+        Uses the identical per-view random draw streams as ``evaluate_views``
+        (so prefix ``k = len(positions)`` reproduces ``evaluate_views`` exactly).
+        """
+        import open3d as o3d
+
+        cfg = self.cfg
+        n_ref = len(self.ref_points)
+        P, N = self.ref_points, self.ref_normals
+        pos = np.asarray(positions_mm, dtype=float).reshape(-1, 3)
+        ax = np.asarray(axes, dtype=float).reshape(-1, 3)
+        surviving = np.zeros(n_ref, dtype=bool)
+        obs_wsum = np.zeros((n_ref, 3), dtype=float)
+        obs_w = np.zeros(n_ref, dtype=float)
+        out: Dict[str, List[float]] = {
+            "k": [], "coverage": [], "effective_coverage": [],
+            "feature_effective_coverage": [], "accuracy_rmse_mm": [],
+            "feature_rmse_mm": [], "gum_std_unc_mm": [],
+        }
+        geom = np.zeros(n_ref, dtype=bool)
+        for vi in range(len(pos)):
+            Rv = None if rotations is None else np.asarray(rotations[vi], dtype=float)
+            obs = self.probe_observation(pos[vi], ax[vi], P, N, R_cam=Rv)
+            rng = np.random.default_rng((int(seed) * 1000003 + (vi + 1) * 7919 + 17) & 0xFFFFFFFF)
+            draws = rng.random(n_ref)
+            surv = obs["geom"] & (draws < obs["p_survive"])
+            surviving |= surv
+            geom |= obs["geom"]
+            sidx = np.flatnonzero(surv)
+            if len(sidx):
+                sigma = obs["expected_sigma_mm"][sidx]
+                bias = obs["expected_bias_mm"][sidx]
+                noise = rng.normal(0.0, 1.0, size=len(sidx)) * sigma
+                measured = P[sidx] + N[sidx] * (bias + noise)[:, None]
+                w_iv = 1.0 / np.maximum(sigma, 1e-4) ** 2
+                obs_wsum[sidx] += measured * w_iv[:, None]
+                obs_w[sidx] += w_iv
+            k = vi + 1
+            out["k"].append(k)
+            out["coverage"].append(float(np.sum(self.ref_areas[geom])))
+            out["effective_coverage"].append(float(np.sum(self.ref_areas[surviving])))
+            out["feature_effective_coverage"].append(
+                float(np.sum(self.ref_areas[surviving & self.feature_mask]) / max(np.sum(self.ref_areas[self.feature_mask]), 1e-12))
+            )
+            fmask = obs_w > 0
+            if np.any(fmask):
+                fpts = obs_wsum[fmask] / obs_w[fmask, None]
+                ans = self.scene.compute_closest_points(o3d.core.Tensor(fpts.astype(np.float32)))
+                d = np.linalg.norm(fpts - ans["points"].numpy().astype(float), axis=1)
+                out["accuracy_rmse_mm"].append(float(np.sqrt(np.mean(d ** 2))))
+                uc = 1.0 / np.sqrt(np.maximum(obs_w[fmask], 1e-12))
+                out["gum_std_unc_mm"].append(float(np.sum(self.ref_areas[fmask] * uc) / max(np.sum(self.ref_areas[fmask]), 1e-30)))
+            else:
+                out["accuracy_rmse_mm"].append(float("nan"))
+                out["gum_std_unc_mm"].append(float("nan"))
+            ff = fmask & self.feature_mask
+            if np.any(ff):
+                fpts_f = obs_wsum[ff] / obs_w[ff, None]
+                ans_f = self.scene.compute_closest_points(o3d.core.Tensor(fpts_f.astype(np.float32)))
+                df = np.linalg.norm(fpts_f - ans_f["points"].numpy().astype(float), axis=1)
+                out["feature_rmse_mm"].append(float(np.sqrt(np.mean(df ** 2))))
+            else:
+                out["feature_rmse_mm"].append(float("nan"))
+        return out
 
     def describe_reference(self) -> Dict[str, Any]:
         return {

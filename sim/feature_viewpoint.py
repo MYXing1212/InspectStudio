@@ -329,7 +329,19 @@ def _order_cluster_points(
     if len(points) <= 1:
         return points, normals, False
     centre = points.mean(axis=0)
-    mean_normal = _unit(normals.mean(axis=0))
+    mean_vec = normals.mean(axis=0)
+    if math.isfinite(float(np.linalg.norm(mean_vec))) and float(np.linalg.norm(mean_vec)) >= 1e-12:
+        mean_normal = _unit(mean_vec)
+    else:
+        # Opposing normals on a symmetric rim can cancel out in the cluster mean.
+        # Use the best-fit plane normal of the point positions (deterministic SVD),
+        # oriented consistently with a reference normal so contour order is fixed.
+        _u, _s, vt = np.linalg.svd(points - centre, full_matrices=False)
+        cand = np.asarray(vt[-1], dtype=float) if len(vt) == 3 else np.array([0.0, 0.0, 1.0])
+        ref = next((n for n in normals if float(np.linalg.norm(n)) >= 1e-12), np.array([0.0, 0.0, 1.0]))
+        if float(np.dot(cand, ref)) < 0.0:
+            cand = -cand
+        mean_normal = _unit(cand)
     first, second, _normal = _basis(mean_normal)
     relative = points - centre
     coords = np.column_stack([relative @ first, relative @ second])

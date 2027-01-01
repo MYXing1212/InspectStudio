@@ -1,0 +1,49 @@
+{
+  "params": {
+    "field_mode": "measurement",
+    "fov_profile": "rect",
+    "flange_basis_field": true,
+    "use_flange_rcam": true,
+    "optimize_roll": true,
+    "enable_self_collision": true,
+    "segment_safe": true,
+    "segment_steps": 11,
+    "gs_noisy_obs": true,
+    "optimize_on_manifold": true,
+    "closed_loop": true,
+    "use_gs_prior": true,
+    "feedback_source": "model",
+    "use_belief_rho": true,
+    "stop_at_target": false,
+    "pool_mode": "multi_shell",
+    "pool_standoffs_mm": [
+      380.0,
+      440.0,
+      500.0
+    ],
+    "pool_max_size": 220,
+    "pool_candidate_budget": 420,
+    "w_cov": 4.0,
+    "w_info": 0.4,
+    "w_div": 0.6,
+    "div_mode": "viewing_dir",
+    "lambda_move": 0.02,
+    "coverage_state": "posterior",
+    "belief_prior_mean": 0.55,
+    "belief_prior_sigma": 0.25,
+    "inner_iters": 4,
+    "inner_step_rad": 0.03,
+    "lambda_move_inner": 0.2,
+    "refine_top_k": 4,
+    "inner_checkpoints": 7
+  },
+  "rationale": "On the 6 DEV workpieces with 5 random seeds per photometric regime (pre-freeze confirmation, 540 runs), w_cov=4.0 and lambda_move=0.02 (selected from the R31 joint weight sweep and R24 motion-weight study) gave the highest three-regime mean effective coverage (0.6034 versus 0.5987 for the strongest full-budget baseline yang_obs_fill, with positive mean differences in every regime: +0.0028 nominal, +0.0034 spatial and +0.0079 stress), higher mean feature effective coverage (0.5973 versus 0.5903), lower GUM standard uncertainty in all three regimes (0.0288/0.0335/0.0500 mm versus 0.0308/0.0361/0.0552 mm, regime mean 0.0374 versus 0.0407 mm), 33.0% shorter joint travel (13.23 versus 19.76 rad) and roughly half the cold planning time (28.2 versus 54.3 s). By contrast the unmodified V2_REF preset trailed yang_obs_fill on nominal and spatial effective coverage (-0.0137 and -0.0149).",
+  "selected_from": [
+    24,
+    25,
+    26,
+    27,
+    31,
+    35
+  ]
+}

@@ -131,6 +131,36 @@ class PlanParams:
     k_fov: float = 150.0
     # Reachability margin.
     joint_margin_rad: float = 0.05
+    # ---- Round-2 (v2) upgrades: default False = legacy Round-2..21 behaviour ----
+    fov_profile: str = "circle"          # "circle" (inscribed cone) | "rect" (exact tangent half-angles)
+    flange_basis_field: bool = False     # field basis_up from flange y_cam so field FOV aligns with tool roll
+    use_flange_rcam: bool = False        # probe_observation uses true flange R_cam(q) instead of world-up frame
+    optimize_roll: bool = False          # roll offsets explored via 6-DoF IK on top outer candidates
+    roll_offsets_rad: tuple = (-0.6, -0.3, 0.0, 0.3, 0.6)
+    enable_self_collision: bool = False  # non-adjacent link capsule self-collision check
+    segment_safe: bool = False           # linear joint-interpolation collision check on transitions
+    use_belief_rho: bool = False         # Bayesian spatial reflectance posterior from Bernoulli survival draws
+    belief_prior_sigma: float = 0.12     # initial std of per-probe reflectance prior
+    belief_grid_n: int = 32
+    belief_prior_mean: float = -1.0      # <0 -> nominal self.refl; else explicit prior mean
+    coverage_state: str = "model"        # "model" (legacy) | "observed" | "posterior" (measured-once residual)
+    segment_steps: int = 6               # interior samples k/(segment_steps+1) for segment checks
+    pool_mode: str = "legacy"              # "legacy" | "multi_shell" pre-verified diverse pool
+    pool_max_size: int = 200             # max verified poses in multi_shell pool
+    pool_candidate_budget: int = 360     # max raw (eye, axis) probes during pool build
+    pool_target_count: int = 48          # FPS surface target seeds for pool generation
+    pool_standoffs_mm: tuple = (460.0, 520.0)
+    pool_cone_angles_deg: tuple = (0.0, 24.0, 38.0)
+    pool_hemisphere_dirs: int = 8
+    pool_shortlist: int = 32             # pool Stage-1 candidates evaluated in outer score
+    pool_min_q_dist: float = 0.10        # min joint distance from already executed poses (rad)
+    move_cost_mode: str = "joint"            # "joint" (squared dq^2/ref) | "cartesian" (Yang Eqs. 30-31 style)
+    cart_d_max_mm: float = 1500.0
+    cart_theta_max_deg: float = 90.0
+    cart_beta_r: float = 0.7
+    w_div: float = 0.0                    # D-optimal viewing-direction diversity weight (0 = off)
+    div_mode: str = "viewing_dir"          # "viewing_dir" (camera->point ray) | "normal"
+    div_reg: float = 0.05                 # Tikhonov regulariser relative to part scale
 
 
 @dataclass
@@ -216,6 +246,7 @@ class MifArmPlanner:
             k_inc=params.k_inc,
             k_dof=params.k_dof,
             k_fov=params.k_fov,
+            fov_profile=params.fov_profile,
             reflectance=self.refl,
         )
 
@@ -522,6 +553,244 @@ class MifArmPlanner:
         }
         return q, stats
 
+    def _pose_tuple(self, q: np.ndarray):
+        if self.params.use_flange_rcam:
+            pos, axis, R_cam, _jx, _jy = self.arm.sensor_frame(q)
+            return pos, axis, R_cam
+        pos, axis, _jp, _ja = self.arm.sensor_state(q)
+        return pos, axis, None
+
+    def _field_basis_up(self, q_prev: np.ndarray):
+        if not self.params.flange_basis_field:
+            return (0.0, 0.0, 1.0)
+        _p, _a, R_cam, _jx, _jy = self.arm.sensor_frame(q_prev)
+        yv = R_cam[:, 1]
+        return (float(yv[0]), float(yv[1]), float(yv[2]))
+
+    def _init_rho_belief(self) -> None:
+        p = self.params
+        g = max(8, int(p.belief_grid_n))
+        self.rho_grid = np.linspace(0.06, 1.0, g, dtype=float)
+        pm = float(self.refl) if float(p.belief_prior_mean) < 0.0 else float(p.belief_prior_mean)
+        pm = float(np.clip(pm, 0.05, 1.0))
+        log_prior = -0.5 * ((self.rho_grid - pm) / float(p.belief_prior_sigma)) ** 2
+        prior_row = np.exp(log_prior - log_prior.max())
+        prior_row /= prior_row.sum()
+        self.post_rho = np.tile(prior_row[None, :], (len(self.points), 1))
+
+    def _surv_prob_grid(self, obs: Mapping[str, Any]) -> np.ndarray:
+        """Dropout survival probability for each grid reflectance value (n_probes, G)."""
+        model = self.met._import_dropout()
+        inc = np.asarray(obs["incidence_deg"], dtype=float)
+        dist = np.asarray(obs["distance_mm"], dtype=float)
+        eta_g = np.cos(np.radians(inc))
+        ratio = (float(self.met.cfg.working_distance_mm) / np.maximum(dist, 1.0)) ** 2
+        I_grid = np.clip(self.rho_grid[None, :] * eta_g[:, None] * ratio[:, None], 0.0, 1.0)
+        pg = np.asarray(
+            model.probability(np.broadcast_to(dist[:, None], I_grid.shape), np.broadcast_to(inc[:, None], I_grid.shape), I_grid),
+            dtype=float,
+        )
+        geom = np.asarray(obs["geom"], dtype=bool)
+        return np.where(geom[:, None], pg, 0.0)
+
+    def _posterior_pred_surv(self, obs: Mapping[str, Any]) -> np.ndarray:
+        return np.sum(self.post_rho * self._surv_prob_grid(obs), axis=1)
+
+    def _update_rho_posterior(self, obs_true: Mapping[str, Any], surv: np.ndarray) -> None:
+        geom = np.asarray(obs_true["geom"], dtype=bool)
+        if not np.any(geom):
+            return
+        model = self.met._import_dropout()
+        inc = np.asarray(obs_true["incidence_deg"], dtype=float)[geom]
+        dist = np.asarray(obs_true["distance_mm"], dtype=float)[geom]
+        eta_g = np.cos(np.radians(inc))
+        ratio = (float(self.met.cfg.working_distance_mm) / np.maximum(dist, 1.0)) ** 2
+        I_grid = np.clip(self.rho_grid[None, :] * eta_g[:, None] * ratio[:, None], 0.0, 1.0)
+        pg = np.asarray(
+            model.probability(np.broadcast_to(dist[:, None], I_grid.shape), np.broadcast_to(inc[:, None], I_grid.shape), I_grid),
+            dtype=float,
+        )
+        y = np.asarray(surv, dtype=float)[geom][:, None]
+        lik = y * pg + (1.0 - y) * (1.0 - pg)
+        post = self.post_rho[geom] * lik
+        s = post.sum(axis=1, keepdims=True)
+        post = np.where(s > 1e-30, post / np.maximum(s, 1e-30), self.post_rho[geom])
+        new_post = self.post_rho.copy()
+        new_post[geom] = post
+        self.post_rho = new_post
+
+    def _unit_reflectance_belief(self):
+        if not self.params.use_belief_rho or self.post_rho is None:
+            return None
+        mean_rho = np.sum(self.post_rho * self.rho_grid[None, :], axis=1)
+        out = np.array([
+            float(np.mean(mean_rho[g])) if len(g) else self.refl for g in self.scene.groups
+        ], dtype=float)
+        return out
+
+    def _fps_targets(self, n_target: int) -> np.ndarray:
+        P = np.asarray(self.points, dtype=float)
+        n = len(P)
+        n_target = min(int(n_target), n)
+        idx0 = int(np.argmax(np.linalg.norm(P - P.mean(0), axis=1)))
+        sel = [idx0]
+        dmin = np.linalg.norm(P - P[idx0], axis=1)
+        for _ in range(1, n_target):
+            nxt = int(np.argmax(dmin))
+            sel.append(nxt)
+            dmin = np.minimum(dmin, np.linalg.norm(P - P[nxt], axis=1))
+        return np.asarray(sel, dtype=int)
+
+    def _build_multi_shell_pool(self, q_init: np.ndarray, need_belief: bool) -> Dict[str, Any]:
+        """Build a diverse, pre-verified executable pool over multiple standoffs/baselines.
+
+        Mirrors the shared-gate verification used by fair baselines (6-DoF IK pose
+        attempts + roll candidates + segment feasibility from q_init), then caches
+        per-pose geometric observables so per-step scoring is vectorised.
+        """
+        arm, met, p = self.arm, self.met, self.params
+        t0 = time.perf_counter()
+        prev_sc = arm.enable_self_collision
+        arm.enable_self_collision = bool(p.enable_self_collision)
+        tgt_idx = self._fps_targets(p.pool_target_count)
+        table_z = float(getattr(arm, "table_z_mm", 0.0))
+
+        raw: List[Tuple[np.ndarray, np.ndarray]] = []
+        fib_all = _fibonacci_dirs(36, phase=0.41)
+        fib_up = [d for d in fib_all if d[2] >= 0.08]
+        n_hd = min(int(p.pool_hemisphere_dirs), len(fib_up))
+        hd_idx = np.linspace(0, len(fib_up) - 1, max(n_hd, 1)).round().astype(int) if n_hd else []
+        fib = [fib_up[int(i)] for i in hd_idx]
+        for ti, idx in enumerate(tgt_idx):
+            pt = self.points[idx]
+            nrm = _unit(self.normals[idx])
+            up_ref = np.array([0.0, 0.0, 1.0]) if abs(nrm[2]) < 0.9 else np.array([1.0, 0.0, 0.0])
+            t1 = _unit(np.cross(up_ref, nrm))
+            t2 = np.cross(nrm, t1)
+            for ai, ang_deg in enumerate(p.pool_cone_angles_deg):
+                th = math.radians(float(ang_deg))
+                naz = 1 if ai == 0 else 3
+                for az in range(naz):
+                    phi = 2.0 * math.pi * az / naz + 0.37 * (ti % 5)
+                    d = nrm if th == 0.0 else _unit(math.cos(th) * nrm + math.sin(th) * (math.cos(phi) * t1 + math.sin(phi) * t2))
+                    st = float(p.pool_standoffs_mm[(ti + ai + az) % len(p.pool_standoffs_mm)])
+                    eye = pt + d * st
+                    if eye[2] > table_z + 60.0:
+                        raw.append((eye, _unit(pt - eye)))
+            for di, d in enumerate(fib):
+                st = float(p.pool_standoffs_mm[(ti + di) % len(p.pool_standoffs_mm)])
+                eye = pt + d * st
+                if eye[2] > table_z + 60.0:
+                    raw.append((eye, _unit(pt - eye)))
+        # Deterministic interleave so truncation preserves geometric diversity.
+        rng_ord = np.random.default_rng(20270131)
+        perm = rng_ord.permutation(len(raw))
+        raw = [raw[int(i)] for i in perm[:max(int(p.pool_candidate_budget), int(p.pool_max_size))]]
+
+        q_init_c = np.asarray(q_init, dtype=float)
+        seg_n = int(p.segment_steps) if p.segment_safe else 1
+        roll_offs = (0.0, -0.55, 0.55) if p.use_flange_rcam else (0.0,)
+        q_list: List[np.ndarray] = []
+        pos_list: List[np.ndarray] = []
+        ax_list: List[np.ndarray] = []
+        r_list: List[np.ndarray] = []
+        for eye, a_dir in raw:
+            if len(q_list) >= int(p.pool_max_size):
+                break
+            q5, ok5, _pe, _ae = arm.ik(eye, a_dir, seed=None, check_collision=True, n_seeds=5)
+            if not ok5 or not arm.within_limits(q5, 0.02) or not arm.feasible(q5):
+                continue
+            best_q = None
+            best_gain_r = -1.0
+            sub_p = self.points[::max(1, len(self.points) // 1200)]
+            sub_n = self.normals[::max(1, len(self.normals) // 1200)]
+            for droll in roll_offs:
+                if abs(droll) < 1e-12:
+                    q_try = q5
+                else:
+                    _pq, _aq, R_q5, _, _ = arm.sensor_frame(q5)
+                    K_s = np.array([[0.0, -_aq[2], _aq[1]], [_aq[2], 0.0, -_aq[0]], [-_aq[1], _aq[0], 0.0]])
+                    ang = float(droll)
+                    R_rot = np.eye(3) + math.sin(ang) * K_s + (1.0 - math.cos(ang)) * (K_s @ K_s)
+                    q_try, ok_t, _pe2, _ae2 = arm.ik_pose(
+                        _pq, R_rot @ R_q5, seed=q5, n_seeds=2, max_iterations=40,
+                        check_collision=True, pos_tol_mm=2.5, ang_tol_rad=0.06,
+                    )
+                    if not ok_t:
+                        continue
+                if not arm.within_limits(q_try, 0.02) or not arm.feasible(q_try):
+                    continue
+                if p.segment_safe and not arm.segment_path_feasible(q_init_c, q_try, n_steps=seg_n)[0]:
+                    continue
+                _pt, _at, _Rt, _, _ = arm.sensor_frame(q_try)
+                _obsr = met.probe_observation(_pt, _at, sub_p, sub_n, R_cam=_Rt, reflectance_override=met.cfg.reflectance)
+                g_r = float(np.sum(_obsr["p_survive"] * _obsr["geom"]))
+                if g_r > best_gain_r + 1e-6:
+                    best_gain_r = g_r
+                    best_q = q_try
+            if best_q is None:
+                continue
+            if any(float(np.linalg.norm(best_q - qe)) < 0.07 for qe in q_list):
+                continue
+            pos_q, ax_q, R_q, _, _ = arm.sensor_frame(best_q)
+            q_list.append(np.asarray(best_q, dtype=float).copy())
+            pos_list.append(pos_q)
+            ax_list.append(ax_q)
+            r_list.append(R_q)
+
+        arm.enable_self_collision = prev_sc
+        K = len(q_list)
+        q_mat = np.asarray(q_list, dtype=float).reshape(K, 6)
+        pos_mat = np.asarray(pos_list, dtype=float).reshape(K, 3)
+        ax_mat = np.asarray(ax_list, dtype=float).reshape(K, 3)
+        exp_sig = np.zeros((K, len(self.points)), dtype=float)
+        geom_mat = np.zeros((K, len(self.points)), dtype=bool)
+        ps_nom = np.zeros((K, len(self.points)), dtype=float)
+        pg_all = np.zeros((K, len(self.points), len(self.rho_grid)), dtype=np.float32) if (need_belief and K > 0) else None
+        for k in range(K):
+            obs = met.probe_observation(pos_mat[k], ax_mat[k], self.points, self.normals, reflectance_override=self.met.cfg.reflectance, R_cam=r_list[k])
+            geom_mat[k] = obs["geom"]
+            exp_sig[k] = obs["expected_sigma_mm"]
+            ps_nom[k] = obs["p_survive"]
+            if pg_all is not None:
+                pg_all[k] = self._surv_prob_grid(obs).astype(np.float32)
+        return {
+            "q": q_mat, "pos": pos_mat, "axis": ax_mat, "R": r_list,
+            "exp_sig": exp_sig, "geom": geom_mat, "ps_nom": ps_nom, "pg_all": pg_all,
+            "build_time_s": float(time.perf_counter() - t0),
+        }
+
+    def _div_outer_sum(self, pos: np.ndarray, idx_mask: np.ndarray, weights: np.ndarray) -> np.ndarray:
+        pts = self.points[idx_mask]
+        if self.params.div_mode == "normal":
+            v = self.normals[idx_mask]
+        else:
+            v = pts - np.asarray(pos, dtype=float)[None, :]
+            v = v / np.maximum(np.linalg.norm(v, axis=1, keepdims=True), 1e-9)
+        return (v * (weights * self.areas[idx_mask] / self.area_sum)[:, None]).T @ v
+
+    def _div_logdet_gain(self, m_cum: np.ndarray, pos: np.ndarray, p_surv_k: np.ndarray, c_state: np.ndarray) -> float:
+        geom_k = p_surv_k > 0.0
+        if not np.any(geom_k):
+            return 0.0
+        # Smooth posterior novel-observation weight for diversity increment.
+        w = (p_surv_k[geom_k] * (1.0 - np.clip(c_state[geom_k], 0.0, 0.999)))
+        dm = self._div_outer_sum(pos, geom_k, w)
+        scale = max(float(np.trace(m_cum)) / 3.0, 1e-9)
+        m0 = m_cum + float(self.params.div_reg) * scale * np.eye(3)
+        s0 = max(float(np.linalg.slogdet(m0)[1]), -50.0)
+        s1 = float(np.linalg.slogdet(m0 + dm)[1])
+        return max(0.0, s1 - s0)
+
+    def _move_cost_norm(self, q: np.ndarray, pos: np.ndarray, R_cam: Any, q_prev: np.ndarray, pos_prev: np.ndarray, R_prev: np.ndarray) -> float:
+        dq = np.asarray(q, dtype=float) - np.asarray(q_prev, dtype=float)
+        if self.params.move_cost_mode == "cartesian" and R_cam is not None:
+            dp = float(np.linalg.norm(np.asarray(pos) - np.asarray(pos_prev))) / max(float(self.params.cart_d_max_mm), 1.0)
+            tr = float(np.trace(np.asarray(R_prev).T @ np.asarray(R_cam)))
+            th = math.acos(min(1.0, max(-1.0, (tr - 1.0) * 0.5)))
+            return dp + float(self.params.cart_beta_r) * th / math.radians(float(self.params.cart_theta_max_deg))
+        return float(np.dot(dq, dq)) / max(float(self.params.travel_ref_rad2), 1e-6)
+
     def _precision_gain(self, obs: Mapping[str, Any], covered_prob: np.ndarray) -> float:
         """Expected new effective coverage weighted by relative measurement precision."""
         pw = float(self.params.prec_weight)
@@ -538,6 +807,12 @@ class MifArmPlanner:
         t0 = time.perf_counter()
         p = self.params
         arm = self.arm
+        arm.enable_self_collision = bool(p.enable_self_collision)
+        arm._cache.clear()
+        self.post_rho = None
+        need_belief = bool(p.use_belief_rho or p.coverage_state == "posterior")
+        if need_belief:
+            self._init_rho_belief()
 
         # Workpiece AABB bounds for the free-space proposal search.
         lo, hi = self.vertices.min(0), self.vertices.max(0)
@@ -560,6 +835,8 @@ class MifArmPlanner:
 
         n_p = len(self.points)
         covered_prob = np.zeros(n_p, dtype=float)
+        measured_once = np.zeros(n_p, dtype=bool)
+        m_dir_cum = np.zeros((3, 3), dtype=float)
         obs_cov = np.zeros(n_p, dtype=float)   # belief updated from observed surviving points
         geom_covered = np.zeros(n_p, dtype=bool)
         measured_pts: List[np.ndarray] = []
@@ -570,11 +847,20 @@ class MifArmPlanner:
         qs: List[np.ndarray] = []
         rejected_ik = 0
         rejected_feas = 0
+        rejected_seg = 0
         inner_stats: List[Dict[str, float]] = []
         proposal_stats: List[Dict[str, float]] = []
         stop_reason = "max_views"
+        multi_pool = None
+        selected_pool_idx: set = set()
+        pool_build_s = 0.0
+        if p.pool_mode == "multi_shell":
+            multi_pool = self._build_multi_shell_pool(q_init, need_belief)
+            pool_build_s = float(multi_pool["build_time_s"])
 
         for t in range(int(p.max_views)):
+            c_state = measured_once.astype(float) if p.coverage_state in ("observed", "posterior") else covered_prob
+            R_prev = arm.sensor_frame(q_prev)[2]
             # -- relevance weights (closed loop + Gaussian prior) ----------
             rel = self.task_prior.copy()
             self._last_rel_extra = rel.copy()
@@ -585,6 +871,8 @@ class MifArmPlanner:
                     cov_for_rel = 0.5 * (covered_prob + obs_cov)
                 else:
                     cov_for_rel = covered_prob
+                if p.coverage_state in ("observed", "posterior"):
+                    cov_for_rel = measured_once.astype(float)
                 rel = rel * ((1.0 - np.clip(cov_for_rel, 0.0, 0.999)) ** p.cov_gamma)
             if p.use_gs_prior and measured_pts:
                 gs_conf, gs_scene = self._gs_confidence(self.points, measured_pts)
@@ -593,80 +881,156 @@ class MifArmPlanner:
             rel = np.maximum(rel, 1e-4)
             self._last_rel_extra = rel / max(float(rel.max()), 1e-12)
             mf = meas_infofield.condition_meas_field(
-                self.scene, self.unit_normals, rel, self.field_params
+                self.scene, self.unit_normals, rel, self.field_params,
+                unit_reflectance=self._unit_reflectance_belief(),
+                basis_up=self._field_basis_up(q_prev),
             )
 
-            # -- candidate pool ------------------------------------------
-            if p.cand_mode == "cluster_ring":
-                cand_xa = self._legacy_pool(mf, bounds, self.center, t)
-                n_base = len(cand_xa)
-                ring_cands = self._cluster_ring_proposals(rel, bounds, table_z_min=float(getattr(arm, "table_z_mm", 0.0)))
-                cand_xa = cand_xa + ring_cands
-                n_all = len(cand_xa)
-                j_all = np.asarray([
-                    float(meas_infofield.field_scores(mf, x[None, :], axis=a)[0])
-                    for x, a in cand_xa
-                ]) if n_all else np.zeros(0)
-                base_idx = list(np.argsort(-j_all[:n_base], kind="stable")[:max(6, p.coarse_pool)]) if n_base else []
-                tail = [i for i in range(n_base) if i not in base_idx]
-                base_short = list(dict.fromkeys(base_idx + tail[::max(1, len(tail) // 6)][:6]))
-                ring_scores = sorted(
-                    ((float(j_all[n_base + i]), i) for i in range(len(ring_cands))),
-                    key=lambda z: -z[0],
-                )
-                ring_short = [n_base + i for _s, i in ring_scores[:8]]
-                shortlist = list(dict.fromkeys(base_short + ring_short))
-            elif p.cand_mode == "dual":
-                field_cands, unc_cands = self._dual_candidate_pool(mf, rel, bounds, radius)
-                all_cands = field_cands + unc_cands
-                if all_cands:
-                    j_vals = np.asarray([
-                        float(meas_infofield.field_scores(mf, x[None, :], axis=a)[0])
-                        for x, a in all_cands
-                    ])
-                else:
-                    j_vals = np.zeros(0)
-                n_field = len(field_cands)
-                quota = max(p.coarse_pool, p.refine_top_k * 2)
-                n_field_pick = int(round(quota * p.field_quota_frac))
-                f_idx = list(np.argsort(-j_vals[:n_field], kind="stable")[:n_field_pick]) if n_field else []
-                u_local = list(np.argsort(-j_vals[n_field:], kind="stable")[:max(quota - len(f_idx), 6)]) if unc_cands else []
-                shortlist = list(dict.fromkeys(f_idx + [n_field + int(i) for i in u_local]))[:max(quota, 12)]
-                cand_xa = all_cands
-            else:
-                cand_xa, shortlist = self._legacy_pool_and_shortlist(mf, bounds, self.center, t)
-
-            # Stage 1: IK binding + discrete expected-gain scoring for all shortlisted.
+            # -- candidate pool & Stage 1 ----------------------------------
             stage1: List[Dict[str, Any]] = []
             n_ik_fail_this_step = 0
             n_feas_fail_this_step = 0
-            for i_c in shortlist:
-                x_c, a_c = cand_xa[i_c]
-                q0, ok_ik, _pe, _ae = arm.ik(x_c, a_c, seed=q_prev, check_collision=False)
-                if not ok_ik:
-                    n_ik_fail_this_step += 1
-                    continue
-                if p.optimize_on_manifold:
-                    q_eval = self.arm.clamp(q0, p.joint_margin_rad)
+            n_seg_fail = 0
+            if multi_pool is not None:
+                q_all = multi_pool["q"]
+                K_pool = len(q_all)
+                if K_pool == 0:
+                    break
+                if need_belief and multi_pool["pg_all"] is not None:
+                    ps_all = np.einsum("ng,kng->kn", self.post_rho, multi_pool["pg_all"]).astype(float)
                 else:
-                    q_eval = q0
-                info = arm.feasibility_detail(q_eval)
-                if not info["feasible"] or not arm.within_limits(q_eval, p.joint_margin_rad * 0.5):
-                    n_feas_fail_this_step += 1
-                    continue
-                pos, axis, _jp, _ja = arm.sensor_state(q_eval)
-                j_val, _, _ = meas_infofield.value_and_gradient(pos, axis, mf)
-                obs = self.met.probe_observation(pos, axis, self.points, self.normals, reflectance_override=self.met.cfg.reflectance)
-                gain_eff = self._precision_gain(obs, covered_prob)
-                dq = q_eval - q_prev
-                travel_q2 = float(np.dot(dq, dq))
-                smooth = float(np.sum((q_eval - 2.0 * q_prev + q_prev2) ** 2))
-                stage1.append({
-                    "q": q_eval, "pos": pos, "axis": axis, "j": float(j_val),
-                    "gain_eff": gain_eff, "travel_q2": travel_q2, "smooth": smooth,
-                    "p_survive": obs["p_survive"], "geom": obs["geom"],
-                    "expected_sigma_mm": obs["expected_sigma_mm"], "expected_bias_mm": obs["expected_bias_mm"],
-                })
+                    ps_all = multi_pool["ps_nom"]
+                j_all = np.asarray([
+                    float(meas_infofield.value_and_gradient(multi_pool["pos"][k], multi_pool["axis"][k], mf)[0])
+                    for k in range(K_pool)
+                ])
+                ljs_all = np.log(np.maximum(j_all, 1e-12) / 1e-3)
+                lj_min0, lj_span0 = float(ljs_all.min()), max(float(ljs_all.max() - ljs_all.min()), 1e-9)
+                if p.move_cost_mode == "cartesian":
+                    dp_all = np.linalg.norm(np.asarray(multi_pool["pos"]) - pos_prev[None, :], axis=1) / max(float(p.cart_d_max_mm), 1.0)
+                    tr_rot = np.einsum("ij,kji->k", R_prev, np.asarray(multi_pool["R"]))
+                    th_all = np.arccos(np.clip((tr_rot - 1.0) * 0.5, -1.0, 1.0))
+                    mc_all = dp_all + float(p.cart_beta_r) * th_all / math.radians(float(p.cart_theta_max_deg))
+                else:
+                    dq_all = q_all - q_prev[None, :]
+                    mc_all = np.einsum("ki,ki->k", dq_all, dq_all) / max(p.travel_ref_rad2, 1e-6)
+                tr_all = mc_all * max(p.travel_ref_rad2, 1e-6)
+                ds_all = q_all - (2.0 * q_prev - q_prev2)[None, :]
+                sm_all = np.einsum("ki,ki->k", ds_all, ds_all)
+                gain_all = np.asarray([
+                    self._precision_gain({"p_survive": ps_all[k], "expected_sigma_mm": multi_pool["exp_sig"][k]}, c_state)
+                    for k in range(K_pool)
+                ])
+                w_cov_t = p.w_cov * gain_all + p.w_info * (ljs_all - lj_min0) / lj_span0 \
+                    - p.lambda_move * mc_all \
+                    - p.lambda_smooth * sm_all / max(p.smooth_ref_rad2, 1e-6)
+                order_pool = np.argsort(-w_cov_t, kind="stable")
+                qs_so_far = np.asarray(qs, dtype=float).reshape(-1, 6)
+                n_seg_fail = 0
+                shortlist_p: List[int] = []
+                for kk in order_pool:
+                    k = int(kk)
+                    if k in selected_pool_idx:
+                        continue
+                    if p.pool_min_q_dist > 0.0 and len(qs_so_far):
+                        if float(np.min(np.linalg.norm(qs_so_far - q_all[k], axis=1))) < float(p.pool_min_q_dist):
+                            continue
+                    if p.segment_safe and not arm.segment_path_feasible(q_prev, q_all[k], n_steps=int(p.segment_steps))[0]:
+                        n_seg_fail += 1
+                        continue
+                    shortlist_p.append(k)
+                    if len(shortlist_p) >= max(int(p.pool_shortlist), int(p.coarse_pool)):
+                        break
+                div_gain_all = np.zeros(K_pool, dtype=float)
+                if p.w_div > 0.0:
+                    for k in range(K_pool):
+                        div_gain_all[k] = self._div_logdet_gain(m_dir_cum, multi_pool["pos"][k], ps_all[k], c_state)
+                for k in shortlist_p:
+                    q_eval = q_all[k]
+                    info = arm.feasibility_detail(q_eval)
+                    if not info["feasible"]:
+                        n_feas_fail_this_step += 1
+                        continue
+                    ps_k = ps_all[k]
+                    dq = q_eval - q_prev
+                    stage1.append({
+                        "div_gain": float(div_gain_all[k]),
+                        "pool_idx": k, "q": q_eval, "pos": multi_pool["pos"][k],
+                        "axis": multi_pool["axis"][k], "R_cam": multi_pool["R"][k], "j": float(j_all[k]),
+                        "gain_eff": float(gain_all[k]),
+                        "travel_q2": float(np.dot(dq, dq)),
+                        "move_cost_norm": float(mc_all[k]),
+                        "smooth": float(np.sum((q_eval - 2.0 * q_prev + q_prev2) ** 2)),
+                        "p_survive": ps_k, "geom": multi_pool["geom"][k],
+                        "expected_sigma_mm": multi_pool["exp_sig"][k],
+                        "expected_bias_mm": np.zeros_like(ps_k),
+                    })
+            else:
+                cand_xa: List[Tuple[np.ndarray, np.ndarray]] = []
+                shortlist: List[int] = []
+                if p.cand_mode == "cluster_ring":
+                    cand_xa = self._legacy_pool(mf, bounds, self.center, t)
+                    n_base = len(cand_xa)
+                    ring_cands = self._cluster_ring_proposals(rel, bounds, table_z_min=float(getattr(arm, "table_z_mm", 0.0)))
+                    cand_xa = cand_xa + ring_cands
+                    n_all = len(cand_xa)
+                    j_all_l = np.asarray([
+                        float(meas_infofield.field_scores(mf, x[None, :], axis=a)[0])
+                        for x, a in cand_xa
+                    ]) if n_all else np.zeros(0)
+                    base_idx = list(np.argsort(-j_all_l[:n_base], kind="stable")[:max(6, p.coarse_pool)]) if n_base else []
+                    tail = [i for i in range(n_base) if i not in base_idx]
+                    base_short = list(dict.fromkeys(base_idx + tail[::max(1, len(tail) // 6)][:6]))
+                    ring_scores = sorted(((float(j_all_l[n_base + i]), i) for i in range(len(ring_cands))), key=lambda z: -z[0])
+                    ring_short = [n_base + i for _s, i in ring_scores[:8]]
+                    shortlist = list(dict.fromkeys(base_short + ring_short))
+                elif p.cand_mode == "dual":
+                    field_cands, unc_cands = self._dual_candidate_pool(mf, rel, bounds, radius)
+                    all_cands = field_cands + unc_cands
+                    j_vals = np.asarray([
+                        float(meas_infofield.field_scores(mf, x[None, :], axis=a)[0]) for x, a in all_cands
+                    ]) if all_cands else np.zeros(0)
+                    n_field = len(field_cands)
+                    quota = max(p.coarse_pool, p.refine_top_k * 2)
+                    n_field_pick = int(round(quota * p.field_quota_frac))
+                    f_idx = list(np.argsort(-j_vals[:n_field], kind="stable")[:n_field_pick]) if n_field else []
+                    u_local = list(np.argsort(-j_vals[n_field:], kind="stable")[:max(quota - len(f_idx), 6)]) if unc_cands else []
+                    shortlist = list(dict.fromkeys(f_idx + [n_field + int(i) for i in u_local]))[:max(quota, 12)]
+                    cand_xa = all_cands
+                else:
+                    cand_xa, shortlist = self._legacy_pool_and_shortlist(mf, bounds, self.center, t)
+                for i_c in shortlist:
+                    x_c, a_c = cand_xa[i_c]
+                    q0, ok_ik, _pe, _ae = arm.ik(x_c, a_c, seed=q_prev, check_collision=False)
+                    if not ok_ik:
+                        n_ik_fail_this_step += 1
+                        continue
+                    q_eval = self.arm.clamp(q0, p.joint_margin_rad) if p.optimize_on_manifold else q0
+                    info = arm.feasibility_detail(q_eval)
+                    if not info["feasible"] or not arm.within_limits(q_eval, p.joint_margin_rad * 0.5):
+                        n_feas_fail_this_step += 1
+                        continue
+                    if p.segment_safe and not arm.segment_path_feasible(q_prev, q_eval, n_steps=int(p.segment_steps))[0]:
+                        n_seg_fail += 1
+                        continue
+                    pos, axis, R_cam = self._pose_tuple(q_eval)
+                    j_val, _, _ = meas_infofield.value_and_gradient(pos, axis, mf)
+                    obs = self.met.probe_observation(pos, axis, self.points, self.normals, reflectance_override=self.met.cfg.reflectance, R_cam=R_cam)
+                    p_surv_plan = self._posterior_pred_surv(obs) if need_belief else obs["p_survive"]
+                    gain_eff = self._precision_gain({**obs, "p_survive": p_surv_plan}, c_state)
+                    dq = q_eval - q_prev
+                    travel_q2 = float(np.dot(dq, dq))
+                    smooth = float(np.sum((q_eval - 2.0 * q_prev + q_prev2) ** 2))
+                    div_g = self._div_logdet_gain(m_dir_cum, pos, p_surv_plan, c_state) if p.w_div > 0.0 else 0.0
+                    stage1.append({
+                        "div_gain": div_g,
+                        "pool_idx": -1, "q": q_eval, "pos": pos, "axis": axis, "R_cam": R_cam, "j": float(j_val),
+                            "gain_eff": gain_eff, "travel_q2": travel_q2,
+                        "move_cost_norm": self._move_cost_norm(q_eval, pos, R_cam, q_prev, pos_prev, R_prev),
+                        "smooth": smooth,
+                        "p_survive": p_surv_plan, "geom": obs["geom"],
+                        "expected_sigma_mm": obs["expected_sigma_mm"], "expected_bias_mm": obs["expected_bias_mm"],
+                    })
 
             # Rank stage-1 candidates by a normalised joint objective to choose
             # which ones deserve inner manifold refinement.
@@ -676,7 +1040,8 @@ class MifArmPlanner:
                 return (
                     p.w_cov * rec["gain_eff"]
                     + p.w_info * info_norm
-                    - p.lambda_move * rec["travel_q2"] / max(p.travel_ref_rad2, 1e-6)
+                    + p.w_div * float(rec.get("div_gain", 0.0))
+                    - p.lambda_move * rec.get("move_cost_norm", rec["travel_q2"] / max(p.travel_ref_rad2, 1e-6))
                     - p.lambda_smooth * rec["smooth"] / max(p.smooth_ref_rad2, 1e-6)
                 )
 
@@ -703,18 +1068,23 @@ class MifArmPlanner:
                         # (index 0 is the unrefined q0, guaranteeing monotone gain).
                         best_rec = None
                         for q_c, _jc in checkpoints:
-                            pos_c, axis_c, _jpc, _jac = arm.sensor_state(q_c)
+                            pos_c, axis_c, R_cam_c = self._pose_tuple(q_c)
                             if not arm.feasible(q_c):
                                 continue
+                            if p.segment_safe and not arm.segment_path_feasible(q_prev, q_c, n_steps=int(p.segment_steps))[0]:
+                                continue
                             j_c, _, _ = meas_infofield.value_and_gradient(pos_c, axis_c, mf)
-                            obs_c = self.met.probe_observation(pos_c, axis_c, self.points, self.normals, reflectance_override=self.met.cfg.reflectance)
+                            obs_c = self.met.probe_observation(pos_c, axis_c, self.points, self.normals, reflectance_override=self.met.cfg.reflectance, R_cam=R_cam_c)
+                            psp_c = self._posterior_pred_surv(obs_c) if need_belief else obs_c["p_survive"]
                             dq_c = q_c - q_prev
                             rec_c = {
-                                "q": q_c, "pos": pos_c, "axis": axis_c, "j": float(j_c),
-                                "gain_eff": self._precision_gain(obs_c, covered_prob),
+                                "div_gain": self._div_logdet_gain(m_dir_cum, pos_c, psp_c, c_state) if p.w_div > 0.0 else 0.0,
+                                "q": q_c, "pos": pos_c, "axis": axis_c, "R_cam": R_cam_c, "j": float(j_c),
+                                "gain_eff": self._precision_gain({**obs_c, "p_survive": psp_c}, c_state),
                                 "travel_q2": float(np.dot(dq_c, dq_c)),
+                                "move_cost_norm": self._move_cost_norm(q_c, pos_c, R_cam_c, q_prev, pos_prev, R_prev),
                                 "smooth": float(np.sum((q_c - 2.0 * q_prev + q_prev2) ** 2)),
-                                "p_survive": obs_c["p_survive"], "geom": obs_c["geom"],
+                                "p_survive": psp_c, "geom": obs_c["geom"],
                                 "expected_sigma_mm": obs_c["expected_sigma_mm"], "expected_bias_mm": obs_c["expected_bias_mm"],
                             }
                             rec_c["score"] = _outer_score(rec_c, lj_min0, lj_span0)
@@ -725,25 +1095,73 @@ class MifArmPlanner:
                         )
                         inner_stats.append(st)
                         if best_rec is not None:
-                            for k in ("q", "pos", "axis", "j", "gain_eff", "travel_q2", "smooth", "p_survive", "geom", "expected_sigma_mm", "expected_bias_mm"):
+                            for k in ("q", "pos", "axis", "R_cam", "j", "gain_eff", "travel_q2", "smooth", "p_survive", "geom", "expected_sigma_mm", "expected_bias_mm"):
                                 r[k] = best_rec[k]
                     else:
                         q_ref, st = self._refine_on_manifold(r["q"], mf, q_prev, self.center)
                         st.pop("trace", None)
                         inner_stats.append(st)
-                        pos, axis, _jp, _ja = arm.sensor_state(q_ref)
+                        pos, axis, R_cam_r = self._pose_tuple(q_ref)
                         info = arm.feasibility_detail(q_ref)
-                        if not info["feasible"]:
+                        if not info["feasible"] or (p.segment_safe and not arm.segment_path_feasible(q_prev, q_ref, n_steps=6)[0]):
                             continue
                         j_val, _, _ = meas_infofield.value_and_gradient(pos, axis, mf)
-                        obs = self.met.probe_observation(pos, axis, self.points, self.normals, reflectance_override=self.met.cfg.reflectance)
-                        r["q"], r["pos"], r["axis"], r["j"] = q_ref, pos, axis, float(j_val)
-                        r["gain_eff"] = self._precision_gain(obs, covered_prob)
+                        obs = self.met.probe_observation(pos, axis, self.points, self.normals, reflectance_override=self.met.cfg.reflectance, R_cam=R_cam_r)
+                        psp_r = self._posterior_pred_surv(obs) if need_belief else obs["p_survive"]
+                        r["q"], r["pos"], r["axis"], r["R_cam"], r["j"] = q_ref, pos, axis, R_cam_r, float(j_val)
+                        r["gain_eff"] = self._precision_gain({**obs, "p_survive": psp_r}, c_state)
+                        r["div_gain"] = self._div_logdet_gain(m_dir_cum, pos, psp_r, c_state) if p.w_div > 0.0 else 0.0
                         dq = q_ref - q_prev
                         r["travel_q2"] = float(np.dot(dq, dq))
+                        r["move_cost_norm"] = self._move_cost_norm(q_ref, pos, R_cam_r, q_prev, pos_prev, R_prev)
                         r["smooth"] = float(np.sum((q_ref - 2.0 * q_prev + q_prev2) ** 2))
-                        r["p_survive"], r["geom"] = obs["p_survive"], obs["geom"]
+                        r["p_survive"], r["geom"] = psp_r, obs["geom"]
                         r["expected_sigma_mm"], r["expected_bias_mm"] = obs["expected_sigma_mm"], obs["expected_bias_mm"]
+                if p.optimize_roll and stage1:
+                    stage1.sort(key=lambda r: -float(r.get("score", r.get("score0", 0.0))))
+                    roll_top = min(len(stage1), max(p.refine_top_k, 5))
+                    for r in stage1[:roll_top]:
+                        q_cur = r["q"]
+                        pos_q, ax_q, R_q = self._pose_tuple(q_cur)
+                        if R_q is None:
+                            R_q = np.column_stack([self.arm.sensor_frame(q_cur)[2]])
+                        best_r = r
+                        for droll in p.roll_offsets_rad:
+                            if abs(float(droll)) < 1e-9:
+                                continue
+                            # Rotate current R_cam about current optical axis ax_q.
+                            ang = float(droll)
+                            K_s = np.array([[0.0, -ax_q[2], ax_q[1]], [ax_q[2], 0.0, -ax_q[0]], [-ax_q[1], ax_q[0], 0.0]])
+                            R_rot = np.eye(3) + math.sin(ang) * K_s + (1.0 - math.cos(ang)) * (K_s @ K_s)
+                            R_target = R_rot @ R_q
+                            q_try, ok_t, _pe, _ae = arm.ik_pose(
+                                pos_q, R_target, seed=q_cur, n_seeds=2, max_iterations=40,
+                                check_collision=True, pos_tol_mm=2.5, ang_tol_rad=0.06,
+                            )
+                            if not ok_t or not arm.within_limits(q_try, p.joint_margin_rad * 0.5):
+                                continue
+                            if not arm.feasible(q_try) or (p.segment_safe and not arm.segment_path_feasible(q_prev, q_try, n_steps=6)[0]):
+                                continue
+                            pos_t, axis_t, R_t = self._pose_tuple(q_try)
+                            j_t, _, _ = meas_infofield.value_and_gradient(pos_t, axis_t, mf)
+                            obs_t = self.met.probe_observation(pos_t, axis_t, self.points, self.normals, reflectance_override=self.met.cfg.reflectance, R_cam=R_t)
+                            psp_t = self._posterior_pred_surv(obs_t) if need_belief else obs_t["p_survive"]
+                            dq_t = q_try - q_prev
+                            rec_t = {
+                                "div_gain": self._div_logdet_gain(m_dir_cum, pos_t, psp_t, c_state) if p.w_div > 0.0 else 0.0,
+                                "q": q_try, "pos": pos_t, "axis": axis_t, "R_cam": R_t, "j": float(j_t),
+                                "gain_eff": self._precision_gain({**obs_t, "p_survive": psp_t}, c_state),
+                                "travel_q2": float(np.dot(dq_t, dq_t)),
+                                "move_cost_norm": self._move_cost_norm(q_try, pos_t, R_t, q_prev, pos_prev, R_prev),
+                                "smooth": float(np.sum((q_try - 2.0 * q_prev + q_prev2) ** 2)),
+                                "p_survive": psp_t, "geom": obs_t["geom"],
+                                "expected_sigma_mm": obs_t["expected_sigma_mm"], "expected_bias_mm": obs_t["expected_bias_mm"],
+                            }
+                            rec_t["score"] = _outer_score(rec_t, lj_min0, lj_span0)
+                            if rec_t["score"] > float(best_r.get("score", best_r.get("score0", -1e18))) + 1e-9:
+                                best_r = rec_t
+                        if best_r is not r:
+                            r.update(best_r)
                 if not path_mode:
                     ljs = [math.log(max(r["j"], 1e-12) / 1e-3) for r in stage1]
                     lj_min, lj_span = min(ljs), max(max(ljs) - min(ljs), 1e-9)
@@ -759,6 +1177,7 @@ class MifArmPlanner:
 
             rejected_ik += n_ik_fail_this_step
             rejected_feas += n_feas_fail_this_step
+            rejected_seg += n_seg_fail
             proposal_stats.append({
                 "candidates_evaluated": len(stage1),
                 "ik_failed": n_ik_fail_this_step,
@@ -780,6 +1199,8 @@ class MifArmPlanner:
             positions.append(best["pos"])
             axes.append(best["axis"])
             qs.append(best["q"])
+            if int(best.get("pool_idx", -1)) >= 0:
+                selected_pool_idx.add(int(best["pool_idx"]))
             # Update coverage estimates & simulated measured points for GS prior.
             covered_prob = new_cov
             geom_covered |= best["geom"]
@@ -788,12 +1209,20 @@ class MifArmPlanner:
             # Physical measurement outcome at the executed pose: uses TRUE local
             # reflectance (may differ from planner's nominal prior).  Prediction
             # used reflectance_override; feedback uses reality.
-            obs_true = self.met.probe_observation(best["pos"], best["axis"], self.points, self.normals)
+            obs_true = self.met.probe_observation(best["pos"], best["axis"], self.points, self.normals, R_cam=best.get("R_cam"))
             rng_draw = np.random.default_rng(770000 + t * 131 + 11)
             surv = obs_true["geom"] & (rng_draw.random(len(self.points)) < obs_true["p_survive"])
             best["obs_surv"] = surv
             if p.closed_loop and p.feedback_source in ("observed", "hybrid"):
                 obs_cov = 1.0 - (1.0 - obs_cov) * (1.0 - surv.astype(float) * p.obs_feedback_gain)
+            if p.w_div > 0.0:
+                _w_covm = best["p_survive"] * (1.0 - np.clip(c_state, 0.0, 0.999))
+                _gm = np.asarray(best["geom"], dtype=bool) & (_w_covm > 0.0)
+                if np.any(_gm):
+                    m_dir_cum = m_dir_cum + self._div_outer_sum(best["pos"], _gm, _w_covm[_gm])
+            measured_once |= surv
+            if need_belief:
+                self._update_rho_posterior(obs_true, surv)
             if np.any(surv):
                 if p.gs_noisy_obs:
                     sig = obs_true["expected_sigma_mm"][surv]
@@ -814,6 +1243,9 @@ class MifArmPlanner:
         stats: Dict[str, Any] = {
             "rejected_ik_total": int(rejected_ik),
             "rejected_feas_total": int(rejected_feas),
+            "rejected_segment_total": int(rejected_seg),
+            "pool_build_time_s": round(pool_build_s, 4),
+            "pool_size": int(len(multi_pool["q"])) if multi_pool is not None else 0,
             "stop_reason": stop_reason,
             "selected_views": len(positions),
             "mean_f_gain_inner": float(np.mean([s["f_gain"] for s in inner_stats])) if inner_stats else 0.0,

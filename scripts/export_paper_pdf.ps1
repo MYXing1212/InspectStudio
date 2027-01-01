@@ -10,19 +10,19 @@ $jobs = @(
   @{ docx = (Join-Path $Root 'manuscript\MIF_ARM_Manuscript.docx'); pdf = (Join-Path $Root 'manuscript\MIF_ARM_Manuscript.pdf') },
   @{ docx = (Join-Path $Root 'supplementary\Supplementary_Information.docx'); pdf = (Join-Path $Root 'supplementary\Supplementary_Information.pdf') }
 )
-foreach ($j in $jobs) {
-  $word = $null
-  try {
-    $word = New-Object -ComObject Word.Application
-    $word.Visible = $false
-    $word.DisplayAlerts = 0
+# Proven minimal recipe: single shared Word instance, read-only Open, 2-arg ExportAsFixedFormat.
+# Avoid Repaginate() and long optional-argument lists which can trigger hidden layout/COM stalls.
+$word = New-Object -ComObject Word.Application
+$word.Visible = $false
+$word.DisplayAlerts = 0
+try {
+  foreach ($j in $jobs) {
     $doc = $word.Documents.Open($j.docx, $false, $true)
-    $doc.Repaginate()
+    $doc.ExportAsFixedFormat($j.pdf, 17)
     $pages = $doc.ComputeStatistics(2)
-    $doc.ExportAsFixedFormat($j.pdf, 17, $false, 0, 0, 1, 1, 0, $true, $true, 0, $true, $true, $false)
-    $doc.Close(0)
+    $doc.Close($false)
     Write-Output ("Exported {0} pages -> {1}" -f $pages, $j.pdf)
-  } finally {
-    if ($null -ne $word) { try { $word.Quit() } catch {} }
   }
+} finally {
+  try { $word.Quit() } catch {}
 }

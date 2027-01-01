@@ -1,0 +1,17 @@
+{
+  "file": "paper/infofield_mif_arm/parts/shock_tower_x3p2.stl",
+  "source_file": "tests/data/shock_tower_front.stp",
+  "source_sha256": "2976ade8367276bb3b8bee84209c521ed458e18a65b309d1ca742170efeec699",
+  "source_license": "MIT",
+  "source_attribution": "NVIDIA-Omniverse/RC-Car-CAD (MIT License), recorded in tests/data/manifest.json",
+  "uniform_scale": 3.2,
+  "scale_rationale": "Original RC-car model is 69.4 mm long (1:10 RC scale); 3.2x uniform scale maps it to ~222 mm full-size automotive shock-tower scale for workspace-matched evaluation.",
+  "vertices": 13618,
+  "triangles": 6784,
+  "bbox_mm": [
+    222.131,
+    185.6,
+    118.4
+  ],
+  "stl_sha256": "73fd17e05e3289699e7f17a3e1171a7824ac38697372109d8093e452b2257b48"
+}
