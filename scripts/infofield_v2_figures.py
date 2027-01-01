@@ -1,12 +1,20 @@
 #!/usr/bin/env python3
 # Copyright (c) 2026 InspectStudio Team. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Publication figures for the Round-2 MIF-ARM manuscript (OLT target).
+"""Publication figures for the MIF-ARM manuscript (Optics & Laser Technology).
 
 Uses the project's pure-Python/Pillow supersampled vector-style renderer
 (`infofield_paper_render.py`) -> zero new dependencies, dual PNG (600 dpi) + PDF.
-Every quantitative panel reads Round-2 round JSON/NPZ files through
-`analyze_infofield_v2_rounds.analyze_round` so figure values match the text.
+Every quantitative panel reads round JSON/NPZ files through
+`analyze_infofield_v2_rounds` so figure values match the manuscript tables.
+
+Design rules followed (scientific-visualization / academic-plotting):
+  * colour-blind-safe, figure-wide consistent method palette (10 distinct hues);
+  * bar charts start at zero; non-zero axes only for dot/line/scatter panels and
+    are disclosed in the caption;
+  * error bars always carry their type (SD) in the caption;
+  * every axis has a unit-bearing or explicitly defined label;
+  * legends placed outside the data area and checked at final print size.
 """
 
 from __future__ import annotations
@@ -27,10 +35,10 @@ for _p in (str(ROOT), str(ROOT / "python"), str(ROOT / "scripts")):
 from infofield_paper_render import (  # noqa: E402
     BLUE, BLUE_DARK, BLUE_LIGHT, BORDER, CORAL, GREEN, GREY, GREY_LIGHT, GREY_MID, INK, INK_SOFT,
     ORANGE, ORANGE_DARK, ORANGE_LIGHT, PANEL_BG, PURPLE, TEAL, TEAL_DARK, TEAL_LIGHT, WHITE,
-    Axes, Canvas, draw_colorbar, heatmap_panel, render_cell_3d, mix,
+    Axes, Canvas, draw_colorbar, heatmap_panel, render_cell_3d,
 )
 from analyze_infofield_v2_rounds import (  # noqa: E402
-    RoundData, add_internal_indices, paired_stats, common_mask_rmse_compare, analyze_round,
+    RoundData, add_internal_indices, paired_stats, analyze_round,
 )
 
 DATA = ROOT / "paper" / "infofield_mif_arm" / "data"
@@ -42,21 +50,29 @@ ORDER10 = [
     "gain_frontier", "normal_raster", "gs_nbv", "yang_obs_fill", "yang_degeneracy_nbv",
 ]
 SHORT_LBL = {
-    "mif_arm_frozen": "MIF-ARM", "mif_v2_ref": "MIF-ARM\n(ref)", "mif_arm": "MIF-ARM",
+    "mif_arm_frozen": "MIF-ARM", "mif_v2_ref": "MIF-ARM", "mif_arm": "MIF-ARM",
     "nbv": "NBV", "visibility_cone": "Vis-\ncone", "degeneracy_nbv": "Deg.\nNBV",
     "feature_fmq": "Feat.\nFMQ", "gain_frontier": "Gain\nfront.", "normal_raster": "Raster",
     "gs_nbv": "GS-\nNBV", "yang_obs_fill": "Yang\nfill", "yang_degeneracy_nbv": "Yang\norig.",
 }
+# Figure-wide consistent, colour-blind-distinguishable palette (10 methods).
 COL_MAP = {
     "mif_arm_frozen": TEAL, "mif_v2_ref": TEAL, "mif_arm": TEAL,
     "nbv": BLUE, "visibility_cone": ORANGE, "degeneracy_nbv": PURPLE,
-    "feature_fmq": CORAL, "gain_frontier": "#4F81BD", "normal_raster": "#7F7F7F",
-    "gs_nbv": "#8FAF5A", "yang_obs_fill": "#A63A3A", "yang_degeneracy_nbv": ORANGE_DARK,
+    "feature_fmq": "#3FA7D6", "gain_frontier": "#C8A126", "normal_raster": "#7F7F7F",
+    "gs_nbv": "#5B9A4A", "yang_obs_fill": "#A63A3A", "yang_degeneracy_nbv": "#CC79A7",
 }
 FULL_LBL = {
     "mif_arm_frozen": "MIF-ARM (proposed)", "nbv": "Greedy NBV", "visibility_cone": "Visibility-cone cover",
     "degeneracy_nbv": "Degeneracy NBV (orig.)", "feature_fmq": "Feature FMQ", "gain_frontier": "Gain frontier",
     "normal_raster": "Normal raster", "gs_nbv": "3DGS-splat NBV", "yang_obs_fill": "Yang view score (full budget)",
+    "yang_degeneracy_nbv": "Yang degeneracy NBV",
+}
+# Short legend labels used in compact two-column legends.
+LEG_SHORT = {
+    "mif_arm_frozen": "MIF-ARM (proposed)", "nbv": "Greedy NBV", "visibility_cone": "Vis.-cone cover",
+    "degeneracy_nbv": "Deg. NBV", "feature_fmq": "Feat. FMQ", "gain_frontier": "Gain frontier",
+    "normal_raster": "Raster", "gs_nbv": "3DGS-NBV", "yang_obs_fill": "Yang score (full budget)",
     "yang_degeneracy_nbv": "Yang degeneracy NBV",
 }
 
@@ -79,14 +95,37 @@ def _mean_sd(rd: RoundData, m: str, met: str, reg: str, arm: str = "i10", budget
     return float(np.mean(vals)), float(np.std(vals))
 
 
+def _tag(cv: Canvas, x: float, y: float, s: str, *, size: int = 24, anchor: str = "lm",
+         color: str = INK, bold: bool = False, bg: str = WHITE) -> None:
+    """Text with an opaque white backing box so it stays readable over grid/bubbles."""
+    w = cv.text_width(s, size, bold)
+    h = size * 1.12
+    ha = anchor[0]
+    va = anchor[1] if len(anchor) > 1 else "a"
+    if ha == "l":
+        rx0, rx1 = x - 5, x + w + 5
+    elif ha == "r":
+        rx0, rx1 = x - w - 5, x + 5
+    else:
+        rx0, rx1 = x - w / 2 - 5, x + w / 2 + 5
+    if va == "m":
+        ry0, ry1 = y - h / 2 - 3, y + h / 2 + 3
+    elif va in ("b", "s", "d"):
+        ry0, ry1 = y - h - 3, y + 4
+    else:
+        ry0, ry1 = y - 4, y + h + 3
+    cv.box(rx0, ry0, rx1, ry1, fill=bg, outline=None, radius=5)
+    cv.text(x, y, s, size=size, bold=bold, color=color, anchor=anchor)
+
+
 def grouped_bars(cv: Canvas, box: Tuple[float, float, float, float], cat_labels: Sequence[str],
                  series: Sequence[Tuple[str, Sequence[float], str, Optional[Sequence[float]]]],
                  ylim: Tuple[float, float], *, ylabel: str = "", yticks: Sequence[float],
                  yfmt: str = "{:.2f}", bar_labels: bool = False, label_fmt: str = "{:.3f}",
-                 label_size: int = 23, tick_size: int = 30, label_tick_size: int = 34,
+                 label_size: int = 22, tick_size: int = 28, label_tick_size: int = 32,
                  ylabel_offset: float = 108, xlabel_offset: float = 72,
                  legend_items: Sequence[Tuple[str, str, str]] = (), legend_pos: Optional[Tuple[float, float]] = None,
-                 legend_ncol: int = 2, legend_col_w: float = 360, legend_size: int = 28,
+                 legend_ncol: int = 2, legend_col_w: float = 360, legend_size: int = 26,
                  x_tick_angle: int = 0, hlines: Sequence[Tuple[float, str]] = ()) -> Axes:
     ax = Axes(cv, box, (-0.55, len(cat_labels) - 0.45), ylim, xlabel="", ylabel=ylabel,
               xticks=list(range(len(cat_labels))), yticks=yticks, xticklabels=list(cat_labels),
@@ -115,11 +154,11 @@ def grouped_bars(cv: Canvas, box: Tuple[float, float, float, float], cat_labels:
                 cxm = (bx0 + bx1) / 2.0
                 cv.line([(cxm, yhi), (cxm, ylo)], color=INK, width=2)
                 for yy in (yhi, ylo):
-                    cv.line([(cxm - 6, yy), (cxm + 6, yy)], color=INK, width=2)
+                    cv.line([(cxm - 7, yy), (cxm + 7, yy)], color=INK, width=2)
             if bar_labels:
                 ev = float(errs[gi]) if (errs is not None and errs[gi] is not None and math.isfinite(float(errs[gi]))) else 0.0
-                y_lab = ax.y(min(ylim[1], v + ev + 0.015 * (ylim[1] - ylim[0])))
-                cv.text((bx0 + bx1) / 2, max(box[1] + 2, y_lab), label_fmt.format(v), size=label_size, color=INK, anchor="mb")
+                y_lab = ax.y(min(ylim[1], v + ev + 0.012 * (ylim[1] - ylim[0])))
+                cv.text((bx0 + bx1) / 2, max(box[1] - 2, y_lab), label_fmt.format(v), size=label_size, color=INK, anchor="mb")
     for yv, col in hlines:
         py = ax.y(yv)
         cv.line([(box[0], py), (box[2], py)], color=col, width=3, dash=(8, 6))
@@ -150,40 +189,44 @@ def fig1_motivation() -> None:
         return
     rd25 = _load_rd(25)
     rd28 = _load_rd(28)
-    W, H = 2300, 1060
+    W, H = 2360, 1120
     cv = Canvas(W, H, bg=WHITE, scale=2)
-    boxes = panel_grid_boxes(W, H, 2, 1, left=170, top=170, right_pad=80, bottom_pad=200, gap_x=240)
+    boxes = panel_grid_boxes(W, H, 2, 1, left=175, top=250, right_pad=80, bottom_pad=230, gap_x=250)
 
-    # (a) Stopping-goal mismatch from R29 on stress/spatial: orig. early-stop vs budget fill vs MIF.
-    cv.panel_tag(40, 36, "(a)", "Registration early-stop vs metrology budget on DEV (spatial)")
+    # (a) Stopping-goal mismatch: orig. early-stop vs budget fill vs MIF.
+    cv.panel_tag(40, 44, "(a)", "Early stopping vs metrology budget (dev parts, spatial)")
     m_bars = ["yang_degeneracy_nbv", "yang_obs_fill", "mif_v2_ref"]
-    lbls = ["Yang orig.\n(degeneracy stop)", "Yang view score\n(full budget)", "MIF-ARM v2\n(closed loop)"]
+    lbls = ["Yang orig.\n(early stop)", "Yang view score\n(full budget)", "MIF-ARM\n(proposed)"]
     eff_v = [_mean_sd(rd25, m, "effective_coverage", "spatial")[0] for m in m_bars]
     eff_e = [_mean_sd(rd25, m, "effective_coverage", "spatial")[1] for m in m_bars]
     vw_v = [_mean_sd(rd25, m, "view_count", "spatial")[0] for m in m_bars]
     ax = grouped_bars(cv, boxes[0], lbls, [("Effective coverage", eff_v, TEAL, eff_e)],
                       (0.0, 0.80), ylabel="Effective coverage", yticks=[0, 0.2, 0.4, 0.6, 0.8],
-                      bar_labels=True, label_fmt="{:.3f}", label_size=28, legend_items=[], legend_pos=None)
-    # Secondary annotation of executed view count inside bars.
-    for i, (v, nv) in enumerate(zip(eff_v, vw_v)):
+                      bar_labels=True, label_fmt="{:.3f}", label_size=30, tick_size=28,
+                      label_tick_size=30, ylabel_offset=112)
+    for i, nv in enumerate(vw_v):
         cx = ax.x(i)
-        cv.text(cx, ax.y(0.03), f"{nv:.1f} views\nmean", size=28, bold=True, color=WHITE, anchor="mb", align="center")
+        cv.text(cx, ax.y(0.035), f"{nv:.1f} views\nmean", size=28, bold=True, color=WHITE, anchor="mb", align="center")
 
-    # (b) Metric audit from R28: naive surviving-only RMSE vs GUM u_c (DEV stress).
-    cv.panel_tag(1180, 36, "(b)", "Surviving-only RMSE vs GUM standard uncertainty (stress)")
+    # (b) Metric audit: naive surviving-only RMSE vs GUM u_c (stress).
+    cv.panel_tag(1120, 44, "(b)", "Surviving-only RMSE vs GUM u_c (stress)")
     m_list = ["normal_raster", "visibility_cone", "nbv", "yang_obs_fill", "mif_v2_ref"]
-    m_lbls = ["Raster", "Vis-cone", "NBV", "Yang\nfill", "MIF-ARM\nv2"]
+    m_lbls = ["Raster", "Vis.-cone", "NBV", "Yang\nscore", "MIF-ARM"]
     rm_v = [_mean_sd(rd28, m, "accuracy_rmse_mm", "stress")[0] for m in m_list]
     rm_e = [_mean_sd(rd28, m, "accuracy_rmse_mm", "stress")[1] for m in m_list]
     gum_v = [_mean_sd(rd28, m, "gum_std_unc_mm", "stress")[0] for m in m_list]
     gum_e = [_mean_sd(rd28, m, "gum_std_unc_mm", "stress")[1] for m in m_list]
     grouped_bars(cv, boxes[1], m_lbls,
-                 [("Surviving-only RMSE", rm_v, "#B9C4CC", rm_e), ("GUM $u_c$", gum_v, BLUE, gum_e)],
-                 (0.0, max(rm_v + gum_v) * 1.28), ylabel="Error / uncertainty (mm)",
-                 yticks=np.linspace(0, round(max(rm_v + gum_v) * 1.2, 2), 5), yfmt="{:.3f}",
-                 bar_labels=False, legend_items=[("Surviving-only RMSE", "#B9C4CC", "bar"), ("GUM u_c (inverse var.)", BLUE, "bar")],
-                 legend_pos=(boxes[1][0] + 40, 196), legend_ncol=2, legend_col_w=400, legend_size=24)
+                 [("Surviving-only RMSE", rm_v, "#B9C4CC", rm_e), ("GUM u_c", gum_v, BLUE, gum_e)],
+                 (0.0, 0.08), ylabel="Error / uncertainty (mm)",
+                 yticks=[0.0, 0.02, 0.04, 0.06, 0.08], yfmt="{:.2f}",
+                 bar_labels=False, tick_size=28, label_tick_size=30, ylabel_offset=118,
+                 legend_items=[("Surviving-only RMSE", "#B9C4CC", "bar"), ("GUM u_c (inverse-variance)", BLUE, "bar")],
+                 legend_pos=(boxes[1][0] + 20, 176), legend_ncol=2, legend_col_w=430, legend_size=25)
 
+    cv.text(W / 2, H - 54,
+            "Error bars: ±1 SD over 5 seeds × 6 development parts (n = 30). (a) Mean executed view count printed inside bars.",
+            size=25, color=INK_SOFT, anchor="mb")
     cv.save(FIG / "fig_v2_1_motivation", dpi=600, pdf=True)
 
 
@@ -191,88 +234,83 @@ def fig1_motivation() -> None:
 # Fig. 2: Framework overview (vector diagram)
 # ---------------------------------------------------------------------------
 def fig2_framework() -> None:
-    W, H = 2400, 1360
+    W, H = 2440, 1360
     cv = Canvas(W, H, bg=WHITE, scale=2)
-    cv.text(W / 2, 52, "MIF-ARM v2: measurement-aware information field on the robot manifold with Bayesian metrology feedback",
-            size=36, bold=True, color=INK, anchor="ma")
+    cv.text(W / 2, 44, "MIF-ARM: measurement-aware information field on the robot manifold with Bayesian metrology feedback",
+            size=34, bold=True, color=INK, anchor="ma")
 
-    # Stage cards.
     cards = [
-        (50, 150, 740, 1230, BLUE_LIGHT, BLUE, "I. Physical sensing & pose model", [
-            "Sensor model (shared kernel):",
-            "• Exact rectangular FOV (38.26° × 21.94°)",
+        (50, 140, 780, 1200, BLUE_LIGHT, BLUE, "I · Physical sensing & pose model", [
+            "Sensor return model (shared kernel):",
+            "• Rectangular FOV 38.26° × 21.94°",
             "• Incidence ≤ 45°, DOF 350–650 mm",
             "• Logistic survival p_surv(I, θ)",
             "6-DoF flange pose & camera basis:",
-            "• R_cam from flange FK (true roll)",
+            "• R_cam(q) from flange FK (true roll)",
             "• Roll offsets searched on manifold",
             "Executable manifold constraints:",
-            "• URDF joint limits + σ_min singularity",
-            "• Workpiece, table & capsule self-coll.",
+            "• URDF limits + σ_min singularity gate",
+            "• Workpiece, table & self-collision",
             "• 11-point segment interpolation check",
         ]),
-        (855, 150, 1545, 1230, TEAL_LIGHT, TEAL_DARK, "II. Cut B: field × manifold planning", [
+        (855, 140, 1585, 1200, TEAL_LIGHT, TEAL_DARK, "II · Field × manifold motion planning", [
             "Multi-standoff verified pool (K ≈ 220):",
             "• Diverse baselines & close-up standoffs",
-            "• Pre-verified 6-DoF IK q + roll optima",
+            "• Pre-verified 6-DoF IK + roll optima",
             "Outer sequence score (closed loop):",
             "  S = w_cov·gain_eff + w_info·info_norm",
             "      + w_div·Δlog det(M_dir) − λ_move·C",
-            "  • gain_eff: residual/posterior coverage",
-            "    weighted by measurement precision",
-            "  • D-optimal viewing-direction moment",
-            "Manifold inner loop (trust region):",
-            "• grad log J steps on kinematic",
-            "  manifold (small trust-region radius)",
-            "• Fixed-basis checkpoints re-ranked on",
-            "  exact outer score (monotone best)",
+            "• gain_eff: precision-weighted",
+            "  residual / posterior coverage",
+            "• D-optimal viewing-direction moment",
+            "Trust-region manifold refinement:",
+            "• grad log J steps on the kinematic",
+            "  manifold (small trust region)",
+            "• Fixed-basis checkpoints re-ranked",
+            "  on the exact outer score",
         ]),
-        (1660, 150, 2350, 1230, ORANGE_LIGHT, ORANGE_DARK, "III. Cut C: active loop & metrology", [
+        (1660, 140, 2390, 1200, ORANGE_LIGHT, ORANGE_DARK, "III · Closed-loop acquisition & metrology", [
             "Simulated physical acquisition:",
-            "• True local albedo ρ(x) (unknown to prior)",
-            "• Spatial dark patches & logistic dropout",
-            "• Noise σ(x, θ) + bias b(θ) in point cloud",
+            "• Albedo ρ(x), unknown to planner prior",
+            "• Spatial dark patches & dropout",
+            "• Noise σ(x, θ) + bias b(θ)",
             "Bayesian reflectance belief:",
             "• Grid posterior p(ρ_i | survivals)",
             "  updated by Bernoulli likelihood",
-            "• measured_once residual set drives",
+            "• measured_once residual drives",
             "  targeted re-visiting of dark patches",
             "Independent metrology (held-out probes):",
-            "• Coverage & ceiling-normalised eff/gc",
+            "• Coverage & ceiling-normalised eff.",
             "• Feature coverage & feature RMSE",
-            "• Pairwise common-mask RMSE",
-            "• GUM inverse-variance u_c (unbiased",
-            "  by view dropping)",
+            "• Common-mask RMSE",
+            "• GUM inverse-variance u_c",
         ]),
     ]
     for x0, y0, x1, y1, fillc, edgec, title, lines in cards:
         cv.box(x0, y0, x1, y1, fill=fillc, outline=edgec, width=4, radius=22)
-        cv.box(x0, y0, x1, y0 + 76, fill=edgec, outline=edgec, radius=20)
-        cv.text((x0 + x1) / 2, y0 + 38, title, size=32, bold=True, color=WHITE, anchor="mm")
-        yy = y0 + 112
+        cv.box(x0, y0, x1, y0 + 82, fill=edgec, outline=edgec, radius=20)
+        cv.text((x0 + x1) / 2, y0 + 41, title, size=31, bold=True, color=WHITE, anchor="mm")
+        yy = y0 + 82 + 60
         for ln in lines:
             is_sub = ln.endswith(":") and not ln.startswith(" ")
-            cv.text(x0 + 28, yy, ln, size=26, bold=is_sub, color=INK if is_sub else INK_SOFT, anchor="la")
-            yy += 50 if is_sub else 46
+            cv.text(x0 + 28, yy, ln, size=29, bold=is_sub, color=INK if is_sub else INK_SOFT, anchor="la")
+            yy += 65
 
-    # Arrows between stages and feedback loop.
-    cv.arrow(748, 660, 848, 660, color=TEAL_DARK, width=8, head=28)
-    cv.arrow(1552, 660, 1652, 660, color=TEAL_DARK, width=8, head=28)
-    # Closed-loop feedback from III bottom back to II bottom.
-    cv.poly_arrow([(2005, 1234), (2005, 1290), (1200, 1290), (1200, 1234)], color=CORAL, width=7, head=26)
-    cv.text(1602, 1304, "Observed survival & Bernoulli posterior update feedback (closed loop)",
-            size=28, bold=True, color=CORAL, anchor="ma")
+    cv.arrow(786, 670, 848, 670, color=TEAL_DARK, width=8, head=28)
+    cv.arrow(1591, 670, 1653, 670, color=TEAL_DARK, width=8, head=28)
+    cv.poly_arrow([(2025, 1204), (2025, 1262), (1220, 1262), (1220, 1204)], color=CORAL, width=7, head=26)
+    cv.text(1622, 1282, "Survival observations update the reflectance belief and re-drive planning (closed loop)",
+            size=27, bold=True, color=CORAL, anchor="ma")
 
     cv.save(FIG / "fig_v2_2_framework", dpi=600, pdf=True)
 
 
 # ---------------------------------------------------------------------------
-# Fig. 3: Rectangular FOV field & physical consistency (R22 + analytic gate)
+# Fig. 3: Rectangular FOV field & physical consistency
 # ---------------------------------------------------------------------------
 def fig3_fov_physics() -> None:
     W, H = 2400, 1120
     cv = Canvas(W, H, bg=WHITE, scale=2)
-    # Left two panels: angular FOV gate response for circle vs rect (2D grid over off-axis slopes).
     hw_x = math.tan(math.radians(38.26 * 0.5))
     hw_y = math.tan(math.radians(21.94 * 0.5))
     n = 160
@@ -280,12 +318,10 @@ def fig3_fov_physics() -> None:
     ys = np.linspace(-0.30, 0.30, n)
     gx_x = np.zeros((n, n))
     gx_y = np.zeros((n, n))
-    # Exact MeasFieldParams defaults: circle uses c_ax = cos(radial angle) vs cos(10.97 deg), k_fov=150;
-    # rect uses atan(slope) angles, k_fov_ang=90, eps_a=0.01.
     half_ang_h = math.radians(10.97)
     fov_cos = math.cos(half_ang_h)
     sig = lambda z: 1.0 / (1.0 + math.exp(-z))
-    for i, ay in enumerate(ys):  # row index from bottom (positive ay upward)
+    for i, ay in enumerate(ys):
         for j, ax in enumerate(xs):
             rad = math.hypot(math.atan(ax), math.atan(ay))
             s_circle = sig(150.0 * (math.cos(rad) - fov_cos))
@@ -298,98 +334,120 @@ def fig3_fov_physics() -> None:
             gx_x[i, j] = s_circle
             gx_y[i, j] = sx * sy
 
-    b1 = (160, 230, 700, 760)
-    b2 = (950, 230, 1490, 760)
-    cv.panel_tag(30, 36, "(a)", "Inscribed-circle FOV model (legacy)")
-    cv.panel_tag(820, 36, "(b)", "Exact tangent-rectangle FOV (v2)")
+    b1 = (160, 250, 700, 780)
+    b2 = (950, 250, 1490, 780)
+    cv.panel_tag(30, 46, "(a)", "Inscribed-circle gate (legacy)")
+    cv.panel_tag(815, 46, "(b)", "Exact rectangular FOV gate")
     heatmap_panel(cv, b1, gx_x, vmin=0.0, vmax=1.0, cmap_kind="teal")
     heatmap_panel(cv, b2, gx_y, vmin=0.0, vmax=1.0, cmap_kind="teal")
-    draw_colorbar(cv, (735, 230, 770, 760), 0.0, 1.0, cmap_kind="teal", ticks=[0, 0.25, 0.5, 0.75, 1.0], label="s_fov")
-    draw_colorbar(cv, (1525, 230, 1560, 760), 0.0, 1.0, cmap_kind="teal", ticks=[0, 0.25, 0.5, 0.75, 1.0], label="s_fov")
+    draw_colorbar(cv, (735, 250, 770, 780), 0.0, 1.0, cmap_kind="teal", ticks=[0, 0.25, 0.5, 0.75, 1.0], label="")
+    draw_colorbar(cv, (1525, 250, 1560, 780), 0.0, 1.0, cmap_kind="teal", ticks=[0, 0.25, 0.5, 0.75, 1.0], label="")
 
     def to_px(bx, axv, ayv):
         x0, y0, x1, y1 = bx
         return x0 + (axv - (-0.50)) / 1.0 * (x1 - x0), y1 - (ayv - (-0.30)) / 0.6 * (y1 - y0)
 
-    # True horizontal and vertical FOV boundary rectangles.
     for bx in (b1, b2):
         corners = [to_px(bx, -hw_x, -hw_y), to_px(bx, hw_x, -hw_y), to_px(bx, hw_x, hw_y), to_px(bx, -hw_x, hw_y), to_px(bx, -hw_x, -hw_y)]
         cv.line(corners, color=CORAL, width=4, dash=(10, 7))
-        # Inscribed circle reference.
         th = np.linspace(0, 2 * math.pi, 120)
         r_in = math.tan(math.radians(10.97))
         circ = [to_px(bx, r_in * math.cos(t), r_in * math.sin(t)) for t in th]
         cv.line(circ, color=BLUE_DARK, width=3, dash=(6, 6))
-    cv.text(430, 806, "Half-FOV: 19.13° (horizontal)", size=25, bold=True, color=CORAL, anchor="ma")
-    cv.text(1220, 806, "Coral dashed = FOV rect (19.13° × 10.97°)", size=25, bold=True, color=CORAL, anchor="ma")
-    # X axis labels on panels.
+
     for bx in (b1, b2):
         x0, y0, x1, y1 = bx
-        cv.text((x0 + x1) / 2, y1 + 132, "Tangent slope u_x = tan(θ_x)", size=26, bold=True, color=INK, anchor="ma")
-        for tv, frac in (("-0.4", 0.1), ("0", 0.5), ("0.4", 0.9)):
-            cv.text(x0 + frac * (x1 - x0), y1 + 10, tv, size=24, color=INK, anchor="ma")
+        for tv in (-0.4, -0.2, 0.0, 0.2, 0.4):
+            frac = (tv + 0.50) / 1.0
+            cv.text(x0 + frac * (x1 - x0), y1 + 12, f"{tv:g}".replace("-", "−"), size=23, color=INK, anchor="ma")
+        for tv in (-0.2, 0.0, 0.2):
+            frac = (tv + 0.30) / 0.6
+            cv.text(x0 - 12, y1 - frac * (y1 - y0), f"{tv:g}".replace("-", "−"), size=23, color=INK, anchor="rm")
+        cv.text((x0 + x1) / 2, y1 + 58, "Tangent slope u_x = tan(θ_x)", size=26, bold=True, color=INK, anchor="ma")
+        cv.vtext(x0 - 92, (y0 + y1) / 2, "Tangent slope u_y = tan(θ_y)", size=25, bold=True, color=INK)
+    cv.text(400, 900, "s_fov: 1 inside FOV, 0 outside", size=23, color=INK_SOFT, anchor="ma")
+    cv.text(1190, 900, "s_fov: product of x and y gates", size=23, color=INK_SOFT, anchor="ma")
 
-    # Right panel: R22 physical upgrade cumulative bars (if available).
+    # Shared boundary legend below the heatmaps.
+    ly1, ly2 = 962, 1010
+    cv.line([(165, ly1), (235, ly1)], color=CORAL, width=4, dash=(10, 7))
+    cv.text(250, ly1, "Exact rectangular FOV boundary (half-angles 19.13° × 10.97°)", size=24, color=INK, anchor="lm")
+    cv.line([(165, ly2), (235, ly2)], color=BLUE_DARK, width=3, dash=(6, 6))
+    cv.text(250, ly2, "Inscribed circle of the legacy model (half-angle 10.97°)", size=24, color=INK, anchor="lm")
+
+    # Right panel: cumulative physical upgrades.
     if _round_exists(22):
         rd22 = _load_rd(22)
         m_order = ["phys_legacy", "phys_fov_rect", "phys_plus_flange_basis", "phys_plus_rcam", "phys_plus_roll", "phys_plus_safety", "phys_full_v2ref"]
-        lbls = ["Leg", "+Rect", "+Flng", "+Rcam", "+Roll", "+Safe", "Full"]
+        lbls = ["Legacy", "+Rect", "+Flange", "+Rcam", "+Roll", "+Safety", "Full"]
         eff = [_mean_sd(rd22, m, "effective_coverage", "spatial")[0] for m in m_order]
+        eff_e = [_mean_sd(rd22, m, "effective_coverage", "spatial")[1] for m in m_order]
         feat = [_mean_sd(rd22, m, "feature_effective_coverage", "spatial")[0] for m in m_order]
-        cv.panel_tag(1660, 36, "(c)", "Physical upgrades (spatial)")
-        grouped_bars(cv, (1770, 230, 2330, 760), lbls,
-                     [("Effective", eff, TEAL, None), ("Feature", feat, BLUE, None)],
-                     (0.0, 0.72), ylabel="Coverage", yticks=[0, 0.2, 0.4, 0.6], label_size=21, tick_size=25,
-                     label_tick_size=28, x_tick_angle=-32, xlabel_offset=125,
-                     legend_items=[("Effective", TEAL, "bar"), ("Feature", BLUE, "bar")],
-                     legend_pos=(1775, 960), legend_ncol=2, legend_col_w=230, legend_size=26)
-        cv.text(1770, 1030, "Full = v2 reference (multi-shell pool)", size=23, color=INK_SOFT, anchor="la")
+        feat_e = [_mean_sd(rd22, m, "feature_effective_coverage", "spatial")[1] for m in m_order]
+        cv.panel_tag(1650, 46, "(c)", "Cumulative physical upgrades (spatial)")
+        grouped_bars(cv, (1745, 250, 2350, 780), lbls,
+                     [("Effective coverage", eff, TEAL, eff_e), ("Feature eff. coverage", feat, BLUE, feat_e)],
+                     (0.0, 0.72), ylabel="Coverage", yticks=[0, 0.2, 0.4, 0.6], label_size=21, tick_size=23,
+                     label_tick_size=26, x_tick_angle=-32, xlabel_offset=150, ylabel_offset=104)
+        cv.legend(1755, 905, [("Effective coverage", TEAL, "bar"), ("Feature eff. coverage", BLUE, "bar")],
+                  size=24, ncol=1, row_h=42)
+        cv.text(1745, 1016, "Error bars: ±1 SD (n = 30); steps are cumulative.", size=22, color=INK_SOFT, anchor="la")
     else:
-        cv.text(1920, 450, "(c) R22 running", size=28, color=GREY)
+        cv.text(1920, 450, "(c) pending", size=28, color=GREY)
 
     cv.save(FIG / "fig_v2_3_fov_physics", dpi=600, pdf=True)
 
 
 # ---------------------------------------------------------------------------
-# Fig. 4: Held-out main benchmark (R37), 3x2 panel grid on spatial (and stress table)
+# Fig. 4: Held-out main benchmark (R37), 3x2 panel grid on spatial
 # ---------------------------------------------------------------------------
 def fig4_main_benchmark() -> None:
     if not _round_exists(37):
         return
     rd = _load_rd(37)
-    reg = "spatial" if "spatial" in rd.meta.get("title", "") or True else "spatial"
+    reg = "spatial"
     meths = [m for m in ORDER10 if rd.filter_rows(method=m)]
-    lbls4 = {"mif_arm_frozen": "Ours", "nbv": "NBV", "visibility_cone": "Vis.\ncone", "degeneracy_nbv": "Deg.",
+    lbls4 = {"mif_arm_frozen": "MIF-\nARM", "nbv": "NBV", "visibility_cone": "Vis.\ncone", "degeneracy_nbv": "Deg.",
              "feature_fmq": "FMQ", "gain_frontier": "Gain", "normal_raster": "Rast.", "gs_nbv": "GS",
              "yang_obs_fill": "Yang\nfill", "yang_degeneracy_nbv": "Yang\norig."}
-    lbls_old = None
     lbls = [lbls4.get(m, m) for m in meths]
-    W, H = 2360, 2140
+    W, H = 2400, 2140
     cv = Canvas(W, H, bg=WHITE, scale=2)
-    boxes = panel_grid_boxes(W, H, 3, 2, left=175, top=180, right_pad=70, bottom_pad=210, gap_x=185, gap_y=215)
+    boxes = panel_grid_boxes(W, H, 3, 2, left=175, top=205, right_pad=55, bottom_pad=200, gap_x=155, gap_y=200)
 
-    def _auto_top(met: str) -> Tuple[float, List[float]]:
-        mx = max((_mean_sd(rd, m, met, reg)[0] + _mean_sd(rd, m, met, reg)[1]) for m in meths) * 1.22
-        yt = [float(v) for v in np.linspace(0, mx / 1.22, 5)]
-        return float(mx), yt
+    def _axis_for(met: str, cands: Sequence[Tuple[float, Sequence[float], str]]) -> Tuple[Tuple[float, float], Sequence[float], str]:
+        vmax = 0.0
+        for m in meths:
+            mu, sd = _mean_sd(rd, m, met, reg)
+            if math.isfinite(mu):
+                vmax = max(vmax, mu + (sd if math.isfinite(sd) else 0.0))
+        for top, ticks, fmt in cands:
+            if vmax <= top + 1e-9:
+                return (0.0, top), ticks, fmt
+        top, ticks, fmt = cands[-1]
+        step = float(ticks[1] - ticks[0])
+        nt = int(math.ceil(vmax / step)) * step
+        n = int(round(nt / step))
+        return (0.0, nt), [i * step for i in range(n + 1)], fmt
 
-    t_eff = _auto_top("effective_coverage")
-    t_gc = _auto_top("eff_over_geom_ceiling")
-    t_feat = _auto_top("feature_effective_coverage")
-    t_rm = _auto_top("accuracy_rmse_mm")
-    t_gum = _auto_top("gum_std_unc_mm")
-    t_tr = _auto_top("joint_travel_rad")
     specs = [
-        ("(a)", "Effective coverage", "effective_coverage", "Effective coverage", (0, max(0.80, t_eff[0])), [0, 0.2, 0.4, 0.6, 0.8], "{:.2f}"),
-        ("(b)", "Ceiling-norm. eff.", "eff_over_geom_ceiling", "eff / geom. ceiling", (0, max(1.05, t_gc[0])), [0, 0.25, 0.5, 0.75, 1.0], "{:.2f}"),
-        ("(c)", "Feature eff. coverage", "feature_effective_coverage", "Feature eff. cov.", (0, max(0.80, t_feat[0])), [0, 0.2, 0.4, 0.6, 0.8], "{:.2f}"),
-        ("(d)", "Surviving RMSE", "accuracy_rmse_mm", "RMSE (mm)", (0, t_rm[0]), np.round(t_rm[1], 3).tolist(), "{:.3f}"),
-        ("(e)", "GUM u_c uncertainty", "gum_std_unc_mm", "GUM u_c (mm)", (0, t_gum[0]), np.round(t_gum[1], 3).tolist(), "{:.3f}"),
-        ("(f)", "Joint travel (open)", "joint_travel_rad", "Joint travel (rad)", (0, t_tr[0]), [0, 5, 10, 15, 20, 25, 30][:5] if t_tr[0] > 24 else [0, 5, 10, 15, 20], "{:.0f}"),
+        ("(a)", "Effective coverage", "effective_coverage", "Effective coverage",
+         [(0.6, [0, 0.2, 0.4, 0.6], "{:.1f}"), (0.8, [0, 0.2, 0.4, 0.6, 0.8], "{:.1f}")]),
+        ("(b)", "Ceiling-normalised coverage", "eff_over_geom_ceiling", "Eff. / geometric ceiling",
+         [(1.0, [0, 0.25, 0.5, 0.75, 1.0], "{:.2f}"), (1.25, [0, 0.25, 0.5, 0.75, 1.0, 1.25], "{:.2f}")]),
+        ("(c)", "Feature effective coverage", "feature_effective_coverage", "Feature eff. coverage",
+         [(0.6, [0, 0.2, 0.4, 0.6], "{:.1f}"), (0.8, [0, 0.2, 0.4, 0.6, 0.8], "{:.1f}")]),
+        ("(d)", "Surviving-probe RMSE", "accuracy_rmse_mm", "RMSE (mm)",
+         [(0.08, [0, 0.02, 0.04, 0.06, 0.08], "{:.2f}"), (0.10, [0, 0.02, 0.04, 0.06, 0.08, 0.10], "{:.2f}")]),
+        ("(e)", "GUM standard uncertainty", "gum_std_unc_mm", "GUM u_c (mm)",
+         [(0.06, [0, 0.02, 0.04, 0.06], "{:.2f}"), (0.08, [0, 0.02, 0.04, 0.06, 0.08], "{:.2f}")]),
+        ("(f)", "Open-path joint travel", "joint_travel_rad", "Joint travel (rad)",
+         [(25, [0, 5, 10, 15, 20, 25], "{:.0f}"), (30, [0, 5, 10, 15, 20, 25, 30], "{:.0f}")]),
     ]
-    for idx, (tag, title, met, yl, ylim, yt, yfmt) in enumerate(specs):
+    for idx, (tag, title, met, yl, cands) in enumerate(specs):
         bx = boxes[idx]
-        cv.panel_tag(max(20, bx[0] - 40), bx[1] - 105, tag, title)
+        ylim, yt, yfmt = _axis_for(met, cands)
+        cv.panel_tag(max(20, bx[0] - 40), bx[1] - 100, tag, title)
         vals, errs = [], []
         for m in meths:
             v, e = _mean_sd(rd, m, met, reg)
@@ -398,9 +456,9 @@ def fig4_main_benchmark() -> None:
         cols = [COL_MAP.get(m, BLUE) for m in meths]
         ax = Axes(cv, bx, (-0.55, len(lbls) - 0.45), ylim, xlabel="", ylabel=yl,
                   xticks=list(range(len(lbls))), yticks=yt, xticklabels=lbls, yfmt=yfmt,
-                  tick_size=20, label_size=28, ylabel_offset=112)
+                  tick_size=22, label_size=29, ylabel_offset=118)
         slot_w = (bx[2] - bx[0]) / len(lbls)
-        bw = slot_w * 0.70
+        bw = slot_w * 0.72
         for gi, (v, e, col) in enumerate(zip(vals, errs, cols)):
             if not math.isfinite(v):
                 continue
@@ -409,11 +467,18 @@ def fig4_main_benchmark() -> None:
             ybot = ax.y(ylim[0])
             cv.box(cxp - bw / 2, ytop, cxp + bw / 2, ybot, fill=col, outline=WHITE, width=2)
             if math.isfinite(e):
-                ax.errorbar(gi, v, e, color=INK, width=2, cap=8)
-            # Numeric values are tabulated in the manuscript; omit per-bar text to avoid clutter across 10 methods.
+                yhi = ax.y(min(ylim[1], v + e))
+                ylo = ax.y(max(ylim[0], v - e))
+                cv.line([(cxp, yhi), (cxp, ylo)], color=INK, width=2)
+                cv.line([(cxp - 8, yhi), (cxp + 8, yhi)], color=INK, width=2)
+                cv.line([(cxp - 8, ylo), (cxp + 8, ylo)], color=INK, width=2)
 
-    cv.text(W / 2, H - 46, "Strictly held-out workpieces (n = 6, never tuned), 5 draw seeds, budget K = 10, self-collision & 11-point segment safety enforced on all methods",
-            size=28, color=INK_SOFT, anchor="mb")
+    cv.text(W / 2, H - 62,
+            "Strictly held-out workpieces (n = 6), 5 seeds, budget K = 10; self-collision and 11-point segment safety enforced on all methods.",
+            size=25, color=INK_SOFT, anchor="mb")
+    cv.text(W / 2, H - 26,
+            "Bars: mean over 30 runs; error bars: ±1 SD. Bar colours follow the figure-wide method palette; exact means are given in the main table.",
+            size=25, color=INK_SOFT, anchor="mb")
     cv.save(FIG / "fig_v2_4_main_benchmark", dpi=600, pdf=True)
 
 
@@ -429,15 +494,15 @@ def fig5_qualitative_3d() -> None:
     meta = json.loads(jpath.read_text(encoding="utf-8"))["scenes"]
     z = np.load(npath, allow_pickle=False)
     mcols = ["mif_arm_frozen", "nbv", "yang_obs_fill", "yang_degeneracy_nbv"]
-    mlbls = ["MIF-ARM (proposed)", "Greedy NBV (fair)", "Yang fill (budget)", "Yang orig. (stop)"]
+    mlbls = ["MIF-ARM (proposed)", "Greedy NBV", "Yang score (full budget)", "Yang orig. (early stop)"]
 
-    cell_w, cell_h = 530, 470
+    cell_w, cell_h = 540, 470
     W = 150 + 4 * (cell_w + 30)
-    H = 190 + len(meta) * (cell_h + 110) + 110
+    H = 190 + len(meta) * (cell_h + 110) + 160
     cv = Canvas(W, H, bg=WHITE, scale=2)
     arm_cache = {}
-    part_title = {"shock_tower": "Holdout: shock tower (scaled 3.2×)", "car_door": "Holdout: inner car-door panel",
-                  "flange": "DEV reference: thin flange"}
+    part_title = {"shock_tower": "Held-out: shock tower (scaled 3.2×)", "car_door": "Held-out: inner car-door panel",
+                  "flange": "Development reference (not held out): thin flange"}
 
     for ri, sc in enumerate(meta):
         tag = f"{sc['part']}_{sc['regime']}"
@@ -466,7 +531,6 @@ def fig5_qualitative_3d() -> None:
                 continue
             surv = np.asarray(z[f"{tag}_{mname}_surv"], dtype=bool)
             sm_tri = surv[tri_nn]
-            # Three-class face colouring: measured teal; unmeasured dark-albedo coral; unmeasured bright pale sand.
             fc = np.zeros((len(T), 3), dtype=np.uint8)
             c_meas = np.array([28, 160, 162], dtype=np.uint8)
             c_dark_miss = np.array([214, 74, 66], dtype=np.uint8)
@@ -483,94 +547,150 @@ def fig5_qualitative_3d() -> None:
                            view_positions=vpos, view_axes=vax, frustum_indices=list(range(len(vpos))),
                            cam_eye=cam_eye, cam_target=(center[0], center[1], center[2] + 20.0), fov_deg=36.0,
                            workpiece_color="#E8DED2", face_colors=fc, table_z=tz, draw_robot=True, show_frusta=True)
-            # Border & header & metric strip.
             cv.box(bx[0], bx[1], bx[2], bx[3], fill=None, outline=BORDER, width=3, radius=10)
             if ri == 0:
-                cv.text((bx[0] + bx[2]) / 2, bx[1] - 16, mlbls[ci], size=30, bold=True, color=TEAL_DARK if ci == 0 else INK, anchor="mb")
+                cv.text((bx[0] + bx[2]) / 2, bx[1] - 18, mlbls[ci], size=31, bold=True,
+                        color=TEAL_DARK if ci == 0 else INK, anchor="mb")
             met = mrec["metrics"]
-            # Background strip behind metric text for contrast.
-            cv.box(bx[0] + 6, bx[3] - 40, bx[0] + 392, bx[3] - 4, fill=INK, outline=None, radius=6)
-            cv.text(bx[0] + 14, bx[3] - 10, f"eff={met['eff']:.3f}  views={met['views']}  trav={met['trav']:.1f} rad",
-                    size=23, bold=True, color=WHITE, anchor="lb")
+            cv.box(bx[0] + 6, bx[3] - 40, bx[0] + cell_w - 6, bx[3] - 4, fill=INK, outline=None, radius=6)
+            cv.text(bx[0] + 16, bx[3] - 10, f"eff={met['eff']:.3f}  views={met['views']}  travel={met['trav']:.1f} rad",
+                    size=22, bold=True, color=WHITE, anchor="lm")
+        cv.text(40, y_row + 8, part_title.get(sc["part"], sc["part"]), size=31, bold=True, color=INK, anchor="la")
 
-        cv.text(40, y_row + 8, part_title.get(sc["part"], sc["part"]), size=30, bold=True, color=INK, anchor="la")
-
-    # Legend strip at bottom.
-    ly = H - 72
-    cv.box(90, ly - 16, 126, ly + 16, fill="#1CA0A2", outline=None)
-    cv.text(138, ly, "Measured (≥1 surviving obs.)", size=25, color=INK, anchor="lm")
-    cv.box(540, ly - 16, 576, ly + 16, fill="#D64A42", outline=None)
-    cv.text(588, ly, "Unmeasured dark patch", size=25, color=INK, anchor="lm")
-    cv.box(940, ly - 16, 976, ly + 16, fill="#E8DED2", outline=GREY_MID, width=2)
-    cv.text(988, ly, "Other unmeasured surface", size=25, color=INK, anchor="lm")
-    cv.line([(1360, ly), (1406, ly)], color=ORANGE, width=6)
-    cv.text(1418, ly, "Orange line: view sequence; cones: view frusta", size=25, color=INK, anchor="lm")
+    # Two-row legend strip at bottom.
+    ly1, ly2 = H - 104, H - 50
+    cv.box(70, ly1 - 15, 104, ly1 + 15, fill="#1CA0A2", outline=None)
+    cv.text(116, ly1, "Measured (reference-confirmed)", size=25, color=INK, anchor="lm")
+    cv.box(520, ly1 - 15, 554, ly1 + 15, fill="#D64A42", outline=None)
+    cv.text(566, ly1, "Unmeasured dark patch", size=25, color=INK, anchor="lm")
+    cv.box(960, ly1 - 15, 994, ly1 + 15, fill="#E8DED2", outline=GREY_MID, width=2)
+    cv.text(1006, ly1, "Other unmeasured surface", size=25, color=INK, anchor="lm")
+    cv.line([(1430, ly1), (1490, ly1)], color=ORANGE, width=6)
+    cv.text(1502, ly1, "Executed view sequence (polyline; numbers give visit order)", size=25, color=INK, anchor="lm")
+    cv.line([(70, ly2), (110, ly2)], color=TEAL, width=5)
+    cv.line([(110, ly2), (144, ly2)], color=ORANGE, width=5)
+    cv.line([(144, ly2), (178, ly2)], color=BLUE, width=5)
+    cv.text(192, ly2, "Camera frusta: translucent cones with colours cycling by view order", size=25, color=INK, anchor="lm")
 
     cv.save(FIG / "fig_v2_5_qualitative_3d", dpi=600, pdf=True)
 
 
 # ---------------------------------------------------------------------------
-# Fig. 6: Closed-loop belief under stress (R26/R37) + travel-coverage Pareto
+# Fig. 6: Closed-loop belief under stress + travel-coverage Pareto
 # ---------------------------------------------------------------------------
 def fig6_closed_loop_pareto() -> None:
     if not (_round_exists(26) and _round_exists(37)):
         return
     rd26 = _load_rd(26)
     rd37 = _load_rd(37)
-    W, H = 2320, 1120
+    W, H = 2400, 1160
     cv = Canvas(W, H, bg=WHITE, scale=2)
 
-    # (a) Closed-loop & belief variants under spatial and stress on DEV (R26).
-    cv.panel_tag(40, 36, "(a)", "Closed-loop state & Bayesian belief on DEV (budget 10)")
+    # (a) Dot-line plot (non-zero axis disclosed in caption), mean ± 1 SD.
+    cv.panel_tag(40, 44, "(a)", "Closed-loop states & belief (dev parts, K = 10)")
     m_sel = ["cl_open_loop", "cl_model_nominal", "cl_obs_nominal", "belief_model_s025", "belief_post_s025"]
-    lbls = ["Open loop\n(no belief)", "Model\nstate", "Observed\nstate", "Belief +\nmodel state", "Bayes post.\n(meas. state)"]
-    sp_v = [_mean_sd(rd26, m, "effective_coverage", "spatial")[0] for m in m_sel]
-    st_v = [_mean_sd(rd26, m, "effective_coverage", "stress")[0] for m in m_sel]
-    st_e = [_mean_sd(rd26, m, "effective_coverage", "stress")[1] for m in m_sel]
-    grouped_bars(cv, (180, 200, 1110, 880), lbls,
-                 [("Spatial regime", sp_v, BLUE, None), ("Stress regime", st_v, ORANGE, st_e)],
-                 (0.30, 0.72), ylabel="Effective coverage", yticks=[0.3, 0.4, 0.5, 0.6, 0.7], yfmt="{:.1f}",
-                 bar_labels=True, label_fmt="{:.3f}", label_size=21, tick_size=27, label_tick_size=30,
-                 legend_items=[("Spatial albedo regime", BLUE, "bar"), ("Photometric stress regime", ORANGE, "bar")],
-                 legend_pos=(260, 90), legend_ncol=2, legend_col_w=430, legend_size=28)
+    lbls = ["Open loop\n(no belief)", "Model\nstate", "Observed\nstate", "Belief +\nmodel state", "Bayes post.\n(measured)"]
+    ax = Axes(cv, (180, 240, 1120, 860), (-0.5, 4.5), (0.38, 0.78), ylabel="Effective coverage",
+              yticks=[0.40, 0.45, 0.50, 0.55, 0.60, 0.65, 0.70, 0.75], yfmt="{:.2f}",
+              xticks=list(range(5)), xticklabels=lbls, tick_size=24, label_size=29,
+              xlabel_offset=70, ylabel_offset=112)
+    series = [("spatial", BLUE, "o", -0.13, "Spatial albedo regime", "below"),
+              ("stress", ORANGE, "s", +0.13, "Photometric stress regime", "above")]
+    for reg, col, mk, dx, _name, lab_side in series:
+        ys = [_mean_sd(rd26, m, "effective_coverage", reg)[0] for m in m_sel]
+        es = [_mean_sd(rd26, m, "effective_coverage", reg)[1] for m in m_sel]
+        xs = [i + dx for i in range(len(m_sel))]
+        ax.plot(xs, ys, color=col, width=4)
+        for i, (yv, ev) in enumerate(zip(ys, es)):
+            xv = xs[i]
+            yhi = min(0.78, yv + ev)
+            ylo = max(0.38, yv - ev)
+            cv.line([(ax.x(xv), ax.y(yhi)), (ax.x(xv), ax.y(ylo))], color=INK, width=2)
+            cv.line([(ax.x(xv) - 8, ax.y(yhi)), (ax.x(xv) + 8, ax.y(yhi))], color=INK, width=2)
+            cv.line([(ax.x(xv) - 8, ax.y(ylo)), (ax.x(xv) + 8, ax.y(ylo))], color=INK, width=2)
+            px, py = ax.px(xv, yv)
+            cv.marker(px, py, mk, size=11 if mk == "o" else 10, fill=col, outline=WHITE, width=2)
+            if lab_side == "above":
+                _tag(cv, px, ax.y(yhi) - 8, f"{yv:.3f}", size=19, anchor="mb", bg=WHITE)
+            else:
+                _tag(cv, px, ax.y(ylo) + 8, f"{yv:.3f}", size=19, anchor="mt", bg=WHITE)
+    cv.legend(190, 160, [(n, c, "line") for _r, c, _k, _dx, n, _ls in series],
+              size=24, ncol=2, col_w=380, row_h=40)
+    cv.text(180, 1005,
+            "Vertical axis truncated to 0.38–0.78; error bars ±1 SD (n = 30 paired runs); values printed above/below caps.",
+            size=21, color=INK_SOFT, anchor="la")
 
-    # (b) Pareto scatter on HOLDOUT stress (R37): x = joint travel, y = eff, bubble annotated by GUM.
-    cv.panel_tag(1210, 36, "(b)", "Coverage–travel Pareto on held-out stress (R37)")
+    # (b) Pareto scatter with direct labels and an in-panel bubble-size key.
+    cv.panel_tag(1185, 44, "(b)", "Coverage–travel Pareto (held-out stress)")
     meths = [m for m in ORDER10 if rd37.filter_rows(method=m, regime="stress")]
     tr_means = [_mean_sd(rd37, m, "joint_travel_rad", "stress")[0] for m in meths]
     ef_means = [_mean_sd(rd37, m, "effective_coverage", "stress")[0] for m in meths]
-    xmax_t = max(22.0, max(tr_means) + 4.0)
-    xmin_e, ymax_e = max(0.05, min(ef_means) - 0.06), max(max(ef_means) + 0.24, 0.84)
-    xt_all = [t for t in (0, 5, 10, 15, 20, 25, 30) if t <= xmax_t - 1.0]
-    _step = 0.1 if (ymax_e - xmin_e) > 0.5 else 0.05
-    _t0 = math.ceil(xmin_e / _step - 1e-9) * _step
-    yt_all = [round(_t0 + i * _step, 3) for i in range(8) if _t0 + i * _step <= xmin_e + 0.64 * (ymax_e - xmin_e)]
-    ax = Axes(cv, (1400, 200, 2240, 880), (0.0, xmax_t),
-              (xmin_e, ymax_e), xlabel="Joint travel (rad, open path)", ylabel="Effective coverage (stress)",
-              xticks=xt_all, yticks=yt_all, yfmt="{:.2f}", xfmt="{:.0f}",
-              tick_size=26, label_size=30, xlabel_offset=66, ylabel_offset=112)
+    ax2 = Axes(cv, (1470, 240, 2290, 860), (0.0, 19.5), (0.14, 0.44),
+               xlabel="Joint travel (rad, open path)", ylabel="Effective coverage (stress)",
+               xticks=[0, 5, 10, 15], yticks=[0.15, 0.20, 0.25, 0.30, 0.35, 0.40], yfmt="{:.2f}", xfmt="{:.0f}",
+               tick_size=24, label_size=29, xlabel_offset=66, ylabel_offset=116)
+
+    def _radius(gum: float) -> float:
+        return 8.0 + max(0.0, gum - 0.040) * 420.0
+
+    short = {
+        "mif_arm_frozen": "MIF-ARM (ours)", "nbv": "NBV", "visibility_cone": "Vis.-cone",
+        "degeneracy_nbv": "Deg. NBV", "feature_fmq": "Feat. FMQ", "gain_frontier": "Gain front.",
+        "normal_raster": "Raster", "gs_nbv": "3DGS-NBV", "yang_obs_fill": "Yang score (full)",
+        "yang_degeneracy_nbv": "Yang orig.",
+    }
+    # label offset (dx, dy) in pixels relative to bubble centre and anchor code.
+    lab_cfg = {
+        "mif_arm_frozen": ((0, -1), (0, -10), "mb"),
+        "nbv": ((-1, 0), (-8, -2), "rm"),
+        "visibility_cone": ((1, 0), (8, 6), "lm"),
+        "degeneracy_nbv": ((1, 0), (8, 0), "lm"),
+        "feature_fmq": ((1, 0), (8, 12), "lm"),
+        "gain_frontier": ((0, -1), (0, -8), "mb"),
+        "normal_raster": ((-1, 0), (-8, 10), "rm"),
+        "gs_nbv": ((1, 0), (8, 0), "lm"),
+        "yang_obs_fill": ((-1, 0), (-8, 0), "rm"),
+        "yang_degeneracy_nbv": ((-1, 0), (-8, 0), "rm"),
+    }
+    pts: Dict[str, Tuple[float, float, float]] = {}
     for m in meths:
-        xv, xe = _mean_sd(rd37, m, "joint_travel_rad", "stress")
-        yv, ye = _mean_sd(rd37, m, "effective_coverage", "stress")
+        xv = _mean_sd(rd37, m, "joint_travel_rad", "stress")[0]
+        yv = _mean_sd(rd37, m, "effective_coverage", "stress")[0]
         gum = _mean_sd(rd37, m, "gum_std_unc_mm", "stress")[0]
         col = COL_MAP.get(m, BLUE)
-        r = 12 + max(0.0, (gum - 0.035)) * 480.0
-        if m == "mif_arm_frozen":
-            ax.errorbar(xv, yv, ye, color=TEAL_DARK, width=3, cap=10)
-        px, py = ax.px(xv, yv)
+        r = _radius(gum)
+        px, py = ax2.px(xv, yv)
+        pts[m] = (px, py, r)
         cv.circle(px, py, r, fill=col, outline=WHITE, width=3)
-    # Single-line legend in the reserved upper band (above all bubbles).
-    leg_short = {
-        "mif_arm_frozen": "MIF-ARM", "nbv": "Greedy NBV", "visibility_cone": "Vis.-cone",
-        "degeneracy_nbv": "Deg.-NBV", "feature_fmq": "Feat.-FMQ", "gain_frontier": "Gain-front.",
-        "normal_raster": "Raster", "gs_nbv": "3DGS-NBV", "yang_obs_fill": "Yang-fill",
-        "yang_degeneracy_nbv": "Yang-orig.",
-    }
-    leg_items = [(leg_short.get(m, m), COL_MAP.get(m, BLUE), "bar") for m in meths]
-    cv.box(1408, 208, 2232, 382, fill=WHITE, outline=BORDER, width=2, radius=8)
-    cv.legend(1424, 216, leg_items, size=22, ncol=2, col_w=410, row_h=32)
-    cv.text(1820, 1022, "Bubble size increases with GUM u_c (larger = higher measurement uncertainty)",
-            size=24, color=INK_SOFT, anchor="ma")
+    for m in meths:
+        if m not in lab_cfg:
+            continue
+        px, py, r = pts[m]
+        (_sx, _sy), (dx, dy), anc = lab_cfg[m]
+        lx, ly = px + dx + (r if dx > 0 else (-r if dx < 0 else 0)) * (0), py + dy
+        if anc[0] == "l":
+            lx = px + r + abs(dx)
+        elif anc[0] == "r":
+            lx = px - r - abs(dx)
+        if anc[1] == "b":
+            ly = py - r - abs(dy)
+        elif anc[1] == "t":
+            ly = py + r + abs(dy)
+        _tag(cv, lx, ly, short[m], size=21, anchor=anc, color=INK,
+             bg=WHITE, bold=(m == "mif_arm_frozen"))
+
+    # Bubble-size key (GUM u_c in mm) inside the empty upper-left corner.
+    kx = 0.55
+    ky = 0.428
+    cv.text(ax2.x(0.45), ax2.y(0.433), "Bubble size = GUM u_c (mm)", size=20, color=INK_SOFT, anchor="la")
+    kx_px = ax2.x(0.75)
+    for gval in (0.045, 0.055, 0.065):
+        r = _radius(gval)
+        cyp = ax2.y(0.408)
+        cv.circle(kx_px, cyp, r, fill="#DCE6EC", outline=GREY, width=2)
+        lab = f"{gval:.3f}"
+        cv.text(kx_px + r + 6, cyp, lab, size=19, color=INK, anchor="lm")
+        kx_px = kx_px + r + 6 + cv.text_width(lab, 19) + 16 + r
     cv.save(FIG / "fig_v2_6_closed_loop_pareto", dpi=600, pdf=True)
 
 
@@ -582,10 +702,8 @@ def fig7_ablation() -> None:
         return
     rd = _load_rd(39)
     add_internal_indices(rd)
-    st = analyze_round(39)
-    # Paired per-part differences for effective coverage and GUM u_c vs abl_full in stress (or spatial).
     reg = "stress"
-    rows_full = rd.filter_rows(method="abl_full", regime=reg)
+    rows_full = rd.filter_rows(method="abl_full", regime=reg, budget=10)
     lbl_map = {
         "abl_no_manifold_inner": "w/o manifold inner refinement",
         "abl_task_only_field": "task-only field (no meas. quality)",
@@ -601,59 +719,69 @@ def fig7_ablation() -> None:
     }
     entries = []
     for key, nice in lbl_map.items():
-        if not rd.filter_rows(method=key, regime=reg):
+        rows_m = rd.filter_rows(method=key, regime=reg, budget=10)
+        if not rows_m:
             continue
-        diffs_eff, diffs_gum, parts = [], [], []
+        # Paired abl_full (A) vs ablated (B) with the manuscript's canonical seed 202701.
+        bindex = {(r["part"], int(r["seed"])): r for r in rows_m}
+        va, vb, pts = [], [], []
         for rf in rows_full:
-            rm = next((r for r in rd.filter_rows(method=key, regime=reg) if r["part"] == rf["part"] and r["seed"] == rf["seed"]), None)
-            if rm is None:
+            k = (rf["part"], int(rf["seed"]))
+            if k not in bindex:
                 continue
-            diffs_eff.append(rm["effective_coverage"] - rf["effective_coverage"])
-            diffs_gum.append((rm["gum_std_unc_mm"] or 0) - (rf["gum_std_unc_mm"] or 0))
-            parts.append(rf["part"])
-        if not diffs_eff:
+            va.append(float(rf["effective_coverage"]))
+            vb.append(float(bindex[k]["effective_coverage"]))
+            pts.append(rf["part"])
+        if not va:
             continue
-        # Cluster bootstrap CI over parts.
-        pd = {}
-        for pt, de in zip(parts, diffs_eff):
-            pd.setdefault(pt, []).append(de)
-        ups = sorted(pd)
-        pmeans = np.array([np.mean(pd[u]) for u in ups])
-        rng = np.random.default_rng(123)
-        bs = np.array([np.mean(pmeans[rng.integers(0, len(pmeans), len(pmeans))]) for _ in range(2000)])
-        ci = (float(np.percentile(bs, 2.5)), float(np.percentile(bs, 97.5)))
-        entries.append((nice, float(np.mean(diffs_eff)), ci))
+        st = paired_stats(va, vb, pts, higher_better=True, B=2000, rng_seed=202701)
+        # Convert (full - ablation) to the manuscript convention (ablation - full).
+        d = -float(st["mean_diff_a_minus_b"])
+        ci = (-float(st["boot95_hi"]), -float(st["boot95_lo"]))
+        entries.append((nice, d, ci))
 
     entries.sort(key=lambda e: e[1])
-    W, H = 2280, 1380
+    W, H = 2320, 1320
     cv = Canvas(W, H, bg=WHITE, scale=2)
-    cv.panel_tag(40, 40, "(a)", f"Ablation Δ effective coverage relative to frozen MIF-ARM on HOLDOUT ({reg} regime)")
-    cv.text(40, 112, "Negative bars indicate performance drop when the module is removed; bars show 95% part-cluster bootstrap CI",
-            size=28, color=INK_SOFT, anchor="la")
-    box = (840, 230, 2180, H - 120)
+    cv.panel_tag(40, 40, "(a)", "Held-out module ablation (photometric stress)")
+    cv.text(40, 108, "Paired Δ effective coverage (ablation − full MIF-ARM) on six unseen parts; 95% part-cluster bootstrap CI (2000 resamples, seed 202701).",
+            size=25, color=INK_SOFT, anchor="la")
+    # Legend row above the plot box.
+    lx = 880
+    ly = 170
+    for col, txt in ((TEAL_DARK, "CI < 0: module contributes"), ("#9FB3BF", "CI includes 0: unresolved"), (CORAL, "Δ > 0: removal improves")):
+        cv.box(lx, ly - 14, lx + 34, ly + 14, fill=col, outline=None)
+        cv.text(lx + 46, ly, txt, size=23, color=INK, anchor="lm")
+        lx += cv.text_width(txt, 23) + 100
+    box = (860, 230, 2200, H - 110)
     lo_all = min(min(e[2][0], e[1]) for e in entries)
     hi_all = max(max(e[2][1], e[1]) for e in entries)
     span_all = max(hi_all - lo_all, 0.02)
-    M = max(abs(lo_all), abs(hi_all)) + 0.22 * span_all
+    M = max(abs(lo_all), abs(hi_all)) + 0.24 * span_all
     xfmt7 = "{:.3f}" if M < 0.05 else "{:.2f}"
     ax = Axes(cv, box, (-M, M), (-0.6, len(entries) - 0.4), xlabel="Δ Effective coverage (ablation − full)",
-              xticks=np.linspace(-0.85 * M, 0.85 * M, 5), xfmt=xfmt7, tick_size=28, label_size=32,
-              yticks=[], xlabel_offset=64)
+              xticks=np.linspace(-0.8 * M, 0.8 * M, 5), xfmt=xfmt7, tick_size=26, label_size=30,
+              yticks=[], xlabel_offset=62)
     x0px = ax.x(0.0)
     cv.line([(x0px, box[1]), (x0px, box[3])], color=INK, width=3, dash=(8, 6))
     for i, (name, d, ci) in enumerate(entries):
         py = ax.y(i)
         cv.line([(box[0], py), (box[2], py)], color="#EEF2F6", width=2)
-        cv.text(box[0] - 24, py, name, size=28, color=INK, anchor="rm")
-        col = TEAL if d < 0 else (CORAL if d > 0.002 else GREY)
+        cv.text(box[0] - 24, py, name, size=27, color=INK, anchor="rm")
+        sig_neg = ci[1] < 0
+        sig_pos = ci[0] > 0
+        col = TEAL_DARK if sig_neg else (CORAL if (sig_pos or d > 0.002) else "#9FB3BF")
         bx_l, bx_r = sorted((ax.x(d), x0px))
-        cv.box(bx_l, py - 20, max(bx_l + 2, bx_r), py + 20, fill=col, outline=None)
+        cv.box(bx_l, py - 19, max(bx_l + 2, bx_r), py + 19, fill=col, outline=None)
         lo_px, hi_px = ax.x(ci[0]), ax.x(ci[1])
         cv.line([(lo_px, py), (hi_px, py)], color=INK, width=3)
-        cv.line([(lo_px, py - 10), (lo_px, py + 10)], color=INK, width=3)
-        cv.line([(hi_px, py - 10), (hi_px, py + 10)], color=INK, width=3)
-        cv.text(ax.x(ci[1]) + 26 if d >= -0.001 else ax.x(ci[0]) - 26, py, f"{d:+.4f}",
-                size=24, bold=True, color=INK, anchor="lm" if d >= -0.001 else "rm")
+        cv.line([(lo_px, py - 11), (lo_px, py + 11)], color=INK, width=3)
+        cv.line([(hi_px, py - 11), (hi_px, py + 11)], color=INK, width=3)
+        lab_txt = f"{d:+.4f}"
+        if d >= 0:
+            cv.text(hi_px + 24, py, lab_txt, size=23, bold=True, color=INK, anchor="lm")
+        else:
+            cv.text(lo_px - 24, py, lab_txt, size=23, bold=True, color=INK, anchor="rm")
     cv.save(FIG / "fig_v2_7_ablation", dpi=600, pdf=True)
 
 
@@ -664,39 +792,52 @@ def fig8_crossarm_budget() -> None:
     has38, has40 = _round_exists(38), _round_exists(40)
     if not (has38 or has40):
         return
-    W, H = 2340, 1120
+    W, H = 2400, 1120
     cv = Canvas(W, H, bg=WHITE, scale=2)
     if has38:
         rd = _load_rd(38)
-        cv.panel_tag(40, 36, "(a)", "Cross-arm holdout transfer (spatial, reach-verified placement)")
-        meths = [m for m in ("mif_arm_frozen", "nbv", "visibility_cone", "yang_obs_fill") if rd.filter_rows(method=m)]
+        cv.panel_tag(40, 44, "(a)", "Cross-arm transfer (spatial, reach-verified placement)")
+        meths = [m for m in ("mif_arm_frozen", "nbv", "visibility_cone", "degeneracy_nbv", "yang_obs_fill")
+                 if rd.filter_rows(method=m)]
+        lbl_map8 = {"mif_arm_frozen": "MIF-ARM\n(ours)", "nbv": "Greedy\nNBV", "visibility_cone": "Vis.\ncone",
+                    "degeneracy_nbv": "Deg.\nNBV", "yang_obs_fill": "Yang\nscore"}
         series = []
         for arm_k, col in (("i10", TEAL), ("i7", BLUE), ("i5", ORANGE)):
             vals = [_mean_sd(rd, m, "effective_coverage", "spatial", arm=arm_k)[0] for m in meths]
             series.append((arm_k, vals, col, None))
-        grouped_bars(cv, (175, 200, 1080, 880), [SHORT_LBL.get(m, m) for m in meths], series,
-                     (0.0, 0.75), ylabel="Effective coverage", yticks=[0, 0.2, 0.4, 0.6], bar_labels=True, label_fmt="{:.3f}",
-                     label_size=18, tick_size=28, label_tick_size=32,
+        grouped_bars(cv, (175, 230, 1140, 870), [lbl_map8.get(m, m) for m in meths], series,
+                     (0.0, 0.70), ylabel="Effective coverage", yticks=[0, 0.2, 0.4, 0.6],
+                     bar_labels=True, label_fmt="{:.3f}", label_size=19, tick_size=26, label_tick_size=28,
+                     ylabel_offset=110,
                      legend_items=[("AUBO i10", TEAL, "bar"), ("AUBO i7", BLUE, "bar"), ("AUBO i5", ORANGE, "bar")],
-                     legend_pos=(240, 92), legend_ncol=3, legend_col_w=250, legend_size=27)
+                     legend_pos=(200, 160), legend_ncol=3, legend_col_w=250, legend_size=25)
+        cv.text(175, 982, "Bars: mean effective coverage over 60 runs per arm (12 parts × 5 seeds).",
+                size=21, color=INK_SOFT, anchor="la")
     if has40:
         rd = _load_rd(40)
-        cv.panel_tag(1190, 36, "(b)", "Budget–coverage scaling on HOLDOUT (stress)")
-        meths = [m for m in ("mif_arm_frozen", "nbv", "visibility_cone", "yang_obs_fill", "yang_degeneracy_nbv") if rd.filter_rows(method=m, regime="stress")]
+        cv.panel_tag(1190, 44, "(b)", "Coverage vs view budget K (held-out stress)")
+        meths = [m for m in ("mif_arm_frozen", "nbv", "visibility_cone", "yang_obs_fill", "yang_degeneracy_nbv")
+                 if rd.filter_rows(method=m, regime="stress")]
         budgets = sorted({int(r["budget_views"]) for r in rd.rows})
-        ymax_b = max(_mean_sd(rd, m, "effective_coverage", "stress", budget=b)[0] for m in meths for b in budgets)
-        ymin_b = min(_mean_sd(rd, m, "effective_coverage", "stress", budget=b)[0] for m in meths for b in budgets)
-        ax = Axes(cv, (1390, 200, 2250, 850), (min(budgets) - 0.5, max(budgets) + 0.5), (max(0.0, ymin_b - 0.08), min(0.98, ymax_b + 0.08)),
+        vals_all = {m: [_mean_sd(rd, m, "effective_coverage", "stress", budget=b)[0] for b in budgets] for m in meths}
+        ymax_b = max(max(v) for v in vals_all.values())
+        ymin_b = min(min(v) for v in vals_all.values())
+        top_b = 0.45 if ymax_b <= 0.44 else 0.50
+        bot_b = 0.15 if ymin_b >= 0.16 else 0.10
+        ax = Axes(cv, (1400, 230, 2280, 830), (min(budgets) - 0.5, max(budgets) + 0.5), (bot_b, top_b),
                   xlabel="View budget K", ylabel="Effective coverage (stress)",
-                  xticks=budgets, yticks=[round(y, 2) for y in np.linspace(round(max(0.0, ymin_b - 0.06), 2), round(min(0.98, ymax_b + 0.06), 2), 5)], yfmt="{:.2f}", xfmt="{:.0f}",
-                  tick_size=26, label_size=30, xlabel_offset=62, ylabel_offset=108)
+                  xticks=budgets, yticks=[bot_b + 0.05 * i for i in range(int(round((top_b - bot_b) / 0.05)) + 1)],
+                  yfmt="{:.2f}", xfmt="{:.0f}", tick_size=25, label_size=29, xlabel_offset=62, ylabel_offset=112)
         leg = []
         for m in meths:
-            vals = [_mean_sd(rd, m, "effective_coverage", "stress", budget=b)[0] for b in budgets]
             col = COL_MAP.get(m, BLUE)
-            ax.plot(budgets, vals, color=col, width=5 if m == "mif_arm_frozen" else 4, marker="o" if m != "mif_arm_frozen" else "s", msize=9)
-            leg.append((FULL_LBL.get(m, m), col, "line"))
-        cv.legend(1395, 952, leg, size=22, ncol=2, col_w=445, row_h=40)
+            is_mif = (m == "mif_arm_frozen")
+            ax.plot(budgets, vals_all[m], color=col, width=6 if is_mif else 4,
+                    marker="s" if is_mif else "o", msize=11 if is_mif else 8)
+            leg.append((LEG_SHORT.get(m, m), col, "line_s" if is_mif else "line"))
+        cv.legend(1405, 940, leg, size=23, ncol=2, col_w=440, row_h=42)
+        cv.text(1400, 1062, "Vertical axis truncated to 0.15–0.45; curves: mean effective coverage (n = 18 runs per point).",
+                size=21, color=INK_SOFT, anchor="la")
     cv.save(FIG / "fig_v2_8_crossarm_budget", dpi=600, pdf=True)
 
 
@@ -704,45 +845,45 @@ def fig8_crossarm_budget() -> None:
 # Graphical abstract
 # ---------------------------------------------------------------------------
 def graphical_abstract() -> None:
-    W, H = 2400, 1080
+    W, H = 2400, 1100
     cv = Canvas(W, H, bg=WHITE, scale=2)
     cv.box(20, 20, W - 20, H - 20, fill=PANEL_BG, outline=BORDER, width=3, radius=20)
-    cv.text(W / 2, 72, "Measurement-aware information fields + robot-manifold planning for closed-loop structured-light metrology",
-            size=36, bold=True, color=INK, anchor="ma")
+    cv.text(W / 2, 64, "Measurement-aware information field and robot-manifold planning for closed-loop structured-light metrology",
+            size=34, bold=True, color=INK, anchor="ma")
 
     blocks = [
-        (70, 170, 760, 860, BLUE_LIGHT, BLUE, "1. Measurement information field J", [
-            "Exact rectangular FOV + incidence/DOF",
-            "Flange 6-DoF orientation R_cam(q)",
-            "Continuous on kinematic manifold q",
-            "Modulated by posterior reflectance belief",
+        (70, 165, 760, 840, BLUE_LIGHT, BLUE, "1. Measurement information field", [
+            "Exact rectangular FOV, incidence & DOF",
+            "6-DoF flange orientation R_cam(q)",
+            "Continuous on the kinematic manifold",
+            "Weighted by posterior reflectance belief",
             "and uncovered-feature relevance",
         ]),
-        (855, 170, 1545, 860, TEAL_LIGHT, TEAL_DARK, "2. Joint outer–inner planning", [
+        (855, 165, 1545, 840, TEAL_LIGHT, TEAL_DARK, "2. Joint outer–inner planning", [
             "Multi-standoff collision-verified pool",
-            "Marginal residual/posterior coverage gain",
-            "+ precision + D-optimal direction diversity",
-            "Trust-region grad-log-J refinement on manifold",
-            "Capsule self-collision + segment safety",
+            "Marginal residual / posterior gain",
+            "+ precision + D-optimal direction",
+            "Trust-region grad-log-J refinement",
+            "Collision & segment-safety gating",
         ]),
-        (1640, 170, 2330, 860, ORANGE_LIGHT, ORANGE_DARK, "3. Bayesian metrology feedback", [
+        (1640, 165, 2330, 840, ORANGE_LIGHT, ORANGE_DARK, "3. Bayesian metrology feedback", [
             "Bernoulli survival posterior p(ρ | obs)",
             "Re-visits dark patches that dropped out",
-            "Evaluated on held-out reference probes",
-            "Ceiling-normalised coverage, common-mask",
-            "RMSE and GUM inverse-variance u_c",
+            "Held-out reference-probe evaluation",
+            "Coverage, common-mask RMSE, GUM u_c",
+            "Closed-loop belief drives re-planning",
         ]),
     ]
     for x0, y0, x1, y1, fc, ec, title, lines in blocks:
         cv.box(x0, y0, x1, y1, fill=fc, outline=ec, width=4, radius=20)
-        cv.box(x0, y0, x1, y0 + 76, fill=ec, outline=ec, radius=18)
-        cv.text((x0 + x1) / 2, y0 + 38, title, size=30, bold=True, color=WHITE, anchor="mm")
+        cv.box(x0, y0, x1, y0 + 78, fill=ec, outline=ec, radius=18)
+        cv.text((x0 + x1) / 2, y0 + 39, title, size=29, bold=True, color=WHITE, anchor="mm")
         for i, ln in enumerate(lines):
-            cv.text(x0 + 26, y0 + 130 + i * 82, ln, size=29, color=INK, anchor="la")
-    cv.arrow(768, 515, 848, 515, color=TEAL_DARK, width=8, head=28)
-    cv.arrow(1552, 515, 1632, 515, color=TEAL_DARK, width=8, head=28)
+            cv.text(x0 + 24, y0 + 140 + i * 108, ln, size=27, color=INK, anchor="la")
+    cv.arrow(768, 505, 848, 505, color=TEAL_DARK, width=8, head=28)
+    cv.arrow(1552, 505, 1632, 505, color=TEAL_DARK, width=8, head=28)
 
-    # Bottom outcome strip with real holdout numbers when available.
+    # Bottom outcome strip with real hold-out numbers.
     if _round_exists(37):
         rd = _load_rd(37)
         m_v, m_s = _mean_sd(rd, "mif_arm_frozen", "effective_coverage", "stress")
@@ -750,15 +891,17 @@ def graphical_abstract() -> None:
         nb_v, _ = _mean_sd(rd, "nbv", "effective_coverage", "stress")
         mt_v, _ = _mean_sd(rd, "mif_arm_frozen", "joint_travel_rad", "stress")
         yt_v, _ = _mean_sd(rd, "yang_obs_fill", "joint_travel_rad", "stress")
-        cv.box(70, 910, 2330, 1025, fill=TEAL_DARK, outline=TEAL_DARK, radius=16)
-        msg = (f"Held-out stress: eff. coverage MIF-ARM {m_v:.3f} vs NBV {nb_v:.3f} / Yang-fill {y_v:.3f};   "
-               f"joint travel {mt_v:.1f} vs {yt_v:.1f} rad (Yang-fill)")
-        cv.text(W / 2, 968, msg, size=30, bold=True, color=WHITE, anchor="mm")
+        cv.box(70, 885, 2330, 1045, fill=TEAL_DARK, outline=TEAL_DARK, radius=16)
+        msg1 = (f"Held-out photometric stress (6 unseen parts, K = 10): effective coverage {m_v:.3f} for MIF-ARM "
+                f"vs {nb_v:.3f} (Greedy NBV) and {y_v:.3f} (Yang score, full budget)")
+        msg2 = (f"Open-path joint travel: {mt_v:.1f} rad for MIF-ARM vs {yt_v:.1f} rad for the full-budget Yang score "
+                f"({100.0 * (1.0 - mt_v / max(yt_v, 1e-9)):.0f}% shorter)")
+        cv.text(W / 2, 924, msg1, size=27, bold=True, color=WHITE, anchor="mm")
+        cv.text(W / 2, 990, msg2, size=27, bold=True, color=WHITE, anchor="mm")
     else:
-        cv.box(70, 910, 2330, 1025, fill=TEAL_DARK, outline=TEAL_DARK, radius=16)
-        cv.text(W / 2, 968, "Strict held-out evaluation • 9 fair execution-verified baselines • 3 photometric regimes",
-                size=30, bold=True, color=WHITE, anchor="mm")
-    # White backing behind dark text on dark strip handled by TEAL_DARK contrast (text is white).
+        cv.box(70, 885, 2330, 1045, fill=TEAL_DARK, outline=TEAL_DARK, radius=16)
+        cv.text(W / 2, 965, "Strict held-out evaluation • 9 fair execution-verified baselines • 3 photometric regimes",
+                size=29, bold=True, color=WHITE, anchor="mm")
     cv.save(FIG / "graphical_abstract_v2", dpi=600, pdf=True)
 
 

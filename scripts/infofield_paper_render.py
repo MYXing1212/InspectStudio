@@ -266,6 +266,9 @@ class Canvas:
             if style == "line":
                 self.line([(px, py + 16), (px + 46, py + 16)], color=col, width=5)
                 self.circle(px + 23, py + 16, 7, fill=col, outline=WHITE, width=2)
+            elif style == "line_s":
+                self.line([(px, py + 16), (px + 46, py + 16)], color=col, width=5)
+                self.box(px + 16, py + 9, px + 30, py + 23, fill=col, outline=WHITE, width=2)
             elif style == "dash":
                 self.line([(px, py + 16), (px + 46, py + 16)], color=col, width=5, dash=(8, 6))
             elif style == "star":

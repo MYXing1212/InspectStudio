@@ -130,3 +130,20 @@ PYTHONPATH="." ./.venv/Scripts/python.exe -m pytest -q -p no:cacheprovider
    - 首次 R37 在 `battery_tray` 和 `car_door` 两个平面/对称结构件上，仅基线 `feature_fmq` 报 `ValueError: zero or non-finite vector has no direction`（3 区间 × 2 件 = 6 bundle × 5 种子 = 30 个错误，870 行成功）。根因是 `_order_cluster_points`（`sim/feature_viewpoint.py` 原 332 行）对法向互相抵消的簇计算 `_unit(normals.mean(axis=0))`。
    - 修复：仅对非单位均值向量分支增加确定性 SVD 最佳拟合平面法向回退（用参考法向定向），`_unit` 自身抛错契约不变。`feature_viewpoint.py` **不在** 8 个 `code_sha256` 锁定文件之列，MIF 规划器、参数与 8 个哈希文件**零改动**。
    - 重跑：当时 R38 刚运行约 4 分钟，主动停止流水线，备份首次 R37 文件到仓库外 `E:/tmp/round_37_first_attempt_errors30.*`，重新执行 `run_post_freeze_pipeline_v2.py`（自动跳过已完成的 R36，干净重跑 R37–R41）。重跑后的 R37 为 900 行、`errors=0`，所有 R36–R41 的 `code_sha256` 与 `param_sha256` 完全一致。首次失败 R37 的日志条目仍保留在 `iterations_log_v2.md` 供审计。
+
+### 3.5 仅重绘 9 张图并重建稿件（2027-01-01 图件审稿整改后，不重跑仿真）
+
+```bash
+# 读取既有 round JSON/NPZ 重绘全部 9 张图（约 1 分钟；任一图失败非零退出）
+PYTHONPATH=".;scripts;python" OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 OMP_NUM_THREADS=1 \
+  ./.venv/Scripts/python.exe scripts/infofield_v2_figures.py
+
+# 复用 round2_stats.json 重建 LaTeX/MD/DOCX（含 SI）
+PYTHONPATH=".;scripts" ./.venv/Scripts/python.exe scripts/infofield_paper_build_manuscript_v2.py --skip-analysis
+
+# Word COM 导出主稿与 SI PDF
+PYTHONPATH=".;scripts" ./.venv/Scripts/python.exe scripts/run_word_pdf_export.py
+```
+
+- 图件与正文的评审整改清单见 `PAGE_CHECK_REPORT.md` §5 与 `ROUND2_ASSESSMENT.md` §六（含 4 处正文数据/表述修复：预算 AUC 全 0、消融叙述重复、嵌套括号、早停曲线平台化误述）。
+- 冻结参数、8 个锁定代码文件与 `round2_stats.json` 均未改动；仅 `scripts/infofield_v2_figures.py`、`scripts/infofield_paper_render.py`（图例新增 `line_s` 样式）、`scripts/paper_manuscript_v2_content.py`（正文/图注）与重建产物更新。

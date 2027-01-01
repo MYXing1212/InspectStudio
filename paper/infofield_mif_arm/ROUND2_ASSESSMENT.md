@@ -146,8 +146,9 @@ MIF-ARM 曲线单调上升但 **K≥8 边际收益递减**，K=6 起持续低于
 | `paper.tex` / `SI.tex` 非 ASCII | **均为 `[]`**（100% 纯 ASCII） |
 | 稿件规模 | 正文约 13,606 词（Markdown 近似统计）、16 表、9 图、18 编号公式、20 条被引文献；SI 21 表（S1–S21） |
 | PDF 导出与版面 | 主稿 **30 页**、SI **13 页**；公式占位页 0、超边距块 0、无空白孤儿页；无残留 Word 进程 |
-| 图件 | 9 张正式图 + `graphical_abstract_v2` 全部基于真实数据重绘并逐张目视复检通过（600 dpi PNG + 600 dpi 位图 PDF） |
-| Git 分支与推送纪律 | 分支 `research/infofield3d-measurement-nbv`；本地提交，**未经用户许可绝不 `git push`**；Yang 作者仓库零克隆/零下载/零代码复制 |
+| 图件 | 9 张正式图 + `graphical_abstract_v2` 已按 `academic-plotting` / `scientific-visualization` 规范逐张审稿级评审并全部重绘（600 dpi PNG + 600 dpi 位图 PDF），详见 `PAGE_CHECK_REPORT.md` §5 |
+| 正文数据一致性（2027-01-01 修复） | 预算 AUC 0.0000 误值→实测 0.3303/0.3205/0.3542/0.2470；消融叙述去重并按真实 CI 分层；Fig. 7 CI seed 与 Table 14 统一为 202701；消除 `Yang score (full budget)` 嵌套括号 |
+| Git 分支与推送纪律 | 分支 `research/infofield3d-measurement-nbv`；**经用户许可仅推送该远端分支，绝不推 `main`/`master`**；Yang 作者仓库零克隆/零下载/零代码复制 |
 
 ---
 
@@ -165,4 +166,34 @@ MIF-ARM 曲线单调上升但 **K≥8 边际收益递减**，K=6 起持续低于
    - D3：确认保持当前冻结参数与哈希不做任何回调；
    - D4：确认保留留出消融“仅部分模块区间显著”与关闭滚转微升等负向/不显著结果（我们已按此撰写）；
    - D5：提供作者姓名、单位、通讯邮箱、ORCID、基金号与 CRediT 分工，并确认代码公开方式（注意公司代码保密合规）及 Elsevier 要求的生成式 AI 使用声明措辞；
-   - D6：是否允许后续执行 `git push` 到远程仓库（目前仅在本地分支提交，未推送）。
+   - D6：是否允许后续执行 `git push` 到远程仓库（**已获用户许可**：允许推送 `research/infofield3d-measurement-nbv` 远端分支，严禁推 `main`/`master`）。
+
+---
+
+## 六、2027-01-01 图件审稿级整改与正文修复（用户：主投 OLT、纯仿真、冻结参数不动、审稿视角、只写正文、允许推分支）
+
+### 6.1 逐张图件评审与重绘（`scripts/infofield_v2_figures.py` 重写，`Canvas.legend` 新增 `line_s`）
+
+- **全局**：10 方法统一为色盲可辨固定色盘（teal/blue/orange/purple/sky/gold/grey/green/dark-red/pink），解决 `visibility_cone` 与 `yang_degeneracy_nbv` 橙色冲突及 `feature_fmq`/`nbv` 蓝色近似；图面标题与图注去除 “Cut B/C”“v2”“Rxx” 内部代号（正文保留轮次溯源）。
+- **Fig. 1**（`fig_v2_1_motivation`）：(b) y 轴改 0–0.08 整洁刻度；图例移出柱区；去除 “v2”；补 ±1 SD（n=30）脚注。
+- **Fig. 2**（`fig_v2_2_framework`）：三列改 “I/II/III”，字号/行距填满卡片。
+- **Fig. 3**（`fig_v2_3_fov_physics`）：热图补 `u_y=tan θ_y` 刻度与轴题、统一 `u_x` 刻度；边界/内切圆合并共用图例；(c) 加 ±1 SD 误差棒与脚注。
+- **Fig. 4**（`fig_v2_4_main_benchmark`）：放大刻度/轴题，`_axis_for` 保证 y 上限 ≥ mean+SD 不再裁误差棒；脚注补齐均值/误差棒/配色口径。
+- **Fig. 5**（`fig_v2_5_qualitative_3d`）：双行图例明确“橙色折线+编号=执行顺序，半透明锥=视锥（配色按顺序循环）”；图注如实写入 car_door 上 Yang 早停未触发导致两列重合、MIF-ARM 在部分件不占优。
+- **Fig. 6**（`fig_v2_6_closed_loop_pareto`）：(a) 柱图改均值±SD 点线图（y 0.38–0.78 并披露截断）；(b) 取消 10 项大图例，逐点直接标注（避让偏移）+ 面板内气泡尺寸标尺，两轴截断在 caption 披露。
+- **Fig. 7**（`fig_v2_7_ablation`）：CI 改 `paired_stats(..., rng_seed=202701, B=2000)` 与 Table 14 逐位一致；按“CI<0 / CI 含 0 / Δ>0”三色并加图例。
+- **Fig. 8**（`fig_v2_8_crossarm_budget`）：(a) 补 `Degeneracy NBV` 至 5 方法×3 臂与 Table 13 对齐，脚注下移不压刻度；(b) MIF 方形 marker 与图例 `line_s` 一致，图例下移不压 x 轴标题。
+- **Graphical Abstract**：去 “J” 与长句，底部横幅两行分别给出 stress 覆盖（0.364 vs 0.349 NBV / 0.396 Yang 满预算）与行程（9.9 vs 16.5 rad，缩短 40%）。
+
+### 6.2 审稿视角正文修复（`scripts/paper_manuscript_v2_content.py`）
+
+1. **6.7 节预算 AUC 误值**：原 `rows(40, ..., budget=10)` 默认过滤只取单点致 AUC 全 0.0000；改全预算 + `budget_curve_table` 实测 AUC（0.3303/0.3205/0.3542/0.2470），并删除与实测曲线矛盾的“早停曲线平台化”断言。
+2. **6.6 节消融叙述重复**：`abl_no_gs_prior`/`abl_no_roll_opt` 方法名未去重被重复 5/4 次；改集合去重并按真实 CI 分层（`abl_no_gs_prior` 强证据、`abl_task_only_field` 边缘显著、`abl_no_roll_opt` 正向但不显著）。
+3. **嵌套括号**：新增 `NICE_SHORT`，修正摘要、6.3 节与结论中 `Yang score (full budget)` 嵌套括号及 `budget-filled Yang: 0.3961).` 残句。
+4. **图注同步**：Fig. 1–8 与 GA 图注按新图面与披露要求全部改写。
+
+### 6.3 重建与门禁
+
+- 重建：`infofield_paper_build_manuscript_v2.py --skip-analysis` → DOCX 4,546,702 B + SI 41,343 B；`run_word_pdf_export.py` → 主稿 30 页（2,540,418 B）、SI 13 页（914,295 B）。
+- 自动 QA：`paper.tex` / SI `.tex` 非 ASCII = 0；公式占位页 0；overflow 0；最少字符页 985/578。
+- 核心研究 6 测试文件：**74 passed**（7.51 s）；全仓库回归 **2801 passed, 3 skipped**（168.94 s，`E:/tmp/pytest_full_20270101.log`）。

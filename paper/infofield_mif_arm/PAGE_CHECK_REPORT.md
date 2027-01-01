@@ -1,15 +1,16 @@
 # 第二轮投稿包 PDF 逐页版面与结构检查报告（真实数据版）
 
 > 本文件覆盖第一轮旧 `PAGE_CHECK_REPORT.md`（原版已完整保存于 `round1_archive/PAGE_CHECK_REPORT.md`）。检查对象是由 **R22–R41 真实仿真与 `frozen_params_v2.json`（SHA-256 `90e96b83…`）** 生成的最终双端投稿包。
+> **2027-01-01 更新**：按 `research-agent-skills` 的学术作图规范（`academic-plotting` / `scientific-visualization`）对 9 张图逐张审稿级评审并全部重绘，同时修复正文 4 处数据/表述缺陷后重建全部产物。本报告页面数据为本次重建后的实测值。
 
 ## 1. 检查对象与导出方式
 
 | 产物 | 路径（相对 `paper/infofield_mif_arm/`） | 页数 | 页面尺寸 | 文件大小 | 导出耗时 |
 |---|---|---|---|---|---|
-| 主稿 PDF | `manuscript/MIF_ARM_Manuscript.pdf` | **30 页** | A4（595.3 × 841.9 pt） | 2,250,749 B | 4.8 s |
+| 主稿 PDF | `manuscript/MIF_ARM_Manuscript.pdf` | **30 页** | A4（595.3 × 841.9 pt） | 2,540,418 B | 5.1 s |
 | 补充材料 PDF | `supplementary/Supplementary_Information.pdf` | **13 页** | A4（595.3 × 841.9 pt） | 914,295 B | 4.3 s |
-| 主稿 LaTeX / MD / DOCX | `manuscript/paper.tex`、`manuscript.md`、`MIF_ARM_Manuscript.docx` | — | — | 101,584 B（`.tex`） | Pandoc 0 warning |
-| 补充 LaTeX / MD / DOCX | `supplementary/Supplementary_Information.{tex,md,docx}` | — | — | — | Pandoc 0 warning |
+| 主稿 LaTeX / MD / DOCX | `manuscript/paper.tex`、`manuscript.md`、`MIF_ARM_Manuscript.docx` | — | — | 104,794 B（`.tex`）/ 99,247 B（`.md`）/ 4,546,702 B（`.docx`） | Pandoc 0 warning |
+| 补充 LaTeX / MD / DOCX | `supplementary/Supplementary_Information.{tex,md,docx}` | — | — | 42,040 B（`.md`）/ 41,343 B（`.docx`） | Pandoc 0 warning |
 
 - **PDF 导出链路**：`scripts/run_word_pdf_export.py`（纯 Python `ctypes` 直接调用 OLE COM `IDispatch`，单共享 Word 实例、`Visible=False`、只读打开、最简 2 参数 `ExportAsFixedFormat(pdf, 17)`、`Close(0)`、`finally` 中 `Quit()`）。
 - 导出后进程与锁文件核查：**无残留 `WINWORD.EXE` 进程、无 `~$` 临时锁文件**，DOCX 源文件未被改写。
@@ -24,82 +25,94 @@
 | `Table Table` / `Fig. Fig.` / `Figure Fig.` / `Eq. Eq.` 重复前缀 | 全部 0 | 全部 0 |
 | PDF 公式转换失败占位页（`Could not convert TeX math` / `unexpected control sequence` / `??`） | **0 页**（OMML 原生公式正常） | **0 页** |
 | 超出页面边界的文本块（`overflow`） | **0 个** | **0 个** |
-| 单页最少字符数（排除空白/孤儿页） | **623 字符**（p23，全宽定性 3D 图页） | **578 字符**（p13，结尾声明页） |
-| 跨页表格表头重复 / 行不跨页断 | 已开启并目检确认（如 SI p5→p6 Table S10） | 已开启并目检确认 |
+| 单页最少字符数（排除空白/孤儿页） | **985 字符**（p23，整页 3D 定性图页） | **578 字符**（p13，结尾声明页） |
+| 跨页表格表头重复 / 行不跨页断 | 已开启并目检确认 | 已开启并目检确认 |
 
-结构性计数：
-- 主稿：9 张图（Figure 1–9 对应 `fig_v2_*`，含 `graphical_abstract_v2` 另作 Graphical Abstract）、16 张正文表、18 个编号公式（`Eq. (1)`–`Eq. (18)`）、20 条实际被引文献（含 Yang et al., TVCG 2026，`refs.bib` 共 20 条 `\bibliography{refs}` 正常）。
-  - 说明：简单字符串计数 `tex.count(r"\begin{table}")` 为 17，是因宏/模板定义行被计入；构建脚本按块实际统计正文表为 **16 张**。正文公式引用使用 `\ref{eq:...}`（共 5 处），不使用 `\eqref`，故 `\eqref` 计数为 0 属正常。
+结构性计数（重建后实测）：
+- 主稿：9 张图（Figure 1–8 + Graphical Abstract，对应 `fig_v2_*` 与 `graphical_abstract_v2`）、16 张正文表、18 个编号公式（`Eq. (1)`–`Eq. (18)`）、20 条实际被引文献（含 Yang et al., TVCG 2026，`refs.bib` 共 20 条 `\bibliography{refs}` 正常）；Markdown 近似词数 14,003。
 - 补充材料：**21 张表（Table S1–S21）**，编号连续、正文引用与表题一致。
 - Highlights：5 条，长度 65 / 67 / 68 / 69 / 71 字符（全部 ≤ 85 字符上限）。
-- 本轮目检后顺手修复并已重出验证的小项：
-  1. 统一 `convert_manuscript_inline` 走 `_tex_escape_plain` + `_tex_math_ascii` + `_tex_escape_code`，把 `° ± Δ … ∈ −` 映射为 LaTeX 数学/排版命令，清除 SI 路径中的中文文件名引用，使两份 `.tex` 真正 100% 纯 ASCII；
-  2. 图 7（消融森林图）负值标签偏移由 14 px 加大到 26 px，消除 `-0.0220`、`-0.0227` 与左侧 CI 端帽接触；
-  3. 结论安全审计句明确“30 个插值失败为 3 个光度区间合计（每区间 10 个，全部来自 `gain_frontier` 基线，MIF-ARM 为 0；Table S10 为 stress 单区间逐方法计数）”，避免读者对 S10 单表求和产生歧义；
-  4. 消除正文交叉引用连续 `and` 与 `Yang score (full budget)` 嵌套括号。
 
 ## 3. 主稿逐页版面核查（30 页）
 
-以下字符数为文本层长度（不含图内文字），图页/表页均经 `E:/tmp/qa_v2_pages/ms_p*.png` 渲染与抽页目视确认：
+以下字符数为文本层长度（不含图内文字），图页/表页均经 `E:/tmp/ms_p*.png` 渲染与抽页目视确认：
 
 | 页码 | 文本字符 | 位图数 | 主要内容与版面结论 |
 |---|---:|---:|---|
-| p01 | 3412 | 0 | 标题、作者/单位占位、目标期刊 *Optics & Laser Technology*、完整 Abstract、Keywords、Highlights 前 4 条；无溢出 |
-| p02 | 1667 | 1 | Highlights 收尾 + Graphical Abstract（`graphical_abstract_v2`）横幅及图注 |
-| p03 | 4058 | 0 | 1. Introduction 起始、应用动机与早期 21 轮自审引言 |
-| p04 | 4276 | 0 | 注册导向 vs 计量导向目标错配、Section 1.2/1.3 贡献与六大缺陷列表 |
-| p05 | 2495 | 1 | 贡献列表、Figure 1（`fig_v2_1_motivation`：早停 vs 满预算、RMSE vs GUM）及图注 |
-| p06 | 3234 | 0 | 第 2 节物理传感模型、矩形 FOV 与内切圆门控对比，公式 (1)–(6) |
-| p07 | 2490 | 1 | 精确切平面矩形 FOV 式 (7)–(8) + Figure 2（`fig_v2_3_fov_physics`）+ 2.3 节式 (9)；式 (8) 渲染正常 |
-| p08 | 3719 | 0 | `R_cam(q)` 光学滚转、多站位池、DLS IK 与可行性约束公式 (10) |
-| p09 | 3696 | 0 | 视向 D-最优 log-det 多样性与流形内环公式 (11)–(13)；OMML 正常 |
-| p10 | 3317 | 0 | 第 4 节 Cut C：32 网格 Bernoulli 反照率后验与 `measured_once` 残差，式 (14)–(16)；渲染正常 |
-| p11 | 3293 | 0 | 高斯点密度置信先验（45 mm 带宽）、闭合回路伪代码/算法步骤与实验参数 |
-| p12 | 3299 | 0 | 关节速度/加速度轨迹评估（2 rad/s、4 rad/s²）、独立计量指标与 GUM 逆方差模型 |
-| p13 | 3660 | 0 | 数据集、DEV/HOLDOUT 划分、12 工件与许可证归属说明 |
-| p14 | 3744 | 0 | 工件表/协议参数、Yang 原生早停与满预算 `yang_obs_fill` 区分说明 |
-| p15 | 2437 | 1 | 实验平台/时序协议与 Figure 3（`fig_v2_2_framework` 方法框架图） |
-| p16 | 3307 | 0 | 第 6.1 节 DEV 结果、Table 4（R25 开发集基线全景） |
-| p17 | 2720 | 0 | DEV 闭环变体表（跨页表头正确重复）、R23/R24 演进结果 |
-| p18 | 3843 | 0 | R29 Yang 阈值敏感性解释、R35 ±20% 参数敏感性、冻结前确认 |
-| p19 | 1838 | 0 | 冻结候选 5 种子确认表、冻结理由（斜体排入）、`param_sha256` 摘要 |
-| p20 | 1487 | 1 | Figure 4（`fig_v2_4_main_benchmark` 六联主基准图）与图注 |
-| p21 | 3659 | 0 | Table 10（spatial 配对检验）、Table 11（stress 配对检验）、留出主结果分析起始 |
-| p22 | 2302 | 0 | 留出配对统计解读（−0.0321 CI、行程缩短 40.0%、相对 NBV 不显著且行程略高如实呈现） |
-| p23 | 623 | 1 | 整页全宽 Figure 5（`fig_v2_5_qualitative_3d` 3 行 × 4 列真实轨迹与视锥图）与图注；无文字溢出 |
-| p24 | 2366 | 1 | Figure 6（`fig_v2_6_closed_loop_pareto` 闭环状态与 Pareto 图）与闭环分析 |
-| p25 | 2225 | 1 | 6.6 节 Figure 7（`fig_v2_7_ablation` 森林图，标签间距已修复）与 Table 14（留出消融） |
-| p26 | 2532 | 1 | 消融统计解释、跨臂/预算 Figure 8（`fig_v2_8_crossarm_budget`） |
-| p27 | 3494 | 0 | R41 跨进程确定性（q_dmax=0.0）与无争抢冷计时 Table 16、运动/安全审计（Table 16 指标） |
-| p28 | 4050 | 0 | 局限性条目收尾 + **7. Conclusions**（含诚实的 Yang 满预算覆盖领先、行程代价与 30 次审计口径） |
-| p29 | 2382 | 0 | CRediT 占位、利益冲突声明、数据代码可用性（分支与 DOI 待补占位）、生成式 AI 使用声明、基金占位、References [1]–[5] |
-| p30 | 2209 | 0 | References [6]–[20]（含 Rückin、Yang TVCG 2026、Zhang OLT 2026、InfoField3D 等），末尾自然结束 |
+| p01 | 3432 | 0 | 标题、作者/单位占位、目标期刊 *Optics & Laser Technology*、完整 Abstract、Keywords、Highlights 起始；无溢出 |
+| p02 | 1667 | 1 | Highlights 收尾 + Graphical Abstract（`graphical_abstract_v2` 新版双行诚实结论横幅）+ 图注 + Nomenclature 起始 |
+| p03 | 4058 | 0 | 1. Introduction 起始与应用动机 |
+| p04 | 4276 | 0 | 目标错配、Section 1.2/1.3 贡献列表（含 DoF/计量指标/泄漏防护贡献段） |
+| p05 | 2489 | 1 | 第 2 节标题 + **Figure 1**（`fig_v2_2_framework`，已去除 Cut B/C 内部代号并放大字号）+ 2.1 节起始 |
+| p06 | 3234 | 0 | 结构光返回模型、生存概率与噪声/偏置模型，公式 (1)–(6) |
+| p07 | 2519 | 1 | 精确矩形 FOV 公式 (7)–(8) + **Figure 2**（`fig_v2_3_fov_physics`，含 y 轴刻度/误差棒/边界图例）+ 2.3 节式 (9) |
+| p08 | 3675 | 0 | `R_cam(q)` 光学滚转、多站位池、DLS IK 与可行性约束公式 (10) |
+| p09 | 3458 | 0 | 视向 D-最优 log-det 多样性与流形内环公式 (11)–(13) |
+| p10 | 3226 | 0 | 信任域检查点与闭合回路机制 |
+| p11 | 3385 | 0 | 第 4 节主动采集闭环、Bernoulli 反照率后验与 `measured_once` 残差，式 (14)–(16) |
+| p12 | 3171 | 0 | 高斯点密度置信先验、速度/加速度轨迹评估与 GUM 逆方差模型 |
+| p13 | 3524 | 0 | 数据集与 12 工件许可证归属说明（含 shock tower 3.2× 缩放与 MIT 许可） |
+| p14 | 3807 | 0 | 实验协议、Yang 原生早停与满预算 Yang 打分区别、统计方法 |
+| p15 | 2376 | 0 | 第 6 节 Results 起始 |
+| p16 | 2525 | 1 | **Figure 3**（`fig_v2_1_motivation`，整洁 y 轴刻度与外部图例）+ Table 4（R25 开发集基线全景）+ R30 审计段 |
+| p17 | 2944 | 0 | R30 后验审计与安全/插值失败计数解读 |
+| p18 | 3319 | 0 | Moment mode 等开发期消融表 |
+| p19 | 3700 | 0 | Planner/gate 变体与冻结前确认表、冻结理由与 `param_sha256` |
+| p20 | 1542 | 1 | **Figure 4**（`fig_v2_4_main_benchmark` 六联主基准图，新配色/完整误差棒/单位标注）+ Table 9（留出主表） |
+| p21 | 3394 | 0 | Table 10/11（spatial 与 stress 配对统计比较） |
+| p22 | 2840 | 0 | 留出主结果叙述（已修复嵌套括号与早停对比句；覆盖不及 Yang 满预算、行程 −40.0% 如实呈现） |
+| p23 | 985 | 1 | 整页全宽 **Figure 5**（`fig_v2_5_qualitative_3d` 3 行 × 4 列真实轨迹与视锥图，图例双行说明视锥配色与编号顺序） |
+| p24 | 2654 | 1 | **Figure 6**（`fig_v2_6_closed_loop_pareto`：点线+SD 误差棒、直接标注 Pareto 气泡与尺寸图例）+ 6.5 节跨臂表 |
+| p25 | 2391 | 1 | 6.6 节 **Figure 7**（`fig_v2_7_ablation` 森林图，CI 改用正文 seed 202701 并与 Table 14 逐位一致）+ Table 14 |
+| p26 | 2644 | 1 | 消融叙述（已去重并按真实 CI 分别陈述显著/边缘/正向）+ 6.7 节 **Figure 8**（`fig_v2_8_crossarm_budget`，5 方法跨臂 + 预算曲线） |
+| p27 | 3494 | 0 | Table 15（预算缩放，AUC 实测 0.3303 等）、预算叙述（已修正“平台”误述）、6.8 节 R41 确定性与冷计时 |
+| p28 | 4062 | 0 | 6.9 Threats to validity and limitations（含模拟到实物差距、样本量、池局部最优、GUM 简化等 5 条） |
+| p29 | 2574 | 0 | 7. Conclusions（含诚实覆盖与行程代价）+ CRediT/利益冲突/数据可用性/AI 声明占位 + References 起始 |
+| p30 | 2933 | 0 | References 续（含 Yang TVCG 2026、Zhang OLT 2026 等），末尾自然结束 |
 
 ## 4. 补充材料逐页核查（13 页）
 
 | 页码 | 文本字符 | 主要内容与版面结论 |
 |---|---:|---|
-| p01 | 2785 | 补充材料标题与说明 + Table S1（冻结 `PlanParams` 32 字段及与旧版差异；跨页表头于 p02 正确重复） |
+| p01 | 2785 | 补充材料标题与说明 + Table S1（冻结 `PlanParams` 32 字段，跨页表头正确重复） |
 | p02 | 2455 | Table S1 续表、S2（8 个锁定代码文件 `code_sha256` 与脚本/参数哈希） |
-| p03 | 3561 | 计量/天花板/置信定义表（R37 逐件几何与参考天花板） |
-| p04 | 3218 | Table S7/S8（R37 逐件有效覆盖与特征覆盖分解） |
-| p05 | 3402 | S8 续、Table S9（共同掩码 RMSE 配对统计）与 Table S10 起始（跨页表头于 p06 重复） |
-| p06 | 3122 | Table S10 续表（安全审计逐方法计数）、第 4 节开发期研究表 Table S11（R25） |
-| p07 | 2859 | 开发期消融/敏感性/早停对照表（R22–R35 汇总） |
+| p03 | 3561 | Table S3–S6 等主基准全量 mean ± SD 表起始 |
+| p04 | 3218 | S4–S6 全量统计续表 |
+| p05 | 3402 | S7–S9 逐件/共同掩码配对统计与 Table S10 起始（跨页表头正确重复） |
+| p06 | 3122 | Table S10 续表（安全审计计数）+ 第 4 节开发期表 Table S11 |
+| p07 | 2859 | 开发期消融/敏感性/早停对照表 |
 | p08 | 2765 | 开发期参数敏感性与天花板归一化表 |
 | p09 | 3022 | 跨臂（i10/i7/i5）分臂明细表（R34 DEV 与 R38 HOLDOUT） |
 | p10 | 2736 | 消融完整明细与预算曲线（R39/R40）数据表 |
 | p11 | 2668 | 第 5 节执行审计、摆放矩阵与参考天花板表（含 R41 冷计时与确定性记录） |
-| p12 | 3221 | 逐件明细与协议审计表收尾、表 S20/S21 数据与许可证/哈希索引 |
+| p12 | 3221 | 逐件明细与协议审计表收尾、S20/S21 数据与许可证/哈希索引 |
 | p13 | 578 | 补充材料生成式 AI 声明与结尾说明；无孤立标题、无空白尾页 |
 
-## 5. 图件独立目视复检（10 张真实数据 PNG）
+## 5. 图件审稿级评审与整改（2027-01-01，逐张重绘）
 
-已对 `paper/infofield_mif_arm/figures/` 下全部第二轮图件原图逐张 `ViewImage` 检查：
-- `graphical_abstract_v2.png`：三栏流程清晰，底部横幅数值（MIF 0.364 vs NBV 0.349 / Yang-fill 0.396，行程 9.9 vs 16.5 rad）与 R37 stress 实测一致；
-- `fig_v2_1_motivation.png` 至 `fig_v2_8_crossarm_budget.png`：全部 600 dpi 输出，图例无遮挡、刻度标签清晰、误差棒与 CI 端帽完整、负值/正向符号与正文表 14 完全一致；所有图同时提供 `.pdf`（600 dpi 位图 PDF，非矢量 PDF，已在文档中如实注明）。
+评审依据：`academic-plotting` 与 `scientific-visualization`（`references/publication_guidelines.md`）——零基线柱图、非零轴须披露、误差棒须注明类型与 n、图例不得遮挡数据、色盲冗余编码、轴标签带单位、最终印幅可读性、审计一致性。全部 9 张图已在 600 dpi PNG 与 PDF 下逐张目视复检；评审发现与整改如下：
+
+| 图件 | 评审发现 | 整改 |
+|---|---|---|
+| 全局 | `visibility_cone`(橙) 与 `yang_degeneracy_nbv`(深橙) 色系冲突；`feature_fmq` 与 `nbv` 蓝色接近；图内/图注含 “Cut B/C”“v2”“R25/R37…” 内部代号 | 换成 10 色色盲可辨固定色盘（teal/blue/orange/purple/sky/gold/grey/green/dark-red/pink），跨 8 图统一；图面标题与图注去除内部代号（正文仍保留轮次溯源） |
+| Fig. 1 动机 | (b) y 轴刻度 0.000/0.018/0.035… 杂乱；图例贴柱顶；标签含 “v2” | y 轴改 0–0.08 整洁刻度；图例移到坐标区外上方；标签改 “MIF-ARM (proposed)”；补脚注（±1 SD, n=30） |
+| Fig. 2 框架 | “Cut B/C”“v2” 内部用语；字号偏小、卡片下方留白 1/3 | 三列改 “I/II/III”，字号 29/31、行距 65 填满卡片，保留闭合反馈箭头 |
+| Fig. 3 FOV | 热图缺 y 轴刻度与标签；图注未提误差棒；色条标签与底部文字零散 | 两热图补 `u_y=tan θ_y` 刻度/轴题、统一 `u_x` 刻度；边界/内切圆合并为共用图例；(c) 加 ±1 SD 误差棒、图例下移、脚注说明非单调步骤 |
+| Fig. 4 主基准 | 字体在 5.83 in 印幅下偏小；误差棒可能被轴顶裁剪；无方法色键说明 | 放大刻度/轴题，确保 y 上限 ≥ mean+SD（通过 `_axis_for` 显式检查）；统一柱色与单元名；脚注说明均值/误差棒/配色 |
+| Fig. 5 3D 定性 | 视锥多色与橙色轨迹易混淆；图例只写 “cones”；car_door 上 Yang orig.=Yang fill 未解释；未说明 MIF 非逐件最优 | 图例拆两行：橙色折线+编号=执行顺序，半透明锥=视锥（配色按顺序循环）；图注明确 car_door 早停未触发故两列重合、以及 MIF-ARM 在部分件上不占优 |
+| Fig. 6 闭环/Pareto | (a) 柱图从 0.30 起（违反零基线规范）、数值标签与误差棒拥挤；(b) 10 项图例占 1/3 画面、气泡严重重叠不可区分、无气泡尺寸比例尺 | (a) 改均值±SD 点线图（y 0.38–0.78 并在图注披露截断），数值标注在误差帽外侧；(b) 改为逐点直接文字标注（含避让偏移）并加面板内气泡尺寸标尺，取消大图例；图注说明两轴按数据范围截断 |
+| Fig. 7 消融 | CI 用 `rng(123)` 与正文/Table 14 的 seed 202701 不一致（如 `abl_no_gs_prior` CI 端点不同） | 改调 `paired_stats(..., rng_seed=202701, B=2000)`，与 Table 14 逐位一致；颜色区分“CI<0 有贡献 / CI 含 0 未决 / Δ>0”，并加图内小图例 |
+| Fig. 8 跨臂/预算 | (a) 仅画 4 方法而 Table 13 有 5 行；柱顶数值字号过小；脚注与标签重叠；(b) 图例 marker 与曲线（MIF 方块）不一致、压到 x 轴标题 | (a) 补 `Degeneracy NBV` 共 5 方法×3 臂，脚注移到标签下方；(b) MIF 用方形 marker 且图例新增 `line_s` 方块样式，图例下移不压 x 轴标题，y 轴 0.15–0.45 并披露截断 |
+| Graphical Abstract | 标题含 “J”、底部数据句对 Yang 覆盖更高的方向不够清楚 | 去 “J”，卡片改短行；底部改两行：分别给出 stress 覆盖（0.364 vs 0.349 NBV / 0.396 Yang 满预算）与行程（9.9 vs 16.5 rad，缩短 40%），并标 “K = 10 / 6 unseen parts” |
+
+**正文同步修复（审稿视角发现）**：
+1. 6.7 节预算 AUC 原先因 `rows(..., budget=10)` 默认过滤只取到单点，误渲为全部 0.0000 → 改为读取全预算 `[4,6,8,10,12]` 并用 `budget_curve_table` 的实测 AUC（MIF-ARM 0.3303、NBV 0.3205、Yang 满预算 0.3542、Yang 早停 0.2470）；同时删除与实测曲线矛盾的“早停方法在 K 上平台化”断言，改述为 Yang 早停执行视图数始终最少（K=4 时 3.50 升至 K=12 时 6.83）但覆盖率仍随预算上限增长。
+2. 6.6 节消融叙述未对方法名去重（同一 `abl_no_gs_prior` 重复 5 次、`abl_no_roll_opt` 重复 4 次）→ 去重为 11 个唯一模块，并按真实 CI 分别陈述 `abl_no_gs_prior`（+0.0227，CI [+0.0075,+0.0379]，part p=0.0312）为强证据、`abl_task_only_field`（+0.0106，CI [+0.0001,+0.0222]，part p=0.2188）为仅在 bootstrap 下边缘显著、`abl_no_roll_opt`（−0.0063，CI [−0.0142,+0.0025]）不显著。
+3. 6.3 节第一观察句与摘要的 `Yang score (full budget)` 嵌套括号已消除（新增 `NICE_SHORT` 括号自由展示名），并把 “budget-filled Yang: 0.3961).” 改为完整句。
+4. 更新 Fig. 1–8 与 GA 图注以匹配新版图面、披露截断轴（Fig. 6/8）与误差棒口径，并如实写入 Fig. 5 的逐件非最优与两列重合说明。
 
 ## 6. 提交前提示
 
 - 本机未安装 TeX Live / MiKTeX，因此交付 PDF 走 **Word OMML → PDF** 通道（已满足 OLT 对 Word 投稿源文件 + PDF 预览的要求）；`paper.tex` 与 `Supplementary_Information.tex` 已验证 100% 纯 ASCII、令牌闭合、`\bibliography{refs}` 正确，若后续在有 TeX 环境机器上用 `pdflatex` 编译，请运行 `pdflatex → bibtex → pdflatex → pdflatex` 两遍以上以解析交叉引用。
+- 图件 PDF 为 600 dpi 位图 PDF（非矢量），PNG 原图在 `figures/`；Word/PDF 导出链路会把嵌入位图压到 ~200 ppi（当前每张图约 1166 px 宽），如需 600 dpi 印刷版请直接用 `figures/*.png`。
 - 投稿前仍需作者填写正文中方括号占位项（作者、单位、通讯邮箱、CRediT、基金号、代码公开仓库 URL/DOI）并确认 AI 使用声明措辞，详见 `DECISIONS_FOR_USER.md`。

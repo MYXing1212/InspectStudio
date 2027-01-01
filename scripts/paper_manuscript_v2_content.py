@@ -45,6 +45,8 @@ NICE_M = {
     "gs_nbv": "3DGS-splat NBV", "yang_obs_fill": "Yang score (full budget)",
     "yang_degeneracy_nbv": "Yang degen. NBV",
 }
+# Parenthesis-free display names for use inside running text parentheses.
+NICE_SHORT = {**NICE_M, "yang_obs_fill": "the Yang view score at full budget", "mif_arm_frozen": "MIF-ARM"}
 NICE_REG = {"nominal": "nominal", "spatial": "spatial albedo", "stress": "photometric stress"}
 
 
@@ -298,9 +300,9 @@ def build_manuscript_v2(c: V2Ctx) -> Dict[str, Any]:
         "degeneracy-aware registration planner. Hyperparameters were frozen with a SHA-256 digest before any held-out run. "
         f"On held-out parts under photometric stress (budget 10 views), MIF-ARM achieves an area-weighted effective coverage of "
         f"{m_st_eff:.4f} (spatial albedo {m_sp_eff:.4f}), compared with {tb_st_eff:.4f} for the strongest baseline by mean stress "
-        f"coverage ({NICE_M[top_b]}; paired difference {st_pair_top['mean_diff_a_minus_b']:+.4f}, part-cluster bootstrap 95% CI {ci_top}) "
+        f"coverage ({NICE_SHORT[top_b]}; paired difference {st_pair_top['mean_diff_a_minus_b']:+.4f}, part-cluster bootstrap 95% CI {ci_top}) "
         f"and {yg_eff:.4f} for Yang's original early-stopping criterion ({yg_views:.2f} mean executed views). Mean GUM standard uncertainty "
-        f"on surviving fused probes is {m_st_gum:.4f} mm (versus {tb_st_gum:.4f} mm for {NICE_M[top_b]}), and open-path joint travel is "
+        f"on surviving fused probes is {m_st_gum:.4f} mm (versus {tb_st_gum:.4f} mm for {NICE_SHORT[top_b]}), and open-path joint travel is "
         f"{m_st_trav:.2f} rad (versus {yfill_trav:.2f} rad for the full-budget Yang score). We report ceiling-normalised coverage, "
         "pairwise common-mask RMSE, GUM inverse-variance uncertainty, part-cluster bootstrap intervals and Wilcoxon--Holm tests, "
         "together with cross-arm transfer, held-out module ablations, budget scaling and cold-cache timing audits."
@@ -461,9 +463,9 @@ def build_manuscript_v2(c: V2Ctx) -> Dict[str, Any]:
     # ---------------- 2. Physical model and information field ----------------
     B.append(H(1, "Measurement model and differentiable information field"))
     B.append(FIG("framework", "fig_v2_2_framework",
-                 "Overview of MIF-ARM. Column I defines the physical sensor return model, exact rectangular FOV and 6-DoF flange "
-                 "pose map together with executable manifold constraints. Column II (Cut B) performs outer multi-standoff pool "
-                 "scoring and trust-region manifold refinement with D-optimal viewing-direction diversity. Column III (Cut C) "
+                 "Overview of MIF-ARM. Column I defines the physical sensor return model, exact rectangular field of view and "
+                 "6-DoF flange pose map together with executable manifold constraints. Column II performs outer multi-standoff "
+                 "pool scoring and trust-region manifold refinement with D-optimal viewing-direction diversity. Column III "
                  "simulates spatial photometric acquisition, updates a Bernoulli reflectance posterior and evaluates independent "
                  "reference probes with coverage, common-mask RMSE and GUM metrics.", width=1.0))
 
@@ -574,11 +576,12 @@ def build_manuscript_v2(c: V2Ctx) -> Dict[str, Any]:
         "unit tests agrees with analytic position and axis gradients to relative error below $10^{-5}$."
     ))
     B.append(FIG("fov_physics", "fig_v2_3_fov_physics",
-                 "(a, b) Smooth FOV gate response computed with the exact code defaults (circle: $k_{\\mathrm{fov}}=150$ on cosine "
-                 "of inscribed half-angle 10.97°; rectangle: $k_{\\mathrm{fov,ang}}=90$ on tangent-slope angles, $\\epsilon_a=0.01$ rad). "
-                 "Coral dashed lines mark the true $19.13^\\circ \\times 10.97^\\circ$ half-angle rectangle; blue dashed lines mark "
-                 "the inscribed circle. (c) Cumulative physical-consistency upgrades from legacy configuration to the v2 reference "
-                 "preset on development parts under spatial albedo (Round R22, 5 seeds).", width=1.0))
+                 "(a, b) Smooth FOV gate response $s_{\\mathrm{fov}}$ computed with the exact code defaults (circle: $k_{\\mathrm{fov}}=150$ on cosine "
+                 "of the inscribed half-angle $10.97^\\circ$; rectangle: $k_{\\mathrm{fov,ang}}=90$ on tangent-slope angles, $\\epsilon_a=0.01$ rad). "
+                 "Coral dashed lines mark the exact rectangular boundary with half-angles $19.13^\\circ \\times 10.97^\\circ$; blue dashed "
+                 "lines mark the inscribed circle. (c) Cumulative physical-consistency upgrades from the legacy configuration to the "
+                 "reference multi-standoff configuration on development parts under spatial albedo; error bars denote ±1 SD over 5 seeds × 6 parts (n = 30).",
+                 width=1.0))
 
     B.append(H(2, "Sensor frame on the kinematic manifold and feasibility gate"))
     B.append(P(
@@ -989,12 +992,13 @@ def build_manuscript_v2(c: V2Ctx) -> Dict[str, Any]:
 
     # R25 DEV landscape + fig 1 motivation
     B.append(FIG("motivation", "fig_v2_1_motivation",
-                 "Two central experimental critiques quantified on development data. (a) Registration-oriented stopping versus "
-                 "metrology budget on spatial albedo (R25): Yang's original degeneracy-aware early-stopping rule terminates after "
-                 "a small number of views and achieves limited surface coverage, whereas filling the budget with its view score "
-                 "recovers coverage at higher travel. (b) Metric audit on photometric stress (R28): comparing surviving-only RMSE "
-                 "across methods can favour methods that drop difficult views; GUM standard uncertainty $u_c$ and common-mask "
-                 "RMSE provide complementary checks.", width=1.0))
+                 "Two central experimental critiques quantified on development parts. (a) Registration-oriented stopping versus "
+                 "metrology budget under spatial albedo: Yang's original degeneracy-aware early-stopping rule terminates after "
+                 "a small number of views and achieves limited surface coverage, whereas running the same view score to the full "
+                 "budget recovers coverage at higher travel. Mean executed view counts are printed inside the bars. (b) Metric "
+                 "audit under photometric stress: comparing surviving-only RMSE across methods can favour methods that drop "
+                 "difficult views; GUM standard uncertainty $u_c$ and common-mask RMSE provide complementary checks. Error bars "
+                 "denote ±1 SD over n = 30 runs.", width=1.0))
 
     r25_meths = ["mif_v2_ref", "yang_obs_fill", "nbv", "visibility_cone", "degeneracy_nbv", "feature_fmq",
                  "gain_frontier", "normal_raster", "gs_nbv", "yang_degeneracy_nbv"]
@@ -1207,11 +1211,12 @@ def build_manuscript_v2(c: V2Ctx) -> Dict[str, Any]:
         "regime, 30 method--regime combinations)."
     ))
     B.append(FIG("main_benchmark", "fig_v2_4_main_benchmark",
-                 "Main benchmark on the six strictly held-out workpieces (R37, AUBO i10, 5 seeds, budget K = 10) under the "
+                 "Main benchmark on the six strictly held-out workpieces (AUBO i10, 5 seeds, budget K = 10) under the "
                  "spatial albedo regime: effective coverage, ceiling-normalised effective coverage, feature effective coverage, "
-                 "surviving-probe RMSE, GUM combined standard uncertainty $u_c$ and open-path joint travel. Error bars denote "
-                 "±1 SD over the 30 paired `(part, seed)` runs. Corresponding stress and nominal regime tables appear in "
-                 "Tables S4–S6 of the Supplementary Information.", width=1.0))
+                 "surviving-probe RMSE, GUM combined standard uncertainty $u_c$ and open-path joint travel. Bar colours are "
+                 "consistent across all figures (MIF-ARM teal; baselines from blue through grey to dark red and pink). Error "
+                 "bars denote ±1 SD over the 30 paired `(part, seed)` runs. Exact mean values are listed in {{tab:holdout_main}}; "
+                 "corresponding stress and nominal regime tables appear in Tables S4–S6.", width=1.0))
 
     # Main table on stress + spatial compact
     main_rows = []
@@ -1280,15 +1285,22 @@ def build_manuscript_v2(c: V2Ctx) -> Dict[str, Any]:
     B.append(FIG("qual3d", "fig_v2_5_qualitative_3d",
                  "Qualitative held-out surface measurement and viewpoint comparison under photometric stress. Teal facets are "
                  "reference-probe-confirmed measured surface area; coral facets are unmeasured low-reflectance patches and pale "
-                 "beige facets are other unmeasured surface. Multi-coloured cones show selected camera frusta, the orange polyline and "
-                 "numbered markers show the camera-station visiting sequence, and the robot arm shows the final joint configuration. Columns compare MIF-ARM, Greedy NBV, Yang full-budget score and Yang original "
-                 "early-stopping on two held-out parts and one development reference part.", width=1.0))
+                 "beige facets are other unmeasured surface. Camera frusta are drawn as translucent cones whose colours cycle "
+                 "with view order; the orange polyline and numbered circular markers show the executed camera-station sequence, "
+                 "and the robot arm shows the final joint configuration. Rows show two held-out parts and one development "
+                 "reference part (not used for this test). On the inner car-door panel Yang's original early-stopping criterion "
+                 "did not trigger before the budget, so its column coincides with the full-budget Yang column; MIF-ARM is not "
+                 "the best method on every individual part (for example, on this panel it trails Greedy NBV and Yang, and on the "
+                 "shock tower it trails the full-budget Yang score while using about half its joint travel).", width=1.0))
 
     # 6.4 Closed loop and Pareto on holdout + dev
     B.append(FIG("closed_pareto", "fig_v2_6_closed_loop_pareto",
-                 "(a) Closed-loop feedback state and Bayesian belief ablation on development parts (R26) under spatial and "
-                 "photometric stress albedo. (b) Coverage–joint-travel Pareto landscape on held-out photometric stress (R37); "
-                 "bubble size increases with GUM standard uncertainty $u_c$ so larger bubbles indicate higher uncertainty.", width=1.0))
+                 "(a) Closed-loop feedback state and Bayesian belief variants on development parts under spatial and photometric "
+                 "stress albedo, shown as mean ± 1 SD (n = 30 paired runs) connected per albedo regime; the vertical axis is "
+                 "truncated to 0.38–0.78 to resolve the small between-variant differences. (b) Coverage–joint-travel Pareto "
+                 "landscape on held-out photometric stress; each bubble is a method mean and bubble area increases with GUM "
+                 "standard uncertainty $u_c$ (a size key is printed inside the panel), so larger bubbles indicate higher "
+                 "measurement uncertainty. Axes in (b) are truncated to the data range.", width=1.0))
 
     # 6.5 Cross-arm
     B.append(H(2, "Cross-arm transfer with reach-verified placement (R38)"))
@@ -1313,9 +1325,10 @@ def build_manuscript_v2(c: V2Ctx) -> Dict[str, Any]:
     B.append(H(2, "Held-out module ablation (R39)"))
     B.append(FIG("ablation_forest", "fig_v2_7_ablation",
                  "Forest plot of paired change in effective coverage (ablated variant minus frozen full MIF-ARM) on held-out "
-                 "workpieces under photometric stress (R39, 5 seeds). Bars show mean differences and whiskers show 95% "
-                 "part-cluster bootstrap confidence intervals over the six held-out parts. Negative shifts indicate a "
-                 "performance drop when the module is removed.", width=1.0))
+                 "workpieces under photometric stress (5 seeds, six parts). Bars show mean differences and whiskers show 95% "
+                 "part-cluster bootstrap confidence intervals (2000 resamples, seed 202701, identical to {{tab:holdout_ablation}}). "
+                 "Negative shifts indicate a performance drop when the module is removed; dark teal marks intervals that exclude "
+                 "zero on the negative side, grey marks intervals spanning zero, and coral marks positive mean shifts.", width=1.0))
     abl_map = [
         ("abl_no_manifold_inner", "w/o manifold inner refinement"),
         ("abl_task_only_field", "task-only field (no measurement modulation)"),
@@ -1353,9 +1366,10 @@ def build_manuscript_v2(c: V2Ctx) -> Dict[str, Any]:
     # 6.7 Budget scaling
     B.append(H(2, "View-budget scaling (R40)"))
     B.append(FIG("crossarm_budget", "fig_v2_8_crossarm_budget",
-                 "(a) Cross-arm transfer across AUBO i10, i7 and i5 on spatial albedo with reach-verified placement (R38). "
-                 "(b) Budget–coverage curves on held-out parts under photometric stress for budgets K ∈ {4, 6, 8, 10, 12} (R40).",
-                 width=1.0))
+                 "(a) Cross-arm transfer across AUBO i10, i7 and i5 on spatial albedo with reach-verified placement for the five "
+                 "methods of {{tab:crossarm}} (n = 60 runs per bar). (b) Budget–coverage curves on held-out parts under "
+                 "photometric stress for budgets K ∈ {4, 6, 8, 10, 12}; square markers denote MIF-ARM and circular markers the "
+                 "baselines. The vertical axis of (b) is truncated to 0.15–0.45.", width=1.0))
     bc_methods = ["mif_arm_frozen", "nbv", "visibility_cone", "degeneracy_nbv", "yang_obs_fill", "yang_degeneracy_nbv", "normal_raster"]
     bc_rows = []
     from analyze_infofield_v2_rounds import budget_curve_table
@@ -1592,10 +1606,10 @@ def _holdout_narrative(c: V2Ctx, top_b: str, tb_st_eff: float, m_st_eff: float,
         f"{{tab:holdout_main}}, {{fig:main_benchmark}} and {{fig:qual3d}} summarise held-out performance. "
         f"Three observations stand out. First, **registration early stopping limits dimensional completeness**: Yang's native "
         f"degeneracy-aware criterion stops after {yg_views:.2f} views on average on stress workpieces and achieves {yg_eff:.4f} "
-        f"effective coverage, below budget-filling coverage planners such as Greedy NBV ({nbv_st_eff:.4f}) and budget-filled "
-        f"Yang: {tb_st_eff:.4f}).\n\n"
+        f"effective coverage, well below budget-filling coverage planners such as Greedy NBV ({nbv_st_eff:.4f}) and the same "
+        f"Yang view score executed to the full budget ({tb_st_eff:.4f} on stress).\n\n"
         f"Second, **coverage leadership on unseen parts does not automatically follow from development-stage selection**. "
-        f"Against the strongest full-budget baseline by mean stress coverage (`{top_b}`, {NICE_M[top_b]}, {tb_st_eff:.4f} stress "
+        f"Against the strongest full-budget baseline by mean stress coverage (`{top_b}`, {NICE_SHORT[top_b]}, {tb_st_eff:.4f} stress "
         f"coverage), MIF-ARM obtains {m_st_eff:.4f} mean effective coverage — a value {top_rel} `{top_b}`: difference "
         f"{st_st['mean_diff_a_minus_b']:+.4f} with part-cluster bootstrap 95% CI {_ci_str(st_st)} (Holm-adjusted seed-level "
         f"Wilcoxon $p = {holm_st:.4g}$, conservative 6-part Wilcoxon $p = {part_w:.4f}$, W/L over 30 paired runs = "
@@ -1607,7 +1621,7 @@ def _holdout_narrative(c: V2Ctx, top_b: str, tb_st_eff: float, m_st_eff: float,
         f"{cov_n['mean_diff_a_minus_b']:+.4f} (CI {_ci_str(cov_n)}, part Wilcoxon p = {cov_n['p_part_wilcoxon']:.4f}).\n\n"
         f"Third, **precision and motion efficiency must be read jointly with coverage**. Mean GUM standard uncertainty "
         f"under stress is {m_st_gum:.4f} mm for MIF-ARM versus {c.mean_sd(37, top_b, 'gum_std_unc_mm', 'stress')[0]:.4f} mm "
-        f"for {NICE_M[top_b]} (paired difference {gum_p['mean_diff_a_minus_b']:+.5f} mm, part-cluster CI {_ci_str(gum_p, 5)} mm). "
+        f"for {NICE_SHORT[top_b]} (paired difference {gum_p['mean_diff_a_minus_b']:+.5f} mm, part-cluster CI {_ci_str(gum_p, 5)} mm). "
         f"Open-path joint travel on stress is {m_st_trav:.2f} rad for MIF-ARM, {trv_vs_yfill_txt}; relative to a minimal-motion "
         f"single-shell greedy planner, travel is {trv_vs_nbv_txt}. Pairwise common-mask "
         f"RMSE (rightmost columns of the comparison tables above) shows whether surviving-only RMSE differences survive "
@@ -1651,36 +1665,66 @@ def _crossarm_narrative(c: V2Ctx) -> str:
 
 
 def _ablation_narrative(c: V2Ctx) -> str:
+    methods = sorted({str(r["method"]) for r in c.rows(39, method=None, reg="stress")
+                      if str(r["method"]).startswith("abl_") and r["method"] != "abl_full"})
     rows = []
-    for m in [r["method"] for r in c.rows(39, method=None, reg="stress") if r["method"].startswith("abl_")]:
-        if m == "abl_full":
-            continue
-        rows.append((c.paired(39, "abl_full", m, "effective_coverage", "stress", hb=True)["mean_diff_a_minus_b"], m))
+    for m in methods:
+        st = c.paired(39, "abl_full", m, "effective_coverage", "stress", hb=True)
+        rows.append((float(st["mean_diff_a_minus_b"]), m, st))
     if not rows:
         return "Held-out ablation results are listed in {{tab:holdout_ablation}}."
-    rows.sort()
-    # Note: paired_stats called with ref='abl_full' (A) and key (B) -> mean_diff = full - ablation.
-    pos = [(d, m) for d, m in rows if d > 0.002 and c.paired(39, "abl_full", m, "effective_coverage", "stress", hb=True)["boot95_lo"] > 0]
-    neg = [(d, m) for d, m in rows if d < -0.002]
-    pos_sentence = (
-        "Modules with clear positive held-out contribution in photometric stress coverage (positive `full − ablation` "
-        "whose 95% part-cluster CI lies strictly above zero) are: "
-        + ", ".join(f"`{m}` (+{d:.4f})" for d, m in sorted(pos, reverse=True)[:5]) + "."
-        if pos else
-        "No single-module removal produced a positive `full − ablation` stress coverage difference whose 95% part-cluster bootstrap CI lies strictly above zero; the evidence for individual coverage contributions is therefore mixed rather than uniformly positive."
-    )
-    neg_sentence = (
-        "Conversely, removing or modifying some modules increased mean stress coverage relative to the full model on these six held-out parts (coverage gain of ablation over full model: "
-        + ", ".join(f"`{m}` {-d:+.4f}" for d, m in sorted(neg)[:4]) + "). "
-        if neg else
-        "No ablation increased mean stress effective coverage by more than 0.002 relative to the full frozen model on these held-out parts. "
-    )
+    rows.sort(key=lambda t: t[0])
+    # paired(abl_full, ablation) returns A - B = full - ablation: positive means the module contributes.
+    pos = [(d, m, st) for d, m, st in rows
+           if d > 0.002 and st.get("boot95_lo") is not None and st["boot95_lo"] > 0.0]
+    neg = [(d, m, st) for d, m, st in rows if d < -0.002]
+    if pos:
+        strong = [(d, m, st) for d, m, st in pos if float(st["p_part_wilcoxon"]) <= 0.05]
+        marginal = [(d, m, st) for d, m, st in pos if float(st["p_part_wilcoxon"]) > 0.05]
+        pos_sentence = (
+            "Modules whose removal lowers mean held-out stress coverage by more than 0.002 with a 95% part-cluster "
+            "bootstrap interval strictly above zero for the positive contribution (`full − ablation`) are: "
+            + "; ".join(
+                f"`{m}` ($+{d:.4f}$, 95% CI {_ci_str(st)}, part Wilcoxon $p = {st['p_part_wilcoxon']:.4f}$)"
+                for d, m, st in sorted(pos, reverse=True)
+            ) + ". "
+            + (f"Evidence is strongest for {', '.join(f'`{m}`' for _d, m, _s in strong)} (conservative six-part "
+               f"Wilcoxon $p \\leq 0.05$). " if strong else "")
+            + (f"For {', '.join(f'`{m}`' for _d, m, _s in marginal)} the bootstrap lower bound excludes zero only "
+               f"marginally while the six-part Wilcoxon test remains above 0.05, so the contribution is suggestive "
+               f"rather than established. " if marginal else "")
+        )
+    else:
+        pos_sentence = (
+            "No single-module removal produced a positive `full - ablation` stress coverage difference whose 95% "
+            "part-cluster bootstrap CI lies strictly above zero; the evidence for individual coverage contributions "
+            "is therefore mixed rather than uniformly positive."
+        )
+    if neg:
+        neg_sentence = (
+            "Conversely, removing or modifying some modules increased mean stress coverage relative to the full model "
+            "on these six held-out parts (ablation minus full: "
+            + ", ".join(
+                f"`{m}` ({-d:+.4f}, 95% CI $[{-float(st['boot95_hi']):+.4f}, {-float(st['boot95_lo']):+.4f}]$, "
+                f"part Wilcoxon $p = {st['p_part_wilcoxon']:.4f}$)"
+                for d, m, st in sorted(neg)
+            ) + "); "
+            + ("these intervals include zero, so the sign reversal is best read as neutral-to-mildly-negative "
+               "evidence for the module rather than a demonstrated improvement."
+               if all(st.get("boot95_hi") is not None and -float(st["boot95_lo"]) > 0 for _d, _m, st in neg)
+               else "the interval location is reported explicitly so negative ablations are not hidden.")
+        )
+    else:
+        neg_sentence = (
+            "No ablation increased mean stress effective coverage by more than 0.002 relative to the full frozen "
+            "model on these held-out parts."
+        )
     return (
         "{{fig:ablation_forest}} and {{tab:holdout_ablation}} report single-module removals from the frozen "
         "configuration on the *held-out* parts, so no ablation choice was tuned for this test. In "
         "{{tab:holdout_ablation}}, Δ is consistently reported as ablation minus full MIF-ARM (negative Δ = removing the module hurts coverage), whereas in the sentences below "
         "we quote the positive contribution `full − ablation` for readability. "
-        + pos_sentence + " " + neg_sentence +
+        + pos_sentence + neg_sentence + " "
         "We report non-contributing or mildly negative ablations explicitly rather than selecting only favourable modules to discuss: "
         "in a multi-module planner, regularisation or surrogate-prior terms can interact with pool geometry and part size, and "
         "redundancy between modules is itself an empirical finding. Corresponding effects on GUM uncertainty and joint travel "
@@ -1689,27 +1733,40 @@ def _ablation_narrative(c: V2Ctx) -> str:
 
 
 def _budget_narrative(c: V2Ctx) -> str:
-    budgets = sorted({int(r["budget_views"]) for r in c.rows(40, method="mif_arm_frozen", reg="stress")})
-    m12 = c.mean_sd(40, "mif_arm_frozen", "effective_coverage", "stress", budget=12)[0]
-    m4 = c.mean_sd(40, "mif_arm_frozen", "effective_coverage", "stress", budget=4)[0]
-    b12 = {m: c.mean_sd(40, m, "effective_coverage", "stress", budget=12)[0] for m in
-           ("mif_arm_frozen", "nbv", "yang_obs_fill", "yang_degeneracy_nbv") if c.rows(40, method=m, reg="stress", budget=12)}
+    from analyze_infofield_v2_rounds import budget_curve_table
+    rd40 = c.rd(40)
+    budgets = sorted({int(r["budget_views"]) for r in rd40.rows})
+    bnames = ["mif_arm_frozen", "nbv", "yang_obs_fill", "yang_degeneracy_nbv"]
+    bc = budget_curve_table(rd40, [m for m in bnames if c.rows(40, method=m, reg="stress", budget=None)], ["stress"])
+    byb = {m: {int(k): float(v["eff"]) for k, v in bc["stress"][m]["by_budget"].items()}
+           for m in bnames if m in bc["stress"]}
+    aucs = {m: float(bc["stress"][m]["auc_eff_over_K"]) for m in bnames if m in bc["stress"]}
+
+    def _vc(m: str, b: int) -> float:
+        return c.mean_sd(40, m, "effective_coverage", "stress", budget=b)[0]
+
+    def _views(m: str, b: int) -> float:
+        return c.mean_sd(40, m, "view_count", "stress", budget=b)[0]
+
+    k0, k1 = budgets[0], budgets[-1]
+    m4, m12 = byb["mif_arm_frozen"][k0], byb["mif_arm_frozen"][k1]
     dir_word = "increases" if m12 > m4 + 1e-6 else ("decreases" if m12 < m4 - 1e-6 else "remains approximately unchanged")
-
-    def _auc(m: str) -> float:
-        pts = [(float(b), c.mean_sd(40, m, "effective_coverage", "stress", budget=b)[0]) for b in budgets]
-        trapz = getattr(np, "trapezoid", None) or np.trapz
-        return float(trapz([p[1] for p in pts], [p[0] for p in pts]) / max(budgets[-1] - budgets[0], 1))
-
-    aucs = {m: _auc(m) for m in b12}
+    b12 = {m: byb[m][k1] for m in bnames if m in byb}
+    yd0, yd1 = byb.get("yang_degeneracy_nbv", {}).get(k0, float("nan")), byb.get("yang_degeneracy_nbv", {}).get(k1, float("nan"))
+    yd_v0 = _views("yang_degeneracy_nbv", k0) if "yang_degeneracy_nbv" in byb else float("nan")
+    yd_v1 = _views("yang_degeneracy_nbv", k1) if "yang_degeneracy_nbv" in byb else float("nan")
     return (
         f"{{tab:budget_curve}} and {{fig:crossarm_budget}}b examine whether performance depends on a single "
-        f"budget $K=10$. For MIF-ARM under photometric stress, mean effective coverage {dir_word} from {m4:.4f} at $K=4$ "
-        f"to {m12:.4f} at $K=12$. At $K=12$, mean effective coverages for MIF-ARM, Greedy NBV, Yang full-budget score and Yang "
-        "original are: " + ", ".join(f"`{k}` = {v:.4f}" for k, v in b12.items()) + ". "
+        f"budget $K=10$. For MIF-ARM under photometric stress, mean effective coverage {dir_word} from {m4:.4f} at $K={k0}$ "
+        f"to {m12:.4f} at $K={k1}$. At $K={k1}$, mean effective coverages for MIF-ARM, Greedy NBV, the Yang view score at full budget and "
+        "Yang degeneracy-aware NBV are: " + ", ".join(f"`{k}` = {v:.4f}" for k, v in b12.items()) + ". "
         f"Normalised mean coverage over the budget interval $[K_{{\\min}}, K_{{\\max}}]$ (trapezoidal AUC) for these four methods "
-        "is " + ", ".join(f"`{k}` {v:.4f}" for k, v in aucs.items()) + ". Methods whose native stopping criterion halts execution "
-        "before budget $K$ yield budget-independent plateaus (flat prefix curves in $K$), whereas budget-filling methods convert "
-        "additional budget into extra views. Full precision, GUM and travel curves across all three photometric regimes are "
-        "provided in Table S19."
+        "is " + ", ".join(f"`{k}` {v:.4f}" for k, v in aucs.items()) + ". "
+        f"The early-stopping Yang degeneracy-aware planner remains the method that executes the fewest views at every budget "
+        f"({yd_v0:.2f} at $K={k0}$ rising to {yd_v1:.2f} at $K={k1}$), yet its mean coverage still grows from {yd0:.4f} to "
+        f"{yd1:.4f} because the sweep caps the available budget rather than forcing the stopping rule to fire at small $K$; "
+        "its curve is therefore not budget-independent, only consistently below the budget-filling planners. "
+        "By contrast, MIF-ARM and the budget-filled Yang score saturate the budget at every $K$ and convert additional views "
+        "into monotone coverage gains, with the same ordering at $K=12$ as at $K=10$. Full precision, GUM and travel curves "
+        "across all three photometric regimes are provided in Table S19."
     )
