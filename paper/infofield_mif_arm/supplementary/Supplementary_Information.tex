@@ -33,12 +33,7 @@ Structured-light 3D measurement \sep Supplementary material
 \end{keyword}
 \end{frontmatter}
 
-\section*{Highlights}
-\begin{itemize}
-\item Supplementary parameter and extended benchmark tables  % 53 chars
-\end{itemize}
-
-This supplementary document accompanies the manuscript \emph{Measurement-aware information fields on the robot kinematic manifold: closed-loop viewpoint planning for structured-light 3D measurement}. All values are generated programmatically from the raw Round-2 artefacts (\texttt{round\_22.json}--\texttt{round\_41.json} and per-probe error arrays under \texttt{data/rounds\_v2/}), \texttt{frozen\_params\_v2.json} and mesh/placement metadata, so they agree numerically with the main manuscript. Main-round comparisons refer to the development/preset configuration (\texttt{mif\_v2\_ref}) in development rounds and the frozen configuration (\texttt{mif\_arm\_frozen}) in R36--R41. Study-round identifiers (R22--R41) and internal configuration or method keys are retained in the supplementary tables so that every value can be traced directly to the archived experiment logs; the main text uses the corresponding descriptive names.
+This supplementary document accompanies the manuscript \emph{Measurement-aware information fields on the robot kinematic manifold: viewpoint planning for structured-light 3D measurement}. All values are generated programmatically from the archived simulation artefacts (\texttt{round\_22.json}--\texttt{round\_41.json} and per-probe error arrays under \texttt{data/rounds\_v2/}), the frozen parameter file \texttt{frozen\_params\_v2.json} and mesh/placement metadata, so they agree numerically with the main manuscript. Development-stage mechanism comparisons use the reference preset (\texttt{mif\_v2\_ref}), whereas the freezing stage and all held-out experiments (R36--R41) use the frozen configuration (\texttt{mif\_arm\_frozen}). Archive file names, study-round identifiers (R22--R41) and internal configuration or method keys are retained in the supplementary tables so that every value can be traced directly to the archived logs; the main text uses descriptive names. The main-text terminology 'model-based fused uncertainty' refers to the stored metric labelled \texttt{gum\_std\_unc\_mm}, an inverse-variance fused standard uncertainty that follows GUM weighting but excludes Type B components.
 
 \section{Frozen configuration and integrity digests}
 
@@ -62,7 +57,7 @@ Parameter & Frozen value & Legacy default & Differs? & Role \\
 \texttt{feedback\_source} & \texttt{model} & model & no & PlanParams model/planner parameter \\
 \texttt{field\_mode} & \texttt{measurement} & measurement & no & PlanParams model/planner parameter \\
 \texttt{flange\_basis\_field} & True & False &  \textbf{yes} & Align field image basis to previous flange camera y-axis \\
-\texttt{fov\_profile} & \texttt{rect} & circle &  \textbf{yes} & Exact rectangular FOV vs legacy circle cone \\
+\texttt{fov\_profile} & \texttt{rect} & circle &  \textbf{yes} & Smooth rectangular FOV gate vs legacy circle cone \\
 \texttt{gs\_noisy\_obs} & True & False &  \textbf{yes} & Build Gaussian prior from noisy/dropout point clouds \\
 \texttt{inner\_checkpoints} & 7 & 5 &  \textbf{yes} & Checkpoints along inner trace re-ranked on outer score \\
 \texttt{inner\_iters} & 4 & 16 &  \textbf{yes} & Maximum accepted inner trust-region ascent steps \\
@@ -125,7 +120,7 @@ Source file & SHA-256 at freeze \\
 \toprule
 Quantity & Value & Description \\
 \midrule
-FOV (horizontal $\times$ vertical) & 38.26$^{\circ}$ $\times$ 21.94$^{\circ}$ & Exact rectangular frustum in \texttt{probe\_observation} \\
+FOV (horizontal $\times$ vertical) & 38.26$^{\circ}$ $\times$ 21.94$^{\circ}$ & Smooth rectangular frustum (logistic edge) in \texttt{probe\_observation} \\
 DOF window (mm) & 350 -- 650 & Nominal depth of field \\
 Max incidence angle & 45$^{\circ}$ & Ray-to-normal angle $\theta$ \\
 Working distance $d_{\mathrm{ref}}$ & 490 mm & Reference standoff for intensity \& noise scaling \\
@@ -156,7 +151,7 @@ URDF robot models & AUBO i10 / i7 / i5 & Worktable z = 60 / 40 / 40 mm, base x =
 \renewcommand{\arraystretch}{1.12}
 \begin{tabular}{lccccccc}
 \toprule
-Method & Eff. cov. & Eff/$U_{\mathrm{geom}}$ & Feat. eff. & RMSE (mm) & GUM $u_c$ (mm) & Travel (rad) & Views \\
+Method & Eff. cov. & Eff/$U_{\mathrm{geom}}$ & Feat. eff. & RMSE (mm) & Fused $u_c$ (mm) & Travel (rad) & Views \\
 \midrule
 MIF-ARM & $0.3631 \pm 0.1690$ & 0.741 & $0.2839 \pm 0.2532$ & $0.0316 \pm 0.0109$ & $0.0291 \pm 0.0096$ & $11.39 \pm 3.35$ & 10.00 \\
 Greedy NBV & $0.3470 \pm 0.1400$ & 0.734 & $0.2633 \pm 0.2234$ & $0.0310 \pm 0.0061$ & $0.0287 \pm 0.0053$ & $7.63 \pm 1.82$ & 9.67 \\
@@ -183,7 +178,7 @@ Yang degen. NBV & $0.2897 \pm 0.0727$ & 0.647 & $0.1992 \pm 0.1275$ & $0.0404 \p
 \renewcommand{\arraystretch}{1.12}
 \begin{tabular}{lccccccc}
 \toprule
-Method & Eff. cov. & Eff/$U_{\mathrm{geom}}$ & Feat. eff. & RMSE (mm) & GUM $u_c$ (mm) & Travel (rad) & Views \\
+Method & Eff. cov. & Eff/$U_{\mathrm{geom}}$ & Feat. eff. & RMSE (mm) & Fused $u_c$ (mm) & Travel (rad) & Views \\
 \midrule
 MIF-ARM & $0.3604 \pm 0.1641$ & 0.740 & $0.2810 \pm 0.2500$ & $0.0378 \pm 0.0107$ & $0.0347 \pm 0.0095$ & $11.85 \pm 2.41$ & 10.00 \\
 Greedy NBV & $0.3435 \pm 0.1375$ & 0.728 & $0.2611 \pm 0.2216$ & $0.0367 \pm 0.0065$ & $0.0339 \pm 0.0054$ & $7.63 \pm 1.82$ & 9.67 \\
@@ -210,7 +205,7 @@ Yang degen. NBV & $0.2848 \pm 0.0705$ & 0.639 & $0.1953 \pm 0.1253$ & $0.0472 \p
 \renewcommand{\arraystretch}{1.12}
 \begin{tabular}{lccccccc}
 \toprule
-Method & Eff. cov. & Eff/$U_{\mathrm{geom}}$ & Feat. eff. & RMSE (mm) & GUM $u_c$ (mm) & Travel (rad) & Views \\
+Method & Eff. cov. & Eff/$U_{\mathrm{geom}}$ & Feat. eff. & RMSE (mm) & Fused $u_c$ (mm) & Travel (rad) & Views \\
 \midrule
 MIF-ARM & $0.3640 \pm 0.1835$ & 0.742 & $0.2844 \pm 0.2689$ & $0.0557 \pm 0.0156$ & $0.0499 \pm 0.0133$ & $9.93 \pm 2.70$ & 10.00 \\
 Greedy NBV & $0.3490 \pm 0.1392$ & 0.743 & $0.2667 \pm 0.2265$ & $0.0573 \pm 0.0085$ & $0.0525 \pm 0.0073$ & $7.65 \pm 1.81$ & 9.67 \\
@@ -357,7 +352,7 @@ Yang degen. NBV & 61.65$\pm$7.52 & 6.62 & 8.0777 & 159.4 & 0 & 0/1705 \\
 \renewcommand{\arraystretch}{1.12}
 \begin{tabular}{lcccccc}
 \toprule
-Method & Eff. (spat.) & Feat eff. (spat.) & Eff/$U_{\mathrm{geom}}$ (spat.) & Eff. (stress) & GUM $u_c$ (stress) & Travel (spat.) \\
+Method & Eff. (spat.) & Feat eff. (spat.) & Eff/$U_{\mathrm{geom}}$ (spat.) & Eff. (stress) & Fused $u_c$ (stress) & Travel (spat.) \\
 \midrule
 MIF-ARM (preset) & $0.5817 \pm 0.1032$ & $0.5811 \pm 0.0723$ & $0.8183 \pm 0.0393$ & 0.6085 & 0.0486 & 12.07 \\
 Greedy NBV & $0.5298 \pm 0.1150$ & $0.4762 \pm 0.1357$ & $0.7424 \pm 0.0899$ & 0.5361 & 0.0540 & 9.28 \\
@@ -382,7 +377,7 @@ Yang degen. NBV & $0.2776 \pm 0.1127$ & $0.2549 \pm 0.1130$ & $0.4172 \pm 0.2091
 \renewcommand{\arraystretch}{1.12}
 \begin{tabular}{lcccccc}
 \toprule
-Variant & Eff. cov. & Feat. eff. & RMSE (mm) & GUM $u_c$ (mm) & Travel (rad) & Plan (s) \\
+Variant & Eff. cov. & Feat. eff. & RMSE (mm) & Fused $u_c$ (mm) & Travel (rad) & Plan (s) \\
 \midrule
 \texttt{phys\_legacy} & $0.5167 \pm 0.0658$ & $0.5096 \pm 0.0469$ & $0.0400 \pm 0.0054$ & $0.0369 \pm 0.0048$ & $10.58 \pm 2.17$ & 4.4 \\
 \texttt{phys\_fov\_rect} & $0.5094 \pm 0.0891$ & $0.4819 \pm 0.0724$ & $0.0397 \pm 0.0042$ & $0.0365 \pm 0.0038$ & $10.92 \pm 2.94$ & 4.9 \\
@@ -404,7 +399,7 @@ Variant & Eff. cov. & Feat. eff. & RMSE (mm) & GUM $u_c$ (mm) & Travel (rad) & P
 \renewcommand{\arraystretch}{1.12}
 \begin{tabular}{lcccccc}
 \toprule
-Variant & Eff. (nom.) & Eff. (spat.) & Views (spat.) & GUM $u_c$ (spat.) & Travel (spat.) & Plan (s) \\
+Variant & Eff. (nom.) & Eff. (spat.) & Views (spat.) & Fused $u_c$ (spat.) & Travel (spat.) & Plan (s) \\
 \midrule
 \texttt{mif\_stop\_t045} & 0.4952 & 0.4856 & 7.00 & 0.0354 & 8.15 & 23.5 \\
 \texttt{mif\_stop\_t055} & 0.5569 & 0.5508 & 8.83 & 0.0350 & 10.57 & 26.7 \\
@@ -456,7 +451,7 @@ Variant & Eff/$U_{\mathrm{geom}}$ (spat.) & Feat RMSE (mm) & RMSE (mm) & Prefix 
 \renewcommand{\arraystretch}{1.12}
 \begin{tabular}{llccccc}
 \toprule
-Study & Variant & Eff. (spat.) & Eff. (stress) & GUM $u_c$ (stress) & Travel (stress) & Plan (s) \\
+Study & Variant & Eff. (spat.) & Eff. (stress) & Fused $u_c$ (stress) & Travel (stress) & Plan (s) \\
 \midrule
 R31 outer & \texttt{j\_wcov4} & 0.6003 & 0.6068 & 0.0500 & 13.28 & 26.9 \\
 R31 outer & \texttt{j\_wd0.4\_wi0.3\_lm03} & 0.5899 & 0.5928 & 0.0496 & 12.21 & 28.3 \\
@@ -512,7 +507,7 @@ R33 GS prior & \texttt{gs\_on\_base} & 0.5820 & 0.6084 & 0.0486 & 12.83 & 28.7 \
 \renewcommand{\arraystretch}{1.12}
 \begin{tabular}{llccccc}
 \toprule
-Arm & Baseline & Eff (spat.) & Eff (stress) & GUM (stress) & MIF-base $\Delta$ [CI] & Holm p \\
+Arm & Baseline & Eff (spat.) & Eff (stress) & Fused $u_c$ (stress) & MIF-base $\Delta$ [CI] & Holm p \\
 \midrule
 i10 & Greedy NBV & 0.4367 & 0.4426 & 0.0532 & +0.0428 $[+0.0100, +0.0801]$ & 0.0000 \\
 i10 & Vis.-cone cover & 0.3970 & 0.3955 & 0.0561 & +0.0899 $[+0.0398, +0.1489]$ & 0.0000 \\
@@ -539,7 +534,7 @@ i5 & Yang score (full budget) & 0.4356 & 0.4316 & 0.0546 & +0.0018 $[-0.0193, +0
 \renewcommand{\arraystretch}{1.12}
 \begin{tabular}{lcccccc}
 \toprule
-Perturbation & Eff (nom.) & Eff (spat.) & Eff (stress) & $\Delta$ stress & GUM (stress) & Travel (stress) \\
+Perturbation & Eff (nom.) & Eff (spat.) & Eff (stress) & $\Delta$ stress & Fused $u_c$ (stress) & Travel (stress) \\
 \midrule
 \texttt{base\_candidate} & 0.5872 & 0.5820 & 0.6084 & +0.0000 & 0.0486 & 12.83 \\
 \texttt{bp\_sigma\_minus20} & 0.5900 & 0.5820 & 0.6087 & +0.0003 & 0.0486 & 12.82 \\
@@ -564,14 +559,14 @@ Perturbation & Eff (nom.) & Eff (spat.) & Eff (stress) & $\Delta$ stress & GUM (
 
 \begin{table}[!htb]
 \centering
-\caption{Full held-out ablation matrix (R39, 6 HOLDOUT parts $\times$ 5 seeds, mean $\pm$ SD). GUM and RMSE are on surviving fused probes and must be interpreted together with effective coverage.}
+\caption{Full held-out ablation matrix (R39, 6 HOLDOUT parts $\times$ 5 seeds, mean $\pm$ SD). fused $u_c$ and RMSE are on surviving fused probes and must be interpreted together with effective coverage.}
 \label{tab:sp18}
 \footnotesize
 \setlength{\tabcolsep}{4.2pt}
 \renewcommand{\arraystretch}{1.12}
 \begin{tabular}{lcccccc}
 \toprule
-Variant & Eff. (spat.) & Eff. (stress) & Feat eff. (stress) & RMSE (mm) & GUM $u_c$ (mm) & Travel (rad) \\
+Variant & Eff. (spat.) & Eff. (stress) & Feat eff. (stress) & RMSE (mm) & Fused $u_c$ (mm) & Travel (rad) \\
 \midrule
 \texttt{abl\_full} & $0.3604 \pm 0.1641$ & $0.3640 \pm 0.1835$ & $0.2844 \pm 0.2689$ & $0.0557 \pm 0.0156$ & $0.0499 \pm 0.0133$ & $9.93 \pm 2.70$ \\
 \texttt{abl\_no\_manifold\_inner} & $0.3375 \pm 0.1646$ & $0.3420 \pm 0.1747$ & $0.2845 \pm 0.2700$ & $0.0539 \pm 0.0143$ & $0.0484 \pm 0.0126$ & $11.23 \pm 2.39$ \\
@@ -591,14 +586,14 @@ Variant & Eff. (spat.) & Eff. (stress) & Feat eff. (stress) & RMSE (mm) & GUM $u
 
 \begin{table}[!htb]
 \centering
-\caption{Complete R40 view-budget scaling table on HOLDOUT (3 seeds per budget and part): coverage in all three photometric regimes, stress GUM uncertainty and stress travel.}
+\caption{Complete R40 view-budget scaling table on HOLDOUT (3 seeds per budget and part): coverage in all three photometric regimes, stress fused uncertainty and stress travel.}
 \label{tab:sp19}
 \footnotesize
 \setlength{\tabcolsep}{4.2pt}
 \renewcommand{\arraystretch}{1.12}
 \begin{tabular}{lcccccc}
 \toprule
-Method & K & Eff (nom.) & Eff (spat.) & Eff (stress) & GUM (stress) & Travel (stress) \\
+Method & K & Eff (nom.) & Eff (spat.) & Eff (stress) & Fused $u_c$ (stress) & Travel (stress) \\
 \midrule
 MIF-ARM & 4 & 0.2581 & 0.2547 & 0.2483 & 0.0539 & 3.65 \\
 MIF-ARM & 6 & 0.3104 & 0.3078 & 0.2967 & 0.0526 & 5.87 \\
@@ -714,7 +709,7 @@ To be completed by the authors upon finalisation of author order (Conceptualizat
 \section*{Declaration of competing interest}
 The authors declare that they have no known competing financial interests or personal relationships that could have appeared to influence the work reported in this paper.
 \section*{Data and code availability}
-All simulation scripts, the SHA-256-locked frozen parameter configuration, the per-round experiment logs, raw numerical result files, statistical analyses and figure-generation scripts are organised in the project repository (public repository URL and archival DOI to be inserted by the authors prior to submission). The analysis workflow reproduces every reported number deterministically from the frozen configuration and the recorded random seeds.
+All simulation scripts, the SHA-256-locked frozen parameter configuration, the per-study simulation logs, numerical result files, statistical analyses and figure-generation scripts are organised in the project repository (public repository URL and archival DOI to be inserted by the authors prior to submission). The analysis workflow reproduces every reported number deterministically from the frozen configuration and the recorded random seeds.
 \section*{Declaration of generative AI and AI-assisted technologies in the writing process}
 During the preparation of this work the authors used AI-assisted software development and language tools to assist with code drafting, data processing scripts and language editing. After using these tools, the authors reviewed and edited the content as needed and take full responsibility for the content of the publication.
 \section*{Acknowledgements and funding}

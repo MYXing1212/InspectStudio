@@ -128,3 +128,16 @@
 - 自动 QA：主稿/SI `.tex` 非 ASCII = `[]`；未解析 `{{…}}` = 0；`nan/NaN` = 0；`Table Table / Fig. Fig. / Figure Fig. / Eq. Eq.` = 0；公式占位页 = 0；越界文本块 = 0；最少字符页 324（p32，仅余参考文献 [18]–[20]，为正常尾页）。
 - 目检页面：p1（题名/摘要/Highlights）、p4（1.3–1.4）、p22（Table 10/11 新增 `Rank-biserial r` 列）、p25（重绘 Fig. 7 + Table 14 标签一致）、p28（6.9 六条局限，含新增“Discrete safety sampling”）、p29（结论/声明/Data availability）。
 - 主要变化：正文/表/图注/摘要去除全部内部轮次与代码键（`Rxx`、`HOLDOUT/DEV`、反引号键），SI 保留并在前言加“可追溯、正文用描述名”说明；Table 10/11 增补 `Rank-biserial r` 并同步 5.5 节口径；Data availability 与 GenAI 声明去除分支名和作者占位指令；Fig. 7 标签与 Table 14 对齐。
+
+---
+
+## 8. 2027-01-01 第三轮（OLT 审稿意见落地）复核
+
+> 详见 `ROUND3_REVIEW_RESPONSE.md`。本轮按 OLT 审稿意见修改了标题、摘要/Highlights 位置、术语（smooth rectangular FOV / model-based fused uncertainty）、章节与图注、统计披露、cover letter 与 SI 前言；不改任何冻结参数、锁定代码或 `data/` 结果。
+
+- 构建产物：主稿 PDF **34 页**（A4，2,569,530 B，Word 导出 5.3 s），SI PDF **13 页**（919,629 B，4.4 s）；`paper.tex` 831 行 / 114,553 B，`manuscript.md` 112,974 B（≈16,031 词），主稿 DOCX 4,555,837 B（9 图、17 `\begin{table}`、18 编号公式、33 引用）；SI 21 表、MD 42,596 B、DOCX 41,803 B。
+- 自动 QA（`E:/tmp/qa_v2_pdf.py`）：非 ASCII = `[]`；`{{…}}` 未解析 = 0；`nan/NaN` = 0；`Table Table / Fig. Fig. / Eq. Eq.` = 0；公式占位页 = 0；越界文本块 = 0（主稿/SI 均 0）；单页最少字符 634（主稿）/ 637（SI）。
+- 格式门禁：摘要 **217 词**（≤250）；Highlights **5 条，69/77/77/76/78 字符**（≤85），仅独立文件 `highlights.txt`，正文无 Highlights 与 Target journal；Graphical abstract 独立文件。
+- 内容扫描（PDF 全文）：`R\d\d`=0、`HOLDOUT/DEV/Cut B/C/V2_REF/Round N`=0；`Exact rectangular`=0；GUM 仅保留 7 处合法用法（加权原则、非完整 GUM 预算、参考文献）；`closed-loop` 仅 1 处（文献描述）。
+- 目检：p1（新标题、摘要、无 Highlights）、p8（Fig. 2 平滑门图注/图面）、p25（Fig. 6 新标签）、p26（Fig. 7）。
+- 测试：目标 4 个测试文件 60 passed；全量 pytest 见提交记录。

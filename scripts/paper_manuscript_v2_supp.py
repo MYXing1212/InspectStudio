@@ -25,13 +25,15 @@ def build_supplementary_v2(c: V2Ctx) -> List[dict]:
     B: List[dict] = []
     B.append(P(
         "This supplementary document accompanies the manuscript *Measurement-aware information fields on the robot "
-        "kinematic manifold: closed-loop viewpoint planning for structured-light 3D measurement*. All values are generated "
-        "programmatically from the raw Round-2 artefacts (`round_22.json`--`round_41.json` and per-probe error arrays under "
-        "`data/rounds_v2/`), `frozen_params_v2.json` and mesh/placement metadata, so they agree numerically with the main "
-        "manuscript. Main-round comparisons refer to the development/preset configuration (`mif_v2_ref`) in development "
-        "rounds and the frozen configuration (`mif_arm_frozen`) in R36--R41. Study-round identifiers (R22--R41) and internal "
-        "configuration or method keys are retained in the supplementary tables so that every value can be traced directly to "
-        "the archived experiment logs; the main text uses the corresponding descriptive names."
+        "kinematic manifold: viewpoint planning for structured-light 3D measurement*. All values are generated "
+        "programmatically from the archived simulation artefacts (`round_22.json`--`round_41.json` and per-probe error arrays "
+        "under `data/rounds_v2/`), the frozen parameter file `frozen_params_v2.json` and mesh/placement metadata, so they agree "
+        "numerically with the main manuscript. Development-stage mechanism comparisons use the reference preset (`mif_v2_ref`), "
+        "whereas the freezing stage and all held-out experiments (R36--R41) use the frozen configuration (`mif_arm_frozen`). "
+        "Archive file names, study-round identifiers (R22--R41) and internal configuration or method keys are retained in the "
+        "supplementary tables so that every value can be traced directly to the archived logs; the main text uses descriptive "
+        "names. The main-text terminology 'model-based fused uncertainty' refers to the stored metric labelled `gum_std_unc_mm`, "
+        "an inverse-variance fused standard uncertainty that follows GUM weighting but excludes Type B components."
     ))
 
     # ---------------- S1: frozen PlanParams ----------------
@@ -48,7 +50,7 @@ def build_supplementary_v2(c: V2Ctx) -> List[dict]:
         "pool_target_count": "FPS target points for pool construction",
         "pool_shortlist": "Vectorised pool shortlist before exact outer scoring",
         "pool_min_q_dist": "Minimum joint-space separation between selected pool poses (rad)",
-        "fov_profile": "Exact rectangular FOV vs legacy circle cone",
+        "fov_profile": "Smooth rectangular FOV gate vs legacy circle cone",
         "flange_basis_field": "Align field image basis to previous flange camera y-axis",
         "use_flange_rcam": "Use true FK flange camera basis R_cam",
         "optimize_roll": "Search roll offsets around optical axis",
@@ -96,7 +98,7 @@ def build_supplementary_v2(c: V2Ctx) -> List[dict]:
 
     # ---------------- S3: metrology & sensor constants ----------------
     s3rows = [
-        ["FOV (horizontal × vertical)", "38.26° × 21.94°", "Exact rectangular frustum in `probe_observation`"],
+        ["FOV (horizontal × vertical)", "38.26° × 21.94°", "Smooth rectangular frustum (logistic edge) in `probe_observation`"],
         ["DOF window (mm)", "350 – 650", "Nominal depth of field"],
         ["Max incidence angle", "45°", "Ray-to-normal angle $\\theta$"],
         ["Working distance $d_{\\mathrm{ref}}$", "490 mm", "Reference standoff for intensity & noise scaling"],
@@ -131,7 +133,7 @@ def build_supplementary_v2(c: V2Ctx) -> List[dict]:
                 f"{c.mean_sd(37, m, 'view_count', reg)[0]:.2f}",
             ])
         B.append(TAB(f"sp{num}", f"Table S{num}. Full held-out results under {title_r} (R37, 6 HOLDOUT parts × 5 seeds = 30 runs per method, mean ± SD).",
-                     ["Method", "Eff. cov.", "Eff/$U_{\\mathrm{geom}}$", "Feat. eff.", "RMSE (mm)", "GUM $u_c$ (mm)", "Travel (rad)", "Views"],
+                     ["Method", "Eff. cov.", "Eff/$U_{\\mathrm{geom}}$", "Feat. eff.", "RMSE (mm)", "Fused $u_c$ (mm)", "Travel (rad)", "Views"],
                      rows, align="lccccccc"))
 
     # ---------------- S7-S8: per-part breakdown ----------------
@@ -204,7 +206,7 @@ def build_supplementary_v2(c: V2Ctx) -> List[dict]:
             f"{c.mean_sd(25, m, 'joint_travel_rad', 'spatial')[0]:.2f}",
         ])
     B.append(TAB("sp11", "Table S11. Development baseline landscape (R25) mean ± SD on AUBO i10 (6 DEV parts × 5 seeds).",
-                 ["Method", "Eff. (spat.)", "Feat eff. (spat.)", "Eff/$U_{\\mathrm{geom}}$ (spat.)", "Eff. (stress)", "GUM $u_c$ (stress)", "Travel (spat.)"],
+                 ["Method", "Eff. (spat.)", "Feat eff. (spat.)", "Eff/$U_{\\mathrm{geom}}$ (spat.)", "Eff. (stress)", "Fused $u_c$ (stress)", "Travel (spat.)"],
                  rows11, align="lcccccc"))
 
     # ---------------- S12: R22 full ----------------
@@ -221,7 +223,7 @@ def build_supplementary_v2(c: V2Ctx) -> List[dict]:
             f"{c.mean_sd(22, m, 'plan_time_s', 'spatial')[0]:.1f}",
         ])
     B.append(TAB("sp12", "Table S12. Full Round R22 physical-consistency cumulative upgrade results on DEV spatial albedo (5 seeds, mean ± SD).",
-                 ["Variant", "Eff. cov.", "Feat. eff.", "RMSE (mm)", "GUM $u_c$ (mm)", "Travel (rad)", "Plan (s)"],
+                 ["Variant", "Eff. cov.", "Feat. eff.", "RMSE (mm)", "Fused $u_c$ (mm)", "Travel (rad)", "Plan (s)"],
                  rows12, align="lcccccc"))
 
     # ---------------- S13: R29 Yang thresholds ----------------
@@ -240,7 +242,7 @@ def build_supplementary_v2(c: V2Ctx) -> List[dict]:
             f"{c.mean_sd(29, m, 'plan_time_s', 'spatial')[0]:.1f}",
         ])
     B.append(TAB("sp13", "Table S13. Round R29 threshold and stopping sensitivity on DEV nominal and spatial albedo (3 seeds): Yang degeneracy early-stop under gamma_obs/gamma_ov/gamma_n and weight perturbations, MIF model-target early stopping, MIF reference preset.",
-                 ["Variant", "Eff. (nom.)", "Eff. (spat.)", "Views (spat.)", "GUM $u_c$ (spat.)", "Travel (spat.)", "Plan (s)"],
+                 ["Variant", "Eff. (nom.)", "Eff. (spat.)", "Views (spat.)", "Fused $u_c$ (spat.)", "Travel (spat.)", "Plan (s)"],
                  rows13, align="lcccccc"))
 
     # ---------------- S14: R26/R27 extended metric details ----------------
@@ -278,7 +280,7 @@ def build_supplementary_v2(c: V2Ctx) -> List[dict]:
                 f"{c.mean_sd(31 if tag.startswith('R31') else 32 if tag.startswith('R32') else 33, m, 'plan_time_s', 'stress')[0]:.1f}",
             ])
     B.append(TAB("sp15", "Table S15. Combined R31 (outer weights), R32 (manifold inner trust region and roll) and R33 (Gaussian prior and field scale) results on DEV (3 seeds per cell).",
-                 ["Study", "Variant", "Eff. (spat.)", "Eff. (stress)", "GUM $u_c$ (stress)", "Travel (stress)", "Plan (s)"],
+                 ["Study", "Variant", "Eff. (spat.)", "Eff. (stress)", "Fused $u_c$ (stress)", "Travel (stress)", "Plan (s)"],
                  rows15, align="llccccc"))
 
     # ---------------- S16: cross-arm comparisons ----------------
@@ -299,7 +301,7 @@ def build_supplementary_v2(c: V2Ctx) -> List[dict]:
                 f"{pa:.4f}",
             ])
     B.append(TAB("sp16", "Table S16. Cross-arm baseline comparisons (R38, all 12 parts per arm, 5 seeds): baseline coverages and MIF-minus-baseline paired coverage difference with 95% part-cluster bootstrap CI and Holm-adjusted seed Wilcoxon p on stress coverage.",
-                 ["Arm", "Baseline", "Eff (spat.)", "Eff (stress)", "GUM (stress)", "MIF−base Δ [CI]", "Holm p"],
+                 ["Arm", "Baseline", "Eff (spat.)", "Eff (stress)", "Fused $u_c$ (stress)", "MIF−base Δ [CI]", "Holm p"],
                  rows16, align="llccccc"))
 
     # ---------------- S17: R35 sensitivity ----------------
@@ -317,7 +319,7 @@ def build_supplementary_v2(c: V2Ctx) -> List[dict]:
             f"{c.mean_sd(35, m, 'joint_travel_rad', 'stress')[0]:.2f}",
         ])
     B.append(TAB("sp17", "Table S17. Round R35 ±20% one-at-a-time hyperparameter sensitivity (DEV, 3 seeds). Δ column is stress effective coverage minus `base_candidate`.",
-                 ["Perturbation", "Eff (nom.)", "Eff (spat.)", "Eff (stress)", "Δ stress", "GUM (stress)", "Travel (stress)"],
+                 ["Perturbation", "Eff (nom.)", "Eff (spat.)", "Eff (stress)", "Δ stress", "Fused $u_c$ (stress)", "Travel (stress)"],
                  rows17, align="lcccccc"))
 
     # ---------------- S18: R39 full ablation ----------------
@@ -335,8 +337,8 @@ def build_supplementary_v2(c: V2Ctx) -> List[dict]:
             c.fmt_ms(39, m, "gum_std_unc_mm", "stress"),
             c.fmt_ms(39, m, "joint_travel_rad", "stress", nd=2),
         ])
-    B.append(TAB("sp18", "Table S18. Full held-out ablation matrix (R39, 6 HOLDOUT parts × 5 seeds, mean ± SD). GUM and RMSE are on surviving fused probes and must be interpreted together with effective coverage.",
-                 ["Variant", "Eff. (spat.)", "Eff. (stress)", "Feat eff. (stress)", "RMSE (mm)", "GUM $u_c$ (mm)", "Travel (rad)"],
+    B.append(TAB("sp18", "Table S18. Full held-out ablation matrix (R39, 6 HOLDOUT parts × 5 seeds, mean ± SD). fused $u_c$ and RMSE are on surviving fused probes and must be interpreted together with effective coverage.",
+                 ["Variant", "Eff. (spat.)", "Eff. (stress)", "Feat eff. (stress)", "RMSE (mm)", "Fused $u_c$ (mm)", "Travel (rad)"],
                  rows18, align="lcccccc"))
 
     # ---------------- S19: R40 full budget curves ----------------
@@ -354,8 +356,8 @@ def build_supplementary_v2(c: V2Ctx) -> List[dict]:
                 f"{c.mean_sd(40, m, 'gum_std_unc_mm', 'stress', budget=b)[0]:.4f}",
                 f"{c.mean_sd(40, m, 'joint_travel_rad', 'stress', budget=b)[0]:.2f}",
             ])
-    B.append(TAB("sp19", "Table S19. Complete R40 view-budget scaling table on HOLDOUT (3 seeds per budget and part): coverage in all three photometric regimes, stress GUM uncertainty and stress travel.",
-                 ["Method", "K", "Eff (nom.)", "Eff (spat.)", "Eff (stress)", "GUM (stress)", "Travel (stress)"],
+    B.append(TAB("sp19", "Table S19. Complete R40 view-budget scaling table on HOLDOUT (3 seeds per budget and part): coverage in all three photometric regimes, stress fused uncertainty and stress travel.",
+                 ["Method", "K", "Eff (nom.)", "Eff (spat.)", "Eff (stress)", "Fused $u_c$ (stress)", "Travel (stress)"],
                  rows19, align="lcccccc"))
 
     # ---------------- S20: round-by-round execution log ----------------

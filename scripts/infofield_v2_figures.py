@@ -209,7 +209,7 @@ def fig1_motivation() -> None:
         cv.text(cx, ax.y(0.035), f"{nv:.1f} views\nmean", size=28, bold=True, color=WHITE, anchor="mb", align="center")
 
     # (b) Metric audit: naive surviving-only RMSE vs GUM u_c (stress).
-    cv.panel_tag(1120, 44, "(b)", "Surviving-only RMSE vs GUM u_c (stress)")
+    cv.panel_tag(1120, 44, "(b)", "Surviving-only RMSE vs fused u_c (stress)")
     m_list = ["normal_raster", "visibility_cone", "nbv", "yang_obs_fill", "mif_v2_ref"]
     m_lbls = ["Raster", "Vis.-cone", "NBV", "Yang\nscore", "MIF-ARM"]
     rm_v = [_mean_sd(rd28, m, "accuracy_rmse_mm", "stress")[0] for m in m_list]
@@ -217,11 +217,11 @@ def fig1_motivation() -> None:
     gum_v = [_mean_sd(rd28, m, "gum_std_unc_mm", "stress")[0] for m in m_list]
     gum_e = [_mean_sd(rd28, m, "gum_std_unc_mm", "stress")[1] for m in m_list]
     grouped_bars(cv, boxes[1], m_lbls,
-                 [("Surviving-only RMSE", rm_v, "#B9C4CC", rm_e), ("GUM u_c", gum_v, BLUE, gum_e)],
+                 [("Surviving-only RMSE", rm_v, "#B9C4CC", rm_e), ("Fused u_c", gum_v, BLUE, gum_e)],
                  (0.0, 0.08), ylabel="Error / uncertainty (mm)",
                  yticks=[0.0, 0.02, 0.04, 0.06, 0.08], yfmt="{:.2f}",
                  bar_labels=False, tick_size=28, label_tick_size=30, ylabel_offset=118,
-                 legend_items=[("Surviving-only RMSE", "#B9C4CC", "bar"), ("GUM u_c (inverse-variance)", BLUE, "bar")],
+                 legend_items=[("Surviving-only RMSE", "#B9C4CC", "bar"), ("Fused u_c (inverse-variance)", BLUE, "bar")],
                  legend_pos=(boxes[1][0] + 20, 176), legend_ncol=2, legend_col_w=430, legend_size=25)
 
     cv.text(W / 2, H - 54,
@@ -236,7 +236,7 @@ def fig1_motivation() -> None:
 def fig2_framework() -> None:
     W, H = 2440, 1360
     cv = Canvas(W, H, bg=WHITE, scale=2)
-    cv.text(W / 2, 44, "MIF-ARM: measurement-aware information field on the robot manifold with Bayesian metrology feedback",
+    cv.text(W / 2, 44, "MIF-ARM: measurement-aware information field on the robot manifold with fused-uncertainty evaluation",
             size=34, bold=True, color=INK, anchor="ma")
 
     cards = [
@@ -257,7 +257,7 @@ def fig2_framework() -> None:
             "Multi-standoff verified pool (K ≈ 220):",
             "• Diverse baselines & close-up standoffs",
             "• Pre-verified 6-DoF IK + roll optima",
-            "Outer sequence score (closed loop):",
+            "Outer sequence score:",
             "  S = w_cov·gain_eff + w_info·info_norm",
             "      + w_div·Δlog det(M_dir) − λ_move·C",
             "• gain_eff: precision-weighted",
@@ -267,23 +267,23 @@ def fig2_framework() -> None:
             "• grad log J steps on the kinematic",
             "  manifold (small trust region)",
             "• Fixed-basis checkpoints re-ranked",
-            "  on the exact outer score",
+            "  on the full outer score",
         ]),
-        (1660, 140, 2390, 1200, ORANGE_LIGHT, ORANGE_DARK, "III · Closed-loop acquisition & metrology", [
+        (1660, 140, 2390, 1200, ORANGE_LIGHT, ORANGE_DARK, "III · Acquisition and metrology", [
             "Simulated physical acquisition:",
             "• Albedo ρ(x), unknown to planner prior",
             "• Spatial dark patches & dropout",
             "• Noise σ(x, θ) + bias b(θ)",
-            "Bayesian reflectance belief:",
+            "Optional posterior belief:",
             "• Grid posterior p(ρ_i | survivals)",
             "  updated by Bernoulli likelihood",
-            "• measured_once residual drives",
-            "  targeted re-visiting of dark patches",
+            "• measured_once residual targets",
+            "  re-visiting of dark patches",
             "Independent metrology (held-out probes):",
             "• Coverage & ceiling-normalised eff.",
             "• Feature coverage & feature RMSE",
             "• Common-mask RMSE",
-            "• GUM inverse-variance u_c",
+            "• Fused inverse-variance u_c",
         ]),
     ]
     for x0, y0, x1, y1, fillc, edgec, title, lines in cards:
@@ -299,7 +299,7 @@ def fig2_framework() -> None:
     cv.arrow(786, 670, 848, 670, color=TEAL_DARK, width=8, head=28)
     cv.arrow(1591, 670, 1653, 670, color=TEAL_DARK, width=8, head=28)
     cv.poly_arrow([(2025, 1204), (2025, 1262), (1220, 1262), (1220, 1204)], color=CORAL, width=7, head=26)
-    cv.text(1622, 1282, "Survival observations update the reflectance belief and re-drive planning (closed loop)",
+    cv.text(1622, 1282, "Optional posterior: survival observations update the reflectance belief and re-drive planning",
             size=27, bold=True, color=CORAL, anchor="ma")
 
     cv.save(FIG / "fig_v2_2_framework", dpi=600, pdf=True)
@@ -337,7 +337,7 @@ def fig3_fov_physics() -> None:
     b1 = (160, 250, 700, 780)
     b2 = (950, 250, 1490, 780)
     cv.panel_tag(30, 46, "(a)", "Inscribed-circle gate (legacy)")
-    cv.panel_tag(815, 46, "(b)", "Exact rectangular FOV gate")
+    cv.panel_tag(815, 46, "(b)", "Smooth rectangular FOV gate (logistic edge)")
     heatmap_panel(cv, b1, gx_x, vmin=0.0, vmax=1.0, cmap_kind="teal")
     heatmap_panel(cv, b2, gx_y, vmin=0.0, vmax=1.0, cmap_kind="teal")
     draw_colorbar(cv, (735, 250, 770, 780), 0.0, 1.0, cmap_kind="teal", ticks=[0, 0.25, 0.5, 0.75, 1.0], label="")
@@ -365,13 +365,13 @@ def fig3_fov_physics() -> None:
             cv.text(x0 - 12, y1 - frac * (y1 - y0), f"{tv:g}".replace("-", "−"), size=23, color=INK, anchor="rm")
         cv.text((x0 + x1) / 2, y1 + 58, "Tangent slope u_x = tan(θ_x)", size=26, bold=True, color=INK, anchor="ma")
         cv.vtext(x0 - 92, (y0 + y1) / 2, "Tangent slope u_y = tan(θ_y)", size=25, bold=True, color=INK)
-    cv.text(400, 900, "s_fov: 1 inside FOV, 0 outside", size=23, color=INK_SOFT, anchor="ma")
-    cv.text(1190, 900, "s_fov: product of x and y gates", size=23, color=INK_SOFT, anchor="ma")
+    cv.text(400, 900, "legacy: hard inscribed-circle gate", size=23, color=INK_SOFT, anchor="ma")
+    cv.text(1190, 900, "s_fov: logistic x/y gates (k = 90), nominal boundary", size=23, color=INK_SOFT, anchor="ma")
 
     # Shared boundary legend below the heatmaps.
     ly1, ly2 = 962, 1010
     cv.line([(165, ly1), (235, ly1)], color=CORAL, width=4, dash=(10, 7))
-    cv.text(250, ly1, "Exact rectangular FOV boundary (half-angles 19.13° × 10.97°)", size=24, color=INK, anchor="lm")
+    cv.text(250, ly1, "Nominal rectangular FOV boundary (half-angles 19.13° × 10.97°)", size=24, color=INK, anchor="lm")
     cv.line([(165, ly2), (235, ly2)], color=BLUE_DARK, width=3, dash=(6, 6))
     cv.text(250, ly2, "Inscribed circle of the legacy model (half-angle 10.97°)", size=24, color=INK, anchor="lm")
 
@@ -439,7 +439,7 @@ def fig4_main_benchmark() -> None:
          [(0.6, [0, 0.2, 0.4, 0.6], "{:.1f}"), (0.8, [0, 0.2, 0.4, 0.6, 0.8], "{:.1f}")]),
         ("(d)", "Surviving-probe RMSE", "accuracy_rmse_mm", "RMSE (mm)",
          [(0.08, [0, 0.02, 0.04, 0.06, 0.08], "{:.2f}"), (0.10, [0, 0.02, 0.04, 0.06, 0.08, 0.10], "{:.2f}")]),
-        ("(e)", "GUM standard uncertainty", "gum_std_unc_mm", "GUM u_c (mm)",
+        ("(e)", "Fused standard uncertainty", "gum_std_unc_mm", "Fused u_c (mm)",
          [(0.06, [0, 0.02, 0.04, 0.06], "{:.2f}"), (0.08, [0, 0.02, 0.04, 0.06, 0.08], "{:.2f}")]),
         ("(f)", "Open-path joint travel", "joint_travel_rad", "Joint travel (rad)",
          [(25, [0, 5, 10, 15, 20, 25], "{:.0f}"), (30, [0, 5, 10, 15, 20, 25, 30], "{:.0f}")]),
@@ -477,7 +477,7 @@ def fig4_main_benchmark() -> None:
             "Strictly held-out workpieces (n = 6), 5 seeds, budget K = 10; self-collision and 11-point segment safety enforced on all methods.",
             size=25, color=INK_SOFT, anchor="mb")
     cv.text(W / 2, H - 26,
-            "Bars: mean over 30 runs; error bars: ±1 SD. Bar colours follow the figure-wide method palette; exact means are given in the main table.",
+            "Bars: mean over 30 runs; error bars: ±1 SD. Bar colours follow the figure-wide method palette; mean values are given in the main table.",
             size=25, color=INK_SOFT, anchor="mb")
     cv.save(FIG / "fig_v2_4_main_benchmark", dpi=600, pdf=True)
 
@@ -587,9 +587,9 @@ def fig6_closed_loop_pareto() -> None:
     cv = Canvas(W, H, bg=WHITE, scale=2)
 
     # (a) Dot-line plot (non-zero axis disclosed in caption), mean ± 1 SD.
-    cv.panel_tag(40, 44, "(a)", "Closed-loop states & belief (dev parts, K = 10)")
+    cv.panel_tag(40, 44, "(a)", "Posterior-feedback states (dev parts, K = 10)")
     m_sel = ["cl_open_loop", "cl_model_nominal", "cl_obs_nominal", "belief_model_s025", "belief_post_s025"]
-    lbls = ["Open loop\n(no belief)", "Model\nstate", "Observed\nstate", "Belief +\nmodel state", "Bayes post.\n(measured)"]
+    lbls = ["Open loop\n(no belief)", "Model\nstate", "Observed\nstate", "Belief +\nmodel state", "Posterior\n(measured)"]
     ax = Axes(cv, (180, 240, 1120, 860), (-0.5, 4.5), (0.38, 0.78), ylabel="Effective coverage",
               yticks=[0.40, 0.45, 0.50, 0.55, 0.60, 0.65, 0.70, 0.75], yfmt="{:.2f}",
               xticks=list(range(5)), xticklabels=lbls, tick_size=24, label_size=29,
@@ -682,7 +682,7 @@ def fig6_closed_loop_pareto() -> None:
     # Bubble-size key (GUM u_c in mm) inside the empty upper-left corner.
     kx = 0.55
     ky = 0.428
-    cv.text(ax2.x(0.45), ax2.y(0.433), "Bubble size = GUM u_c (mm)", size=20, color=INK_SOFT, anchor="la")
+    cv.text(ax2.x(0.45), ax2.y(0.433), "Bubble size = fused u_c (mm)", size=20, color=INK_SOFT, anchor="la")
     kx_px = ax2.x(0.75)
     for gval in (0.045, 0.055, 0.065):
         r = _radius(gval)
@@ -707,12 +707,12 @@ def fig7_ablation() -> None:
     lbl_map = {
         "abl_no_manifold_inner": "w/o manifold inner refinement",
         "abl_task_only_field": "task-only field (no measurement modulation)",
-        "abl_no_closed_loop": "w/o closed-loop feedback",
+        "abl_no_closed_loop": "w/o posterior feedback",
         "abl_no_gs_prior": "w/o Gaussian confidence prior",
         "abl_circle_fov_field": "circle FOV field + world basis",
         "abl_no_roll_opt": "w/o flange roll optimisation",
         "abl_no_div_diversity": "w/o D-optimal diversity (w_div = 0)",
-        "abl_no_belief_nominal": "w/o Bayesian reflectance belief (model state)",
+        "abl_no_belief_nominal": "w/o posterior reflectance belief (model state)",
         "abl_obs_cov_instead": "observed-only residual instead of posterior",
         "abl_legacy_pool": "legacy normal-shell pool (490 mm)",
         "abl_no_self_seg_safety": "w/o self-collision & segment safety",
@@ -848,15 +848,15 @@ def graphical_abstract() -> None:
     W, H = 2400, 1100
     cv = Canvas(W, H, bg=WHITE, scale=2)
     cv.box(20, 20, W - 20, H - 20, fill=PANEL_BG, outline=BORDER, width=3, radius=20)
-    cv.text(W / 2, 64, "Measurement-aware information field and robot-manifold planning for closed-loop structured-light metrology",
+    cv.text(W / 2, 64, "Measurement-aware information field and robot-manifold planning for structured-light metrology",
             size=34, bold=True, color=INK, anchor="ma")
 
     blocks = [
         (70, 165, 760, 840, BLUE_LIGHT, BLUE, "1. Measurement information field", [
-            "Exact rectangular FOV, incidence & DOF",
+            "Smooth rectangular FOV, incidence & DOF",
             "6-DoF flange orientation R_cam(q)",
             "Continuous on the kinematic manifold",
-            "Weighted by posterior reflectance belief",
+            "Weighted by spatial reflectance prior",
             "and uncovered-feature relevance",
         ]),
         (855, 165, 1545, 840, TEAL_LIGHT, TEAL_DARK, "2. Joint outer–inner planning", [
@@ -866,12 +866,12 @@ def graphical_abstract() -> None:
             "Trust-region grad-log-J refinement",
             "Collision & segment-safety gating",
         ]),
-        (1640, 165, 2330, 840, ORANGE_LIGHT, ORANGE_DARK, "3. Bayesian metrology feedback", [
+        (1640, 165, 2330, 840, ORANGE_LIGHT, ORANGE_DARK, "3. Optional posterior feedback", [
             "Bernoulli survival posterior p(ρ | obs)",
-            "Re-visits dark patches that dropped out",
-            "Held-out reference-probe evaluation",
-            "Coverage, common-mask RMSE, GUM u_c",
-            "Closed-loop belief drives re-planning",
+            "Optional re-visiting of dark patches",
+            "Held-out ablation: benefit unresolved",
+            "Coverage, common-mask RMSE, fused u_c",
+            "Decision driven by coverage and travel",
         ]),
     ]
     for x0, y0, x1, y1, fc, ec, title, lines in blocks:

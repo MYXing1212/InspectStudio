@@ -1,5 +1,5 @@
-Exact rectangular-FOV measurement field coupled to 6-DoF flange pose
-D-optimal viewing diversity and multi-standoff executable view pool
-Bayesian reflectance posterior drives re-visits to dark surface patches
-Simulation study: hash-locked freeze before testing 6 unseen workpieces
-Ceiling-normalised coverage, common-mask RMSE and GUM uncertainty
+Smooth rectangular-FOV measurement field on the 6-DoF flange manifold
+Multi-standoff pool, D-optimal diversity and trust-region manifold refinement
+Posterior reflectance feedback is optional; held-out ablation benefit is weak
+Hash-locked simulation study on 12 workpieces, three arms and nine baselines
+Coverage-travel trade-offs, common-mask RMSE and model-based fused uncertainty

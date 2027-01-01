@@ -189,6 +189,151 @@ BIB: dict[str, dict] = {
         "doi": "10.1109/5.5968",
         "md": "R. Bajcsy, Active perception, Proceedings of the IEEE 76 (8) (1988) 966--1005.",
     },
+    "zhang2018highspeed": {
+        "type": "article",
+        "author": "Zhang, Song",
+        "title": "High-speed 3D shape measurement with structured light methods: A review",
+        "journal": "Optics and Lasers in Engineering",
+        "volume": "106",
+        "pages": "119--131",
+        "year": "2018",
+        "doi": "10.1016/j.optlaseng.2018.02.017",
+        "md": "S. Zhang, High-speed 3D shape measurement with structured light methods: A review, Optics and Lasers in Engineering 106 (2018) 119--131. https://doi.org/10.1016/j.optlaseng.2018.02.017",
+    },
+    "jeught2016realtime": {
+        "type": "article",
+        "author": "{Van der Jeught}, Sam and Dirckx, Joris J. J.",
+        "title": "Real-time structured light profilometry: a review",
+        "journal": "Optics and Lasers in Engineering",
+        "volume": "87",
+        "pages": "18--31",
+        "year": "2016",
+        "doi": "10.1016/j.optlaseng.2016.01.011",
+        "md": "S. Van der Jeught, J. J. J. Dirckx, Real-time structured light profilometry: a review, Optics and Lasers in Engineering 87 (2016) 18--31. https://doi.org/10.1016/j.optlaseng.2016.01.011",
+    },
+    "sansoni2009stateof": {
+        "type": "article",
+        "author": "Sansoni, Giovanna and Trebeschi, Marco and Docchio, Franco",
+        "title": "State-of-the-Art and Applications of 3D Imaging Sensors in Industry, Cultural Heritage, Medicine, and Criminal Investigation",
+        "journal": "Sensors",
+        "volume": "9",
+        "number": "1",
+        "pages": "568--601",
+        "year": "2009",
+        "doi": "10.3390/s90100568",
+        "md": "G. Sansoni, M. Trebeschi, F. Docchio, State-of-the-art and applications of 3D imaging sensors in industry, cultural heritage, medicine, and criminal investigation, Sensors 9 (1) (2009) 568--601. https://doi.org/10.3390/s90100568",
+    },
+    "bircher2016receding": {
+        "type": "inproceedings",
+        "author": "Bircher, Andreas and Kamel, Mina and Alexis, Kostas and Oleynikova, Helen and Siegwart, Roland",
+        "title": "Receding horizon Next-Best-View planner for 3D exploration",
+        "booktitle": "Proceedings of the 2016 IEEE International Conference on Robotics and Automation (ICRA)",
+        "pages": "1462--1468",
+        "year": "2016",
+        "doi": "10.1109/ICRA.2016.7487281",
+        "md": "A. Bircher, M. Kamel, K. Alexis, H. Oleynikova, R. Siegwart, Receding horizon ``Next-Best-View'' planner for 3D exploration, in: Proceedings of the 2016 IEEE International Conference on Robotics and Automation (ICRA), 2016, pp. 1462--1468. https://doi.org/10.1109/ICRA.2016.7487281",
+    },
+    "kriegel2015efficient": {
+        "type": "article",
+        "author": "Kriegel, Simon and Rink, Christian and Bodenm{\"u}ller, Tim and Suppa, Michael",
+        "title": "Efficient next-best-scan planning for autonomous 3D surface reconstruction of unknown objects",
+        "journal": "Journal of Real-Time Image Processing",
+        "volume": "10",
+        "number": "4",
+        "pages": "611--631",
+        "year": "2015",
+        "doi": "10.1007/s11554-013-0386-6",
+        "md": "S. Kriegel, C. Rink, T. Bodenmüller, M. Suppa, Efficient next-best-scan planning for autonomous 3D surface reconstruction of unknown objects, Journal of Real-Time Image Processing 10 (4) (2015) 611--631. https://doi.org/10.1007/s11554-013-0386-6",
+    },
+    "delmerico2018comparison": {
+        "type": "article",
+        "author": "Delmerico, Jeffrey and Isler, Stefan and Sabzevari, Reza and Scaramuzza, Davide",
+        "title": "A comparison of volumetric information gain metrics for active 3D object reconstruction",
+        "journal": "Autonomous Robots",
+        "volume": "42",
+        "number": "2",
+        "pages": "197--208",
+        "year": "2018",
+        "doi": "10.1007/s10514-017-9634-0",
+        "md": "J. Delmerico, S. Isler, R. Sabzevari, D. Scaramuzza, A comparison of volumetric information gain metrics for active 3D object reconstruction, Autonomous Robots 42 (2) (2018) 197--208. https://doi.org/10.1007/s10514-017-9634-0",
+    },
+    "krainin2011autonomous": {
+        "type": "inproceedings",
+        "author": "Krainin, Michael and Curless, Brian and Fox, Dieter",
+        "title": "Autonomous generation of complete 3D object models using next best view manipulation planning",
+        "booktitle": "Proceedings of the 2011 IEEE International Conference on Robotics and Automation (ICRA)",
+        "pages": "5031--5037",
+        "year": "2011",
+        "doi": "10.1109/ICRA.2011.5980429",
+        "md": "M. Krainin, B. Curless, D. Fox, Autonomous generation of complete 3D object models using next best view manipulation planning, in: Proceedings of the 2011 IEEE International Conference on Robotics and Automation (ICRA), 2011, pp. 5031--5037. https://doi.org/10.1109/ICRA.2011.5980429",
+    },
+    "vasquez2014view": {
+        "type": "inproceedings",
+        "author": "{Vasquez-Gomez}, Juan Irving and Sucar, Luis Enrique and Murrieta-Cid, Rafael",
+        "title": "View planning for 3D object reconstruction with a mobile manipulator robot",
+        "booktitle": "Proceedings of the 2014 IEEE/RSJ International Conference on Intelligent Robots and Systems (IROS)",
+        "pages": "4227--4233",
+        "year": "2014",
+        "doi": "10.1109/IROS.2014.6943158",
+        "md": "J. I. Vasquez-Gomez, L. E. Sucar, R. Murrieta-Cid, View planning for 3D object reconstruction with a mobile manipulator robot, in: Proceedings of the 2014 IEEE/RSJ International Conference on Intelligent Robots and Systems (IROS), 2014, pp. 4227--4233. https://doi.org/10.1109/IROS.2014.6943158",
+    },
+    "mendoza2020supervised": {
+        "type": "article",
+        "author": "Mendoza, Miguel and {Vasquez-Gomez}, Juan Irving and Taud, Hind and Sucar, Luis Enrique and Reta, Carolina",
+        "title": "Supervised learning of the next-best-view for 3D object reconstruction",
+        "journal": "Pattern Recognition Letters",
+        "volume": "133",
+        "pages": "224--231",
+        "year": "2020",
+        "doi": "10.1016/j.patrec.2020.02.024",
+        "md": "M. Mendoza, J. I. Vasquez-Gomez, H. Taud, L. E. Sucar, C. Reta, Supervised learning of the next-best-view for 3D object reconstruction, Pattern Recognition Letters 133 (2020) 224--231. https://doi.org/10.1016/j.patrec.2020.02.024",
+    },
+    "connolly1985determination": {
+        "type": "inproceedings",
+        "author": "Connolly, C.",
+        "title": "The determination of next best views",
+        "booktitle": "Proceedings of the 1985 IEEE International Conference on Robotics and Automation",
+        "volume": "2",
+        "pages": "432--435",
+        "year": "1985",
+        "doi": "10.1109/ROBOT.1985.1087372",
+        "md": "C. Connolly, The determination of next best views, in: Proceedings of the 1985 IEEE International Conference on Robotics and Automation, Vol. 2, 1985, pp. 432--435. https://doi.org/10.1109/ROBOT.1985.1087372",
+    },
+    "besl1992method": {
+        "type": "article",
+        "author": "Besl, Paul J. and McKay, Neil D.",
+        "title": "A method for registration of 3-D shapes",
+        "journal": "IEEE Transactions on Pattern Analysis and Machine Intelligence",
+        "volume": "14",
+        "number": "2",
+        "pages": "239--256",
+        "year": "1992",
+        "doi": "10.1109/34.121791",
+        "md": "P. J. Besl, N. D. McKay, A method for registration of 3-D shapes, IEEE Transactions on Pattern Analysis and Machine Intelligence 14 (2) (1992) 239--256. https://doi.org/10.1109/34.121791",
+    },
+    "zhang2000flexible": {
+        "type": "article",
+        "author": "Zhang, Zhengyou",
+        "title": "A flexible new technique for camera calibration",
+        "journal": "IEEE Transactions on Pattern Analysis and Machine Intelligence",
+        "volume": "22",
+        "number": "11",
+        "pages": "1330--1334",
+        "year": "2000",
+        "doi": "10.1109/34.888718",
+        "md": "Z. Zhang, A flexible new technique for camera calibration, IEEE Transactions on Pattern Analysis and Machine Intelligence 22 (11) (2000) 1330--1334. https://doi.org/10.1109/34.888718",
+    },
+    "xia2026measurability": {
+        "type": "article",
+        "author": "Xia, Ruiheng and Chen, Hongqiang and Zhang, Yi and Deng, Hua",
+        "title": "Measurability and measurement path planning of multi-line structured light 3D profiling",
+        "journal": "Measurement",
+        "volume": "273",
+        "pages": "121172",
+        "year": "2026",
+        "doi": "10.1016/j.measurement.2026.121172",
+        "md": "R. Xia, H. Chen, Y. Zhang, H. Deng, Measurability and measurement path planning of multi-line structured light 3D profiling, Measurement 273 (2026) 121172. https://doi.org/10.1016/j.measurement.2026.121172",
+    },
 }
 
 # Fix author spelling/DOI literals cleanly at module load.
@@ -515,12 +660,7 @@ def render_latex(blocks: list[dict], meta: dict) -> str:
         r"\end{keyword}",
         r"\end{frontmatter}",
         "",
-        r"\section*{Highlights}",
-        r"\begin{itemize}",
     ]
-    for h in meta["highlights"]:
-        lines.append(r"\item " + h + "  % " + str(len(h)) + " chars")
-    lines += [r"\end{itemize}", ""]
 
     for b in blocks:
         t = b["type"]
@@ -613,7 +753,7 @@ def render_latex(blocks: list[dict], meta: dict) -> str:
         r"\section*{Declaration of competing interest}",
         r"The authors declare that they have no known competing financial interests or personal relationships that could have appeared to influence the work reported in this paper.",
         r"\section*{Data and code availability}",
-        r"All simulation scripts, the SHA-256-locked frozen parameter configuration, the per-round experiment logs, raw numerical result files, statistical analyses and figure-generation scripts are organised in the project repository (public repository URL and archival DOI to be inserted by the authors prior to submission). The analysis workflow reproduces every reported number deterministically from the frozen configuration and the recorded random seeds.",
+        r"All simulation scripts, the SHA-256-locked frozen parameter configuration, the per-study simulation logs, numerical result files, statistical analyses and figure-generation scripts are organised in the project repository (public repository URL and archival DOI to be inserted by the authors prior to submission). The analysis workflow reproduces every reported number deterministically from the frozen configuration and the recorded random seeds.",
         r"\section*{Declaration of generative AI and AI-assisted technologies in the writing process}",
         r"During the preparation of this work the authors used AI-assisted software development and language tools to assist with code drafting, data processing scripts and language editing. After using these tools, the authors reviewed and edited the content as needed and take full responsibility for the content of the publication.",
         r"\section*{Acknowledgements and funding}",
@@ -699,13 +839,8 @@ def render_markdown(blocks: list[dict], meta: dict, title_override: str = "") ->
         md.append("**Authors:** " + meta.get("authors_plain", "[Author 1], [Author 2] (to be completed)") + "  \n")
         md.append("**Affiliation:** " + meta.get("aff_plain", "[Institution / Department, City, Country — to be completed]") + "  \n")
         md.append("**Corresponding author:** " + meta.get("corr_plain", "[Corresponding author email — to be completed]") + "\n")
-        md.append("**Target journal:** *Optics & Laser Technology* (Elsevier)\n")
         md.append("**Abstract.** " + convert_manuscript_inline(meta["abstract"], ctx, "md") + "\n")
         md.append("**Keywords:** " + "; ".join(meta["keywords"]) + "\n")
-        md.append("## Highlights\n")
-        for h in meta["highlights"]:
-            md.append(f"- {h}")
-        md.append("")
     elif title_override:
         md.append(f"# {title_override}\n")
 
@@ -789,7 +924,7 @@ def render_markdown(blocks: list[dict], meta: dict, title_override: str = "") ->
     md.append("## Declaration of competing interest\n")
     md.append("The authors declare that they have no known competing financial interests or personal relationships that could have appeared to influence the work reported in this paper.\n")
     md.append("## Data and code availability\n")
-    md.append("All simulation scripts, the SHA-256-locked frozen parameter configuration, the per-round experiment logs, raw numerical result files, statistical analyses and figure-generation scripts are organised in the project repository (public repository URL and archival DOI to be inserted by the authors prior to submission). The analysis workflow reproduces every reported number deterministically from the frozen configuration and the recorded random seeds.\n")
+    md.append("All simulation scripts, the SHA-256-locked frozen parameter configuration, the per-study simulation logs, numerical result files, statistical analyses and figure-generation scripts are organised in the project repository (public repository URL and archival DOI to be inserted by the authors prior to submission). The analysis workflow reproduces every reported number deterministically from the frozen configuration and the recorded random seeds.\n")
     md.append("## Declaration of generative AI and AI-assisted technologies in the writing process\n")
     md.append("During the preparation of this work the authors used AI-assisted software development and language tools to assist with code drafting, data processing scripts and language editing. After using these tools, the authors reviewed and edited the content as needed and take full responsibility for the content of the publication.\n")
     md.append("## Acknowledgements and funding\n")
@@ -811,7 +946,6 @@ def mode_abstract_front(md, tp):
     md.append(f"**Authors:** {tp['authors']}\n")
     md.append(f"**Affiliations:** {tp['affiliations']}\n")
     md.append(f"**Corresponding author:** {tp['corresponding']}\n")
-    md.append(f"**Target journal:** {tp['journal']}\n")
     return True
 
 

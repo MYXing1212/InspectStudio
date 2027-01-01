@@ -1,6 +1,6 @@
 # Supplementary Information for: Measurement-aware information fields on the robot kinematic manifold
 
-This supplementary document accompanies the manuscript *Measurement-aware information fields on the robot kinematic manifold: closed-loop viewpoint planning for structured-light 3D measurement*. All values are generated programmatically from the raw Round-2 artefacts (`round_22.json`--`round_41.json` and per-probe error arrays under `data/rounds_v2/`), `frozen_params_v2.json` and mesh/placement metadata, so they agree numerically with the main manuscript. Main-round comparisons refer to the development/preset configuration (`mif_v2_ref`) in development rounds and the frozen configuration (`mif_arm_frozen`) in R36--R41. Study-round identifiers (R22--R41) and internal configuration or method keys are retained in the supplementary tables so that every value can be traced directly to the archived experiment logs; the main text uses the corresponding descriptive names.
+This supplementary document accompanies the manuscript *Measurement-aware information fields on the robot kinematic manifold: viewpoint planning for structured-light 3D measurement*. All values are generated programmatically from the archived simulation artefacts (`round_22.json`--`round_41.json` and per-probe error arrays under `data/rounds_v2/`), the frozen parameter file `frozen_params_v2.json` and mesh/placement metadata, so they agree numerically with the main manuscript. Development-stage mechanism comparisons use the reference preset (`mif_v2_ref`), whereas the freezing stage and all held-out experiments (R36--R41) use the frozen configuration (`mif_arm_frozen`). Archive file names, study-round identifiers (R22--R41) and internal configuration or method keys are retained in the supplementary tables so that every value can be traced directly to the archived logs; the main text uses descriptive names. The main-text terminology 'model-based fused uncertainty' refers to the stored metric labelled `gum_std_unc_mm`, an inverse-variance fused standard uncertainty that follows GUM weighting but excludes Type B components.
 
 ## 1. Frozen configuration and integrity digests
 
@@ -17,7 +17,7 @@ This supplementary document accompanies the manuscript *Measurement-aware inform
 | `feedback_source` | `model` | model | no | PlanParams model/planner parameter |
 | `field_mode` | `measurement` | measurement | no | PlanParams model/planner parameter |
 | `flange_basis_field` | True | False |  **yes** | Align field image basis to previous flange camera y-axis |
-| `fov_profile` | `rect` | circle |  **yes** | Exact rectangular FOV vs legacy circle cone |
+| `fov_profile` | `rect` | circle |  **yes** | Smooth rectangular FOV gate vs legacy circle cone |
 | `gs_noisy_obs` | True | False |  **yes** | Build Gaussian prior from noisy/dropout point clouds |
 | `inner_checkpoints` | 7 | 5 |  **yes** | Checkpoints along inner trace re-ranked on outer score |
 | `inner_iters` | 4 | 16 |  **yes** | Maximum accepted inner trust-region ascent steps |
@@ -62,7 +62,7 @@ This supplementary document accompanies the manuscript *Measurement-aware inform
 
 | Quantity | Value | Description |
 |:---|:---|:---|
-| FOV (horizontal × vertical) | 38.26° × 21.94° | Exact rectangular frustum in `probe_observation` |
+| FOV (horizontal × vertical) | 38.26° × 21.94° | Smooth rectangular frustum (logistic edge) in `probe_observation` |
 | DOF window (mm) | 350 – 650 | Nominal depth of field |
 | Max incidence angle | 45° | Ray-to-normal angle $\theta$ |
 | Working distance $d_{\mathrm{ref}}$ | 490 mm | Reference standoff for intensity & noise scaling |
@@ -82,7 +82,7 @@ This supplementary document accompanies the manuscript *Measurement-aware inform
 
 **Table S4.** Full held-out results under nominal albedo (R37, 6 HOLDOUT parts × 5 seeds = 30 runs per method, mean ± SD).
 
-| Method | Eff. cov. | Eff/$U_{\mathrm{geom}}$ | Feat. eff. | RMSE (mm) | GUM $u_c$ (mm) | Travel (rad) | Views |
+| Method | Eff. cov. | Eff/$U_{\mathrm{geom}}$ | Feat. eff. | RMSE (mm) | Fused $u_c$ (mm) | Travel (rad) | Views |
 |:---|:---:|:---:|:---:|:---:|:---:|:---:|:---:|
 | MIF-ARM | $0.3631 \pm 0.1690$ | 0.741 | $0.2839 \pm 0.2532$ | $0.0316 \pm 0.0109$ | $0.0291 \pm 0.0096$ | $11.39 \pm 3.35$ | 10.00 |
 | Greedy NBV | $0.3470 \pm 0.1400$ | 0.734 | $0.2633 \pm 0.2234$ | $0.0310 \pm 0.0061$ | $0.0287 \pm 0.0053$ | $7.63 \pm 1.82$ | 9.67 |
@@ -97,7 +97,7 @@ This supplementary document accompanies the manuscript *Measurement-aware inform
 
 **Table S5.** Full held-out results under spatial albedo (R37, 6 HOLDOUT parts × 5 seeds = 30 runs per method, mean ± SD).
 
-| Method | Eff. cov. | Eff/$U_{\mathrm{geom}}$ | Feat. eff. | RMSE (mm) | GUM $u_c$ (mm) | Travel (rad) | Views |
+| Method | Eff. cov. | Eff/$U_{\mathrm{geom}}$ | Feat. eff. | RMSE (mm) | Fused $u_c$ (mm) | Travel (rad) | Views |
 |:---|:---:|:---:|:---:|:---:|:---:|:---:|:---:|
 | MIF-ARM | $0.3604 \pm 0.1641$ | 0.740 | $0.2810 \pm 0.2500$ | $0.0378 \pm 0.0107$ | $0.0347 \pm 0.0095$ | $11.85 \pm 2.41$ | 10.00 |
 | Greedy NBV | $0.3435 \pm 0.1375$ | 0.728 | $0.2611 \pm 0.2216$ | $0.0367 \pm 0.0065$ | $0.0339 \pm 0.0054$ | $7.63 \pm 1.82$ | 9.67 |
@@ -112,7 +112,7 @@ This supplementary document accompanies the manuscript *Measurement-aware inform
 
 **Table S6.** Full held-out results under photometric stress (R37, 6 HOLDOUT parts × 5 seeds = 30 runs per method, mean ± SD).
 
-| Method | Eff. cov. | Eff/$U_{\mathrm{geom}}$ | Feat. eff. | RMSE (mm) | GUM $u_c$ (mm) | Travel (rad) | Views |
+| Method | Eff. cov. | Eff/$U_{\mathrm{geom}}$ | Feat. eff. | RMSE (mm) | Fused $u_c$ (mm) | Travel (rad) | Views |
 |:---|:---:|:---:|:---:|:---:|:---:|:---:|:---:|
 | MIF-ARM | $0.3640 \pm 0.1835$ | 0.742 | $0.2844 \pm 0.2689$ | $0.0557 \pm 0.0156$ | $0.0499 \pm 0.0133$ | $9.93 \pm 2.70$ | 10.00 |
 | Greedy NBV | $0.3490 \pm 0.1392$ | 0.743 | $0.2667 \pm 0.2265$ | $0.0573 \pm 0.0085$ | $0.0525 \pm 0.0073$ | $7.65 \pm 1.81$ | 9.67 |
@@ -208,7 +208,7 @@ This supplementary document accompanies the manuscript *Measurement-aware inform
 
 **Table S11.** Development baseline landscape (R25) mean ± SD on AUBO i10 (6 DEV parts × 5 seeds).
 
-| Method | Eff. (spat.) | Feat eff. (spat.) | Eff/$U_{\mathrm{geom}}$ (spat.) | Eff. (stress) | GUM $u_c$ (stress) | Travel (spat.) |
+| Method | Eff. (spat.) | Feat eff. (spat.) | Eff/$U_{\mathrm{geom}}$ (spat.) | Eff. (stress) | Fused $u_c$ (stress) | Travel (spat.) |
 |:---|:---:|:---:|:---:|:---:|:---:|:---:|
 | MIF-ARM (preset) | $0.5817 \pm 0.1032$ | $0.5811 \pm 0.0723$ | $0.8183 \pm 0.0393$ | 0.6085 | 0.0486 | 12.07 |
 | Greedy NBV | $0.5298 \pm 0.1150$ | $0.4762 \pm 0.1357$ | $0.7424 \pm 0.0899$ | 0.5361 | 0.0540 | 9.28 |
@@ -223,7 +223,7 @@ This supplementary document accompanies the manuscript *Measurement-aware inform
 
 **Table S12.** Full Round R22 physical-consistency cumulative upgrade results on DEV spatial albedo (5 seeds, mean ± SD).
 
-| Variant | Eff. cov. | Feat. eff. | RMSE (mm) | GUM $u_c$ (mm) | Travel (rad) | Plan (s) |
+| Variant | Eff. cov. | Feat. eff. | RMSE (mm) | Fused $u_c$ (mm) | Travel (rad) | Plan (s) |
 |:---|:---:|:---:|:---:|:---:|:---:|:---:|
 | `phys_legacy` | $0.5167 \pm 0.0658$ | $0.5096 \pm 0.0469$ | $0.0400 \pm 0.0054$ | $0.0369 \pm 0.0048$ | $10.58 \pm 2.17$ | 4.4 |
 | `phys_fov_rect` | $0.5094 \pm 0.0891$ | $0.4819 \pm 0.0724$ | $0.0397 \pm 0.0042$ | $0.0365 \pm 0.0038$ | $10.92 \pm 2.94$ | 4.9 |
@@ -235,7 +235,7 @@ This supplementary document accompanies the manuscript *Measurement-aware inform
 
 **Table S13.** Round R29 threshold and stopping sensitivity on DEV nominal and spatial albedo (3 seeds): Yang degeneracy early-stop under gamma_obs/gamma_ov/gamma_n and weight perturbations, MIF model-target early stopping, MIF reference preset.
 
-| Variant | Eff. (nom.) | Eff. (spat.) | Views (spat.) | GUM $u_c$ (spat.) | Travel (spat.) | Plan (s) |
+| Variant | Eff. (nom.) | Eff. (spat.) | Views (spat.) | Fused $u_c$ (spat.) | Travel (spat.) | Plan (s) |
 |:---|:---:|:---:|:---:|:---:|:---:|:---:|
 | `mif_stop_t045` | 0.4952 | 0.4856 | 7.00 | 0.0354 | 8.15 | 23.5 |
 | `mif_stop_t055` | 0.5569 | 0.5508 | 8.83 | 0.0350 | 10.57 | 26.7 |
@@ -267,7 +267,7 @@ This supplementary document accompanies the manuscript *Measurement-aware inform
 
 **Table S15.** Combined R31 (outer weights), R32 (manifold inner trust region and roll) and R33 (Gaussian prior and field scale) results on DEV (3 seeds per cell).
 
-| Study | Variant | Eff. (spat.) | Eff. (stress) | GUM $u_c$ (stress) | Travel (stress) | Plan (s) |
+| Study | Variant | Eff. (spat.) | Eff. (stress) | Fused $u_c$ (stress) | Travel (stress) | Plan (s) |
 |:---|:---|:---:|:---:|:---:|:---:|:---:|
 | R31 outer | `j_wcov4` | 0.6003 | 0.6068 | 0.0500 | 13.28 | 26.9 |
 | R31 outer | `j_wd0.4_wi0.3_lm03` | 0.5899 | 0.5928 | 0.0496 | 12.21 | 28.3 |
@@ -313,7 +313,7 @@ This supplementary document accompanies the manuscript *Measurement-aware inform
 
 **Table S16.** Cross-arm baseline comparisons (R38, all 12 parts per arm, 5 seeds): baseline coverages and MIF-minus-baseline paired coverage difference with 95% part-cluster bootstrap CI and Holm-adjusted seed Wilcoxon p on stress coverage.
 
-| Arm | Baseline | Eff (spat.) | Eff (stress) | GUM (stress) | MIF−base Δ [CI] | Holm p |
+| Arm | Baseline | Eff (spat.) | Eff (stress) | Fused $u_c$ (stress) | MIF−base Δ [CI] | Holm p |
 |:---|:---|:---:|:---:|:---:|:---:|:---:|
 | i10 | Greedy NBV | 0.4367 | 0.4426 | 0.0532 | +0.0428 $[+0.0100, +0.0801]$ | 0.0000 |
 | i10 | Vis.-cone cover | 0.3970 | 0.3955 | 0.0561 | +0.0899 $[+0.0398, +0.1489]$ | 0.0000 |
@@ -330,7 +330,7 @@ This supplementary document accompanies the manuscript *Measurement-aware inform
 
 **Table S17.** Round R35 ±20% one-at-a-time hyperparameter sensitivity (DEV, 3 seeds). Δ column is stress effective coverage minus `base_candidate`.
 
-| Perturbation | Eff (nom.) | Eff (spat.) | Eff (stress) | Δ stress | GUM (stress) | Travel (stress) |
+| Perturbation | Eff (nom.) | Eff (spat.) | Eff (stress) | Δ stress | Fused $u_c$ (stress) | Travel (stress) |
 |:---|:---:|:---:|:---:|:---:|:---:|:---:|
 | `base_candidate` | 0.5872 | 0.5820 | 0.6084 | +0.0000 | 0.0486 | 12.83 |
 | `bp_sigma_minus20` | 0.5900 | 0.5820 | 0.6087 | +0.0003 | 0.0486 | 12.82 |
@@ -350,9 +350,9 @@ This supplementary document accompanies the manuscript *Measurement-aware inform
 | `w_info_minus20` | 0.5936 | 0.5939 | 0.6045 | -0.0039 | 0.0486 | 12.63 |
 | `w_info_plus20` | 0.5781 | 0.5731 | 0.5951 | -0.0134 | 0.0496 | 13.04 |
 
-**Table S18.** Full held-out ablation matrix (R39, 6 HOLDOUT parts × 5 seeds, mean ± SD). GUM and RMSE are on surviving fused probes and must be interpreted together with effective coverage.
+**Table S18.** Full held-out ablation matrix (R39, 6 HOLDOUT parts × 5 seeds, mean ± SD). fused $u_c$ and RMSE are on surviving fused probes and must be interpreted together with effective coverage.
 
-| Variant | Eff. (spat.) | Eff. (stress) | Feat eff. (stress) | RMSE (mm) | GUM $u_c$ (mm) | Travel (rad) |
+| Variant | Eff. (spat.) | Eff. (stress) | Feat eff. (stress) | RMSE (mm) | Fused $u_c$ (mm) | Travel (rad) |
 |:---|:---:|:---:|:---:|:---:|:---:|:---:|
 | `abl_full` | $0.3604 \pm 0.1641$ | $0.3640 \pm 0.1835$ | $0.2844 \pm 0.2689$ | $0.0557 \pm 0.0156$ | $0.0499 \pm 0.0133$ | $9.93 \pm 2.70$ |
 | `abl_no_manifold_inner` | $0.3375 \pm 0.1646$ | $0.3420 \pm 0.1747$ | $0.2845 \pm 0.2700$ | $0.0539 \pm 0.0143$ | $0.0484 \pm 0.0126$ | $11.23 \pm 2.39$ |
@@ -367,9 +367,9 @@ This supplementary document accompanies the manuscript *Measurement-aware inform
 | `abl_legacy_pool` | $0.3494 \pm 0.1627$ | $0.3586 \pm 0.1881$ | $0.2758 \pm 0.2608$ | $0.0585 \pm 0.0195$ | $0.0512 \pm 0.0151$ | $10.44 \pm 3.17$ |
 | `abl_no_self_seg_safety` | $0.3623 \pm 0.1654$ | $0.3595 \pm 0.1816$ | $0.2853 \pm 0.2685$ | $0.0548 \pm 0.0164$ | $0.0490 \pm 0.0137$ | $10.28 \pm 3.44$ |
 
-**Table S19.** Complete R40 view-budget scaling table on HOLDOUT (3 seeds per budget and part): coverage in all three photometric regimes, stress GUM uncertainty and stress travel.
+**Table S19.** Complete R40 view-budget scaling table on HOLDOUT (3 seeds per budget and part): coverage in all three photometric regimes, stress fused uncertainty and stress travel.
 
-| Method | K | Eff (nom.) | Eff (spat.) | Eff (stress) | GUM (stress) | Travel (stress) |
+| Method | K | Eff (nom.) | Eff (spat.) | Eff (stress) | Fused $u_c$ (stress) | Travel (stress) |
 |:---|:---:|:---:|:---:|:---:|:---:|:---:|
 | MIF-ARM | 4 | 0.2581 | 0.2547 | 0.2483 | 0.0539 | 3.65 |
 | MIF-ARM | 6 | 0.3104 | 0.3078 | 0.2967 | 0.0526 | 5.87 |
@@ -467,7 +467,7 @@ The authors declare that they have no known competing financial interests or per
 
 ## Data and code availability
 
-All simulation scripts, the SHA-256-locked frozen parameter configuration, the per-round experiment logs, raw numerical result files, statistical analyses and figure-generation scripts are organised in the project repository (public repository URL and archival DOI to be inserted by the authors prior to submission). The analysis workflow reproduces every reported number deterministically from the frozen configuration and the recorded random seeds.
+All simulation scripts, the SHA-256-locked frozen parameter configuration, the per-study simulation logs, numerical result files, statistical analyses and figure-generation scripts are organised in the project repository (public repository URL and archival DOI to be inserted by the authors prior to submission). The analysis workflow reproduces every reported number deterministically from the frozen configuration and the recorded random seeds.
 
 ## Declaration of generative AI and AI-assisted technologies in the writing process
 

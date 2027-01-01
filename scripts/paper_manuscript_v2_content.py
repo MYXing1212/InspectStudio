@@ -52,7 +52,7 @@ NICE_REG = {"nominal": "nominal", "spatial": "spatial albedo", "stress": "photom
 ABL_LABEL = {
     "abl_no_manifold_inner": "removing the manifold inner refinement",
     "abl_task_only_field": "using the task-only field (no measurement modulation)",
-    "abl_no_closed_loop": "removing closed-loop feedback",
+    "abl_no_closed_loop": "removing posterior feedback",
     "abl_no_gs_prior": "removing the Gaussian confidence prior",
     "abl_circle_fov_field": "using a circular FOV with a world-aligned basis",
     "abl_no_roll_opt": "removing flange roll optimisation",
@@ -111,6 +111,10 @@ class V2Ctx:
         fc_path = data_dir / "frozen_choice_v2.json"
         if fc_path.exists():
             self.frozen_choice = json.loads(fc_path.read_text(encoding="utf-8"))
+        self.freeze_confirmation = {}
+        fcn_path = data_dir / "dev_freeze_confirmation.json"
+        if fcn_path.exists():
+            self.freeze_confirmation = json.loads(fcn_path.read_text(encoding="utf-8"))
 
     def has_round(self, rid: int) -> bool:
         return (self.rounds_dir / f"round_{rid:02d}.json").exists()
@@ -257,7 +261,7 @@ def _rel_better_phrase(val_a: float, val_b: float, better_high: bool, unit: str 
 
 _HUMAN_PAIRS = [
     ("Cut B: joint information-field and kinematic-manifold view planning", "Joint information-field planning on the kinematic manifold"),
-    ("Cut C: closed-loop Bayesian feedback and metrology evaluation", "Closed-loop Bayesian feedback and metrology evaluation"),
+    ("Cut C: closed-loop Bayesian feedback and metrology evaluation", "Posterior reflectance feedback and metrology evaluation"),
     (" (Cut B)", ""), (" (Cut C)", ""), ("Cut B", "the joint-planning component"), ("Cut C", "the metrology-feedback component"),
     ("DEV parts are used", "Development parts are used"),
     ("after R36 parameter locking", "until after parameter locking"),
@@ -265,14 +269,14 @@ _HUMAN_PAIRS = [
      "An earlier prototype of an information-field planner on a six-axis arm, retained in the supplementary audit trail, was appraised against journal reporting and validation standards and six substantive weaknesses were identified."),
     ("This paper reports a complete methodological and experimental redesign (formal iterative validation rounds R22--R41, ",
      "This paper reports a complete methodological and experimental redesign (evaluated in a pre-specified sequence of simulation studies, "),
-    ("Rather than extending iteration counts with cosmetic variations, R22--R41 upgrade the physical model and information field, reformulate the outer closed-loop ",
-     "The redesign upgrades the physical model and information field, reformulates the outer closed-loop "),
+    ("Rather than extending iteration counts with cosmetic variations, R22--R41 upgrade the physical model and information field, reformulate the outer sequential ",
+     "The redesign upgrades the physical model and information field, reformulates the outer sequential "),
     ("{{cite:yang2026degeneracy}} (zero code copied from the authors' repository)", "{{cite:yang2026degeneracy}} without using the authors' code"),
     ("objective and feedback state, re-implement Yang's", "objective and feedback state, re-implements Yang's"),
     ("without using the authors' code, and impose a strict", "without using the authors' code, and imposes a strict"),
     ("partition with cryptographic parameter locking.", "partition with hash-locked parameters."),
-    ("(Section 6.2, Round R30)", "(Section 6.8)"),
-    ("benchmarked in Section 6.2 (R29).", "benchmarked in Section 6.7."),
+    ("(Section 6.2, Round R30)", "(Section 6.2)"),
+    ("benchmarked in Section 6.2 (R29).", "benchmarked in Section 6.2."),
     ("Section 6.2 (R26) compares", "Section 6.2 compares"),
     ("were used exclusively in R22--R35 to compare algorithms", "were used exclusively in the development studies to compare algorithms"),
     ("before R37. To ensure", "before parameter freezing. To ensure"),
@@ -301,7 +305,7 @@ _HUMAN_PAIRS = [
     ("Round R22 isolates the cumulative effect of physical consistency upgrades on DEV parts", "The physical-upgrade study isolates the cumulative effect of physical consistency upgrades on development parts"),
     ("Upgrading from the legacy physical model to the v2 preset raises", "Upgrading from the legacy physical model to the reference configuration raises"),
     ("Full per-metric R22 results are given in Table S12.", "Full per-metric results are given in Table S12."),
-    ("Closed-loop belief, diversity and sensitivity mechanisms on DEV (R26–R35)", "Closed-loop belief, diversity and sensitivity mechanisms"),
+    ("Closed-loop belief, diversity and sensitivity mechanisms on DEV (R26–R35)", "Reflectance-belief, diversity and sensitivity mechanisms"),
     ("Round R29 sweeps", "a threshold-sensitivity sweep considers"),
     ("Outer-weight joint refinement (R31, 13 configurations)", "Outer-weight joint refinement (13 configurations)"),
     ("Trust-region inner-loop tuning (R32, 19 configurations on spatial and stress regimes)", "Trust-region inner-loop tuning (19 configurations on spatial and stress regimes)"),
@@ -459,10 +463,29 @@ def _humanise_blocks(blocks):
     return blocks
 
 
+def _eq_travel_coverage(c: V2Ctx, method: str, target: float) -> float:
+    """Linear interpolation of mean stress coverage vs joint travel (R40)."""
+    xs, ys = [], []
+    for b in (4, 6, 8, 10, 12):
+        x = c.mean_sd(40, method, "joint_travel_rad", "stress", budget=b)[0]
+        y = c.mean_sd(40, method, "effective_coverage", "stress", budget=b)[0]
+        if math.isfinite(x) and math.isfinite(y):
+            xs.append(float(x))
+            ys.append(float(y))
+    if not xs or not math.isfinite(target) or target < min(xs) - 1e-9 or target > max(xs) + 1e-9:
+        return float("nan")
+    order = sorted(range(len(xs)), key=lambda i: xs[i])
+    xs = [xs[i] for i in order]
+    ys = [ys[i] for i in order]
+    if max(xs) - min(xs) < 1e-9:
+        return float(ys[-1])
+    return float(np.interp(target, xs, ys))
+
+
 def build_manuscript_v2(c: V2Ctx) -> Dict[str, Any]:
     fp = c.fp
     title = ("Measurement-aware information fields on the robot kinematic manifold: "
-             "closed-loop viewpoint planning for structured-light 3D measurement")
+             "viewpoint planning for structured-light 3D measurement")
 
     # Pull key holdout numbers (guard against missing round for dry runs, though formal build requires R22-R41).
     has_all = all(c.has_round(r) for r in range(22, 42))
@@ -497,42 +520,41 @@ def build_manuscript_v2(c: V2Ctx) -> Dict[str, Any]:
     st_pair_top = c.paired(37, "mif_arm_frozen", top_b, "effective_coverage", "stress", hb=True)
     ci_top = f"$[{st_pair_top['boot95_lo']:+.4f}, {st_pair_top['boot95_hi']:+.4f}]$"
 
+    # Budget points used for the matched-travel comparison (R40, 3 seeds).
+    m_trav8 = c.mean_sd(40, "mif_arm_frozen", "joint_travel_rad", "stress", budget=8)[0]
+    m_trav10 = c.mean_sd(40, "mif_arm_frozen", "joint_travel_rad", "stress", budget=10)[0]
+    travel_saving_pct = 100.0 * (1.0 - m_st_trav / max(yfill_trav, 1e-9))
+
     # Highlights (each <= 85 chars, verified by assertion in builder).
     highlights = [
-        "Exact rectangular-FOV measurement field coupled to 6-DoF flange pose",
-        "D-optimal viewing diversity and multi-standoff executable view pool",
-        "Bayesian reflectance posterior drives re-visits to dark surface patches",
-        "Simulation study: hash-locked freeze before testing 6 unseen workpieces",
-        "Ceiling-normalised coverage, common-mask RMSE and GUM uncertainty",
+        "Smooth rectangular-FOV measurement field on the 6-DoF flange manifold",
+        "Multi-standoff pool, D-optimal diversity and trust-region manifold refinement",
+        "Posterior reflectance feedback is optional; held-out ablation benefit is weak",
+        "Hash-locked simulation study on 12 workpieces, three arms and nine baselines",
+        "Coverage-travel trade-offs, common-mask RMSE and model-based fused uncertainty",
     ]
     for h in highlights:
         assert len(h) <= 85, (h, len(h))
+        assert len(h) > 30, (h, len(h))
 
     abstract = (
-        "Automated structured-light 3D metrology requires viewpoints that maximise reliable surface coverage and "
-        "point-cloud accuracy under kinematic, collision and photometric constraints. View-selection criteria designed for "
-        "point-cloud registration often stop once local alignment becomes non-degenerate, leaving uninspected surface area, "
-        "while measurement-oriented planners can over-trust nominal surface reflectance and cluster views on one side of a part. "
-        "We present MIF-ARM, a measurement-aware information-field framework that couples continuous field gradients on the "
-        "6-DoF robot kinematic manifold with closed-loop Bayesian metrology feedback. An exact tangent-rectangle field-of-view "
-        "gate is evaluated in the true flange-referenced camera basis, subject to joint limits, singularity margins, workpiece "
-        "and non-adjacent self-collision constraints, and 11-point interpolation segment checks. A multi-standoff, collision-verified "
-        "candidate pool is scored by precision-weighted residual or posterior coverage gain, field value, a D-optimal "
-        "viewing-direction log-determinant diversity term and travel cost, and refined within a small trust region on the manifold. "
-        "During acquisition, a grid Bayesian posterior over local reflectance is updated from observed depth-return survivals to "
-        "trigger targeted re-inspection of dark patches. The framework is evaluated in a calibrated structured-light simulation with "
-        "12 workpieces split into six development and six strictly held-out parts, three photometric regimes, three simulated AUBO "
-        "robot arms and nine execution-verified baselines including an independent implementation of Yang's degeneracy-aware "
-        "registration planner. Hyperparameters were hash-locked before any held-out run. "
-        f"On held-out parts under photometric stress (budget 10 views), MIF-ARM attains lower mean effective coverage than the "
-        f"strongest full-budget baseline but uses about 40% less joint travel; its area-weighted effective coverage is "
-        f"{m_st_eff:.4f} (spatial albedo {m_sp_eff:.4f}), compared with {tb_st_eff:.4f} for the strongest baseline by mean stress "
-        f"coverage ({NICE_SHORT[top_b]}; paired difference {st_pair_top['mean_diff_a_minus_b']:+.4f}, part-cluster bootstrap 95% CI {ci_top}) "
-        f"and {yg_eff:.4f} for Yang's original early-stopping criterion ({yg_views:.2f} mean executed views). Open-path joint travel is "
-        f"{m_st_trav:.2f} rad (versus {yfill_trav:.2f} rad for the full-budget Yang score), and mean GUM standard uncertainty on surviving "
-        f"fused probes is {m_st_gum:.4f} mm (versus {tb_st_gum:.4f} mm for {NICE_SHORT[top_b]}). We report ceiling-normalised coverage, "
-        "pairwise common-mask RMSE, GUM inverse-variance uncertainty, part-cluster bootstrap intervals and Wilcoxon--Holm tests, "
-        "together with cross-arm transfer, held-out module ablations, budget scaling and cold-cache timing audits."
+        "Automated structured-light 3D metrology requires viewpoints that balance reliable surface coverage, point-cloud "
+        "accuracy and motion cost under kinematic, collision and photometric constraints. We present MIF-ARM, a "
+        "measurement-aware information-field planner coupling a smooth tangent-rectangle field of view on the 6-DoF flange "
+        "manifold with multi-standoff candidate scoring, D-optimal viewing-direction diversity, trust-region refinement "
+        "and optional posterior reflectance feedback. Evaluation uses a controlled surrogate structured-light simulation, "
+        "not calibrated to a commercial scanner, with 12 workpieces (six development, six held out), three photometric "
+        "regimes, three AUBO arms and nine execution-verified baselines, including an independent implementation of "
+        "Yang's degeneracy-aware planner. Parameters were hash-locked before held-out runs. On held-out parts under "
+        f"photometric stress at ten views, MIF-ARM attains effective coverage {m_st_eff:.4f}, below the full-budget Yang "
+        f"score ({tb_st_eff:.4f}) and above native Yang early stopping ({yg_eff:.4f}). It reduces joint travel by about "
+        f"{travel_saving_pct:.0f}% ({m_st_trav:.2f} vs. {yfill_trav:.2f} rad) and gives model-based inverse-variance "
+        f"fused uncertainty {m_st_gum:.4f} mm versus {tb_st_gum:.4f} mm for the full-budget Yang score, although the "
+        f"paired interval includes zero. At matched travel ({m_trav8:.2f} and {m_trav10:.2f} rad), coverage ordering "
+        f"depends on budget: Greedy NBV is slightly higher at {m_trav8:.2f} rad, whereas MIF-ARM exceeds the interpolated "
+        f"Yang score at {m_trav10:.2f} rad. Common-mask RMSE is mixed, and held-out ablations show consistent benefit only "
+        "for the Gaussian confidence prior. We report these coverage-travel-uncertainty trade-offs and the simulation's "
+        "validity limits explicitly."
     )
 
     meta = {
@@ -540,7 +562,7 @@ def build_manuscript_v2(c: V2Ctx) -> Dict[str, Any]:
         "abstract": abstract,
         "keywords": [
             "Structured-light 3D measurement", "Viewpoint planning", "Information field",
-            "Robot kinematic manifold", "Bayesian reflectance inference", "Measurement uncertainty",
+            "Robot kinematic manifold", "Reflectance belief update", "Measurement uncertainty",
         ],
         "highlights": highlights,
     }
@@ -550,11 +572,11 @@ def build_manuscript_v2(c: V2Ctx) -> Dict[str, Any]:
         "filename": "graphical_abstract_v2",
         "md_path": "figures/graphical_abstract_v2.png",
         "caption": (
-            "MIF-ARM overview. A measurement-aware information field with exact tangent-rectangle field-of-view support is "
+            "MIF-ARM overview. A measurement-aware information field with smooth tangent-rectangle field-of-view support is "
             "defined on the 6-DoF robot kinematic manifold (left). Outer discrete candidate scoring and trust-region manifold "
             "refinement jointly optimise residual/posterior coverage, precision, D-optimal viewing-direction diversity and travel "
-            "(centre). Executed views yield Bernoulli survival observations that update a local reflectance posterior and drive "
-            "closed-loop re-inspection, while independent held-out reference probes evaluate coverage and GUM uncertainty (right)."
+            "(centre). Executed views yield Bernoulli survival observations that can update an optional local reflectance "
+            "posterior, while independent held-out reference probes evaluate coverage and model-based fused uncertainty (right)."
         ),
     }))
     B.append(PRELUDE("nomenclature", [
@@ -571,7 +593,7 @@ def build_manuscript_v2(c: V2Ctx) -> Dict[str, Any]:
         ("$M_{\\mathrm{dir}}, \\Delta \\log \\det$", "Viewing-direction moment matrix and D-optimal marginal gain"),
         ("$p(\\rho_i \\mid y_{1:t})$", "Grid posterior over reflectance at probe $i$ after $t$ views"),
         ("$U_{\\mathrm{geom}}, E_{\\mathrm{eff}}/U_{\\mathrm{geom}}$", "Reference geometric coverage ceiling and normalised coverage"),
-        ("$u_c$", "GUM combined standard uncertainty per fused probe (mm)"),
+        ("$u_c$", "Model-based inverse-variance fused standard uncertainty per probe (mm)"),
         ("$w_{\\mathrm{cov}}, w_{\\mathrm{info}}, w_{\\mathrm{div}}$", "Coverage, field-value and diversity weights"),
         ("$\\lambda_{\\mathrm{move}}, \\lambda_{\\mathrm{smooth}}$", "Joint-motion and acceleration penalty coefficients"),
         ("$C_{\\mathrm{move}}, C_{\\mathrm{smooth}}$", "Joint-space motion and finite-difference acceleration costs"),
@@ -588,13 +610,16 @@ def build_manuscript_v2(c: V2Ctx) -> Dict[str, Any]:
     B.append(P(
         "Structured-light fringe-projection scanning is widely used for non-contact dimensional inspection of machined, "
         "stamped and cast industrial components because of its non-destructive operation and dense point-cloud output "
-        "{{cite:gorthi2010fringe,zhang2026feature}}. Mounting the scanner on a six-axis robot arm decouples measurement poses "
-        "from part fixturing, but turns data acquisition into a constrained sequential decision problem: each candidate sensor "
-        "pose must be reachable without collision with the workpiece, table or robot body, respect incidence and depth-of-field "
-        "(DOF) limits, avoid kinematic singularities and view baselines, and deliver complete, accurate surface geometry within "
-        "a bounded number of scans {{cite:scott2003view,bajcsy1988active}}. Unlike scene reconstruction benchmarks that reward "
-        "photometric novelty, dimensional metrology is judged by traceable surface coverage and by measurement error and "
-        "uncertainty on surfaces that were actually measured."
+        "{{cite:gorthi2010fringe,zhang2018highspeed,jeught2016realtime,sansoni2009stateof,zhang2026feature}}. Mounting the "
+        "scanner on a six-axis robot arm decouples measurement poses from part fixturing, but turns data acquisition into a "
+        "constrained sequential decision problem: each candidate sensor pose must be reachable without collision with the "
+        "workpiece, table or robot body, respect incidence and depth-of-field (DOF) limits, avoid kinematic singularities and "
+        "view baselines, and deliver complete, accurate surface geometry within a bounded number of scans "
+        "{{cite:scott2003view,bajcsy1988active,connolly1985determination,krainin2011autonomous,vasquez2014view,mendoza2020supervised}}. "
+        "Registration and camera-calibration pipelines provide the geometric substrate for these decisions "
+        "{{cite:besl1992method,zhang2000flexible}}. Unlike scene reconstruction benchmarks that reward photometric novelty, "
+        "dimensional metrology is judged by traceable surface coverage and by measurement error and uncertainty on surfaces "
+        "that were actually measured."
     ))
     B.append(P(
         "A recurrent source of mismatch in robotic viewpoint planning is the objective used to decide *when to stop* and "
@@ -615,11 +640,14 @@ def build_manuscript_v2(c: V2Ctx) -> Dict[str, Any]:
         "model-based sensor planning, where a CAD model and sensor constraints are known before scanning, and model-free "
         "exploratory reconstruction {{cite:scott2003view}}. Coverage-based planners generate candidate poses on normal shells "
         "around the surface, discretise the part into visible surface elements and solve approximate set-covering or greedy "
-        "submodular maximisation problems {{cite:scott2003view}}. To align inspection viewpoints with geometrically salient "
-        "regions rather than uniform area, Zhang et al. {{cite:zhang2026feature}} formulated feature-oriented automatic viewpoint "
-        "planning for structured-light 3D measurement in this journal, weighting candidate viewpoints by geometric feature "
-        "importance. Our work inherits the CAD-model-based inspection setting and feature sensitivity of that line of research, "
-        "but replaces discrete fixed-basis scoring with a continuous measurement-quality field on the robot joint manifold and "
+        "submodular maximisation problems {{cite:scott2003view,kriegel2015efficient}}; information-gain formulations for "
+        "active reconstruction have been compared systematically {{cite:delmerico2018comparison,bircher2016receding}}, and "
+        "recent work has incorporated measurability directly into multi-line structured-light path planning "
+        "{{cite:xia2026measurability}}. To align inspection viewpoints with geometrically salient regions rather than uniform "
+        "area, Zhang et al. {{cite:zhang2026feature}} formulated feature-oriented automatic viewpoint planning for "
+        "structured-light 3D measurement in this journal, weighting candidate viewpoints by geometric feature importance. "
+        "Our work inherits the CAD-model-based inspection setting and feature sensitivity of that line of research, but "
+        "replaces discrete fixed-basis scoring with a continuous measurement-quality field on the robot joint manifold and "
         "augments area/feature coverage with precision and viewing-direction diversity."
     ))
     B.append(P(
@@ -653,7 +681,7 @@ def build_manuscript_v2(c: V2Ctx) -> Dict[str, Any]:
         "38.26° × 21.94° rectangular sensor FOV and optical roll about the viewing axis. Second, candidate views lay almost exclusively "
         "on a single 490 mm normal shell with fixed roll, restricting both baselines and close-up irradiance rescue for dark patches. "
         "Third, greedy coverage scoring lacked an explicit geometric diversity objective, producing clustered baselines. Fourth, the "
-        "closed-loop coverage state was always updated from nominal model survival probabilities regardless of observed dropouts, "
+        "feedback coverage state was always updated from nominal model survival probabilities regardless of observed dropouts, "
         "so dark patches that failed to yield depth points were permanently treated as covered. Fifth, collision checks ignored "
         "non-adjacent link self-collision and interpolated path segments, and baselines did not share an identical executable pose "
         "and segment-safety gate. Sixth, evaluation mixed development and test evidence, reported surviving-probe RMSE subject to "
@@ -663,45 +691,47 @@ def build_manuscript_v2(c: V2Ctx) -> Dict[str, Any]:
     B.append(P(
         "This paper reports a complete methodological and experimental redesign (formal iterative validation rounds R22--R41, "
         "executed with frozen code paths and archived raw JSON and per-probe error arrays). Rather than extending iteration counts "
-        "with cosmetic variations, R22--R41 upgrade the physical model and information field, reformulate the outer closed-loop "
+        "with cosmetic variations, R22--R41 upgrade the physical model and information field, reformulate the outer sequential "
         "objective and feedback state, re-implement Yang's degeneracy-aware view planning from its published equations "
         "{{cite:yang2026degeneracy}} (zero code copied from the authors' repository), and impose a strict development/holdout "
         "partition with cryptographic parameter locking."
     ))
     B.append(H(2, "Contributions"))
     B.append(ITEMS([
-        "**Exact-basis measurement information field on the 6-DoF flange manifold.** We formulate a differentiable structured-light "
-        "quality field combining an exact tangent-rectangle FOV gate (analytic gradients with respect to both optical axis and sensor "
-        "orientation), flange-referenced image basis vectors, incidence and DOF gates and spatial reflectance belief, embedded on the "
-        "robot manifold via forward kinematics, full 6-DoF inverse kinematics and roll-offset exploration under URDF joint limits, "
+        "**Smooth-gate measurement information field on the 6-DoF flange manifold.** We formulate a differentiable "
+        "structured-light quality field combining a smooth tangent-rectangle FOV gate, with logistic edge steepness "
+        "$k_{\\mathrm{fov,ang}}=90$ rad$^{-1}$ (analytic gradients with respect to both optical axis and sensor orientation), "
+        "flange-referenced image basis vectors, incidence and DOF gates and spatial reflectance belief, embedded on the robot "
+        "manifold via forward kinematics, full 6-DoF inverse kinematics and roll-offset exploration under URDF joint limits, "
         "singularity, collision and self-collision checks (Section 2).",
-        "**Manifold-coupled multi-standoff planning with D-optimal baseline diversity (Cut B).** We combine a collision-verified "
-        "multi-standoff candidate pool (380/440/500 mm) with an outer closed-loop score containing precision-weighted residual or "
+        "**Manifold-coupled multi-standoff planning with D-optimal baseline diversity.** We combine a collision-verified "
+        "multi-standoff candidate pool (380/440/500 mm) with an outer sequential score containing precision-weighted residual or "
         "posterior coverage gain and a D-optimal log-determinant viewing-direction moment gain, followed by a trust-region inner "
-        "manifold refinement whose checkpoints are re-ranked on the exact outer objective to guarantee monotonic improvement "
+        "manifold refinement whose checkpoints are re-ranked on the outer objective to guarantee monotonic improvement "
         "(Section 3).",
-        "**Self-consistent Bayesian metrology feedback (Cut C).** We introduce a grid posterior over spatial reflectance updated "
-        "by a Bernoulli logistic dropout likelihood, together with a `measured_once` residual mask and posterior-integrated expected "
-        "survival for candidate scoring. This corrects nominal-model coverage optimism and directs close-up views to low-reflectance "
-        "patches that failed to return depth points (Section 4.1).",
-        "**Metrology-grade metrics and bias-controlled protocol.** We pair ceiling-normalised effective coverage and feature "
-        "coverage with GUM combined standard uncertainty $u_c$ {{cite:jcgm2008gum}} and pairwise common-mask RMSE, eliminating "
-        "survivor-bias artefacts of comparing surviving-only RMSE across methods with different coverage (Section 4.2).",
+        "**Optional posterior reflectance feedback.** We introduce a grid posterior over spatial reflectance updated by a "
+        "Bernoulli logistic dropout likelihood, together with a measured-once residual mask and posterior-integrated expected "
+        "survival for candidate scoring. The module remains optional: held-out ablations do not resolve a coverage benefit for "
+        "this posterior term, whereas the Gaussian confidence prior is supported (Sections 4.1 and 6.6).",
+        "**Metrology-oriented metrics and bias-controlled protocol.** We pair ceiling-normalised effective coverage and feature "
+        "coverage with a model-based inverse-variance fused standard uncertainty $u_c$, following GUM weighting principles "
+        "{{cite:jcgm2008gum}} but excluding Type B terms, and with pairwise common-mask RMSE, avoiding survivor-bias artefacts "
+        "of comparing surviving-only RMSE across methods with different coverage (Section 4.2).",
         "**Leakage-free empirical evidence across parts and arms.** Using 12 industrial workpieces (6 development, 6 strictly "
         "held-out), 3 AUBO arms (i10/i7/i5) with reach-verified part placement, 3 photometric regimes and 9 execution-verified "
         "baselines under a common self-collision and 11-point segment-safety gate, we lock frozen parameters via SHA-256 prior "
         "to held-out evaluation and report part-cluster bootstrap CIs, Wilcoxon--Holm tests, effect sizes, 11-module held-out "
-        "ablations, ±20% sensitivity, budget scaling and cross-process determinism (Sections 5 and 6).",
+        "ablations, ±20% sensitivity, budget scaling, matched-travel interpolation and cross-process determinism (Sections 5 and 6).",
     ]))
 
     # ---------------- 2. Physical model and information field ----------------
     B.append(H(1, "Measurement model and differentiable information field"))
     B.append(FIG("framework", "fig_v2_2_framework",
-                 "Overview of MIF-ARM. Column I defines the physical sensor return model, exact rectangular field of view and "
+                 "Overview of MIF-ARM. Column I defines the physical sensor return model, smooth rectangular field of view and "
                  "6-DoF flange pose map together with executable manifold constraints. Column II performs outer multi-standoff "
                  "pool scoring and trust-region manifold refinement with D-optimal viewing-direction diversity. Column III "
-                 "simulates spatial photometric acquisition, updates a Bernoulli reflectance posterior and evaluates independent "
-                 "reference probes with coverage, common-mask RMSE and GUM metrics.", width=1.0))
+                 "simulates spatial photometric acquisition, optionally updates a Bernoulli reflectance posterior and evaluates "
+                 "independent reference probes with coverage, common-mask RMSE and model-based fused uncertainty.", width=1.0))
 
     B.append(H(2, "Structured-light return model: geometry, survival, noise and bias"))
     B.append(P(
@@ -713,7 +743,8 @@ def build_manuscript_v2(c: V2Ctx) -> Dict[str, Any]:
         "y_{\\mathrm{cam}}, a]$, let $d = s - x$ be the vector from surface point to optical centre, $r = \\|d\\|_2$ the standoff "
         "distance, $-d/r$ the unit ray from sensor to point, $\\eta = n(x)^\\top d / r = \\cos\\theta$ the cosine of incidence "
         "angle $\\theta$ between outward normal $n(x)$ and the point-to-sensor direction. Geometric measurability $g(x, q) \\in \\{0, 1\\}$ requires the "
-        "point to lie inside the exact tangent-rectangle frustum, within incidence and DOF bounds, and unoccluded by the workpiece "
+        "point to lie inside the smooth tangent-rectangle frustum (logistic edge steepness $k_{\\mathrm{fov,ang}}$), within "
+        "incidence and DOF bounds, and unoccluded by the workpiece "
         "mesh along the ray from $s$ (ray--mesh occlusion with tolerance)."
     ))
     B.append(P(
@@ -767,7 +798,7 @@ def build_manuscript_v2(c: V2Ctx) -> Dict[str, Any]:
         "(Table S3), not fitted to a particular commercial sensor."
     ))
 
-    B.append(H(2, "Exact tangent-rectangle information field in the flange basis"))
+    B.append(H(2, "Smooth tangent-rectangle information field in the flange basis"))
     B.append(P(
         "InfoField3D-style differentiable planning assigns a scalar quality field $J(x, a)$ to candidate view direction $a$ "
         "(unit vector from sensor to target) at surface position $x$ {{cite:lyu2026infofield3d}}. Our measurement-aware field "
@@ -790,7 +821,7 @@ def build_manuscript_v2(c: V2Ctx) -> Dict[str, Any]:
         "$k_{\\mathrm{inc}} = 18.0$ and $k_{\\mathrm{dof}} = 0.05$ mm$^{-1}$. The legacy "
         "inscribed-circle FOV gate $s_{\\mathrm{fov}}^{\\mathrm{circ}} = \\sigma(k_{\\mathrm{fov}}(a^\\top (-d/r) - \\cos(10.97^\\circ)))$ "
         "with $k_{\\mathrm{fov}} = 150$ restricts valid directions to the inscribed cone of half-angle 10.97°, discarding roughly "
-        "two thirds of the usable rectangular sensor aperture ({{fig:fov_physics}}a). The exact tangent-rectangle gate "
+        "two thirds of the usable rectangular sensor aperture ({{fig:fov_physics}}a). The smooth tangent-rectangle gate "
         "uses tangent slopes in the camera frame, evaluated for surface points in front of the sensor "
         "($(x - s)^\\top a > 0$):"
     ))
@@ -818,17 +849,17 @@ def build_manuscript_v2(c: V2Ctx) -> Dict[str, Any]:
         "unit tests agrees with analytic position and axis gradients to relative error below $10^{-5}$."
     ))
     B.append(FIG("fov_physics", "fig_v2_3_fov_physics",
-                 "(a, b) Smooth FOV gate response $s_{\\mathrm{fov}}$ computed with the exact code defaults (circle: $k_{\\mathrm{fov}}=150$ on cosine "
-                 "of the inscribed half-angle $10.97^\\circ$; rectangle: $k_{\\mathrm{fov,ang}}=90$ on tangent-slope angles, $\\epsilon_a=0.01$ rad). "
-                 "Coral dashed lines mark the exact rectangular boundary with half-angles $19.13^\\circ \\times 10.97^\\circ$; blue dashed "
+                 "(a, b) Smooth FOV gate response $s_{\\mathrm{fov}}$ computed with the default gate parameters (circle: $k_{\\mathrm{fov}}=150$ on cosine "
+                 "of the inscribed half-angle $10.97^\\circ$; rectangle: logistic edge with $k_{\\mathrm{fov,ang}}=90$ on tangent-slope angles and "
+                 "$\\epsilon_a=0.01$ rad). Coral dashed lines mark the nominal rectangular boundary with half-angles $19.13^\\circ \\times 10.97^\\circ$; blue dashed "
                  "lines mark the inscribed circle. (c) Cumulative physical-consistency upgrades from the legacy configuration to the "
                  "reference multi-standoff configuration on development parts under spatial albedo; error bars denote ±1 SD over 5 seeds × 6 parts (n = 30).",
                  width=1.0))
 
     B.append(H(2, "Sensor frame on the kinematic manifold and feasibility gate"))
     B.append(P(
-        "The robot is described by its URDF forward kinematics (the independent kinematic chain of the simulation kernel, never "
-        "mixing URDF joint order with workspace GUI conventions). Joint configurations $q \\in \\mathbb{R}^6$ map to flange pose "
+        "The robot is described by its URDF forward kinematics using one consistent joint ordering throughout. Joint "
+        "configurations $q \\in \\mathbb{R}^6$ map to flange pose "
         "$(p_f(q), R_f(q))$ and, through a fixed tool transform $T_{\\mathrm{tool}}$, to scanner pose"
     ))
     B.append(EQ(
@@ -848,7 +879,7 @@ def build_manuscript_v2(c: V2Ctx) -> Dict[str, Any]:
         "transition $q_{k-1} \\to q_k$ in the linear joint-space interpolation is checked at 11 interior points "
         "$t_j = j/12$, $j = 1, \\dots, 11$, for joint limits, singularity, workpiece, table and self-collision. This 11-point "
         "check is applied *identically* to MIF-ARM and to every baseline candidate segment, and we separately audit residual "
-        "interpolation failures on a dense post-hoc grid (Section 6.2, Round R30). We also enforce a flange-roll candidate "
+        "interpolation failures on a dense post-hoc grid (Section 6.2). We also enforce a flange-roll candidate "
         "search during candidate generation: for each IK solution, roll offsets $\\Delta \\psi \\in \\{-0.6, -0.3, 0, +0.3, +0.6\\}$ rad "
         "are applied to the camera frame, re-solved by IK and retained only if geometrically measurable, collision-free and "
         "segment-safe, choosing the roll offset that maximises mean expected probe survival (or geometric coverage) on a "
@@ -904,7 +935,7 @@ def build_manuscript_v2(c: V2Ctx) -> Dict[str, Any]:
     B.append(P(
         "Here $w_p = 0.45$ blends uniform area weighting with a precision weight $\\varphi_{\\mathrm{prec}} = "
         "(1 + (\\sigma/\\sigma_0)^4)^{-1}$ that discounts oblique or distant observations whose expected noise variance is high. "
-        "The residual factor $(1 - c_{t-1, i})$ depends on the closed-loop coverage state: in model-based mode "
+        "The residual factor $(1 - c_{t-1, i})$ depends on the feedback coverage state: in model-based mode "
         "$c_{t-1,i}$ is the nominal model-predicted coverage probability (the baseline behaviour); in the observed or posterior mode "
         "$c_{t-1,i}$ is derived from the measured-once indicator $m_{t,i}$ (Section 4.1), so failed observations keep a "
         "high residual priority."
@@ -957,14 +988,14 @@ def build_manuscript_v2(c: V2Ctx) -> Dict[str, Any]:
         "solution. Unconstrained inner ascent can move far from the pool optimum (for example, 16 steps of 0.1 rad would "
         "displace a candidate by up to 1.6 rad) and thereby degrade both coverage and precision; we therefore use the restricted "
         "four-step, 0.03 rad trust region above and record checkpoints along each trace (up to 7 subsampled checkpoints per candidate). Every checkpoint is re-solved "
-        "for full 6-DoF IK and collision/segment feasibility and **re-ranked by the exact outer score** $S$ (Eq. " + "{{eqnum:outerscore}}" + "), "
+        "for full 6-DoF IK and collision/segment feasibility and **re-ranked by the full outer score** $S$ (Eq. " + "{{eqnum:outerscore}}" + "), "
         "so refinement never accepts a continuous step that worsens the outer sequence objective relative to the pool candidate. "
-        "Stopping before $K = 10$ views (`stop_at_target`) is disabled by default for metrology completeness, but explicitly "
-        "benchmarked in Section 6.2 (R29)."
+        "Stopping before $K = 10$ views is disabled by default for metrology completeness, but explicitly benchmarked in "
+        "Section 6.2."
     ))
 
     # ---------------- 4. Cut C and metrology ----------------
-    B.append(H(1, "Cut C: closed-loop Bayesian feedback and metrology evaluation"))
+    B.append(H(1, "Posterior reflectance feedback and metrology evaluation"))
     B.append(H(2, "Grid reflectance posterior and measured-once residual state"))
     B.append(P(
         "In an industrial cell, true surface reflectance $\\rho(x)$ is spatially non-uniform due to oxidation, machining marks, "
@@ -1013,13 +1044,13 @@ def build_manuscript_v2(c: V2Ctx) -> Dict[str, Any]:
     B.append(P(
         "In addition to coverage and reflectance feedback, executed point clouds (containing simulated noise, incidence bias "
         "and dropout holes) are converted into a flattened Gaussian point-density confidence prior in the information field "
-        "(`use_gs_prior=True`, bandwidth $\\sigma_{\\mathrm{gs}} = 45$ mm, confidence exponent $\\gamma_{\\mathrm{gs}} = 1$, "
-        "maximum 2500 measured points), and surface-feature relevance is modulated by uncovered feature weights (`cov_gamma = 1`). "
+        "(Gaussian prior enabled, bandwidth $\\sigma_{\\mathrm{gs}} = 45$ mm, confidence exponent of one, maximum 2500 "
+        "measured points), and surface-feature relevance is modulated by an uncovered-feature exponent of one. "
         "The Gaussian prior is thus computed from the same imperfect observations available to a real planner, never from "
         "clean ground-truth surface labels."
     ))
 
-    B.append(H(2, "Independent metrology evaluator and GUM uncertainty"))
+    B.append(H(2, "Independent metrology evaluator and fused uncertainty"))
     B.append(P(
         "All metrics are computed by a standalone evaluator that never shares planner beliefs. For each workpiece placement "
         "and photometric regime, the evaluator samples $N_{\\mathrm{ref}} = 8000$ independent reference surface probes (fixed "
@@ -1031,8 +1062,8 @@ def build_manuscript_v2(c: V2Ctx) -> Dict[str, Any]:
     B.append(P(
         "Given executed views $(s_v, a_v, R_v)$ and draw seed, probe $i$ receives perturbed points $\\tilde{x}_{i,v} = x_i + n_i "
         "(b_{i,v} + \\epsilon_{i,v})$ for each view in which $y_{i,v} = 1$. Multi-view fusion uses inverse-variance weights "
-        "$w_{i,v} = 1/\\max(\\sigma_{i,v}, 10^{-4})^2$ so oblique and distant returns are downweighted according to GUM principles "
-        "{{cite:jcgm2008gum}}:"
+        "$w_{i,v} = 1/\\max(\\sigma_{i,v}, 10^{-4})^2$ so oblique and distant returns are downweighted following GUM "
+        "inverse-variance weighting principles {{cite:jcgm2008gum}}:"
     ))
     B.append(EQ(
         r"\hat{x}_i = \frac{\sum_{v} w_{i,v} \tilde{x}_{i,v}}{\sum_{v} w_{i,v}}, \qquad "
@@ -1040,8 +1071,10 @@ def build_manuscript_v2(c: V2Ctx) -> Dict[str, Any]:
         "fusion",
     ))
     B.append(P(
-        "over all surviving observations $v$ of probe $i$. Let $\\mathcal{F}_{\\mathrm{obs}} = \\{i : \\sum_v w_{i,v} > 0\\}$ be "
-        "the set of fused probes. The true closest-point distance on the CAD mesh $e_i = \\|\\hat{x}_i - \\Pi_{\\mathcal{M}}(\\hat{x}_i)\\|_2$ "
+        "over all surviving observations $v$ of probe $i$. This is a model-based fused standard uncertainty: it propagates "
+        "per-observation noise only and is not a complete fused uncertainty budget because Type B calibration components and "
+        "inter-probe correlations are omitted (Section 6.9). Let $\\mathcal{F}_{\\mathrm{obs}} = \\{i : \\sum_v w_{i,v} > 0\\}$ "
+        "be the set of fused probes. The true closest-point distance on the CAD mesh $e_i = \\|\\hat{x}_i - \\Pi_{\\mathcal{M}}(\\hat{x}_i)\\|_2$ "
         "gives surviving-only accuracy metrics (reported transparently with their selection bias):"
     ))
     B.append(EQ(
@@ -1063,7 +1096,7 @@ def build_manuscript_v2(c: V2Ctx) -> Dict[str, Any]:
         "can approach or marginally exceed unity; we treat it as a normalised reachability reference rather than a strict proof bound.",
         "**Pairwise common-mask RMSE.** For each method pair (A, B) and each `(part, seed)` cell, we compute $E_{\\mathrm{RMSE}}$ for A and B "
         "restricted to probes fused in *both* A and B simultaneously (requiring at least 20 common probes). Comparing each method's "
-        "own surviving-only RMSE against a 2.5-view early-stopping baseline would otherwise mix geometry sampling with sensor quality, "
+        "own surviving-only RMSE against a baseline that stops after only a few views would otherwise mix geometry sampling with sensor quality, "
         "and taking a global intersection across all 10 methods collapses to zero common probes. Pairwise common-mask RMSE is tested "
         "by paired Wilcoxon with Holm correction. Full held-out pairwise common-mask RMSE tests are reported in Table S9.",
         "**Motion and computational cost.** Joint travel is the open-path joint-space arc length $\\sum_{t=1}^{K-1} \\|q_{t+1} - q_t\\|_2$ "
@@ -1079,9 +1112,10 @@ def build_manuscript_v2(c: V2Ctx) -> Dict[str, Any]:
     B.append(P(
         "The evaluation suite contains 12 industrial components partitioned into two disjoint sets of six workpieces ("
         "{{tab:workpieces}}). Development workpieces (`flange`, `bracket`, `plate`, `demo_part`, `link_1`, `link_3`) "
-        "were used exclusively in R22--R35 to compare algorithms, select hyperparameters and diagnose failure modes. Strictly "
-        "held-out workpieces (`fanuc_base`, `turntable_220`, `linear_rail`, `battery_tray`, `shock_tower`, `car_door`) "
-        "were never used in any hyperparameter sweep, threshold selection or ablation before R37. To ensure every workpiece "
+        "were used exclusively in development studies to compare algorithms, select hyperparameters and diagnose failure "
+        "modes. Strictly held-out workpieces (`fanuc_base`, `turntable_220`, `linear_rail`, `battery_tray`, `shock_tower`, "
+        "`car_door`) were never used in any hyperparameter sweep, threshold selection or ablation before parameter freezing. "
+        "To ensure every workpiece "
         "is physically reachable by every robot arm rather than confounding cross-arm comparisons with bad manual placement, "
         "we run an automatic placement search per `(part, arm)` pair over a horizontal grid of bottom-centre $x$ coordinates "
         "(and $y = 0$) on the worktable ($z_{\\mathrm{table}} = 60$ mm for AUBO i10, 40 mm for i7 and i5). Placements are scored "
@@ -1104,9 +1138,9 @@ def build_manuscript_v2(c: V2Ctx) -> Dict[str, Any]:
 
     B.append(P(
         "Three robot models with standard URDF descriptions are tested: AUBO i10 (primary arm, URDF `aubo_i10.urdf`), AUBO i7 "
-        "and AUBO i5 (compact arms with reduced reach, URDFs `aubo_i7.urdf` and `aubo_i5.urdf`). The primary held-out benchmark "
-        "(R37), held-out ablations (R39), and budget scaling (R40) run on AUBO i10; cross-arm generalisation is assessed on DEV "
-        "pre-freeze (R34) and across all 12 parts and all three arms after freezing (R38)."
+        "and AUBO i5 (compact arms with reduced reach, URDFs `aubo_i7.urdf` and `aubo_i5.urdf`). The primary held-out "
+        "benchmark, held-out ablations and view-budget scaling run on AUBO i10; cross-arm generalisation is assessed on "
+        "development parts before freezing and across all 12 parts and all three arms after freezing."
     ))
 
     B.append(H(2, "Photometric regimes and draw seeds"))
@@ -1127,7 +1161,7 @@ def build_manuscript_v2(c: V2Ctx) -> Dict[str, Any]:
     B.append(H(2, "Fair execution-verified baselines"))
     B.append(P(
         "We compare MIF-ARM against nine baselines under a shared execution gate with self-collision and 11-point segment "
-        "safety enabled for all methods. Every baseline candidate pose is an exact verified joint vector "
+        "safety enabled for all methods. Every baseline candidate pose is a verified joint vector "
         "$q$ bound to its camera position and optical axis through forward kinematics (eliminating position/IK mismatch). "
         "For budget-filling baselines, candidate poses are selected and ordered by a deterministic segment-order repair "
         "procedure that minimises broken (unsafe interpolation) edges and swaps out unreachable or colliding poses; for "
@@ -1146,22 +1180,22 @@ def build_manuscript_v2(c: V2Ctx) -> Dict[str, Any]:
         "**Yang score (full budget)**: the identical Yang information-observation view score with all degeneracy and overlap early-stopping triggers disabled so that it fills the budget $K$ under the same ordering-repair gate. This baseline isolates stopping-rule mismatch from scoring-function quality and is typically the strongest baseline in mean coverage.",
     ]))
     B.append(P(
-        "All MIF-ARM experiments use a reference `V2_REF` preset during mechanism and sensitivity rounds (R22–R35) and a single "
-        "frozen parameter dictionary (`frozen_params_v2.json`, method label `mif_arm_frozen` in R36–R41) selected exclusively from "
-        "R22–R35 development evidence. `plan_time_s` for MIF-ARM includes multi-shell pool construction; for baselines, it includes "
-        "their candidate pool generation, scoring and segment-order repair. Full per-round cell counts, wall times and error logs are archived in Table S20."
+        "Mechanism and sensitivity studies (Sections 6.1–6.5) use a common reference preset, whereas all held-out experiments "
+        "(Sections 6.4–6.8) use one frozen parameter set selected only from development-stage evidence (Section 6.3). "
+        "Planning wall time for MIF-ARM includes multi-shell pool construction; for baselines, it includes their candidate pool "
+        "generation, scoring and segment-order repair. Full per-experiment cell counts, wall times and error logs are archived in Table S20."
     ))
 
     B.append(H(2, "Leakage prevention, freezing and hash audit"))
     B.append(P(
-        "Three software guards prevent data leakage and post-hoc tuning. First, the driver `run_infofield_v2_iterations.py` "
-        "asserts at runtime for rounds R22–R35 that no cell contains a HOLDOUT workpiece. Second, R36 loads the chosen parameters "
-        "from `frozen_choice_v2.json` (written once before R36 was launched, with a written selection rationale citing DEV rounds), "
-        "evaluates them on DEV parts for reference confirmation and writes `frozen_params_v2.json` containing the canonical JSON "
-        "parameters, their SHA-256 digest `param_sha256`, code SHA-256 hashes of all planning/physics/metrology modules and the "
-        "R36 DEV summary. Third, R37–R41 read *only* `frozen_params_v2.json` and recompute and verify `param_sha256` before "
-        "executing any cell. No parameter was adjusted after seeing R37–R40 results; any non-significant or negative ablation "
-        "outcome is reported as measured."
+        "Three software guards prevent data leakage and post-hoc tuning. First, the experiment driver asserts at run time that "
+        "no development-stage cell contains a held-out workpiece. Second, the freezing run loads the chosen parameters from a "
+        "pre-registered selection record written before that run, evaluates them on development parts for reference confirmation "
+        "and writes the frozen-parameter file containing the canonical JSON parameters, their SHA-256 digest, code SHA-256 "
+        "hashes of all planning, physics and metrology modules and the development summary. Third, every subsequent held-out "
+        "experiment reads only the frozen-parameter file and recomputes and verifies the digest before executing any cell. No "
+        "parameter was adjusted after seeing any held-out result; any non-significant or negative ablation outcome is reported "
+        "as measured."
     ))
 
     B.append(H(2, "Statistical analysis"))
@@ -1185,18 +1219,18 @@ def build_manuscript_v2(c: V2Ctx) -> Dict[str, Any]:
 
     # ---------------- 6. Results ----------------
     B.append(H(1, "Results and discussion"))
-    B.append(H(2, "Development-stage physical, pool and landscape evidence (R22–R25)"))
+    B.append(H(2, "Development-stage physical, pool and landscape evidence"))
     # R22 summary
     r22_eff_leg = c.mean_sd(22, "phys_legacy", "effective_coverage", "spatial")[0]
     r22_eff_full = c.mean_sd(22, "phys_full_v2ref", "effective_coverage", "spatial")[0]
     r22_feat_full = c.mean_sd(22, "phys_full_v2ref", "feature_effective_coverage", "spatial")[0]
     B.append(P(
-        f"Round R22 isolates the cumulative effect of physical consistency upgrades on DEV parts under spatial albedo (budget $K = 10$, "
-        f"5 seeds, $n = 30$ paired cells per variant). Upgrading from the legacy physical model to the v2 preset raises mean effective "
-        f"coverage from {r22_eff_leg:.4f} to {r22_eff_full:.4f} and feature effective coverage to {r22_feat_full:.4f} "
-        f"({{fig:fov_physics}}c). Exact rectangle FOV support removes the inscribed-cone blind zones, flange-referenced basis "
-        f"vectors align the rectangular aperture with true optical roll, and roll-offset exploration plus self-collision and segment "
-        f"safety prevent kinematically feasible-looking yet non-executable poses. Full per-metric R22 results are given in Table S12."
+        f"The physical-upgrade study isolates the cumulative effect of physical consistency upgrades on development parts under "
+        f"spatial albedo (budget $K = 10$, 5 seeds, $n = 30$ paired cells per variant). Upgrading from the legacy physical "
+        f"model to the reference configuration raises mean effective coverage from {r22_eff_leg:.4f} to {r22_eff_full:.4f} "
+        f"and feature effective coverage to {r22_feat_full:.4f} ({{fig:fov_physics}}c). This cumulative change bundles the "
+        f"rectangular gate, flange-referenced basis, roll-offset exploration and segment safety; the next table separates the "
+        f"field variants. Full per-metric results are given in Table S12."
     ))
     # R23 table
     r23_meths = ["fov_circle_nobasis", "fov_rect_worldup", "fov_rect_flangebasis", "field_task_only"]
@@ -1215,9 +1249,18 @@ def build_manuscript_v2(c: V2Ctx) -> Dict[str, Any]:
             f"{c.mean_sd(23, m, 'joint_travel_rad', 'spatial')[0]:.2f}",
         ])
     B.append(TAB("fov_ablation", "FOV geometry and field-basis ablation on development parts under spatial albedo (5 seeds, mean ± SD).",
-                 ["Field variant", "Eff. coverage", "Feature eff.", "RMSE (mm)", "GUM $u_c$ (mm)", "Travel (rad)"],
+                 ["Field variant", "Eff. coverage", "Feature eff.", "RMSE (mm)", "Fused $u_c$ (mm)", "Travel (rad)"],
                  rows23, align="lccccc",
                  note="A circular FOV gate with a flange-aligned basis (same configuration with flange_basis_field enabled) yields values identical to the first row and is omitted: a circular cone is invariant to roll about the optical axis, so the image basis matters only for the rectangular gate. Likewise, a measurement field evaluated with a world-fixed up-vector at a rectangular FOV reduces to the rect-FOV/world-up row and is not listed twice."))
+    B.append(P(
+        "{{tab:fov_ablation}} separates the field variants under spatial albedo. The rectangular gate with a world-fixed "
+        "up-vector reaches 0.5698 mean effective coverage, slightly below the circular gate (0.5758), whereas the "
+        "flange-referenced rectangular gate reaches 0.5817. The aperture shape alone therefore did not raise coverage here; "
+        "the gain appeared when the rectangular aperture co-rotated with optical roll. The task-only field without measurement "
+        "gates reaches 0.5764, so the measurement gates contribute mainly in combination with the flange-referenced basis. "
+        "The legacy value 0.5167 in the preceding paragraph comes from the full cumulative upgrade sequence and is not "
+        "directly comparable with the 0.5758 circular-gate row, which already includes several other upgrades."
+    ))
 
     # R24 pool table
     r24_meths = ["pool_legacy_wi04", "pool_legacy_wi12", "pool_ms_wi02", "pool_ms_wi04", "pool_ms_wi08",
@@ -1232,8 +1275,8 @@ def build_manuscript_v2(c: V2Ctx) -> Dict[str, Any]:
             f"{c.mean_sd(24, m, 'joint_travel_rad', 'spatial')[0]:.2f}",
             f"{c.mean_sd(24, m, 'plan_time_s', 'spatial')[0]:.1f}",
         ])
-    B.append(TAB("pool_study", "Candidate pool geometry and motion-cost penalty on development parts (3 seeds). Nominal/spatial effective coverage, spatial GUM uncertainty, joint travel and cold planning time are averaged over 6 DEV parts.",
-                 ["Pool / weight configuration", "Eff. (nom.)", "Eff. (spat.)", "GUM $u_c$ (spat., mm)", "Travel (rad)", "Plan time (s)"],
+    B.append(TAB("pool_study", "Candidate pool geometry and motion-cost penalty on development parts (3 seeds). Nominal/spatial effective coverage, spatial fused uncertainty, joint travel and cold planning time are averaged over 6 development parts.",
+                 ["Pool / weight configuration", "Eff. (nom.)", "Eff. (spat.)", "Fused $u_c$ (spat., mm)", "Travel (rad)", "Plan time (s)"],
                  rows24, align="lccccr"))
 
     # R25 DEV landscape + fig 1 motivation
@@ -1243,7 +1286,7 @@ def build_manuscript_v2(c: V2Ctx) -> Dict[str, Any]:
                  "a small number of views and achieves limited surface coverage, whereas running the same view score to the full "
                  "budget recovers coverage at higher travel. Mean executed view counts are printed inside the bars. (b) Metric "
                  "audit under photometric stress: comparing surviving-only RMSE across methods can favour methods that drop "
-                 "difficult views; GUM standard uncertainty $u_c$ and common-mask RMSE provide complementary checks. Error bars "
+                 "difficult views; model-based fused standard uncertainty $u_c$ and common-mask RMSE provide complementary checks. Error bars "
                  "denote ±1 SD over n = 30 runs.", width=1.0))
 
     r25_meths = ["mif_v2_ref", "yang_obs_fill", "nbv", "visibility_cone", "degeneracy_nbv", "feature_fmq",
@@ -1259,8 +1302,8 @@ def build_manuscript_v2(c: V2Ctx) -> Dict[str, Any]:
             f"{c.mean_sd(25, m, 'gum_std_unc_mm', 'stress')[0]:.4f}",
             f"{c.mean_sd(25, m, 'joint_travel_rad', 'stress')[0]:.2f}",
         ])
-    B.append(TAB("dev_landscape", "Development baseline landscape on AUBO i10 (6 development parts, 5 seeds, budget K = 10). Executed views reflect native early stopping where enabled. Full mean ± SD values appear in Table S11.",
-                 ["Method", "Eff. (nom.)", "Eff. (spat.)", "Eff. (stress)", "Views (stress)", "GUM $u_c$ (mm)", "Travel (rad)"],
+    B.append(TAB("dev_landscape", "Development baseline landscape on AUBO i10 (6 development parts, 5 seeds, budget K = 10). The MIF-ARM row is the reference preset used for development comparisons, not the frozen configuration evaluated in Section 6.4. Executed views reflect native early stopping where enabled. Full mean ± SD values appear in Table S11.",
+                 ["Method", "Eff. (nom.)", "Eff. (spat.)", "Eff. (stress)", "Views (stress)", "Fused $u_c$ (mm)", "Travel (rad)"],
                  rows25, align="lcccccc"))
     B.append(P(
         f"Under the Round-2 fair execution gate, the strongest baseline in mean coverage on DEV is `{r25_top_name(c)}` "
@@ -1294,7 +1337,7 @@ def build_manuscript_v2(c: V2Ctx) -> Dict[str, Any]:
         "clearance, table clearance or self-collision), not solely self-collision."
     )
 
-    B.append(H(2, "Closed-loop belief, diversity and sensitivity mechanisms on DEV (R26–R35)"))
+    B.append(H(2, "Reflectance-belief, diversity and sensitivity mechanisms"))
     r26_meths = ["cl_open_loop", "cl_model_nominal", "cl_obs_nominal", "cl_hybrid_fb", "belief_model_s025",
                  "belief_post_s015", "belief_post_s025", "belief_post_s040", "belief_post_mean05"]
     rows26 = []
@@ -1307,8 +1350,8 @@ def build_manuscript_v2(c: V2Ctx) -> Dict[str, Any]:
             f"{c.mean_sd(26, m, 'gum_std_unc_mm', 'stress')[0]:.4f}",
             f"{c.mean_sd(26, m, 'accuracy_rmse_mm', 'stress')[0]:.4f}",
         ])
-    B.append(TAB("belief_study", "Closed-loop feedback source and Bayesian reflectance belief study on development parts (5 seeds, budget K = 10). Extended precision and prefix-AUC metrics appear in Table S14.",
-                 ["Closed-loop variant", "Eff. (spat.)", "Feat. eff. (spat.)", "Eff. (stress)", "GUM $u_c$ (stress, mm)", "RMSE (stress, mm)"],
+    B.append(TAB("belief_study", "World-model and reflectance-belief feedback study on development parts (5 seeds, budget K = 10). Extended precision and prefix-AUC metrics appear in Table S14.",
+                 ["Feedback variant", "Eff. (spat.)", "Feat. eff. (spat.)", "Eff. (stress)", "Fused $u_c$ (stress, mm)", "RMSE (stress, mm)"],
                  rows26, align="lccccc"))
     B.append(P(_r26_summary(c)))
 
@@ -1325,7 +1368,7 @@ def build_manuscript_v2(c: V2Ctx) -> Dict[str, Any]:
                 f"{c.mean_sd(27, m, 'joint_travel_rad', 'stress')[0]:.2f}",
             ])
     B.append(TAB("div_study", "D-optimal diversity weight w_div and moment direction mode on development parts (viewing direction vs. surface normal; 3 seeds).",
-                 ["Moment mode", "$w_{\\mathrm{div}}$", "Eff. (spat.)", "Eff. (stress)", "GUM $u_c$ (mm)", "Travel (stress, rad)"],
+                 ["Moment mode", "$w_{\\mathrm{div}}$", "Eff. (spat.)", "Eff. (stress)", "Fused $u_c$ (mm)", "Travel (stress, rad)"],
                  r27_rows, align="lccccc"))
 
     # R28 metric audit table: naive RMSE, common mask RMSE vs ref, GUM, coverage, views
@@ -1342,9 +1385,9 @@ def build_manuscript_v2(c: V2Ctx) -> Dict[str, Any]:
             f"{c.mean_sd(28, m, 'view_count', 'stress')[0]:.1f}",
         ])
     B.append(TAB("metric_audit", "Metrology metric audit under stress (development parts, 5 seeds). Common-mask RMSE shows mean RMSE (MIF-ARM preset vs. baseline) restricted pairwise to probes measured by both.",
-                 ["Method", "Eff. cov.", "Naive RMSE (mm)", "GUM $u_c$ (mm)", "Common-mask RMSE (mm)", "Views"],
+                 ["Method", "Eff. cov.", "Naive RMSE (mm)", "Fused $u_c$ (mm)", "Common-mask RMSE (mm)", "Views"],
                  rows28, align="lccccc",
-                 note="Naive surviving-only RMSE and GUM u_c are computed over each method's own fused probes; common-mask RMSE eliminates subset-selection asymmetry."))
+                 note="Naive surviving-only RMSE and fused $u_c$ are computed over each method's own fused probes; common-mask RMSE eliminates subset-selection asymmetry."))
 
     # R29 Yang threshold sensitivity summary
     yg_labels = [m for m in sorted({r["method"] for r in c.rows(29, reg="spatial")})]
@@ -1410,14 +1453,15 @@ def build_manuscript_v2(c: V2Ctx) -> Dict[str, Any]:
     r33_off = c.mean_sd(33, "gs_off", "effective_coverage", "stress")[0]
     r33_base = c.mean_sd(33, "gs_on_base", "effective_coverage", "stress")[0]
     B.append(P(
-        f"Outer-weight joint refinement (R31, 13 configurations) reaches its best mean stress effective coverage of "
-        f"{best31[0]:.4f} at `{best31[1]}` (the reference preset with $w_{{\\mathrm{{div}}}}=0.6$ and $w_{{\\mathrm{{info}}}}=0.4$ is among "
-        f"the grid points). Trust-region inner-loop tuning (R32, 19 configurations on spatial and stress regimes) confirms that "
-        f"small-step trust regions outperform disabling manifold refinement: turning off inner refinement yields "
+        f"These mechanism sweeps were run under the reference preset, not under the final frozen configuration. "
+        f"Outer-weight joint refinement (13 configurations) reaches its best mean stress effective coverage of "
+        f"{best31[0]:.4f} at `{best31[1]}`. Trust-region inner-loop tuning (19 configurations on spatial and stress regimes) "
+        f"confirms that small-step trust regions outperform disabling manifold refinement: turning off inner refinement yields "
         f"{r32_in_off:.4f} stress coverage compared with {best32[0]:.4f} for the best trust-region setting. "
         f"Gaussian-prior scale and feedback ablation gives stress effective coverage {r33_base:.4f} with the Gaussian prior "
-        f"enabled versus {r33_off:.4f} with it disabled; full tables appear in Table S15 "
-        "of the Supplementary Information."
+        f"enabled versus {r33_off:.4f} with it disabled; full tables appear in Table S15 of the Supplementary Information. "
+        f"Because these sweeps did not evaluate the final $w_{{\\mathrm{{cov}}}}=4.0$ and $\\lambda_{{\\mathrm{{move}}}}=0.02$ "
+        f"combination, they are used as mechanism evidence rather than as the provenance of the frozen values."
     ))
 
     # R35 sensitivity summary
@@ -1425,7 +1469,7 @@ def build_manuscript_v2(c: V2Ctx) -> Dict[str, Any]:
     r35_meths = [m for m in sorted({r["method"] for r in c.rows(35, reg="stress")}) if m != "base_candidate"]
     r35_spread = max(abs(c.mean_sd(35, m, "effective_coverage", "stress")[0] - r35_base) for m in r35_meths)
     B.append(P(
-        f"One-at-a-time ±20% hyperparameter sensitivity (R35, following the protocol of Yang et al.'s Table IX "
+        f"One-at-a-time ±20% hyperparameter sensitivity (following the protocol of Yang et al.'s Table IX "
         f"{{cite:yang2026degeneracy}}) perturbs eight parameters ($w_{{\\mathrm{{cov}}}}$, $w_{{\\mathrm{{info}}}}$, $w_{{\\mathrm{{div}}}}$, "
         f"$\\lambda_{{\\mathrm{{move}}}}$, coverage decay exponent, Gaussian kernel bandwidth, belief prior width and precision "
         f"weight) on three photometric regimes. On stress albedo, the largest absolute shift from the unperturbed candidate "
@@ -1434,25 +1478,42 @@ def build_manuscript_v2(c: V2Ctx) -> Dict[str, Any]:
     ))
 
     # Freezing statement
-    B.append(H(2, "Parameter freezing at R36 and DEV confirmation"))
-    fc_rationale = c.frozen_choice.get("rationale", "Selected from development rounds R22-R35.")
-    fc_from = c.frozen_choice.get("selected_from", [])
+    B.append(H(2, "Parameter freezing and development confirmation"))
+    fc_rationale = c.frozen_choice.get("rationale", "Selected from development-stage studies.")
+    fc_rationale = (fc_rationale
+                    .replace("baseline yang_obs_fill", "baseline")
+                    .replace("GUM standard uncertainty", "model-based fused uncertainty"))
     sha_short = c.frozen.get("param_sha256", "")[:16]
+    fcs = getattr(c, "freeze_confirmation", {}).get("summary", {})
+    def _fc_eff(cand: str, reg: str, fallback: float) -> float:
+        try:
+            return float(fcs[reg][cand]["eff"])
+        except Exception:
+            return float(fallback)
+    ref_n = _fc_eff("cand_ref_v2ref", "nominal", c.mean_sd(36, "mif_arm_frozen", "effective_coverage", "nominal")[0])
+    ref_s = _fc_eff("cand_ref_v2ref", "spatial", c.mean_sd(36, "mif_arm_frozen", "effective_coverage", "spatial")[0])
+    ref_t = _fc_eff("cand_ref_v2ref", "stress", c.mean_sd(36, "mif_arm_frozen", "effective_coverage", "stress")[0])
+    fc_n = _fc_eff("cand_wcov4", "nominal", c.mean_sd(36, "mif_arm_frozen", "effective_coverage", "nominal")[0])
+    fc_s = _fc_eff("cand_wcov4", "spatial", c.mean_sd(36, "mif_arm_frozen", "effective_coverage", "spatial")[0])
+    fc_t = _fc_eff("cand_wcov4", "stress", c.mean_sd(36, "mif_arm_frozen", "effective_coverage", "stress")[0])
+    yg_n = _fc_eff("yang_obs_fill", "nominal", 0.5986)
+    yg_t = _fc_eff("yang_obs_fill", "stress", 0.5988)
     B.append(P(
-        f"Based on the development-stage Pareto trade-off across coverage, precision/GUM uncertainty and joint travel (primary "
-        f"sources: the candidate-pool, baseline-landscape, closed-loop, diversity, weight and sensitivity studies), we froze a single "
-        f"MIF-ARM parameter set prior to any held-out experiment. Selection rationale recorded at freeze time: *{fc_rationale}* "
-        f"The canonical JSON parameter dictionary was hashed with SHA-256 (`{sha_short}…`, full digest in Table S1 and code "
-        f"hashes in Table S2 of the Supplementary Information) and written to `frozen_params_v2.json` in R36 after DEV evaluation. R36 "
-        f"DEV confirmation gives frozen MIF-ARM effective coverage of "
-        f"{c.mean_sd(36, 'mif_arm_frozen', 'effective_coverage', 'nominal')[0]:.4f} (nominal), "
-        f"{c.mean_sd(36, 'mif_arm_frozen', 'effective_coverage', 'spatial')[0]:.4f} (spatial) and "
-        f"{c.mean_sd(36, 'mif_arm_frozen', 'effective_coverage', 'stress')[0]:.4f} (stress). All subsequent experiments "
-        "R37–R41 load this immutable file and verify the digest before running."
+        f"Parameter selection used development parts only. A pre-freeze confirmation compared five candidate configurations "
+        f"across all three regimes (540 runs, five seeds). The reference preset reached mean effective coverage {ref_n:.4f} "
+        f"(nominal), {ref_s:.4f} (spatial) and {ref_t:.4f} (stress), whereas the selected configuration "
+        f"($w_{{\\mathrm{{cov}}}}=4.0$, $\\lambda_{{\\mathrm{{move}}}}=0.02$) reached {fc_n:.4f}, {fc_s:.4f} and "
+        f"{fc_t:.4f}; the full-budget Yang score reached {yg_n:.4f} and {yg_t:.4f} on the corresponding nominal and stress runs. "
+        f"The selection record states: *{fc_rationale}* The canonical parameter dictionary was hashed with SHA-256 "
+        f"(`{sha_short}…`, full digest in Table S1 and code hashes in Table S2) and written to the frozen-parameter file. "
+        f"The frozen model then reached development effective coverage {c.mean_sd(36, 'mif_arm_frozen', 'effective_coverage', 'nominal')[0]:.4f} "
+        f"(nominal), {c.mean_sd(36, 'mif_arm_frozen', 'effective_coverage', 'spatial')[0]:.4f} (spatial) and "
+        f"{c.mean_sd(36, 'mif_arm_frozen', 'effective_coverage', 'stress')[0]:.4f} (stress). All subsequent held-out experiments "
+        "load this immutable file and verify the digest before running."
     ))
 
     # 6.3 Main holdout benchmark
-    B.append(H(2, "Primary held-out generalisation benchmark (R37)"))
+    B.append(H(2, "Primary held-out generalisation benchmark"))
     B.append(P(
         "We now report the primary evidence on the six strictly held-out workpieces (`fanuc_base`, `turntable_220`, "
         "`linear_rail`, `battery_tray`, `shock_tower`, `car_door`), none of which contributed to parameter tuning or "
@@ -1463,9 +1524,9 @@ def build_manuscript_v2(c: V2Ctx) -> Dict[str, Any]:
     B.append(FIG("main_benchmark", "fig_v2_4_main_benchmark",
                  "Main benchmark on the six strictly held-out workpieces (AUBO i10, 5 seeds, budget K = 10) under the "
                  "spatial albedo regime: effective coverage, ceiling-normalised effective coverage, feature effective coverage, "
-                 "surviving-probe RMSE, GUM combined standard uncertainty $u_c$ and open-path joint travel. Bar colours are "
+                 "surviving-probe RMSE, model-based fused standard uncertainty $u_c$ and open-path joint travel. Bar colours are "
                  "consistent across all figures (MIF-ARM teal; baselines from blue through grey to dark red and pink). Error "
-                 "bars denote ±1 SD over the 30 paired `(part, seed)` runs. Exact mean values are listed in {{tab:holdout_main}}; "
+                 "bars denote ±1 SD over the 30 paired `(part, seed)` runs. Mean values are listed in {{tab:holdout_main}}; "
                  "corresponding stress and nominal regime tables appear in Tables S4–S6.", width=1.0))
 
     # Main table on stress + spatial compact
@@ -1481,8 +1542,8 @@ def build_manuscript_v2(c: V2Ctx) -> Dict[str, Any]:
             f"{c.mean_sd(37, m, 'joint_travel_rad', 'stress')[0]:.1f}",
             f"{c.mean_sd(37, m, 'view_count', 'stress')[0]:.1f}",
         ])
-    B.append(TAB("holdout_main", "Held-out benchmark (R37) on 6 unseen workpieces with AUBO i10 (budget K = 10, 5 seeds, mean values over n = 30 runs). Full mean ± SD values for all three regimes are in Supplementary Tables S4–S6.",
-                 ["Method", "Eff. (spat.)", "Eff/$U_{\\mathrm{geom}}$ (spat.)", "Feat. eff. (spat.)", "Eff. (stress)", "GUM $u_c$ (mm, stress)", "Travel (rad, stress)", "Views (stress)"],
+    B.append(TAB("holdout_main", "Held-out benchmark on 6 unseen workpieces with AUBO i10 (budget K = 10, 5 seeds, mean values over n = 30 runs). Full mean ± SD values for all three regimes are in Supplementary Tables S4–S6.",
+                 ["Method", "Eff. (spat.)", "Eff/$U_{\\mathrm{geom}}$ (spat.)", "Feat. eff. (spat.)", "Eff. (stress)", "Fused $u_c$ (mm, stress)", "Travel (rad, stress)", "Views (stress)"],
                  main_rows, align="lccccccc",
                  note="Methods ordered with proposed method first, then baseline classes. Effective-coverage paired tests and pairwise common-mask RMSE for MIF-ARM against every baseline are given in the statistical comparison tables immediately below."))
 
@@ -1506,7 +1567,7 @@ def build_manuscript_v2(c: V2Ctx) -> Dict[str, Any]:
                 f"{cm['mean_a']:.4f}/{cm['mean_b']:.4f}" if cm.get("mean_a") is not None else "--",
             ])
         B.append(TAB(tkey,
-                     f"Statistical comparison of frozen MIF-ARM against each baseline on HOLDOUT ({label}, R37). Positive Δ and CI mean MIF-ARM achieves higher effective coverage. Holm p is family-wise adjusted over 9 baselines at the seed level; part-level Wilcoxon is computed over 6 independent workpiece means; W/L is the win/loss count over the 30 paired seeds and r is the matched-pairs rank-biserial correlation (positive favours MIF-ARM). Last column gives pairwise common-mask RMSE (MIF-ARM / baseline, mm).",
+                     f"Statistical comparison of frozen MIF-ARM against each baseline on held-out parts ({label}). Positive Δ and CI mean MIF-ARM achieves higher effective coverage. Holm p is family-wise adjusted over 9 baselines at the seed level; part-level Wilcoxon is computed over 6 independent workpiece means; W/L is the win/loss count over the 30 paired seeds and r is the matched-pairs rank-biserial correlation (positive favours MIF-ARM). Last column gives pairwise common-mask RMSE (MIF-ARM / baseline, mm).",
                      ["Baseline", "Δ Eff. (MIF − base)", "Part-cluster 95% CI", "Holm $p$ (seed)", "Part Wilcoxon $p$", "W/L (seeds)", "Rank-biserial $r$", "Common-mask RMSE"],
                      srows, align="lccccccc"))
 
@@ -1547,15 +1608,15 @@ def build_manuscript_v2(c: V2Ctx) -> Dict[str, Any]:
 
     # 6.4 Closed loop and Pareto on holdout + dev
     B.append(FIG("closed_pareto", "fig_v2_6_closed_loop_pareto",
-                 "(a) Closed-loop feedback state and Bayesian belief variants on development parts under spatial and photometric "
+                 "(a) Posterior-feedback state and reflectance-belief variants on development parts under spatial and photometric "
                  "stress albedo, shown as mean ± 1 SD (n = 30 paired runs) connected per albedo regime; the vertical axis is "
                  "truncated to 0.38–0.78 to resolve the small between-variant differences. (b) Coverage–joint-travel Pareto "
-                 "landscape on held-out photometric stress; each bubble is a method mean and bubble area increases with GUM "
-                 "standard uncertainty $u_c$ (a size key is printed inside the panel), so larger bubbles indicate higher "
+                 "landscape on held-out photometric stress; each bubble is a method mean and bubble area increases with "
+                 "model-based fused standard uncertainty $u_c$ (a size key is printed inside the panel), so larger bubbles indicate higher "
                  "measurement uncertainty. Axes in (b) are truncated to the data range.", width=1.0))
 
     # 6.5 Cross-arm
-    B.append(H(2, "Cross-arm transfer with reach-verified placement (R38)"))
+    B.append(H(2, "Cross-arm transfer with reach-verified placement"))
     r38_meths = [m for m in ["mif_arm_frozen", "nbv", "visibility_cone", "degeneracy_nbv", "yang_obs_fill"] if c.rows(38, method=m)]
     car_rows = []
     for m in r38_meths:
@@ -1568,7 +1629,7 @@ def build_manuscript_v2(c: V2Ctx) -> Dict[str, Any]:
             f"{c.mean_sd(38, m, 'effective_coverage', 'stress', arm='i7')[0]:.4f}",
             f"{c.mean_sd(38, m, 'effective_coverage', 'stress', arm='i5')[0]:.4f}",
         ])
-    B.append(TAB("crossarm", "Cross-arm frozen-parameter generalisation (R38) across all 12 workpieces with automatic reach-verified placement per arm (5 seeds per arm and part).",
+    B.append(TAB("crossarm", "Cross-arm frozen-parameter generalisation across all 12 workpieces with automatic reach-verified placement per arm (5 seeds per arm and part).",
                  ["Method", "Spat. i10", "Spat. i7", "Spat. i5", "Stress i10", "Stress i7", "Stress i5"],
                  car_rows, align="lcccccc"))
     B.append(P(_crossarm_narrative(c)))
@@ -1584,12 +1645,12 @@ def build_manuscript_v2(c: V2Ctx) -> Dict[str, Any]:
     abl_map = [
         ("abl_no_manifold_inner", "w/o manifold inner refinement"),
         ("abl_task_only_field", "task-only field (no measurement modulation)"),
-        ("abl_no_closed_loop", "w/o closed-loop feedback"),
+        ("abl_no_closed_loop", "w/o posterior feedback"),
         ("abl_no_gs_prior", "w/o Gaussian confidence prior"),
         ("abl_circle_fov_field", "circle FOV field + world basis"),
         ("abl_no_roll_opt", "w/o flange roll optimisation"),
         ("abl_no_div_diversity", "w/o D-optimal diversity ($w_{\\mathrm{div}}=0$)"),
-        ("abl_no_belief_nominal", "w/o Bayesian reflectance belief (model state)"),
+        ("abl_no_belief_nominal", "w/o posterior reflectance belief (model state)"),
         ("abl_obs_cov_instead", "observed-only residual instead of posterior"),
         ("abl_legacy_pool", "legacy normal-shell pool (490 mm)"),
         ("abl_no_self_seg_safety", "w/o self-collision & segment safety"),
@@ -1610,8 +1671,8 @@ def build_manuscript_v2(c: V2Ctx) -> Dict[str, Any]:
             f"{c.mean_sd(39, key, 'gum_std_unc_mm', 'stress')[0]:.4f}",
             f"{st_st['p_part_wilcoxon']:.4f}",
         ])
-    B.append(TAB("holdout_ablation", "Held-out module ablation (6 unseen parts, 5 seeds): change in effective coverage (ablation minus full frozen model, where ablation minus full < 0 means the module contributes positively to coverage). CIs, GUM values and Wilcoxon p refer to photometric stress.",
-                 ["Removed / modified module", "Δ Eff. (stress)", "Δ Eff. 95% CI (stress)", "Δ Eff. (spat.)", "Ablated GUM $u_c$ (mm)", "Part Wilcoxon $p$"],
+    B.append(TAB("holdout_ablation", "Held-out module ablation (6 unseen parts, 5 seeds): change in effective coverage (ablation minus full frozen model, where ablation minus full < 0 means the module contributes positively to coverage). CIs, fused $u_c$ values and Wilcoxon p refer to photometric stress.",
+                 ["Removed / modified module", "Δ Eff. (stress)", "Δ Eff. 95% CI (stress)", "Δ Eff. (spat.)", "Ablated $u_c$ (mm)", "Part Wilcoxon $p$"],
                  abl_rows, align="lccccc"))
     B.append(P(_ablation_narrative(c)))
 
@@ -1660,16 +1721,16 @@ def build_manuscript_v2(c: V2Ctx) -> Dict[str, Any]:
             f"{c.mean_sd(37, m, 'cycle_time_s', 'stress')[0]:.2f}",
             f"{c.mean_sd(37, m, 'max_joint_step_rad', 'stress')[0]:.3f}",
         ])
-    B.append(TAB("timing_audit", "Computational cost and motion audit. Cold-cache parallel-pool planning wall time from R37 (spatial regime, mean ± SD over the 6 held-out parts; each unique part-method plan is timed once with caches cleared and shared across its 5 draw seeds), uncontended single-process cold timing from the determinism audit (6 audited parts, IK/collision caches explicitly cleared before every method), estimated robot cycle motion time and the mean of the per-trajectory maximum joint step in the stress regime. Extended motion and safety metrics appear in Table S10.",
+    B.append(TAB("timing_audit", "Computational cost and motion audit. Cold-cache parallel-pool planning wall time from the held-out benchmark (spatial regime, mean ± SD over the 6 held-out parts; each unique part-method plan is timed once with caches cleared and shared across its 5 draw seeds), uncontended single-process cold timing from the determinism audit (6 audited parts, IK/collision caches explicitly cleared before every method), estimated robot cycle motion time and the mean of the per-trajectory maximum joint step in the stress regime. Extended motion and safety metrics appear in Table S10.",
                  ["Method", "Parallel plan time (s)", "Single-process cold (s)", "Cycle time (s, stress)", "Mean max joint step (rad)"],
                  ct_rows, align="lcccc"))
     B.append(P(
-        f"In an independent fresh-process audit (R41), each selected part was planned twice from completely cleared caches in "
+        f"In an independent fresh-process determinism audit, each selected part was planned twice from completely cleared caches in "
         f"separate planner and kinematics instances. Across all audited parts, the maximum absolute difference between joint "
         f"trajectories was {qmax:.3e} rad and the maximum absolute difference in coverage/RMSE metrics was {mdmax:.3e}, "
         f"confirming bit-level deterministic replay of the planner independent of multiprocessing task scheduling (wall-clock "
         f"timing excluded). Uncontended single-process cold planning times are reported in the second numeric column of "
-        f"{{tab:timing_audit}}. Across all {len(c.rows(37))} HOLDOUT trajectories in R37 (10 methods × 6 parts × 3 regimes × 5 draw seeds), "
+        f"{{tab:timing_audit}}. Across all {len(c.rows(37))} held-out trajectories (10 methods × 6 parts × 3 regimes × 5 draw seeds), "
         f"there were {st_tot_37} recorded station collision, self-collision or table violations, and {interp_tot_37} failing "
         + (f"post-hoc 11-point interpolation checks; the shared gate therefore eliminated all sampled interior-point infeasibilities under the audit's feasibility definition."
            if interp_tot_37 == 0 else
@@ -1682,7 +1743,7 @@ def build_manuscript_v2(c: V2Ctx) -> Dict[str, Any]:
         "are physically motivated parametric surrogates calibrated to plausible structured-light behaviour, not calibrated to "
         "a specific commercial projector-camera model's empirical intensity histogram. Real surfaces with specular multiple "
         "reflections, subsurface scattering or ambient illumination flicker may exhibit different dropout surfaces. Validating "
-        "the same planner on a physical robot–scanner cell with calibrated GUM Type B uncertainty components is essential future work.",
+        "the same planner on a physical robot–scanner cell with calibrated Type B uncertainty components is essential future work.",
         "**Model-based geometry and known registration.** The planner and metrology evaluator assume an accurate CAD model of "
         "the workpiece and accurate robot–part placement. In a real inspection cell, workpiece localisation error, thermal "
         "deformation, robot absolute kinematic accuracy (typically 0.5–1 mm for industrial arms without calibration) and flange "
@@ -1701,61 +1762,76 @@ def build_manuscript_v2(c: V2Ctx) -> Dict[str, Any]:
         "per segment along the linear joint-space path; robot links are represented by capsules for non-adjacent self-collision, "
         "and no continuous swept-volume collision check or online re-planning between stations is performed. A thin obstacle "
         "intersecting the swept volume between two sample points could therefore escape detection. The post-hoc audit uses the "
-        "same 11-point discretisation and measures consistency of gating rather than geometric exactness; certifying physical "
+        "same 11-point discretisation and measures consistency of gating rather than geometric fidelity; certifying physical "
         "execution would require swept-CCD or continuous collision checking.",
-        "**Simplified GUM model.** Our combined standard uncertainty $u_c$ uses inverse-variance fusion of per-observation "
-        "noise standard deviations $\\sigma_{i,v}$; it excludes Type B calibration uncertainties (camera intrinsic calibration, "
-        "projector focus, kinematic chain error) and correlation between overlapping fringe patches, and like all fused metrics "
-        "is evaluated on the measured subset unless common-masked.",
+        "**Model-based, not full GUM, uncertainty.** Our fused standard uncertainty $u_c$ follows inverse-variance GUM "
+        "weighting but is not a complete GUM uncertainty budget: it excludes Type B calibration uncertainties (camera intrinsic "
+        "calibration, projector focus, kinematic chain error) and correlation between overlapping fringe patches, and, like "
+        "all fused metrics, is evaluated on the measured subset unless common-masked. It should not be read as metrological "
+        "traceability.",
+        "**Coverage comparison is not travel-matched.** View budgets were matched by view count, not by joint travel; at $K=10$ "
+        "the full-budget Yang score uses about 67% more joint travel than MIF-ARM. Interpolated matched-travel comparisons "
+        "(Sections 6.4 and 6.7) are approximate, based on three seeds per budget and piecewise-linear interpolation, and are not a "
+        "substitute for re-tuning each baseline under an explicit travel budget.",
+        "**Mixed accuracy evidence and unresolved posterior feedback.** Pairwise common-mask RMSE does not favour MIF-ARM "
+        "uniformly, and the part-cluster interval for the fused-uncertainty difference against the strongest baseline includes "
+        "zero. Held-out ablations resolve a coverage contribution for the Gaussian confidence prior but not for the Bayesian "
+        "reflectance belief or observed-only residual variants; the posterior module is therefore retained as optional and "
+        "should not be regarded as a validated coverage driver.",
     ]))
 
     # ---------------- 7. Conclusions ----------------
     B.append(H(1, "Conclusions"))
+    trav_top = c.mean_sd(37, top_b, "joint_travel_rad", "stress")[0]
     B.append(P(
         "This work presented MIF-ARM, a measurement-aware information-field planner on the 6-DoF robot kinematic manifold "
-        "with Bayesian reflectance feedback and independent metrological evaluation for structured-light 3D inspection. "
-        "The study directly addressed the objective mismatch between registration-oriented degeneracy-aware view selection "
+        "with optional posterior reflectance feedback and model-based fused uncertainty evaluation for structured-light 3D "
+        "inspection. The study targeted the objective mismatch between registration-oriented degeneracy-aware view selection "
         "and full-surface dimensional metrology. Under a common execution-verified safety gate and budget-filled strong "
         f"baselines, Yang's native early-stopping rule terminated after {yg_views:.2f} views on average on held-out stress parts "
-        f"and covered {yg_eff:.4f} of the reference area, whereas budget-filling the view score raised mean stress coverage substantially "
-        f"with larger travel ({tb_st_eff:.4f} effective coverage at {yfill_trav:.2f} rad travel for full-budget Yang, compared with "
-        f"{m_st_eff:.4f} at {m_st_trav:.2f} rad for MIF-ARM"
-        + (f", and {tb_st_eff:.4f} for the strongest stress baseline {NICE_M[top_b]})." if top_b != "yang_obs_fill" else ").")
+        f"and covered {yg_eff:.4f} of the reference area, whereas budget-filling the view score raised mean stress coverage to "
+        f"{tb_st_eff:.4f} at {trav_top:.2f} rad travel. MIF-ARM reached {m_st_eff:.4f} at {m_st_trav:.2f} rad, about "
+        f"{travel_saving_pct:.0f}% less travel; at matched travel the coverage ordering depends on the budget, and MIF-ARM does "
+        "not dominate the full-budget Yang score in coverage."
     ))
     B.append(P(
-        f"Methodologically, integrating an exact tangent-rectangle FOV field in the flange camera basis, a multi-standoff "
-        f"collision-verified candidate pool, a D-optimal viewing-direction log-determinant diversity term, trust-region manifold "
-        f"refinement, and a Bernoulli reflectance posterior with measured-once residual coverage addressed the six weaknesses "
-        f"listed in Section 1.3, in particular single-shell geometric narrowness, greedy viewing-direction clustering and "
-        f"false confidence on unmeasured dark patches. Across the 12-workpiece programme, parameters were frozen "
-        f"and SHA-256 locked on six development parts before six unseen parts were evaluated."
+        f"Methodologically, the smooth tangent-rectangle FOV field in the flange camera basis, the multi-standoff "
+        f"collision-verified candidate pool, the D-optimal viewing-direction log-determinant diversity term, trust-region "
+        f"manifold refinement and the optional Bernoulli reflectance posterior with measured-once residual coverage were "
+        f"intended to address the six weaknesses listed in Section 1.3. The held-out evidence supports the Gaussian confidence "
+        f"prior most clearly, does not resolve a coverage benefit for posterior reflectance feedback, and shows mixed "
+        f"common-mask accuracy and inconclusive fused-uncertainty differences. Across the 12-workpiece programme, parameters "
+        f"were frozen and SHA-256 locked on six development parts before six unseen parts were evaluated."
     ))
     B.append(P(
         f"On the strictly held-out suite under photometric stress, MIF-ARM achieved mean effective coverage {m_st_eff:.4f} "
-        f"(spatial albedo {m_sp_eff:.4f}), mean GUM combined standard uncertainty {m_st_gum:.4f} mm and open-path joint travel "
+        f"(spatial albedo {m_sp_eff:.4f}), mean model-based fused standard uncertainty {m_st_gum:.4f} mm and open-path joint travel "
         f"{m_st_trav:.2f} rad, with deterministic cross-process replay and "
-        + (f"{st_tot_37} station and {interp_tot_37} post-hoc interpolated safety violations recorded across the R37 benchmark. "
+        + (f"{st_tot_37} station and {interp_tot_37} post-hoc interpolated safety violations recorded across the held-out benchmark. "
            if (st_tot_37 == 0 and interp_tot_37 == 0) else
-           f"recorded safety-audit totals of {st_tot_37} station and {interp_tot_37} interpolated failures summed over the three R37 photometric regimes (10 per regime, all from the gain_frontier baseline, with zero failures for MIF-ARM; per-method stress-regime counts are in Table S10). ")
-        + "Held-out module ablations and cross-arm tests (Sections 6.5–6.6) delineate which components carry the largest "
-        "measurable effect on unseen geometries and which are geometry- or regime-dependent. The remaining critical step toward "
-        "industrial deployment is physical-cell validation with a calibrated structured-light sensor and real surface "
-        "reflectance maps to replace the surrogate return model."
+           f"fused safety-audit totals of {st_tot_37} station and {interp_tot_37} interpolated failures summed over the three "
+           f"held-out photometric regimes (all from the Gain-frontier baseline, with zero failures for MIF-ARM; per-method "
+           f"stress-regime counts are in Table S10). ")
+        + "Held-out module ablations, cross-arm tests, budget scaling and matched-travel interpolation (Sections 6.5–6.7) "
+        "delineate which components carry measurable effects on unseen geometries and which are geometry- or regime-dependent. "
+        "Before physical deployment, three extensions are required: equal-travel baseline tuning, a full GUM uncertainty budget "
+        "with calibrated Type B components, and physical-cell validation with a real structured-light scanner and measured "
+        "surface reflectance maps."
     ))
 
     cover_letter = f"""Dear Editor-in-Chief and Associate Editors of *Optics & Laser Technology*,
 
 We are pleased to submit our manuscript entitled "{title}" for consideration as a research article in *Optics & Laser Technology*.
 
-Three-dimensional structured-light scanning is central to non-contact optical inspection, yet viewpoint planning for robot-mounted scanners is still commonly evaluated either by geometric visibility alone or by stopping rules inherited from point-cloud registration. Following our review of the literature, including your journal's recent feature-oriented viewpoint planning work (Zhang et al., *Opt. Laser Technol.* 203 (2026) 116282), and the differentiable information field paradigm of InfoField3D, this manuscript makes three concrete advances for optical measurement:
+Three-dimensional structured-light scanning is central to non-contact optical inspection, yet viewpoint planning for robot-mounted scanners is still commonly evaluated either by geometric visibility alone or by stopping rules inherited from point-cloud registration. Building on structured-light metrology and view-planning literature, including your journal's feature-oriented viewpoint planning work (Zhang et al., *Opt. Laser Technol.* 203 (2026) 116282) and the differentiable information field paradigm of InfoField3D, this manuscript makes three advances for optical measurement:
 
-1. We formulate a differentiable measurement-quality information field with an exact tangent-rectangle FOV gate evaluated in the true 6-DoF flange-referenced camera basis, coupled to URDF kinematics, capsule self-collision and 11-point interpolation segment safety.
-2. We develop a manifold-coupled closed-loop planner combining a multi-standoff collision-verified pool, precision-weighted posterior coverage gain, D-optimal viewing-direction log-determinant diversity, trust-region inner refinement, and a Bernoulli grid posterior over surface reflectance that directs re-inspection toward dark patches that dropped out.
-3. We provide a rigorous metrology-oriented evaluation protocol on 12 workpieces (6 development, 6 strictly held-out) against nine execution-verified baselines, including an independent equation-level re-implementation of Yang, Gai & Da's degeneracy-aware view planner (IEEE TVCG 2026), comparing both its native registration stopping rule and a full-budget version of its view score. Parameters are SHA-256 frozen prior to holdout evaluation, and all metrics include ceiling-normalised coverage, pairwise common-mask RMSE and GUM standard uncertainty alongside part-cluster bootstrap confidence intervals and Wilcoxon–Holm tests.
+1. We formulate a differentiable measurement-quality information field with a smooth tangent-rectangle FOV gate (logistic edge steepness 90 rad^-1) evaluated in the 6-DoF flange-referenced camera basis, coupled to URDF kinematics, capsule self-collision and 11-point interpolation segment safety.
+2. We develop a manifold-coupled planner combining a multi-standoff collision-verified pool, precision-weighted posterior coverage gain, D-optimal viewing-direction log-determinant diversity, trust-region inner refinement, and an optional Bernoulli grid posterior over surface reflectance. Held-out ablations support the Gaussian confidence prior but do not resolve a coverage benefit for the posterior reflectance module; we report this result rather than presenting the module as a validated driver.
+3. We provide a metrology-oriented evaluation protocol on 12 workpieces (6 development, 6 strictly held-out) against nine execution-verified baselines, including an independent equation-level re-implementation of Yang, Gai & Da's degeneracy-aware view planner (IEEE TVCG 2026). We compare both its native registration stopping rule and a full-budget version of its view score. Parameters were SHA-256 frozen before holdout evaluation, and we report ceiling-normalised coverage, pairwise common-mask RMSE, model-based inverse-variance fused uncertainty (following GUM weighting but excluding Type B terms), part-cluster bootstrap intervals, Wilcoxon–Holm tests, matched-travel interpolation, and cross-arm, ablation and budget results.
 
-On strictly held-out workpieces under photometric stress, MIF-ARM achieves effective coverage {m_st_eff:.4f} (compared with {tb_st_eff:.4f} for the strongest baseline by mean stress coverage, the full-budget Yang view score, and {yg_eff:.4f} for native Yang early stopping), with mean GUM standard uncertainty {m_st_gum:.4f} mm and joint travel {m_st_trav:.2f} rad, about 40% less than the full-budget Yang score. We report this coverage trade-off explicitly and quantify which planner modules and arm models drive it, rather than claiming uniform dominance.
+On strictly held-out workpieces under photometric stress at ten views, MIF-ARM achieves effective coverage {m_st_eff:.4f}, compared with {tb_st_eff:.4f} for the full-budget Yang view score and {yg_eff:.4f} for Yang's native early stopping. MIF-ARM uses {m_st_trav:.2f} rad of joint travel versus {yfill_trav:.2f} rad for the full-budget Yang score (about {travel_saving_pct:.0f}% less). Its model-based fused uncertainty is {m_st_gum:.4f} mm versus {tb_st_gum:.4f} mm for that baseline, but the paired part-cluster interval includes zero. At matched travel, coverage ordering depends on budget; common-mask RMSE is mixed; and the coverage–travel trade-off is the clearest held-out separation. We report these limitations explicitly rather than claiming uniform dominance.
 
-All results are obtained in a calibrated structured-light simulation with hash-locked parameters and execution-verified baselines; the manuscript states this scope explicitly and identifies physical-cell validation with a calibrated scanner as the essential next step. We confirm that this manuscript is original, has not been published previously and is not under consideration elsewhere. All simulation data, raw experiment logs and evaluation scripts are organised for open reproducibility upon acceptance. Declaration of AI-assisted tools usage and author details will be finalised by the authors prior to formal submission.
+All results are obtained in a controlled surrogate structured-light simulation with hash-locked parameters and execution-verified baselines; the model is not calibrated to a commercial projector–camera system, and the manuscript states this scope explicitly. Physical-cell validation with a calibrated scanner is the essential next step. We confirm that this manuscript is original, has not been published previously and is not under consideration elsewhere. Simulation data, experiment logs and evaluation scripts are organised for open reproducibility upon acceptance. Author details, funding and the AI-assisted tools declaration will be finalised by the authors prior to formal submission.
 
 Sincerely,
 The Authors
@@ -1786,8 +1862,8 @@ def _r26_summary(c: V2Ctx) -> str:
     lo_fb = min(cl[k] for k in ("cl_model_nominal", "cl_obs_nominal", "cl_hybrid_fb", "belief_post_s025"))
     hi_fb = max(cl[k] for k in ("cl_model_nominal", "cl_obs_nominal", "cl_hybrid_fb", "belief_post_s025"))
     return (
-        f"{{tab:belief_study}} isolates the contribution of closed-loop feedback on the development workpieces under "
-        f"photometric stress. The open-loop variant (no closed-loop update and no Gaussian confidence prior) reaches "
+        f"{{tab:belief_study}} isolates the contribution of posterior feedback on the development workpieces under "
+        f"photometric stress. The open-loop variant (no posterior update and no Gaussian confidence prior) reaches "
         f"{cl['cl_open_loop']:.4f} mean effective coverage. Closing the loop with model-state coverage and a nominal "
         f"reflectance belief raises this to {cl['cl_model_nominal']:.4f}; observed-state coverage with a nominal belief "
         f"gives {cl['cl_obs_nominal']:.4f}, hybrid feedback gives {cl['cl_hybrid_fb']:.4f}, and the posterior coverage state "
@@ -1832,7 +1908,6 @@ def _holdout_narrative(c: V2Ctx, top_b: str, tb_st_eff: float, m_st_eff: float,
     holm_st = c.holm_for(37, "mif_arm_frozen", ORDER10, "effective_coverage", "stress", hb=True).get(top_b, 1.0)
     part_w = st_st["p_part_wilcoxon"]
 
-    # GUM comparison direction on stress vs top_b, plus travel vs NBV (non-cherry-picked motion cost).
     gum_p = c.paired(37, "mif_arm_frozen", top_b, "gum_std_unc_mm", "stress", hb=False)
     trv_p = c.paired(37, "mif_arm_frozen", "yang_obs_fill", "joint_travel_rad", "stress", hb=False)
     trv_n = c.paired(37, "mif_arm_frozen", "nbv", "joint_travel_rad", "stress", hb=False)
@@ -1859,7 +1934,7 @@ def _holdout_narrative(c: V2Ctx, top_b: str, tb_st_eff: float, m_st_eff: float,
         f"{abs((m_st_trav - yfill_trav) / max(yfill_trav, 1e-6) * 100):.1f}% shorter than the full-budget Yang score"
         f" (paired part Wilcoxon p = {trv_p['p_part_wilcoxon']:.4f}, CI {_ci_str(trv_p, 2)} rad, W/L = {trv_p['wins']}/{trv_p['losses']})"
         if m_st_trav < yfill_trav else
-        f"{(m_st_trav - yfill_trav) / max(yfill_trav, 1e-6) * 100:.1f}% longer than the full-budget Yang score"
+        f"{abs((m_st_trav - yfill_trav) / max(yfill_trav, 1e-6) * 100):.1f}% longer than the full-budget Yang score"
         f" (paired part Wilcoxon p = {trv_p['p_part_wilcoxon']:.4f})"
     )
     trv_vs_nbv_txt = (
@@ -1867,10 +1942,46 @@ def _holdout_narrative(c: V2Ctx, top_b: str, tb_st_eff: float, m_st_eff: float,
         if m_st_trav < nbv_trav else
         f"longer than that of Greedy NBV ({m_st_trav:.2f} vs. {nbv_trav:.2f} rad; paired difference {trv_n['mean_diff_a_minus_b']:+.2f} rad, part Wilcoxon p = {trv_n['p_part_wilcoxon']:.4f})"
     )
+    # Pairwise common-mask RMSE: report the observed direction without assuming a uniform win.
+    better_cm, worse_cm = [], []
+    short_cm = {"nbv": "Greedy NBV", "normal_raster": "Normal raster", "gs_nbv": "3DGS-splat NBV",
+                "yang_obs_fill": "the full-budget Yang score"}
+    for reg in ("spatial", "stress"):
+        for m, lab in short_cm.items():
+            cm = c.cm_rmse(37, "mif_arm_frozen", m, reg)
+            if cm.get("mean_a") is None or cm.get("mean_b") is None:
+                continue
+            a, b = float(cm["mean_a"]), float(cm["mean_b"])
+            item = f"{lab} ({reg}: {a:.4f} vs. {b:.4f} mm)"
+            if a > b + 1e-12:
+                worse_cm.append(item)
+            elif a < b - 1e-12:
+                better_cm.append(item)
+    if better_cm and worse_cm:
+        cm_txt = ("Pairwise common-mask RMSE is mixed: MIF-ARM is lower (better) than " + "; ".join(better_cm[:3])
+                  + ", while it is higher (worse) than " + "; ".join(worse_cm[:4]) + ".")
+    elif worse_cm:
+        cm_txt = "Pairwise common-mask RMSE is higher (worse) than " + "; ".join(worse_cm[:4]) + "."
+    elif better_cm:
+        cm_txt = "Pairwise common-mask RMSE is lower (better) than " + "; ".join(better_cm[:4]) + "."
+    else:
+        cm_txt = "Pairwise common-mask RMSE differences are not available."
+
+    # Matched-travel comparisons from R40 budget means (3 seeds, piecewise-linear interpolation).
+    def _fmt_cov(v: float) -> str:
+        return f"{v:.4f}" if math.isfinite(v) else "not available"
+    m_trav8 = c.mean_sd(40, "mif_arm_frozen", "joint_travel_rad", "stress", budget=8)[0]
+    m_cov8 = c.mean_sd(40, "mif_arm_frozen", "effective_coverage", "stress", budget=8)[0]
+    m_trav10 = c.mean_sd(40, "mif_arm_frozen", "joint_travel_rad", "stress", budget=10)[0]
+    m_cov10 = c.mean_sd(40, "mif_arm_frozen", "effective_coverage", "stress", budget=10)[0]
+    nbv8 = _eq_travel_coverage(c, "nbv", m_trav8)
+    yang8 = _eq_travel_coverage(c, "yang_obs_fill", m_trav8)
+    nbv10 = _eq_travel_coverage(c, "nbv", m_trav10)
+    yang10 = _eq_travel_coverage(c, "yang_obs_fill", m_trav10)
 
     return (
         f"{{tab:holdout_main}}, {{fig:main_benchmark}} and {{fig:qual3d}} summarise held-out performance. "
-        f"Three observations stand out. First, **registration early stopping limits dimensional completeness**: Yang's native "
+        f"Four observations stand out. First, **registration early stopping limits dimensional completeness**: Yang's native "
         f"degeneracy-aware criterion stops after {yg_views:.2f} views on average on stress workpieces and achieves {yg_eff:.4f} "
         f"effective coverage, well below budget-filling coverage planners such as Greedy NBV ({nbv_st_eff:.4f}) and the same "
         f"Yang view score executed to the full budget ({tb_st_eff:.4f} on stress).\n\n"
@@ -1885,13 +1996,24 @@ def _holdout_narrative(c: V2Ctx, top_b: str, tb_st_eff: float, m_st_eff: float,
         f"{c.mean_sd(37, 'mif_arm_frozen', 'effective_coverage', 'nominal')[0]:.4f} vs. best baseline {best_b_nm_eff:.4f}). "
         f"Relative to conventional Greedy NBV ({nbv_st_eff:.4f} on stress), MIF-ARM's stress coverage difference is "
         f"{cov_n['mean_diff_a_minus_b']:+.4f} (CI {_ci_str(cov_n)}, part Wilcoxon p = {cov_n['p_part_wilcoxon']:.4f}).\n\n"
-        f"Third, **precision and motion efficiency must be read jointly with coverage**. Mean GUM standard uncertainty "
-        f"under stress is {m_st_gum:.4f} mm for MIF-ARM versus {c.mean_sd(37, top_b, 'gum_std_unc_mm', 'stress')[0]:.4f} mm "
-        f"for {NICE_SHORT[top_b]} (paired difference {gum_p['mean_diff_a_minus_b']:+.5f} mm, part-cluster CI {_ci_str(gum_p, 5)} mm). "
-        f"Open-path joint travel on stress is {m_st_trav:.2f} rad for MIF-ARM, {trv_vs_yfill_txt}; it is {trv_vs_nbv_txt}. Pairwise common-mask "
-        f"RMSE (rightmost columns of the comparison tables above) shows whether surviving-only RMSE differences survive "
-        f"when evaluated on identical measured probes. Individual workpiece heterogeneity ({{tab:holdout_perpart}}) "
-        f"reveals which geometries favour each approach rather than hiding trade-offs behind a single grand mean."
+        f"Third, **precision and motion efficiency must be read jointly with coverage**. Mean model-based fused standard "
+        f"uncertainty under stress is {m_st_gum:.4f} mm for MIF-ARM versus "
+        f"{c.mean_sd(37, top_b, 'gum_std_unc_mm', 'stress')[0]:.4f} mm for {NICE_SHORT[top_b]} (paired difference "
+        f"{gum_p['mean_diff_a_minus_b']:+.5f} mm, part-cluster CI {_ci_str(gum_p, 5)} mm, part Wilcoxon $p = "
+        f"{gum_p['p_part_wilcoxon']:.4f}$). Because this interval includes zero, a precision advantage over the strongest "
+        f"coverage baseline is not established; the point estimate is lower by about "
+        f"{abs(gum_p['mean_diff_a_minus_b']) / max(m_st_gum, 1e-9) * 100:.0f}% but remains suggestive. {cm_txt} "
+        f"Open-path joint travel on stress is {m_st_trav:.2f} rad for MIF-ARM, {trv_vs_yfill_txt}; it is {trv_vs_nbv_txt}. "
+        f"Individual workpiece heterogeneity ({{tab:holdout_perpart}}) reveals which geometries favour each approach rather "
+        f"than hiding trade-offs behind a single grand mean.\n\n"
+        f"Fourth, **coverage comparisons depend on the joint-travel budget**. At $K=10$ the full-budget Yang score uses "
+        f"{yfill_trav:.2f} rad versus {m_st_trav:.2f} rad for MIF-ARM. Linear interpolation of the three-seed budget means "
+        f"shows that at MIF-ARM's $K=8$ travel ({m_trav8:.2f} rad), MIF-ARM reaches {m_cov8:.4f}, Greedy NBV "
+        f"{_fmt_cov(nbv8)} and the interpolated Yang score {_fmt_cov(yang8)}; at MIF-ARM's $K=10$ travel "
+        f"({m_trav10:.2f} rad), MIF-ARM reaches {m_cov10:.4f} and the interpolated Yang score {_fmt_cov(yang10)}, whereas "
+        f"Greedy NBV's largest tested travel is 9.83 rad ({_fmt_cov(nbv10)} at {m_trav10:.2f} rad). These interpolated values "
+        f"are approximate (three seeds per budget, piecewise-linear between $K=4,6,8,10,12$) and do not replace a "
+        f"travel-budgeted baseline; they show that coverage ordering is not uniform at matched travel."
     )
 
 
@@ -1901,36 +2023,33 @@ def _arm_count_txt(n: int) -> str:
 
 def _crossarm_narrative(c: V2Ctx) -> str:
     parts_out = []
-    win_arms, behind_arms = [], []
+    yfill_rows = []
     trav = {}
     for a in ("i10", "i7", "i5"):
         m_eff = c.mean_sd(38, "mif_arm_frozen", "effective_coverage", "stress", arm=a)[0]
-        b_eff = max(c.mean_sd(38, m, "effective_coverage", "stress", arm=a)[0] for m in ("nbv", "visibility_cone", "degeneracy_nbv", "yang_obs_fill"))
+        b_eff = max(c.mean_sd(38, m, "effective_coverage", "stress", arm=a)[0]
+                    for m in ("nbv", "visibility_cone", "degeneracy_nbv", "yang_obs_fill"))
         parts_out.append(f"on AUBO {a} (MIF-ARM {m_eff:.4f} vs. best tested baseline {b_eff:.4f})")
-        (win_arms if m_eff >= b_eff else behind_arms).append("AUBO " + a)
+        st = c.paired(38, "mif_arm_frozen", "yang_obs_fill", "effective_coverage", "stress", hb=True, arm=a)
+        yfill_rows.append(
+            f"on AUBO {a} {st['mean_diff_a_minus_b']:+.4f} (part-cluster CI {_ci_str(st)}, six-part Wilcoxon "
+            f"p = {st['p_part_wilcoxon']:.4f})"
+        )
         trav[a] = (c.mean_sd(38, "mif_arm_frozen", "joint_travel_rad", "stress", arm=a)[0],
                    c.mean_sd(38, "yang_obs_fill", "joint_travel_rad", "stress", arm=a)[0])
-    if win_arms:
-        lead_arms = " and ".join(a.replace("AUBO ", "the ") for a in win_arms)
-        rel_sent = ("MIF-ARM therefore exceeds every tested baseline on mean stress coverage on "
-                    + lead_arms
-                    + (" arm" if len(win_arms) == 1 else " arms")
-                    + (", while trailing the strongest baseline on " + " and ".join(a.replace("AUBO ", "the ") for a in behind_arms)
-                       if behind_arms else "")
-                    + f". Under photometric stress, MIF-ARM joint travel is {trav['i7'][0]:.1f} rad on i7 and {trav['i5'][0]:.1f} rad on i5, about half the full-budget Yang score's "
-                    f"{trav['i7'][1]:.1f} and {trav['i5'][1]:.1f} rad and similar to Greedy NBV (Table S16); on i10 the corresponding travel is "
-                    f"{trav['i10'][0]:.1f} rad versus {trav['i10'][1]:.1f} rad for the full-budget Yang score. In the reach-constrained arms, therefore, the multi-standoff pool and shorter "
-                    "trajectories offset the Yang score's denser budget-filling coverage. ")
-    else:
-        rel_sent = ("On mean stress coverage the strongest budget-filled baseline remains slightly ahead of MIF-ARM on all three arms, "
-                    "while MIF-ARM retains substantially shorter joint travel (Table S16). ")
     return (
         "Reach-verified automatic placement prevents degenerate cross-arm comparisons caused by placing a part outside an "
         "arm's workspace. {{tab:crossarm}} and {{fig:crossarm_budget}}a report frozen parameters without any "
-        "per-arm re-tuning: " + "; ".join(parts_out) + ". " + rel_sent + "Because i5 and i7 have shorter reach than i10, close-up standoffs "
-        "near workspace boundaries exercise the singularity and joint-margin gates more heavily, which is reflected in "
-        "both achievable coverage and travel. Per-arm comparisons against each baseline with cluster bootstrap intervals "
-        "are tabulated in Table S16. "
+        "per-arm re-tuning: " + "; ".join(parts_out) + ". The strongest tested baseline on each arm is the full-budget "
+        "Yang score. Mean stress-coverage differences from that baseline are small and not uniformly resolved: "
+        + "; ".join(yfill_rows) + ". The part-cluster intervals include zero on i10 and i5, and on i7 the interval only "
+        "just excludes zero while the six-part Wilcoxon test is non-significant. Against Greedy NBV, Vis.-cone cover and "
+        "Degeneracy NBV, MIF-ARM's mean stress coverage is higher on all three arms and most part-cluster intervals exclude "
+        "zero (Table S16), but these are not the strongest coverage competitors. Under photometric stress, MIF-ARM joint "
+        f"travel is {trav['i7'][0]:.1f} rad on i7 and {trav['i5'][0]:.1f} rad on i5, about half the full-budget Yang score's "
+        f"{trav['i7'][1]:.1f} and {trav['i5'][1]:.1f} rad and similar to Greedy NBV (Table S16); on i10 the corresponding "
+        f"travel is {trav['i10'][0]:.1f} rad versus {trav['i10'][1]:.1f} rad for the full-budget Yang score. On the "
+        "reach-constrained arms the clear separation is therefore shorter travel rather than higher mean coverage. "
         f"As a pre-freeze check on development parts under spatial albedo, the reference candidate achieved effective coverage of "
         f"{c.mean_sd(34, 'mif_v2_cand', 'effective_coverage', 'spatial', arm='i10')[0]:.4f}, "
         f"{c.mean_sd(34, 'mif_v2_cand', 'effective_coverage', 'spatial', arm='i7')[0]:.4f} and "
@@ -1997,15 +2116,29 @@ def _ablation_narrative(c: V2Ctx) -> str:
             "No ablation increased mean stress effective coverage by more than 0.002 relative to the full frozen "
             "model on these held-out parts."
         )
+    unresolved = [(d, m, st) for d, m, st in rows
+                  if d > 0.002 and (st.get("boot95_lo") is None or st["boot95_lo"] <= 0.0)]
+    unres_txt = ""
+    if unresolved:
+        unres_txt = (
+            "Modest positive mean contributions whose part-cluster interval still includes zero are not treated as "
+            "resolved: " + "; ".join(
+                f"{ABL_LABEL.get(m, m)} ({d:+.4f}, 95% CI {_ci_str(st)}, part Wilcoxon $p = {st['p_part_wilcoxon']:.4f}$)"
+                for d, m, st in sorted(unresolved, key=lambda t: t[0], reverse=True)
+            ) + ". In particular, removing the posterior reflectance belief or replacing the posterior by an observed-only "
+            "residual does not produce a resolved held-out coverage loss, so we do not claim a held-out coverage benefit "
+            "for the Bayesian reflectance module; the Gaussian confidence prior is the only module with an interval "
+            "strictly above zero and a six-part Wilcoxon $p \\leq 0.05$. "
+        )
     return (
         "{{fig:ablation_forest}} and {{tab:holdout_ablation}} report single-module removals from the frozen "
         "configuration on the *held-out* parts, so no ablation choice was tuned for this test. In "
         "{{tab:holdout_ablation}}, Δ is consistently reported as ablation minus full MIF-ARM (negative Δ = removing the module hurts coverage), whereas in the sentences below "
         "we quote the positive contribution full minus ablation for readability. "
-        + pos_sentence + neg_sentence + " "
+        + pos_sentence + neg_sentence + unres_txt + " "
         "We report non-contributing or mildly negative ablations explicitly rather than selecting only favourable modules to discuss: "
         "in a multi-module planner, regularisation or surrogate-prior terms can interact with pool geometry and part size, and "
-        "redundancy between modules is itself an empirical finding. Corresponding effects on GUM uncertainty and joint travel "
+        "redundancy between modules is itself an empirical finding. Corresponding effects on fused uncertainty and joint travel "
         "(Table S18) should be consulted alongside coverage before drawing causal conclusions."
     )
 
@@ -2019,9 +2152,6 @@ def _budget_narrative(c: V2Ctx) -> str:
     byb = {m: {int(k): float(v["eff"]) for k, v in bc["stress"][m]["by_budget"].items()}
            for m in bnames if m in bc["stress"]}
     aucs = {m: float(bc["stress"][m]["auc_eff_over_K"]) for m in bnames if m in bc["stress"]}
-
-    def _vc(m: str, b: int) -> float:
-        return c.mean_sd(40, m, "effective_coverage", "stress", budget=b)[0]
 
     def _views(m: str, b: int) -> float:
         return c.mean_sd(40, m, "view_count", "stress", budget=b)[0]
@@ -2041,6 +2171,20 @@ def _budget_narrative(c: V2Ctx) -> str:
     at_k1 = (", ".join(f"{v} for {nm}" for nm, v in zip(k1_list[:-1], k1_vals[:-1]))
              + f" and {k1_vals[-1]} for {k1_list[-1]}")
     auc_txt = ", ".join(f"{v} for {nm}" for v, nm in zip(auc_vals[:-1], k1_list[:-1])) + f" and {auc_vals[-1]} for {k1_list[-1]}"
+
+    def _fmt_cov(v: float) -> str:
+        return f"{v:.4f}" if math.isfinite(v) else "not available"
+    m_trav8 = c.mean_sd(40, "mif_arm_frozen", "joint_travel_rad", "stress", budget=8)[0]
+    m_cov8 = c.mean_sd(40, "mif_arm_frozen", "effective_coverage", "stress", budget=8)[0]
+    m_trav10 = c.mean_sd(40, "mif_arm_frozen", "joint_travel_rad", "stress", budget=10)[0]
+    m_cov10 = c.mean_sd(40, "mif_arm_frozen", "effective_coverage", "stress", budget=10)[0]
+    y_trav10 = c.mean_sd(40, "yang_obs_fill", "joint_travel_rad", "stress", budget=10)[0]
+    nbv_trav12 = c.mean_sd(40, "nbv", "joint_travel_rad", "stress", budget=12)[0]
+    nbv8 = _eq_travel_coverage(c, "nbv", m_trav8)
+    yang8 = _eq_travel_coverage(c, "yang_obs_fill", m_trav8)
+    nbv10 = _eq_travel_coverage(c, "nbv", m_trav10)
+    yang10 = _eq_travel_coverage(c, "yang_obs_fill", m_trav10)
+
     return (
         f"{{tab:budget_curve}} and {{fig:crossarm_budget}}b examine whether performance depends on a single "
         f"budget $K=10$. For MIF-ARM under photometric stress, mean effective coverage {dir_word} from {m4:.4f} at $K={k0}$ "
@@ -2051,6 +2195,16 @@ def _budget_narrative(c: V2Ctx) -> str:
         f"{yd1:.4f} because the sweep caps the available budget rather than forcing the stopping rule to fire at small $K$; "
         "its curve is therefore not budget-independent, only consistently below the budget-filling planners. "
         "By contrast, MIF-ARM and the budget-filled Yang score saturate the budget at every $K$ and convert additional views "
-        "into monotone coverage gains, with the same ordering at $K=12$ as at $K=10$. Full precision, GUM and travel curves "
-        "across all three photometric regimes are provided in Table S19."
+        "into monotone coverage gains, with the same ordering at $K=12$ as at $K=10$. Full precision, fused-uncertainty and "
+        "travel curves across all three photometric regimes are provided in Table S19.\n\n"
+        "This table also exposes a motion-cost caveat: matching view count is not matching joint travel. At $K=10$ the "
+        f"full-budget Yang score uses {y_trav10:.2f} rad versus {m_trav10:.2f} rad for MIF-ARM "
+        f"({(y_trav10 / max(m_trav10, 1e-9) - 1.0) * 100:.0f}% more). Linear interpolation of the three-seed budget means "
+        f"indicates that at MIF-ARM's $K=8$ travel ({m_trav8:.2f} rad), MIF-ARM reaches {m_cov8:.4f}, Greedy NBV "
+        f"{_fmt_cov(nbv8)} and the interpolated Yang score {_fmt_cov(yang8)}; at MIF-ARM's $K=10$ travel "
+        f"({m_trav10:.2f} rad), MIF-ARM reaches {m_cov10:.4f} and the interpolated Yang score {_fmt_cov(yang10)}, whereas "
+        f"Greedy NBV's largest tested travel is {nbv_trav12:.2f} rad ({_fmt_cov(nbv10)} at {m_trav10:.2f} rad). Because each "
+        "budget point is based on three seeds and interpolation is piecewise linear, these matched-travel values are "
+        "approximate. They show that the full-budget Yang score's coverage lead at $K=10$ is partly purchased by additional "
+        "travel, while Greedy NBV is slightly better than MIF-ARM at about 8.5 rad; no planner dominates at matched travel."
     )
