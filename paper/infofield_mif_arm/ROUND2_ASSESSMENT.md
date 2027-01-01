@@ -197,3 +197,17 @@ MIF-ARM 曲线单调上升但 **K≥8 边际收益递减**，K=6 起持续低于
 - 重建：`infofield_paper_build_manuscript_v2.py --skip-analysis` → DOCX 4,546,702 B + SI 41,343 B；`run_word_pdf_export.py` → 主稿 30 页（2,540,418 B）、SI 13 页（914,295 B）。
 - 自动 QA：`paper.tex` / SI `.tex` 非 ASCII = 0；公式占位页 0；overflow 0；最少字符页 985/578。
 - 核心研究 6 测试文件：**74 passed**（7.51 s）；全仓库回归 **2801 passed, 3 skipped**（168.94 s，`E:/tmp/pytest_full_20270101.log`）。
+
+
+---
+
+## 七、2027-01-01 第三方审稿视角 10 轮整改（不改数据与冻结参数）
+
+按 `research-agent-skills` 的审稿/写作/统计一致性/作图规范，对最终投稿包做了 10 轮“审稿发现 → 整改 → 重建验证”，完整台账见 `REVIEW_ITERATIONS_10ROUNDS.md`。要点：
+
+1. **去内部代号与结构修复**：主稿标题、摘要、正文、表格、图注中的 `Rxx`、`HOLDOUT/DEV`、`Cut B/C`、反引号代码键、JSON 文件名全部替换为可读术语；安全审计段落移到 Table 8 之后；6.8 节 30 个插值失败按 R37 JSON 归因为 Gain-frontier 在 battery_tray 的退化排序回退。
+2. **方法与记号补齐**：Clarify FOV 角度记号、切线斜率定义域、`C_smooth` 显式定义、trust-region 与人手步骤的矛盾、九条基线可复现描述、Nomenclature 增补；摘要明确“calibrated simulation + simulated AUBO arms + hash-locked”；Data availability 与 GenAI 声明去占位。
+3. **统计口径与数据审计**：独立重算 R22–R41 全部关键数值（R37 主基准、R38 跨臂、R39 消融、R40 预算、R29 阈值、R31–R35、R41 时间），发现并修 3 处口径问题：R22 不安全插值点改为 85–155（非 105 单值）、Table 16“Max joint step”明确为各轨迹最大关节步长均值、Table 10/11 补报 `Rank-biserial r` 并与 5.5 节一致（不再承诺未报告的 Cliff's δ）。
+4. **图件**：目检 9 张图，重绘 Fig. 7 使 11 个消融标签与 Table 14 一一对应，数值不变。
+5. **局限与声明**：6.9 新增“Discrete safety sampling”（11 点离散检查、无 swept CCD、胶囊自碰撞）并保留 n=6 与纯仿真局限；结论“three specific weaknesses”改为与 1.3 节六项一致；cover letter 增加仿真范围声明与覆盖权衡说明。
+6. **重建与门禁**：主稿 PDF 32 页、SI 13 页；QA 无非 ASCII/未解析令牌/公式占位/越界；核心 4 测试文件 60 passed；全量回归 **2801 passed, 3 skipped, 0 failed**（175.84 s，`rank_biserial` 键容错修复后重跑）。

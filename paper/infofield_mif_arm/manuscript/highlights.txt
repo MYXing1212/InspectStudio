@@ -1,5 +1,5 @@
 Exact rectangular-FOV measurement field coupled to 6-DoF flange pose
 D-optimal viewing diversity and multi-standoff executable view pool
 Bayesian reflectance posterior drives re-visits to dark surface patches
-Strict parameter freeze on 6 parts before testing 6 unseen workpieces
+Simulation study: hash-locked freeze before testing 6 unseen workpieces
 Ceiling-normalised coverage, common-mask RMSE and GUM uncertainty

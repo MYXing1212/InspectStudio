@@ -116,3 +116,15 @@
 - 本机未安装 TeX Live / MiKTeX，因此交付 PDF 走 **Word OMML → PDF** 通道（已满足 OLT 对 Word 投稿源文件 + PDF 预览的要求）；`paper.tex` 与 `Supplementary_Information.tex` 已验证 100% 纯 ASCII、令牌闭合、`\bibliography{refs}` 正确，若后续在有 TeX 环境机器上用 `pdflatex` 编译，请运行 `pdflatex → bibtex → pdflatex → pdflatex` 两遍以上以解析交叉引用。
 - 图件 PDF 为 600 dpi 位图 PDF（非矢量），PNG 原图在 `figures/`；Word/PDF 导出链路会把嵌入位图压到 ~200 ppi（当前每张图约 1166 px 宽），如需 600 dpi 印刷版请直接用 `figures/*.png`。
 - 投稿前仍需作者填写正文中方括号占位项（作者、单位、通讯邮箱、CRediT、基金号、代码公开仓库 URL/DOI）并确认 AI 使用声明措辞，详见 `DECISIONS_FOR_USER.md`。
+
+
+---
+
+## 7. 2027-01-01 二次审稿（10 轮）更新
+
+> 详见 `REVIEW_ITERATIONS_10ROUNDS.md`。10 轮整改只改正文/表格/图注/Fig. 7 标签与 cover letter，不改任何数据、冻结参数与锁定代码。
+
+- 重建产物：主稿 PDF **32 页**（2,530,297 B，A4），SI PDF 13 页（914,413 B）；主稿英文词数 ≈14,734，9 图、16 正文表、18 公式、20 引用不变；SI 21 表。
+- 自动 QA：主稿/SI `.tex` 非 ASCII = `[]`；未解析 `{{…}}` = 0；`nan/NaN` = 0；`Table Table / Fig. Fig. / Figure Fig. / Eq. Eq.` = 0；公式占位页 = 0；越界文本块 = 0；最少字符页 324（p32，仅余参考文献 [18]–[20]，为正常尾页）。
+- 目检页面：p1（题名/摘要/Highlights）、p4（1.3–1.4）、p22（Table 10/11 新增 `Rank-biserial r` 列）、p25（重绘 Fig. 7 + Table 14 标签一致）、p28（6.9 六条局限，含新增“Discrete safety sampling”）、p29（结论/声明/Data availability）。
+- 主要变化：正文/表/图注/摘要去除全部内部轮次与代码键（`Rxx`、`HOLDOUT/DEV`、反引号键），SI 保留并在前言加“可追溯、正文用描述名”说明；Table 10/11 增补 `Rank-biserial r` 并同步 5.5 节口径；Data availability 与 GenAI 声明去除分支名和作者占位指令；Fig. 7 标签与 Table 14 对齐。

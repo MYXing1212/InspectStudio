@@ -706,15 +706,15 @@ def fig7_ablation() -> None:
     rows_full = rd.filter_rows(method="abl_full", regime=reg, budget=10)
     lbl_map = {
         "abl_no_manifold_inner": "w/o manifold inner refinement",
-        "abl_task_only_field": "task-only field (no meas. quality)",
-        "abl_no_closed_loop": "w/o closed-loop update",
-        "abl_no_gs_prior": "w/o Gaussian prior",
-        "abl_circle_fov_field": "circle FOV field (no rect basis)",
-        "abl_no_roll_opt": "w/o roll optimisation",
-        "abl_no_div_diversity": "w/o D-optimal diversity term",
-        "abl_no_belief_nominal": "w/o Bayesian belief (nominal state)",
-        "abl_obs_cov_instead": "observed-survival instead of posterior",
-        "abl_legacy_pool": "legacy normal-shell pool",
+        "abl_task_only_field": "task-only field (no measurement modulation)",
+        "abl_no_closed_loop": "w/o closed-loop feedback",
+        "abl_no_gs_prior": "w/o Gaussian confidence prior",
+        "abl_circle_fov_field": "circle FOV field + world basis",
+        "abl_no_roll_opt": "w/o flange roll optimisation",
+        "abl_no_div_diversity": "w/o D-optimal diversity (w_div = 0)",
+        "abl_no_belief_nominal": "w/o Bayesian reflectance belief (model state)",
+        "abl_obs_cov_instead": "observed-only residual instead of posterior",
+        "abl_legacy_pool": "legacy normal-shell pool (490 mm)",
         "abl_no_self_seg_safety": "w/o self-collision & segment safety",
     }
     entries = []

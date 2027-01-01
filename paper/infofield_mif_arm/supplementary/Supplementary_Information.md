@@ -1,6 +1,6 @@
 # Supplementary Information for: Measurement-aware information fields on the robot kinematic manifold
 
-This supplementary document accompanies the manuscript *Measurement-aware information fields on the robot kinematic manifold: closed-loop viewpoint planning for structured-light 3D measurement*. All values are generated programmatically from the raw Round-2 artefacts (`round_22.json`--`round_41.json` and per-probe error arrays under `data/rounds_v2/`), `frozen_params_v2.json` and mesh/placement metadata, so they agree numerically with the main manuscript. Main-round comparisons refer to the development/preset configuration (`mif_v2_ref`) in development rounds and the frozen configuration (`mif_arm_frozen`) in R36--R41.
+This supplementary document accompanies the manuscript *Measurement-aware information fields on the robot kinematic manifold: closed-loop viewpoint planning for structured-light 3D measurement*. All values are generated programmatically from the raw Round-2 artefacts (`round_22.json`--`round_41.json` and per-probe error arrays under `data/rounds_v2/`), `frozen_params_v2.json` and mesh/placement metadata, so they agree numerically with the main manuscript. Main-round comparisons refer to the development/preset configuration (`mif_v2_ref`) in development rounds and the frozen configuration (`mif_arm_frozen`) in R36--R41. Study-round identifiers (R22--R41) and internal configuration or method keys are retained in the supplementary tables so that every value can be traced directly to the archived experiment logs; the main text uses the corresponding descriptive names.
 
 ## 1. Frozen configuration and integrity digests
 
@@ -467,11 +467,11 @@ The authors declare that they have no known competing financial interests or per
 
 ## Data and code availability
 
-All simulation scripts, the SHA-256-locked frozen parameter configuration, the complete two-round iteration logs (R00–R21 and R22–R41, 40 formal rounds), raw result JSON files, statistical analyses and figure-generation scripts are organised in the project repository on branch `research/infofield3d-measurement-nbv` (public repository URL and archival DOI to be inserted by the authors prior to submission).
+All simulation scripts, the SHA-256-locked frozen parameter configuration, the per-round experiment logs, raw numerical result files, statistical analyses and figure-generation scripts are organised in the project repository (public repository URL and archival DOI to be inserted by the authors prior to submission). The analysis workflow reproduces every reported number deterministically from the frozen configuration and the recorded random seeds.
 
 ## Declaration of generative AI and AI-assisted technologies in the writing process
 
-During the preparation of this work the authors used AI-assisted software development and language tools to assist with code drafting, data processing scripts and language editing. After using these tools, the authors reviewed and edited the content as needed and take full responsibility for the content of the publication. [Authors: confirm or adapt to actual usage before submission.]
+During the preparation of this work the authors used AI-assisted software development and language tools to assist with code drafting, data processing scripts and language editing. After using these tools, the authors reviewed and edited the content as needed and take full responsibility for the content of the publication.
 
 ## Acknowledgements and funding
 

@@ -29,7 +29,9 @@ def build_supplementary_v2(c: V2Ctx) -> List[dict]:
         "programmatically from the raw Round-2 artefacts (`round_22.json`--`round_41.json` and per-probe error arrays under "
         "`data/rounds_v2/`), `frozen_params_v2.json` and mesh/placement metadata, so they agree numerically with the main "
         "manuscript. Main-round comparisons refer to the development/preset configuration (`mif_v2_ref`) in development "
-        "rounds and the frozen configuration (`mif_arm_frozen`) in R36--R41."
+        "rounds and the frozen configuration (`mif_arm_frozen`) in R36--R41. Study-round identifiers (R22--R41) and internal "
+        "configuration or method keys are retained in the supplementary tables so that every value can be traced directly to "
+        "the archived experiment logs; the main text uses the corresponding descriptive names."
     ))
 
     # ---------------- S1: frozen PlanParams ----------------

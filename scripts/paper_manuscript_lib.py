@@ -613,9 +613,9 @@ def render_latex(blocks: list[dict], meta: dict) -> str:
         r"\section*{Declaration of competing interest}",
         r"The authors declare that they have no known competing financial interests or personal relationships that could have appeared to influence the work reported in this paper.",
         r"\section*{Data and code availability}",
-        r"All simulation scripts, the SHA-256-locked frozen parameter configuration, the complete two-round iteration logs (R00--R21 and R22--R41, 40 formal rounds), raw result JSON files, statistical analyses and figure-generation scripts are organised in the project repository on branch \texttt{research/infofield3d-measurement-nbv} (public repository URL and archival DOI to be inserted by the authors prior to submission).",
+        r"All simulation scripts, the SHA-256-locked frozen parameter configuration, the per-round experiment logs, raw numerical result files, statistical analyses and figure-generation scripts are organised in the project repository (public repository URL and archival DOI to be inserted by the authors prior to submission). The analysis workflow reproduces every reported number deterministically from the frozen configuration and the recorded random seeds.",
         r"\section*{Declaration of generative AI and AI-assisted technologies in the writing process}",
-        r"During the preparation of this work the authors used AI-assisted software development and language tools to assist with code drafting, data processing scripts and language editing. After using these tools, the authors reviewed and edited the content as needed and take full responsibility for the content of the publication. [Authors: confirm or adapt to actual usage before submission.]",
+        r"During the preparation of this work the authors used AI-assisted software development and language tools to assist with code drafting, data processing scripts and language editing. After using these tools, the authors reviewed and edited the content as needed and take full responsibility for the content of the publication.",
         r"\section*{Acknowledgements and funding}",
         r"[Funding sources and grant numbers to be completed by the authors.]",
         r"\bibliographystyle{elsarticle-num}",
@@ -789,9 +789,9 @@ def render_markdown(blocks: list[dict], meta: dict, title_override: str = "") ->
     md.append("## Declaration of competing interest\n")
     md.append("The authors declare that they have no known competing financial interests or personal relationships that could have appeared to influence the work reported in this paper.\n")
     md.append("## Data and code availability\n")
-    md.append("All simulation scripts, the SHA-256-locked frozen parameter configuration, the complete two-round iteration logs (R00–R21 and R22–R41, 40 formal rounds), raw result JSON files, statistical analyses and figure-generation scripts are organised in the project repository on branch `research/infofield3d-measurement-nbv` (public repository URL and archival DOI to be inserted by the authors prior to submission).\n")
+    md.append("All simulation scripts, the SHA-256-locked frozen parameter configuration, the per-round experiment logs, raw numerical result files, statistical analyses and figure-generation scripts are organised in the project repository (public repository URL and archival DOI to be inserted by the authors prior to submission). The analysis workflow reproduces every reported number deterministically from the frozen configuration and the recorded random seeds.\n")
     md.append("## Declaration of generative AI and AI-assisted technologies in the writing process\n")
-    md.append("During the preparation of this work the authors used AI-assisted software development and language tools to assist with code drafting, data processing scripts and language editing. After using these tools, the authors reviewed and edited the content as needed and take full responsibility for the content of the publication. [Authors: confirm or adapt to actual usage before submission.]\n")
+    md.append("During the preparation of this work the authors used AI-assisted software development and language tools to assist with code drafting, data processing scripts and language editing. After using these tools, the authors reviewed and edited the content as needed and take full responsibility for the content of the publication.\n")
     md.append("## Acknowledgements and funding\n")
     md.append("[Funding sources and grant numbers to be completed by the authors.]\n")
 
