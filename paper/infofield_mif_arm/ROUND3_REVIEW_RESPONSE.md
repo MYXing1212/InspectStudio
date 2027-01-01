@@ -16,7 +16,7 @@
 | #4 | 把只含 A 类项的反方差融合不确定度称作 GUM/GUM 标准不确定度 | 已改 | 正文与 SI 表头统一为 **model-based inverse-variance fused uncertainty $u_c$**（或 fused $u_c$）；仅在描述加权原则处保留“following GUM inverse-variance weighting principles [27]”，并在 4.2、6.9、结论明确“不构成完整 GUM 不确定度预算，缺 Type B 标定项”；SI 前言说明旧数据列 `gum_std_unc_mm` 对应正文 fused uncertainty；Fig. 6 改为“Fused $u_c$”。 |
 | #5 | 正文残留内部实验编号与代码键（R22–R41、Cut B/C、HOLDOUT/DEV、配置键、Round 标签等） | 已改 | 生成器 `_humanise_blocks`/`_humanise_text` 统一去代号；最终 PDF 扫描 `\bR\d{2}\b`、`HOLDOUT`、`DEV`、`V2_REF`、`Cut B/C`、`Round N` 均为 **0**；正文与 SI 标题、表头、图注不再出现内部名称（SI 保留轮次/配置键并前言说明为可追溯归档）。 |
 | #6 | 统计报告与结论过度乐观；缺等行程对照、多重比较、阴性结果披露 | 已改 | 摘要与 6.4–6.7 报告配对零件簇 95% CI 与零件 Wilcoxon；明确 μ_c 差值 −0.00697 CI [−0.01646, +0.00091] 含 0；6.5 逐臂报告与 Yang 满预算差异及 CI（i10、i5 含 0，i7 仅边缘）；6.6 增“unresolved”段列出所有 CI 含 0 的消融；6.7 增等行程线性插值（8.53 rad 时 Greedy NBV 0.3537 略高于 MIF-ARM 0.3491；9.93 rad 时 MIF-ARM 0.3640 高于插值 Yang 0.3222），并注 3 seeds 近似、无支配者；6.4 共掩膜 RMSE **逐方法**列出更好/更差（不再截断），说明为混合结果；结论与 cover letter 同步。 |
-| #7 | 文献与定位偏薄（原 20 条），相关工作仅覆盖少量方向 | 已改 | 新增 13 条 Crossref 核验文献（结构光高速测量、实时扫描、状态综述、主动视觉/NBV 经典与近期工作、测量规划与不确定度），参考文献总数 **33**；1.1/1.2 重写加入工业测量规划 vs 配准式选视角的区分；1.4 贡献列表改写为“平滑 FOV 信息场 / 多站位池+D-最优多样性+信任域流形精化 / 可选后验反馈 / 哈希锁定 12 工件 3 臂 9 基线研究 / 覆盖-行程-共掩膜-融合不确定度评估”。 |
+| #7 | 文献与定位偏薄（原 20 条），相关工作仅覆盖少量方向 | 已改 | 新增 15 条 Crossref 核验文献（结构光高速测量、实时扫描、状态综述、条纹投影/编码、主动视觉/NBV 经典与近期工作、测量规划与不确定度），参考文献总数 **35**；1.1/1.2 重写加入工业测量规划 vs 配准式选视角的区分；1.4 贡献列表改写为“平滑 FOV 信息场 / 多站位池+D-最优多样性+信任域流形精化 / 可选后验反馈 / 哈希锁定 12 工件 3 臂 9 基线研究 / 覆盖-行程-共掩膜-融合不确定度评估”。 |
 | #8 | 期刊格式与投稿包：摘要超限、Highlights 进正文、Target journal 行、SI/图注与正文口径不一 | 已改 | 摘要 **217 词**（≤250）；Highlights **5 条、69–78 字符**（每条 ≤85），仅存独立文件 `highlights.txt`，已从 `manuscript.md`/`paper.tex` 删除；删除 `Target journal` 行；Graphical abstract 独立文件；cover letter 重写（503 词，含 surrogate 声明、结果数字与限制，不再写 “raw”）；SI 前言、S2/S3、表头、Fused u_c 与正文同步；Data availability 的“raw”与“per-round experiment logs”改为“per-study simulation logs / numerical result files”。 |
 
 ### 次要项同步处理
@@ -32,12 +32,12 @@
 
 ## 二、修改后构建与门禁（2027-01-01）
 
-- 重建：`infofield_paper_build_manuscript_v2.py --skip-analysis` → tex 831 行、MD ≈16,031 词、9 图、17 表（`\begin{table}`）、18 编号公式、33 引用、SI 21 表；DOCX 4,555,837 B / 41,803 B。
+- 重建：`infofield_paper_build_manuscript_v2.py --skip-analysis` → tex 835 行、MD ≈16,569 词、9 图、17 表（`\begin{table}`）、18 编号公式、35 引用、SI 21 表；DOCX 4,557,540 B / 41,976 B。
 - 重绘：`infofield_v2_figures.py` → Fig. 1–8 + GA 全部重建（Fig. 2/6/7 标签与图 1/GA 文案同步）。
-- 导出：Word COM → 主稿 PDF **34 页**（2,569,530 B，5.3 s）、SI PDF **13 页**（919,629 B，4.4 s）。因 PDF 在预览面板中被占用，改用“先导出到 `E:/tmp/pdf_out` 再复制覆盖”的等价路径完成。
+- 导出：Word COM → 主稿 PDF **35 页**（2,537,175 B，5.3 s）、SI PDF **13 页**（919,629 B，4.3 s）。因 PDF 在预览面板中被占用，改用“先导出到 `E:/tmp/pdf_out` 再复制覆盖”的等价路径完成。
 - 自动 QA（`E:/tmp/qa_v2_pdf.py`，PyMuPDF）：`paper.tex` 非 ASCII = `[]`；未解析 `{{…}}` = 0；`nan/NaN` = 0；重复前缀 = 0；公式占位页 = 0；越界文本块 = 0（主稿/SI 均 0）；最少字符页 634 / 637。
 - 目检：p1（新标题/摘要 217 词，无 Highlights/Target journal）、p8（Fig. 2 平滑门图注与图面）、p25（Fig. 6 新标签）、p26（Fig. 7）。
-- 测试：`tests/test_infofield_v2_manuscript.py tests/test_infofield_v2.py tests/test_t83_paper_figures.py tests/test_infofield_bc.py` → **60 passed**；全量 `pytest -q` → **2801 passed, 3 skipped, 0 failed**（180.77 s）。
+- 测试：`tests/test_infofield_v2_manuscript.py tests/test_infofield_v2.py tests/test_t83_paper_figures.py tests/test_infofield_bc.py` → **60 passed**；全量 `pytest -q` → **2801 passed, 3 skipped, 0 failed**（补漏后复跑 175.39 s）。
 
 ---
 
@@ -63,3 +63,24 @@
 1. 实物实验（#1）：真实结构光扫描仪 + 机械臂 + 标定，至少小规模覆盖/行程/点云精度验证（当前是审稿首要阻断项）。
 2. 作者信息、单位、通讯邮箱、CRediT、基金号、公开仓库 URL 与 archival DOI 仍为占位，需投稿前填写。
 3. 公开仓库中旧数据列名 `gum_std_unc_mm` 未改（冻结数据不改），SI 已说明其对应正文 fused uncertainty。
+
+---
+
+## 五、对照第一轮评审原文的补漏（同日第二轮自查）
+
+在第二轮复评完成后，重新逐字核对第一轮评审原文，发现以下**非实物实验**条目此前未完全落实，已补做并重新导出（仍不改数据/冻结参数）：
+
+| 项 | 第一轮原文要求 | 补做内容 | 位置/验证 |
+|---|---|---|---|
+| A | #3 要求解释“u_c 更低但共掩膜 RMSE 更高”的原因 | 6.4 精度段增加解释：$u_c$ 仅传播存活探针的逆方差加权随机不确定度（Type A），而 common-mask RMSE 还包含几何偏置与采样密度，因此低 $u_c$ 不代表低 RMSE | 6.4 第 3 段；`cm_txt` 追加句 |
+| B | #6 要求至少一个现代覆盖规划基线并说明调参协议 | 5.3 新增“Baseline configurations and tuning protocol”段：说明共享安全门、超参取自原始论文/标准默认值且未在留出集上调、清单已含贪婪 set-cover（visibility-cone cover）、frontier 探索（gain frontier）、3DGS-splat NBV 与 Yang 重实现；明确未含 POMDP/学习策略；6.9 增 “Baseline-suite coverage” 局限条 | 5.3、6.9；无法在不新增实验的情况下补跑 POMDP，已如实披露 |
+| C | #8 要求文献约 35–50 篇并说明检索边界 | 新增 Salvi 2004（Pattern Recognition，ISBN/DOI 经 Crossref 核验）与 Zhang 2010（Opt. Lasers Eng.）→ 参考文献 **35 条**；1.2 开头新增“selective rather than systematic”检索边界声明；1.1 增加“pattern codification/phase recovery 决定单视角精度，视角布置决定覆盖”定位 | 1.1、1.2、References 35 条 |
+| D | 次要：Eq.(5) 中 ρ(x) 乘场值会把规划器推离暗斑，需解释符号/分工 | 4.1 增加说明：ρ 缩放“成功回波的每击信息量”，暗区单次回波可靠性低故不加权；重访由残差状态 $c_{t,i}$（Eq. 16）与 $p^{post}$（Eq. 15）驱动，二者分别表达“回波质量”与“缺失状态” | 4.1 末段 |
+| E | 次要：Table 14 两个名称相近模块需区分 | Table 14 表题补注：Gaussian confidence prior 是已执行回波的展平高斯点密度加权，posterior reflectance belief 是 32 级网格后验，二者定义于 4.1 且为不同模块 | Table 14 表题 |
+| F | 次要：单壳层 85–155 失败点只在正文、未进表 | Table 8 表题补注单壳层未列表变体的 85--155 失败点与全门前 0 的对照 | Table 8 表题 |
+| G | 次要：表 9 跨页孤行与表注/表体分离 | 构建脚本新增纯 XML 后处理 `_polish_docx_layout`：表格行 `cantSplit`、表题与图题 `keepLines`、`keepNext`，并重排 Figure 4 宽度为 0.84；重导出后 Figure 4 图+图注、Table 9 全表均在同一页（p22），Table 10/11 亦整表同页 | `infofield_paper_build_manuscript_v2.py`；PDF p22–23 目检 |
+| H | 次要：“独立实现 Yang”不可核验 | 5.3 注明实现来自已发表 Eq. (20)–(34) 并含 equation-to-code mapping，随 reproducibility package 提供 | 5.3 末句 |
+
+**补漏后复核**：主稿 PDF **35 页**（2,537,175 B）、SI **13 页**（919,629 B）；摘要仍 217 词，Highlights 5 条不变；引用 35 条；自动 QA：非 ASCII 0、未解析令牌 0、公式占位 0、越界文本块 0（主稿/SI 均 0），最少字符页 985/637。PDF p22 目检：Figure 4+图注+Table 9 完整同页，p21 因整块浮动图后移留有空白（Word 浮动排版正常现象）；Table 10/11（p23）整表同页。第二轮 scholar-evaluation 分数不变（**2.75/4 = 68.75/100**；文献已 3 分，未新增实物证据故方法维仍 2 分）。
+
+**仍未解决（保留）**：#1 实物实验（审稿首要阻断项）；作者/单位/邮箱/CRediT/基金/仓库 URL/DOI 占位；无 POMDP/学习型基线实跑（仅披露与协议说明）；Fig. 6 图面字号偏小（未改图）。

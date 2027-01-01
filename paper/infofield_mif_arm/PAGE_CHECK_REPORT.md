@@ -135,8 +135,8 @@
 
 > 详见 `ROUND3_REVIEW_RESPONSE.md`。本轮按 OLT 审稿意见修改了标题、摘要/Highlights 位置、术语（smooth rectangular FOV / model-based fused uncertainty）、章节与图注、统计披露、cover letter 与 SI 前言；不改任何冻结参数、锁定代码或 `data/` 结果。
 
-- 构建产物：主稿 PDF **34 页**（A4，2,569,530 B，Word 导出 5.3 s），SI PDF **13 页**（919,629 B，4.4 s）；`paper.tex` 831 行 / 114,553 B，`manuscript.md` 112,974 B（≈16,031 词），主稿 DOCX 4,555,837 B（9 图、17 `\begin{table}`、18 编号公式、33 引用）；SI 21 表、MD 42,596 B、DOCX 41,803 B。
-- 自动 QA（`E:/tmp/qa_v2_pdf.py`）：非 ASCII = `[]`；`{{…}}` 未解析 = 0；`nan/NaN` = 0；`Table Table / Fig. Fig. / Eq. Eq.` = 0；公式占位页 = 0；越界文本块 = 0（主稿/SI 均 0）；单页最少字符 634（主稿）/ 637（SI）。
+- 构建产物（含第五轮补漏后最终版）：主稿 PDF **35 页**（A4，2,537,175 B，Word 导出 5.3 s），SI PDF **13 页**（919,629 B，4.3 s）；`paper.tex` 835 行 / 118,252 B，`manuscript.md` 117,068 B（≈16,569 词），主稿 DOCX 4,557,540 B（9 图、17 `\begin{table}`、18 编号公式、35 引用）；SI 21 表、MD 42,596 B、DOCX 41,976 B。DOCX 经 `_polish_docx_layout`：表行 `cantSplit`、表题/图题 `keepLines`、图块 `keepNext`。
+- 自动 QA（`E:/tmp/qa_v2_pdf.py`）：非 ASCII = `[]`；`{{…}}` 未解析 = 0；`nan/NaN` = 0；`Table Table / Fig. Fig. / Eq. Eq.` = 0；公式占位页 = 0；越界文本块 = 0（主稿/SI 均 0）；单页最少字符 985（主稿）/ 637（SI）。
 - 格式门禁：摘要 **217 词**（≤250）；Highlights **5 条，69/77/77/76/78 字符**（≤85），仅独立文件 `highlights.txt`，正文无 Highlights 与 Target journal；Graphical abstract 独立文件。
 - 内容扫描（PDF 全文）：`R\d\d`=0、`HOLDOUT/DEV/Cut B/C/V2_REF/Round N`=0；`Exact rectangular`=0；GUM 仅保留 7 处合法用法（加权原则、非完整 GUM 预算、参考文献）；`closed-loop` 仅 1 处（文献描述）。
 - 目检：p1（新标题、摘要、无 Highlights）、p8（Fig. 2 平滑门图注/图面）、p25（Fig. 6 新标签）、p26（Fig. 7）。

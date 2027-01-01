@@ -45,6 +45,71 @@ V2_FIGS = [
 ]
 
 
+def _polish_docx_layout(path: Path) -> None:
+    """Keep table rows/captions and figure+caption together in Word rendering.
+
+    Pandoc emits plain rows without ``cantSplit`` and captions without
+    ``keepLines/keepNext``, which can leave a single orphan table row or split a
+    caption across pages.  This is a pure zip/XML post-processing step on the
+    already generated DOCX; it does not change text or content.
+    """
+    import zipfile
+    from xml.etree import ElementTree as ET
+
+    w_ns = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+    with zipfile.ZipFile(path) as zin:
+        items = {n: zin.read(n) for n in zin.namelist()}
+    raw = items["word/document.xml"].decode("utf-8")
+    for prefix, uri in re.findall(r'xmlns:([A-Za-z0-9_]+)="([^"]+)"', raw):
+        try:
+            ET.register_namespace(prefix, uri)
+        except ValueError:
+            pass
+    root = ET.fromstring(raw)
+    ns = {"w": w_ns}
+    tag = "{%s}" % w_ns
+
+    def _style(p):
+        ppr = p.find("w:pPr", ns)
+        if ppr is None:
+            return ""
+        ps = ppr.find("w:pStyle", ns)
+        return ps.get(tag + "val", "") if ps is not None else ""
+
+    def _ensure(ppr, name):
+        if ppr.find("w:" + name, ns) is None:
+            ET.SubElement(ppr, tag + name)
+
+    paras = list(root.iter(tag + "p"))
+    for p in paras:
+        style = _style(p)
+        ppr = p.find("w:pPr", ns)
+        if ppr is None:
+            continue
+        if style == "ImageCaption":
+            _ensure(ppr, "keepLines")
+        if style == "CaptionedFigure":
+            _ensure(ppr, "keepNext")
+        if style in ("BodyText", "FirstParagraph", "Compact", "ImageCaption"):
+            text = "".join(t.text or "" for t in p.iter(tag + "t")).lstrip()
+            if re.match(r"^Table\s+(?:S?\d+|[0-9]+)\.\s", text):
+                _ensure(ppr, "keepLines")
+                _ensure(ppr, "keepNext")
+    for tr in root.iter(tag + "tr"):
+        trpr = tr.find("w:trPr", ns)
+        if trpr is None:
+            trpr = ET.Element(tag + "trPr")
+            tr.insert(0, trpr)
+        _ensure(trpr, "cantSplit")
+
+    items["word/document.xml"] = ET.tostring(root, encoding="UTF-8", xml_declaration=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as zout:
+        for name, data in items.items():
+            zout.writestr(name, data)
+    os.replace(tmp, path)
+
+
 def archive_round1_once() -> None:
     arch = PAPER / "round1_archive"
     marker = arch / ".round1_archived"
@@ -186,6 +251,8 @@ def main() -> None:
 
     run_pandoc(MDIR / "manuscript.md", MDIR / "MIF_ARM_Manuscript.docx", MDIR)
     run_pandoc(SDIR / "Supplementary_Information.md", SDIR / "Supplementary_Information.docx", SDIR)
+    _polish_docx_layout(MDIR / "MIF_ARM_Manuscript.docx")
+    _polish_docx_layout(SDIR / "Supplementary_Information.docx")
 
     print("Manuscript tex lines:", len(tex.splitlines()))
     print("Manuscript md words approx:", len(md.split()))

@@ -610,7 +610,9 @@ def build_manuscript_v2(c: V2Ctx) -> Dict[str, Any]:
     B.append(P(
         "Structured-light fringe-projection scanning is widely used for non-contact dimensional inspection of machined, "
         "stamped and cast industrial components because of its non-destructive operation and dense point-cloud output "
-        "{{cite:gorthi2010fringe,zhang2018highspeed,jeught2016realtime,sansoni2009stateof,zhang2026feature}}. Mounting the "
+        "{{cite:gorthi2010fringe,zhang2018highspeed,jeught2016realtime,sansoni2009stateof,zhang2026feature}}. Across these "
+        "systems, pattern codification and phase recovery determine single-view accuracy {{cite:salvi2004pattern,zhang2010recent}}, "
+        "whereas the placement and number of views determine what fraction of the part is measured at all. Mounting the "
         "scanner on a six-axis robot arm decouples measurement poses from part fixturing, but turns data acquisition into a "
         "constrained sequential decision problem: each candidate sensor pose must be reachable without collision with the "
         "workpiece, table or robot body, respect incidence and depth-of-field (DOF) limits, avoid kinematic singularities and "
@@ -635,6 +637,12 @@ def build_manuscript_v2(c: V2Ctx) -> Dict[str, Any]:
         "criterion and a budget-filled version that reuses their observation-information score without their stopping rule."
     ))
     B.append(H(2, "Related work"))
+    B.append(P(
+        "This review is selective rather than systematic: it concentrates on model-based view planning for dimensional "
+        "inspection, structured-light sensing and uncertainty models, and active perception or next-best-view planning, "
+        "and does not attempt an exhaustive survey of fringe-analysis, calibration or registration algorithms beyond the "
+        "components used here."
+    ))
     B.append(P(
         "*Model-based coverage and feature-oriented view planning.* Early survey work established the distinction between "
         "model-based sensor planning, where a CAD model and sensor constraints are known before scanning, and model-free "
@@ -1040,6 +1048,12 @@ def build_manuscript_v2(c: V2Ctx) -> Dict[str, Any]:
         "$p^{\\mathrm{post}}_{k,i}$ which downweights hopeless low-probability views and upweights close-up high-intensity poses "
         "where dark patches are more likely to survive. Section 6.2 compares the model, observed, hybrid and posterior "
         "coverage-state definitions on both spatial and stress regimes."
+        " Because $\\rho(x)$ multiplies $J_{\\mathrm{MIF}}$ in Eq. (5), dark cells receive a lower per-hit information value. "
+        "This is intentional: a single return from a low-reflectance cell is less reliable (higher dropout and noise), so "
+        "the field is not meant to over-weight it. Re-inspection is driven by the residual state $c_{t,i}$ (Eq. 16) and the "
+        "posterior survival probability $p^{\\mathrm{post}}_{k,i}$ (Eq. 15), which keep unmeasured cells in demand and rank "
+        "candidate views by their chance of yielding a surviving return; Eq. (5) ranks how informative a *successful* return "
+        "would be. The two mechanisms therefore separate return quality from missing-return status."
     ))
     B.append(P(
         "In addition to coverage and reflectance feedback, executed point clouds (containing simulated noise, incidence bias "
@@ -1179,6 +1193,17 @@ def build_manuscript_v2(c: V2Ctx) -> Dict[str, Any]:
         "**Yang degeneracy NBV**: an independent Python implementation of Eqs. (20)–(34) of Yang, Gai & Da {{cite:yang2026degeneracy}} — point-to-point Hessian $H$, new-information matrix $\\Delta H$, observability and overlap ratios, minimum-eigenvalue degeneracy triggers ($\\gamma_{\\mathrm{obs}} = 0.002$, $\\gamma_{\\mathrm{ov}} = 0.45$, $\\gamma_n = 0.02$, $\\kappa = 2.0$) and view-score weights $(\\eta_{\\mathrm{new}}, \\eta_{\\mathrm{obs}}, \\eta_{\\mathrm{cost}}) = (0.35, 0.45, 0.20)$ — with its native early-stopping rule active. Only the viewpoint-selection and stopping module is compared; their pGW region-screening and 3-clique registration front-end are not re-implemented.",
         "**Yang score (full budget)**: the identical Yang information-observation view score with all degeneracy and overlap early-stopping triggers disabled so that it fills the budget $K$ under the same ordering-repair gate. This baseline isolates stopping-rule mismatch from scoring-function quality and is typically the strongest baseline in mean coverage.",
     ]))
+    B.append(P(
+        "Baseline configurations and tuning protocol. Every baseline is executed under the same feasibility gate and the same "
+        "11-point segment-safety check described above, with deterministic segment-order repair for budget-filling methods; "
+        "candidate sets follow the resolution stated for each method. Hyperparameters (grid spacings, cone angles, coverage "
+        "target, travel weight and stopping thresholds) were taken from the original publications where available or from "
+        "standard default values before held-out evaluation, and were never tuned on the six held-out workpieces. The suite "
+        "includes a greedy set-cover baseline (visibility-cone cover, a submodular-coverage proxy), a frontier-based "
+        "exploration-inspired baseline (gain frontier), a neural-rendering baseline (3DGS-splat NBV) and an independent "
+        "reimplementation of Yang's score with and without its early-stopping rule, but no POMDP or learned inspection policy; "
+        "the implementations and their equation-to-code mapping are included in the reproducibility package."
+    ))
     B.append(P(
         "Mechanism and sensitivity studies (Sections 6.1–6.5) use a common reference preset, whereas all held-out experiments "
         "(Sections 6.4–6.8) use one frozen parameter set selected only from development-stage evidence (Section 6.3). "
@@ -1440,7 +1465,7 @@ def build_manuscript_v2(c: V2Ctx) -> Dict[str, Any]:
             f"{st_col}",
             f"{int_fail} / {int_tot} ({100.0 * int_fail / max(int_tot, 1):.2f}%)",
         ])
-    B.append(TAB("safety_audit", f"Self-collision and interpolated-segment safety audit on development parts under spatial albedo. Violation counts are summed over {len(c.rows(30, method='safe_full_v2'))} trajectories per method; post-hoc audit independently re-evaluates 11 interior points per segment (t = k/12, k = 1..11) with self-collision forced ON for every method.",
+    B.append(TAB("safety_audit", f"Self-collision and interpolated-segment safety audit on development parts under spatial albedo. Violation counts are summed over {len(c.rows(30, method='safe_full_v2'))} trajectories per method; post-hoc audit independently re-evaluates 11 interior points per segment (t = k/12, k = 1..11) with self-collision forced ON for every method. On the narrower single-shell pool of the physical-upgrade study (not tabulated), variants without the full gate accumulated 85--155 failing interior points versus 0 with the full gate.",
                  ["Planner / gate variant", "Eff. cov.", "Travel (rad)", "Station collisions/self", "Interp. unsafe checks / total"],
                  r30_rows, align="lcccc"))
     B.append(safety_para)
@@ -1527,7 +1552,7 @@ def build_manuscript_v2(c: V2Ctx) -> Dict[str, Any]:
                  "surviving-probe RMSE, model-based fused standard uncertainty $u_c$ and open-path joint travel. Bar colours are "
                  "consistent across all figures (MIF-ARM teal; baselines from blue through grey to dark red and pink). Error "
                  "bars denote ±1 SD over the 30 paired `(part, seed)` runs. Mean values are listed in {{tab:holdout_main}}; "
-                 "corresponding stress and nominal regime tables appear in Tables S4–S6.", width=1.0))
+                 "corresponding stress and nominal regime tables appear in Tables S4–S6.", width=0.84))
 
     # Main table on stress + spatial compact
     main_rows = []
@@ -1542,10 +1567,9 @@ def build_manuscript_v2(c: V2Ctx) -> Dict[str, Any]:
             f"{c.mean_sd(37, m, 'joint_travel_rad', 'stress')[0]:.1f}",
             f"{c.mean_sd(37, m, 'view_count', 'stress')[0]:.1f}",
         ])
-    B.append(TAB("holdout_main", "Held-out benchmark on 6 unseen workpieces with AUBO i10 (budget K = 10, 5 seeds, mean values over n = 30 runs). Full mean ± SD values for all three regimes are in Supplementary Tables S4–S6.",
+    B.append(TAB("holdout_main", "Held-out benchmark on 6 unseen workpieces with AUBO i10 (budget K = 10, 5 seeds, mean values over n = 30 runs). Methods are ordered with the proposed method first, then baseline classes. Full mean ± SD values for all three regimes are in Supplementary Tables S4–S6; effective-coverage paired tests and pairwise common-mask RMSE for MIF-ARM against every baseline are given in the statistical comparison tables immediately below.",
                  ["Method", "Eff. (spat.)", "Eff/$U_{\\mathrm{geom}}$ (spat.)", "Feat. eff. (spat.)", "Eff. (stress)", "Fused $u_c$ (mm, stress)", "Travel (rad, stress)", "Views (stress)"],
-                 main_rows, align="lccccccc",
-                 note="Methods ordered with proposed method first, then baseline classes. Effective-coverage paired tests and pairwise common-mask RMSE for MIF-ARM against every baseline are given in the statistical comparison tables immediately below."))
+                 main_rows, align="lccccccc"))
 
     # Statistical comparison vs MIF on stress & spatial effective coverage
     for reg, label, tkey in (("spatial", "spatial albedo", "stats_sp"), ("stress", "photometric stress", "stats_st")):
@@ -1671,7 +1695,7 @@ def build_manuscript_v2(c: V2Ctx) -> Dict[str, Any]:
             f"{c.mean_sd(39, key, 'gum_std_unc_mm', 'stress')[0]:.4f}",
             f"{st_st['p_part_wilcoxon']:.4f}",
         ])
-    B.append(TAB("holdout_ablation", "Held-out module ablation (6 unseen parts, 5 seeds): change in effective coverage (ablation minus full frozen model, where ablation minus full < 0 means the module contributes positively to coverage). CIs, fused $u_c$ values and Wilcoxon p refer to photometric stress.",
+    B.append(TAB("holdout_ablation", "Held-out module ablation (6 unseen parts, 5 seeds): change in effective coverage (ablation minus full frozen model, where ablation minus full < 0 means the module contributes positively to coverage). CIs, fused $u_c$ values and Wilcoxon p refer to photometric stress. The *Gaussian confidence prior* is the flattened Gaussian point-density weighting of executed returns, whereas the *posterior reflectance belief* is the 32-level grid posterior; both are defined in Section 4.1 and are distinct modules.",
                  ["Removed / modified module", "Δ Eff. (stress)", "Δ Eff. 95% CI (stress)", "Δ Eff. (spat.)", "Ablated $u_c$ (mm)", "Part Wilcoxon $p$"],
                  abl_rows, align="lccccc"))
     B.append(P(_ablation_narrative(c)))
@@ -1778,6 +1802,11 @@ def build_manuscript_v2(c: V2Ctx) -> Dict[str, Any]:
         "zero. Held-out ablations resolve a coverage contribution for the Gaussian confidence prior but not for the Bayesian "
         "reflectance belief or observed-only residual variants; the posterior module is therefore retained as optional and "
         "should not be regarded as a validated coverage driver.",
+        "**Baseline-suite coverage.** The nine baselines span set-cover, frontier-based, registration-conditioned, "
+        "neural-rendering and reimplemented Yang variants, but do not include a POMDP planning policy or a learned inspection "
+        "policy trained on development parts; baseline hyperparameters were fixed from their sources or standard defaults "
+        "rather than tuned per workpiece. The comparison therefore bounds what a practical inspection engineer can obtain "
+        "from published designs, not the best achievable by any learned planner.",
     ]))
 
     # ---------------- 7. Conclusions ----------------
@@ -1958,14 +1987,18 @@ def _holdout_narrative(c: V2Ctx, top_b: str, tb_st_eff: float, m_st_eff: float,
             elif a < b - 1e-12:
                 better_cm.append(item)
     if better_cm and worse_cm:
-        cm_txt = ("Pairwise common-mask RMSE is mixed: MIF-ARM is lower (better) than " + "; ".join(better_cm[:3])
-                  + ", while it is higher (worse) than " + "; ".join(worse_cm[:4]) + ".")
+        cm_txt = ("Pairwise common-mask RMSE is mixed: MIF-ARM is lower (better) than " + "; ".join(better_cm)
+                  + ", while it is higher (worse) than " + "; ".join(worse_cm) + ".")
     elif worse_cm:
-        cm_txt = "Pairwise common-mask RMSE is higher (worse) than " + "; ".join(worse_cm[:4]) + "."
+        cm_txt = "Pairwise common-mask RMSE is higher (worse) than " + "; ".join(worse_cm) + "."
     elif better_cm:
-        cm_txt = "Pairwise common-mask RMSE is lower (better) than " + "; ".join(better_cm[:4]) + "."
+        cm_txt = "Pairwise common-mask RMSE is lower (better) than " + "; ".join(better_cm) + "."
     else:
         cm_txt = "Pairwise common-mask RMSE differences are not available."
+    cm_txt += (" These two accuracy metrics answer different questions: fused $u_c$ propagates only the inverse-variance-weighted "
+               "per-return standard deviation of surviving probes (Type A terms) and therefore falls when high-confidence close-up "
+               "returns dominate, whereas common-mask RMSE compares each commonly measured probe with the reference and also "
+               "reflects geometric bias and sampling density. A lower fused $u_c$ therefore does not imply a lower common-mask RMSE.")
 
     # Matched-travel comparisons from R40 budget means (3 seeds, piecewise-linear interpolation).
     def _fmt_cov(v: float) -> str:
